@@ -12,7 +12,9 @@ declare(strict_types=1);
  * reads (`shortcode:<tag>.<attribute>`, `block:<namespace/name>.<dot.path>`)
  * and the JSON types WordPress reads as JSON. A kernel not given this module
  * drops a rule that names these words at the pull and reads none of them:
- * nothing is guessed.
+ * nothing is guessed. A host inside WordPress also hands it each REST
+ * dispatch with the route WordPress matched (OPTION_ROUTE, Kernel::routed()):
+ * `rest` reads that route alone there.
  *
  *   require_once __DIR__ . '/Shield.php';               // the core first: it declares Platform
  *   require_once __DIR__ . '/Shield/Wordpress.php';
@@ -120,6 +122,26 @@ final class Wordpress implements Platform
 	
 	/** Facts::$options' key for the REST API's path prefix — rest_get_url_prefix(); none is WordPress's default, wp-json */
 	public const OPTION_REST_PREFIX = 'rest_prefix';
+	
+	/**
+	 * Facts::$options' key for the route WordPress's REST server matched,
+	 * where a host hands the kernel a dispatch (Facts::derived()):
+	 * WP_REST_Request::get_route(), which the `rest` target then reads alone
+	 */
+	public const OPTION_ROUTE = 'route';
+	
+	/**
+	 * Facts::$options' key, beside OPTION_ROUTE, for the methods the matched
+	 * handler runs as beside the method dispatched: GET for a HEAD request on
+	 * a handler without a HEAD method, which WordPress serves with its GET one
+	 */
+	public const OPTION_METHODS = 'methods';
+	
+	/** the parameters a REST route is named by in a request: WP::parse_request() reads rest_route from the query and the form */
+	public const ROUTE_TARGETS = ['query:rest_route', 'body:rest_route', 'request:rest_route'];
+	
+	/** the tests by which a `path` condition names the URL it holds on (namesHandler()) */
+	public const NAMING_TESTS = ['equals', 'in', 'prefix', 'suffix', 'contains', 'regex'];
 	
 	/** WordPress's batch route: each request it lists reaches its own route's handler */
 	public const BATCH_ROUTE = '/batch/v1';
@@ -312,12 +334,12 @@ final class Wordpress implements Platform
 		return self::jsonMediaType($contentType);
 	}
 	
-	/** the method WordPress runs a REST request as (override()) */
+	/** the method WordPress runs a REST request as (override()); none at a dispatch, whose method is the one WordPress dispatched */
 	public function appMethod(
 		Facts $facts,
 	): ?string
 	{
-		return self::override($facts);
+		return self::matched($facts) === null ? self::override($facts) : null;
 	}
 	
 	/**
@@ -327,7 +349,8 @@ final class Wordpress implements Platform
 	 * WordPress's front controller (scriptMayRun()) — the server decides
 	 * which runs, and the script runs as sent; and GET for a REST request
 	 * run as HEAD, whose route WordPress serves with its GET handler where
-	 * it has no HEAD one
+	 * it has no HEAD one. At a dispatch, the methods the host named for the
+	 * matched handler (OPTION_METHODS)
 	 *
 	 * @return list<string>
 	 */
@@ -335,6 +358,12 @@ final class Wordpress implements Platform
 		Facts $facts,
 	): array
 	{
+		if(self::matched($facts) !== null)
+		{
+			$named = $facts->options[self::OPTION_METHODS] ?? [];
+			
+			return array_values(array_filter(is_array($named) ? $named : [], is_string(...)));
+		}
 		$methods = self::override($facts) !== null && self::scriptMayRun($facts) ? [strtoupper($facts->method)] : [];
 		if(in_array('HEAD', [$facts->appMethod(), ...$methods], true) && self::routes($facts) !== [])
 		{
@@ -342,6 +371,51 @@ final class Wordpress implements Platform
 		}
 		
 		return $methods;
+	}
+	
+	/**
+	 * Whether a rule names a REST handler by the URL that reaches it
+	 * (Platform's optional namesHandler()): a `rest` condition, a `path`
+	 * under the site's REST prefix or a rest_route parameter, plain or in a
+	 * group, by a test that names a value (no `not_` test). Its `method`
+	 * then reads the method WordPress runs the handler as; a rule naming none
+	 * patches code that runs with the method sent (an init hook), whatever
+	 * the override says
+	 */
+	public function namesHandler(
+		array $rule,
+		Facts $facts,
+	): bool
+	{
+		$prefix = strtolower('/' . self::restPrefix($facts));
+		foreach((array)($rule['conditions'] ?? []) as $entry)
+		{
+			$entry = (array)$entry;
+			foreach(isset($entry[Ruleset::GROUP_ANY]) ? (array)$entry[Ruleset::GROUP_ANY] : [$entry] as $member)
+			{
+				$target = (string)(((array)$member)['target'] ?? '');
+				$test = (string)(((array)$member)['test'] ?? '');
+				if($target === 'rest' || (in_array($target, self::ROUTE_TARGETS, true) && str_starts_with($test, 'not_') === false))
+				{
+					return true;
+				}
+				if($target !== 'path' || in_array($test, self::NAMING_TESTS, true) === false)
+				{
+					continue;
+				}
+				foreach((array)(((array)$member)['value'] ?? []) as $value)
+				{
+					// a path under the prefix, or the prefix itself (the index route)
+					$value = strtolower(is_string($value) ? $value : '');
+					if(str_contains($value, $prefix . '/') || str_ends_with($value, $prefix))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		
+		return false;
 	}
 	
 	/**
@@ -367,8 +441,8 @@ final class Wordpress implements Platform
 	 * the method sent, and the override alone would turn a vpatch on the
 	 * script's method off. Only there: a folder or an index.php under
 	 * wp-content/ may fall to the front controller, which runs the override,
-	 * and that kernel reads one method alone, as it always did. $kernel is the
-	 * kernel's Facts class, a test's stand-in for an older one
+	 * and that kernel reads one method alone. $kernel is the kernel's Facts
+	 * class, a test's stand-in for an older one
 	 */
 	public static function override(
 		Facts $facts,
@@ -384,6 +458,16 @@ final class Wordpress implements Platform
 		$override = $facts->query['_method'] ?? ($facts->headers['x-http-method-override'] ?? null);
 		
 		return is_string($override) && $override !== '' ? strtoupper($override) : null;
+	}
+	
+	/** the route WordPress's REST server matched, where the host handed it (OPTION_ROUTE); null off a dispatch */
+	public static function matched(
+		Facts $facts,
+	): ?string
+	{
+		$route = $facts->options[self::OPTION_ROUTE] ?? null;
+		
+		return is_string($route) ? $route : null;
 	}
 	
 	/** a REST prefix without its slashes; none is WordPress's default, wp-json */
@@ -491,9 +575,10 @@ final class Wordpress implements Platform
 			$names[strtolower((string)$name)] = is_scalar($first) ? (string)$first : '';
 		}
 		
-		// the item's path as the batch sent it is the URI a payload rule reads decoded whole; a kernel older than derived()'s last argument ignores it
+		// the item's path as the batch sent it is the URI a payload rule reads decoded whole; at a dispatch the item is routed on that
+		// path, not on the batch's route; a kernel older than derived()'s last arguments ignores them
 		return $facts->derived(strtoupper($method), self::uriOf('/' . self::restPrefix($facts) . $route . ($raw === null ? '' : '?' . $raw)), $query,
-			is_array($body) ? $body : [], $body, $names, '/' . self::restPrefix($facts) . $path);
+			is_array($body) ? $body : [], $body, $names, '/' . self::restPrefix($facts) . $path, [self::OPTION_ROUTE => null, self::OPTION_METHODS => null]);
 	}
 	
 	/**
@@ -528,7 +613,8 @@ final class Wordpress implements Platform
 	 * (/%77p-json/fx/v1/save%0Ax runs /fx/v1/save); then
 	 * `rest_route` from the query and the body; each ending
 	 * in one newline also without it, since WordPress matches a route as
-	 * `@^route$@i`, whose `$` ends before a final newline
+	 * `@^route$@i`, whose `$` ends before a final newline. At a dispatch, the
+	 * route WordPress's REST server matched (matched()) alone, so read too
 	 *
 	 * @return list<string>
 	 */
@@ -536,6 +622,12 @@ final class Wordpress implements Platform
 		Facts $facts,
 	): array
 	{
+		$matched = self::matched($facts);
+		if($matched !== null)
+		{
+			// the route the handler runs for, whatever the URI spells
+			return str_ends_with($matched, "\n") ? [$matched, substr($matched, 0, -1)] : [$matched];
+		}
 		$routes = [];
 		$path = $facts->path();
 		// the path with its `#` tail: the first `?` of the URI as read is the raw one
@@ -691,7 +783,7 @@ final class Wordpress implements Platform
 		string $kernel = Facts::class,
 	): bool
 	{
-		// beside a kernel older than this module the server's script is unknown, and the path alone answers as before
+		// beside a kernel older than this module the server's script is unknown, and the path alone answers
 		$ran = method_exists($kernel, 'serverScript') ? $facts->serverScript() : '';
 		foreach(self::readings($facts) as $path)
 		{

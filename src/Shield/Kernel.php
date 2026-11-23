@@ -145,7 +145,13 @@ declare(strict_types=1);
  * nothing is guessed. It reads every request with at least the modules it
  * pulled for, whatever its Facts name, and logs an entry of `platforms` that
  * is no module. The pull names the modules in X-Shield-Platforms, `core`
- * always first.
+ * always first. A vpatch naming a handler whose method its app decides — by
+ * a module's frame target or by the URL that reaches it
+ * (Kernel::namesHandler()) — reads that method in `method`, where any other
+ * vpatch reads the method sent too; and a host that hands the kernel the
+ * handler its app matched, at the dispatch (WordPress's REST route), has the
+ * vpatches on a module's frame target (Ruleset::framed()) judged there again
+ * (routed()), their evidence counted once beside judge()'s (tally()).
  *
  * Fast pickup: the door says the project's ruleset version (X-Shield-Version,
  * one value whatever kinds a kernel reads) on every 200 and 304, and the
@@ -305,7 +311,7 @@ use const PREG_OFFSET_CAPTURE;
  * `platforms`), it is asked where the core's own reading ends; a kernel
  * without it drops its rules at the pull and reads none of its words.
  *
- * Five members are optional, asked only of a module that has them, so a
+ * Six members are optional, asked only of a module that has them, so a
  * module written before them still loads: `prefixes(): list<string>`, its
  * targets that take a name (`xmlrpc:<path>`), read like a core parameter
  * and never a frame; `unread(string $target, Facts $facts): bool`, whether
@@ -318,7 +324,10 @@ use const PREG_OFFSET_CAPTURE;
  * which runs (Facts::appMethods()); `routesElsewhere(Facts $facts): bool`,
  * whether its app hands the request to a handler of its own whatever the
  * path names (WordPress's REST route), so no sign-in path passes it — a
- * module without it says so by any of its frame targets holding a value
+ * module without it says so by any of its frame targets holding a value;
+ * `namesHandler(array $rule, Facts $facts): bool`, whether a rule names a
+ * handler of its app by the URL that reaches it, beside its frame targets
+ * (Kernel::namesHandler()) — a module without it is taken to say yes
  */
 interface Platform
 {
@@ -608,7 +617,8 @@ final class Facts
 	 * @param ?Closure(string, int): (string|int|null) $fileReader an upload's bytes by its temp path when it is at most the int long,
 	 *     else its length, unread; null when the host cannot read it
 	 * @param list<Platform> $platforms the platform modules the kernel was given (Kernel::platforms()); anything else is ignored
-	 * @param array<string, scalar> $options what a platform module reads of the host, by the module's own key (WordPress's REST prefix)
+	 * @param array<string, mixed> $options what a platform module reads of the host, by the module's own key (WordPress's REST prefix;
+	 *     at a REST dispatch, the route its server matched)
 	 * @param ?array<string, mixed> $request the host's request bag ($_REQUEST), whose values a request: target reads beside the
 	 *     query's and the form's; null where the host has none
 	 * @param ?Closure(): array{array<string, mixed>, bool} $formReader the form a rule reads where the platform parsed none
@@ -661,6 +671,8 @@ final class Facts
 	 *
 	 * @param array<string, string> $headers lowercase names
 	 * @param ?string $sentUri the sub-request's URI as the request sent it, before any decoding; null where the caller has none
+	 * @param array<string, mixed> $options what a module reads of this handler, over this request's options (Facts::$options):
+	 *     WordPress's route as its REST server matched it; a null value takes the request's own out
 	 */
 	public function derived(
 		string $method,
@@ -670,10 +682,11 @@ final class Facts
 		mixed $json,
 		array $headers,
 		?string $sentUri = null,
+		array $options = [],
 	): self
 	{
 		$sub = new self($method, $uri, $this->ua, $this->ip, $this->authed, null, $this->user, $query, $form, [], $headers, [], static fn(): mixed => $json,
-			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $this->options, sentUri: $sentUri);
+			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $options + $this->options, sentUri: $sentUri);
 		$sub->outer = $this;
 		// a batch's thousand sub-requests spend their request's one budget
 		$sub->root = $this->root ?? $this;
@@ -2446,7 +2459,7 @@ final class Ruleset
 			}
 		}
 		
-		// a section without exact paths keeps the shape it had before them
+		// `pass_exact` only where an exact path is kept: a section without one holds its `pass` paths alone
 		return ['mode' => $section['mode'], 'pass' => $passes['pass']]
 			+ ($passes['pass_exact'] === [] ? [] : ['pass_exact' => $passes['pass_exact']]) + ['addresses' => $addresses];
 	}
@@ -2631,6 +2644,39 @@ final class Ruleset
 	): bool
 	{
 		return ($rule['kind'] ?? self::KIND_MATCH) === self::KIND_VPATCH;
+	}
+	
+	/**
+	 * Whether a rule is a vpatch on a handler a platform module names: one of
+	 * its conditions, plain or in a group, reads a module's frame target
+	 * (WordPress's `rest`). Such a rule reads the method that handler runs as
+	 * (Kernel::values()), and a host that hands the kernel the handler its
+	 * app matched judges it there again (Kernel::routed())
+	 *
+	 * @param list<Platform> $platforms
+	 */
+	public static function framed(
+		array $rule,
+		array $platforms = [],
+	): bool
+	{
+		if(self::isVpatch($rule) === false)
+		{
+			return false;
+		}
+		foreach((array)($rule['conditions'] ?? []) as $entry)
+		{
+			$entry = (array)$entry;
+			foreach(isset($entry[self::GROUP_ANY]) ? (array)$entry[self::GROUP_ANY] : [$entry] as $member)
+			{
+				if(self::frameOf((string)(((array)$member)['target'] ?? ''), $platforms) !== null)
+				{
+					return true;
+				}
+			}
+		}
+		
+		return false;
 	}
 	
 	/**
@@ -3135,10 +3181,10 @@ final class RegexGate
 	 * it refuses to compile and JavaScript takes as plain members: read where the classes still stand, as it is a class's own spelling
 	 */
 	protected const POSIX_CLASS = '~\[\[:|\[([:.=])[^\]]*?\1\]~';
-
+	
 	/** a character class, read as one atom by the construct checks: `[*+]` and `[(?]` are sets of characters, no quantifier and no group */
 	protected const CLASS_ATOM = '~\[\^?\]?[^\]]*\]~';
-
+	
 	/**
 	 * What the regex gate refuses — on the pattern with every escaped pair
 	 * replaced by a plain atom, so `\(?=` (a literal) is not read as a
@@ -5914,7 +5960,8 @@ final class Kernel
 	/**
 	 * …and by one whose host cannot tell: the door serves it the threat
 	 * section to observe, so a signed-in visitor behind a listed address is
-	 * never refused. A kernel naming neither is served as before the words
+	 * never refused. A kernel naming neither is served the section as the
+	 * project's mode says
 	 */
 	public const KIND_CALLER_UNKNOWN = 'caller-unknown';
 	
@@ -6325,46 +6372,11 @@ final class Kernel
 				}
 				if(Ruleset::isVpatch($rule))
 				{
-					$hit = self::patched($rule, $facts);
-					foreach($subs as $sub)
+					$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen);
+					if($block !== null)
 					{
-						// a sub-request (a batch's) reaches its route's handler as a request of its own; an answered hit wins
-						$subHit = $hit !== null && $hit['resolved'] ? null : self::patched($rule, $sub);
-						if($subHit !== null && ($hit === null || $subHit['resolved']))
-						{
-							$hit = $subHit;
-						}
+						return $block;
 					}
-					// sub-requests the kernel could not read may have reached the handler the rule names (Platform::reaches()): past the
-					// count the platform itself refuses (overflows()) the rule fails closed for this caller, the padded exploit refused
-					// and not only logged; a body the kernel could not read holds unanswered
-					if($hit === null && self::reaches($rule, $facts, $unread))
-					{
-						$overflow = self::overflows($facts, $unread, $failed);
-						$who = $overflow ? self::patched(['who' => $rule['who'] ?? '', 'conditions' => []], $facts) : null;
-						$hit = ['matched' => '', 'resolved' => $who !== null && $who['resolved'], 'unread' => $overflow];
-					}
-					if($hit === null)
-					{
-						continue;
-					}
-					$blocks = Ruleset::blocks($rule['mode'] ?? '') && $consent->blocks();
-					// decided on what was not read whole: the verdict says so, and the report after it
-					$verdict = new Verdict($blocks && $hit['resolved'] ? Verdict::BLOCK : Verdict::OBSERVE, $rule,
-						substr($hit['matched'], 0, self::MATCHED_MAX), ($hit['unread'] ?? false) ? Verdict::REASON_UNREAD : '');
-					// what the host could not answer (who, a nonce) only observes — and a blocking rule after it may still block
-					if($blocks && $hit['resolved'] === false)
-					{
-						$held ??= new Verdict(Verdict::OBSERVE, $rule, $verdict->matched, Verdict::REASON_UNANSWERED);
-						
-						continue;
-					}
-					if($verdict->isBlock())
-					{
-						return $verdict;
-					}
-					// an observe never ends judgement: every rule after it is heard too
-					$seen[] = $verdict;
 					
 					continue;
 				}
@@ -6450,6 +6462,142 @@ final class Kernel
 		catch(Throwable $e)
 		{
 			$this->log('judge failed open: ' . $e->getMessage());
+			
+			return Verdict::pass('exception');
+		}
+	}
+	
+	/**
+	 * One vpatch judged over the request and its sub-requests (decide(),
+	 * routed()): a block it decides is returned; one that would block but
+	 * could not be answered is kept in $held, unless a verdict is held
+	 * already; an observe joins $seen. Null unless it blocks
+	 *
+	 * @param list<Facts> $subs
+	 * @param list<Platform> $unread
+	 * @param list<Platform> $failed
+	 * @param list<Verdict> $seen
+	 */
+	protected static function vpatchJudged(
+		array $rule,
+		Facts $facts,
+		Consent $consent,
+		array $subs,
+		array $unread,
+		array $failed,
+		?Verdict &$held,
+		array &$seen,
+	): ?Verdict
+	{
+		$hit = self::patched($rule, $facts);
+		foreach($subs as $sub)
+		{
+			// a sub-request (a batch's) reaches its route's handler as a request of its own; an answered hit wins
+			$subHit = $hit !== null && $hit['resolved'] ? null : self::patched($rule, $sub);
+			if($subHit !== null && ($hit === null || $subHit['resolved']))
+			{
+				$hit = $subHit;
+			}
+		}
+		// sub-requests the kernel could not read may have reached the handler the rule names (Platform::reaches()): past the
+		// count the platform itself refuses (overflows()) the rule fails closed for this caller, the padded exploit refused
+		// and not only logged; a body the kernel could not read holds unanswered
+		if($hit === null && self::reaches($rule, $facts, $unread))
+		{
+			$overflow = self::overflows($facts, $unread, $failed);
+			$who = $overflow ? self::patched(['who' => $rule['who'] ?? '', 'conditions' => []], $facts) : null;
+			$hit = ['matched' => '', 'resolved' => $who !== null && $who['resolved'], 'unread' => $overflow];
+		}
+		if($hit === null)
+		{
+			return null;
+		}
+		$blocks = Ruleset::blocks($rule['mode'] ?? '') && $consent->blocks();
+		// decided on what was not read whole: the verdict says so, and the report after it
+		$verdict = new Verdict($blocks && $hit['resolved'] ? Verdict::BLOCK : Verdict::OBSERVE, $rule,
+			substr($hit['matched'], 0, self::MATCHED_MAX), ($hit['unread'] ?? false) ? Verdict::REASON_UNREAD : '');
+		// what the host could not answer (who, a nonce) only observes — and a blocking rule after it may still block
+		if($blocks && $hit['resolved'] === false)
+		{
+			$held ??= new Verdict(Verdict::OBSERVE, $rule, $verdict->matched, Verdict::REASON_UNANSWERED);
+			
+			return null;
+		}
+		if($verdict->isBlock())
+		{
+			return $verdict;
+		}
+		// an observe never ends judgement: every rule after it is heard too
+		$seen[] = $verdict;
+		
+		return null;
+	}
+	
+	/**
+	 * A handler the host's app matched, judged by the vpatches that name a
+	 * module's handler (Ruleset::framed()) alone, its sub-requests included:
+	 * a WordPress adapter hands the route its REST server matched, at the
+	 * dispatch (Facts::derived() with the module's options), which no reading
+	 * of the URI can miss. judge()'s vpatch rules over those rules, blocking
+	 * first; no threat section, no match rule and no rate rule: they read
+	 * nothing a route changes and judge() judged them on the request as sent,
+	 * whose rate rules count it once. The verdict says it counted no rate
+	 * rule. Fails open as judge() does
+	 */
+	public function routed(
+		Facts $facts,
+		Consent $consent,
+		?int $now = null,
+	): Verdict
+	{
+		try
+		{
+			if($consent->kill)
+			{
+				return Verdict::pass('kill');
+			}
+			if($consent->detect === false)
+			{
+				return Verdict::pass('detect off');
+			}
+			$ruleset = $this->ruleset();
+			if($ruleset === null)
+			{
+				return Verdict::pass('no ruleset');
+			}
+			if($ruleset->usable === false)
+			{
+				return Verdict::pass($ruleset->isRefused() ? 'refused store' : 'unknown contract');
+			}
+			$now ??= time();
+			// past the ceiling the blocking rules hold, each until its expiry
+			if($ruleset->isStale($now, $this->ceiling))
+			{
+				$ruleset = $ruleset->pastCeiling($now);
+			}
+			$facts = $this->readable($facts);
+			$rules = array_filter($ruleset->rules, static fn(array $rule): bool => Ruleset::framed($rule, $facts->platforms));
+			$held = null;
+			$seen = [];
+			[$subs, $unread, $failed] = self::subRequests($facts);
+			foreach(self::blockingFirst($rules) as $rule)
+			{
+				$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen);
+				if($block !== null)
+				{
+					return $block;
+				}
+			}
+			if($held !== null)
+			{
+				return $held->with($seen, false);
+			}
+			
+			return $seen === [] ? Verdict::pass('no match') : $seen[0]->with(array_slice($seen, 1), false);
+		}
+		catch(Throwable $e)
+		{
+			$this->log('routed failed open: ' . $e->getMessage());
 			
 			return Verdict::pass('exception');
 		}
@@ -6709,21 +6857,31 @@ final class Kernel
 	/**
 	 * The evidence counters of every vpatch the request reached (tallied()),
 	 * under the rules judge() reads by; nothing without a store that counts.
-	 * Never fails the request
+	 * With $counted — what an earlier reading of the same request counted,
+	 * rule id => outcomes — only the vpatches naming a module's handler
+	 * (Ruleset::framed()) are tallied, for a handler the host's app matched
+	 * (routed()), each outcome not counted already, and the heartbeat is not
+	 * counted again: one request is one count. What was counted, by rule id;
+	 * never fails the request
+	 *
+	 * @param ?array<int, list<string>> $counted
+	 * @return array<int, list<string>>
 	 */
 	public function tally(
 		Facts $facts,
 		Consent $consent,
 		?int $now = null,
-	): void
+		?array $counted = null,
+	): array
 	{
+		$done = [];
 		try
 		{
 			$now ??= time();
 			$ruleset = $consent->kill || $consent->detect === false || $this->store->hasApcu() === false ? null : $this->ruleset();
 			if($ruleset === null || $ruleset->usable === false)
 			{
-				return;
+				return $done;
 			}
 			// past the ceiling the counting runs on what judge() holds and stops with the last rule held: the heartbeat says
 			// the kernel still judges; under it a ruleset without a rule counts as any other
@@ -6732,18 +6890,29 @@ final class Kernel
 				$ruleset = $ruleset->pastCeiling($now);
 				if($ruleset->rules === [])
 				{
-					return;
+					return $done;
 				}
 			}
-			// the counting ran on this request: what codesafe weighs a vpatch's zero against
-			$this->store->hit(intdiv($now, 60), self::HEARTBEAT, 'entry');
-			foreach(self::tallied($ruleset->rules, $this->readable($facts)) as $id => $counts)
+			$facts = $this->readable($facts);
+			$rules = $ruleset->rules;
+			if($counted === null)
 			{
-				foreach($counts as $outcome => $counted)
+				// the counting ran on this request: what codesafe weighs a vpatch's zero against
+				$this->store->hit(intdiv($now, 60), self::HEARTBEAT, 'entry');
+				$done[self::HEARTBEAT] = ['entry'];
+			}
+			else
+			{
+				$rules = array_values(array_filter($rules, static fn(array $rule): bool => Ruleset::framed($rule, $facts->platforms)));
+			}
+			foreach(self::tallied($rules, $facts) as $id => $counts)
+			{
+				foreach($counts as $outcome => $on)
 				{
-					if($counted)
+					if($on && in_array($outcome, $counted[$id] ?? [], true) === false)
 					{
 						$this->store->hit(intdiv($now, 60), $id, $outcome);
+						$done[$id][] = $outcome;
 					}
 				}
 			}
@@ -6752,6 +6921,8 @@ final class Kernel
 		{
 			// a lost count never fails the request
 		}
+		
+		return $done;
 	}
 	
 	/**
@@ -6781,6 +6952,8 @@ final class Kernel
 				continue;
 			}
 			$selecting = array_filter((array)($rule['conditions'] ?? []), static fn(mixed $entry): bool => Ruleset::selects((array)$entry, $facts->platforms));
+			// a method condition reads as patched() reads it for this rule
+			$handled = self::namesHandler($rule, $facts);
 			$entry = false;
 			$matched = null;
 			foreach($requests as $request)
@@ -6788,7 +6961,7 @@ final class Kernel
 				// the entry point first: a request that misses it cannot match
 				foreach($selecting as $condition)
 				{
-					if(self::held((array)$condition, $request) === null)
+					if(self::held((array)$condition, $request, $handled) === null)
 					{
 						continue 2;
 					}
@@ -7514,6 +7687,43 @@ final class Kernel
 	}
 	
 	/**
+	 * Whether a vpatch names a handler whose method its app decides — a
+	 * module's frame target (Ruleset::framed()), or the URL that reaches one
+	 * as a module reads it (Platform's optional namesHandler(): WordPress's
+	 * REST route by a path under its prefix or a rest_route parameter). Its
+	 * `method` then reads the methods the app runs the request as alone; a
+	 * rule naming none patches code that runs with the method sent too, an
+	 * init hook whatever the REST override says (values()). A module without
+	 * the member, or one that throws, is taken to name one
+	 */
+	public static function namesHandler(
+		array $rule,
+		Facts $facts,
+	): bool
+	{
+		if(Ruleset::framed($rule, $facts->platforms))
+		{
+			return true;
+		}
+		foreach($facts->platforms as $platform)
+		{
+			try
+			{
+				if(method_exists($platform, 'namesHandler') === false || $platform->namesHandler($rule, $facts) === true)
+				{
+					return true;
+				}
+			}
+			catch(Throwable)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
 	 * patched(), computed
 	 *
 	 * @return ?array{matched: string, resolved: bool, unread: bool}
@@ -7523,6 +7733,8 @@ final class Kernel
 		Facts $facts,
 	): ?array
 	{
+		// whether the rule names a handler whose method the app decides, which says what its method condition reads (values())
+		$handled = self::namesHandler($rule, $facts);
 		$resolved = true;
 		$who = (string)($rule['who'] ?? '');
 		if($facts->callerKnown === false)
@@ -7558,7 +7770,7 @@ final class Kernel
 		{
 			try
 			{
-				$hit = self::held((array)$entry, $facts);
+				$hit = self::held((array)$entry, $facts, $handled);
 			}
 			catch(Throwable)
 			{
@@ -7635,20 +7847,22 @@ final class Kernel
 	 * the kernel could not read; no member waits on the host, a nonce test
 	 * never being in one), a frame member's before any other, as an unread
 	 * frame still names the handler — with `frame` saying whether the
-	 * holding target is a frame target
+	 * holding target is a frame target. $handled: whether the entry's rule
+	 * names a handler whose method the app decides (namesHandler())
 	 *
 	 * @return ?array{matched: string, resolved: bool, frame: bool}
 	 */
 	public static function held(
 		array $entry,
 		Facts $facts,
+		bool $handled = true,
 	): ?array
 	{
 		$members = isset($entry[Ruleset::GROUP_ANY]) ? (array)$entry[Ruleset::GROUP_ANY] : [$entry];
 		$pending = null;
 		foreach($members as $member)
 		{
-			$hit = self::condition((array)$member, $facts);
+			$hit = self::condition((array)$member, $facts, $handled);
 			if($hit !== null)
 			{
 				$hit['frame'] = Ruleset::isFrame((string)($member['target'] ?? ''), $facts->platforms);
@@ -7679,18 +7893,21 @@ final class Kernel
 	 * step's values past DECODED_MAX or a module's own bound — holds the
 	 * condition unanswered where no value read passes and says so
 	 * (`unread`), for patched() to answer. One over the request's uploads is
-	 * answered once, whichever rule asks it
+	 * answered once, whichever rule asks it. $handled: whether the
+	 * condition's rule names a handler whose method the app decides
+	 * (namesHandler())
 	 *
 	 * @return ?array{matched: string, resolved: bool, unread?: true}
 	 */
 	public static function condition(
 		array $condition,
 		Facts $facts,
+		bool $handled = true,
 	): ?array
 	{
 		if(str_starts_with((string)$condition['target'], 'file-content:') === false)
 		{
-			return self::conditionNow($condition, $facts);
+			return self::conditionNow($condition, $facts, $handled);
 		}
 		$names = implode(',', array_map(static fn(Platform $platform): string => $platform->name(), $facts->platforms));
 		
@@ -7706,6 +7923,7 @@ final class Kernel
 	protected static function conditionNow(
 		array $condition,
 		Facts $facts,
+		bool $handled = true,
 	): ?array
 	{
 		$target = (string)$condition['target'];
@@ -7737,7 +7955,7 @@ final class Kernel
 			$upload !== null => self::contents($facts, $upload, Facts::fileWeight($test, self::patternOf($condition), ($condition['ci'] ?? true) === true)),
 			// the folder's index the server runs is no reading a `not_` test turns: GET / stays the home page to `not_in ["/"]`
 			$target === 'path' => [self::pathValues($facts, str_starts_with($test, 'not_') === false), false, false],
-			default => [self::values($target, $facts), false, false],
+			default => [self::values($target, $facts, $handled), false, false],
 		};
 		// a path reading beyond the URI decoded whole reads a long value within a regex budget of its own (Facts::spendRegex())
 		$first = $target === 'path' ? $facts->cutPaths() : null;
@@ -7876,19 +8094,26 @@ final class Kernel
 	 * The path's are every reading a server may run (Facts::paths()) with
 	 * its script, the folder's index the server says runs for a folder
 	 * (ranScript()), then the path decoded whole as an app reads it
-	 * (Facts::wholePaths())
+	 * (Facts::wholePaths()). The method's are the methods the app may run
+	 * the request as (Facts::appMethods()) and, for a rule that names no
+	 * handler whose method the app decides ($handled false:
+	 * namesHandler()), the method sent too
 	 *
 	 * @return list<string>
 	 */
 	public static function values(
 		string $target,
 		Facts $facts,
+		bool $handled = true,
 	): array
 	{
 		if($target === 'method')
 		{
 			// the methods the app may run the request as: WordPress's REST override, where a module reads one, and the method sent where either may run
-			return $facts->appMethods();
+			$methods = $facts->appMethods();
+			
+			// code outside such a handler (an init hook) runs before the override is read, with the method sent
+			return $handled ? $methods : array_values(array_unique([...$methods, strtoupper($facts->method)]));
 		}
 		if($target === 'path')
 		{

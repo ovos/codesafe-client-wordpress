@@ -116,6 +116,7 @@ class WP_Error
 	public function __construct(
 		public string $code = '',
 		public string $message = '',
+		public mixed $data = '',
 	)
 	{
 	}
@@ -682,12 +683,21 @@ class WP_REST_Response
 	}
 }
 
-/** a REST request's method and route, as rest_api_loaded() built it */
+/** a REST request as WordPress dispatches it: its method, the route it matched, its parameters, headers and body */
 class WP_REST_Request
 {
+	/**
+	 * @param array<string, mixed> $query
+	 * @param array<string, mixed> $form
+	 * @param array<string, string|list<string>> $headers by their names as sent
+	 */
 	public function __construct(
 		protected string $method = 'GET',
 		protected string $route = '/',
+		protected array $query = [],
+		protected array $form = [],
+		protected array $headers = [],
+		protected string $body = '',
 	)
 	{
 	}
@@ -700,6 +710,42 @@ class WP_REST_Request
 	public function get_method(): string
 	{
 		return $this->method;
+	}
+	
+	public function get_query_params(): array
+	{
+		return $this->query;
+	}
+	
+	public function get_body_params(): array
+	{
+		return $this->form;
+	}
+	
+	/** each header by its name as WordPress keeps it, lower case with `_` for `-`, its values a list */
+	public function get_headers(): array
+	{
+		$named = [];
+		foreach($this->headers as $name => $values)
+		{
+			$named[strtolower(str_replace('-', '_', (string)$name))] = (array)$values;
+		}
+		
+		return $named;
+	}
+	
+	public function get_body(): string
+	{
+		return $this->body;
+	}
+	
+	/** the body decoded where its Content-Type is JSON, as WordPress parses it; null otherwise */
+	public function get_json_params(): ?array
+	{
+		$type = strtolower((string)($this->get_headers()['content_type'][0] ?? ''));
+		$json = str_contains($type, 'json') ? json_decode($this->body, true) : null;
+		
+		return is_array($json) ? $json : null;
 	}
 }
 

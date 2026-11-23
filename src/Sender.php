@@ -1030,7 +1030,7 @@ class Sender
 				$context['status'] = $status;
 			}
 			
-			$context += $this->routeContext($ended, $status);
+			$context+= $this->routeContext($ended, $status);
 			
 			if(session_status() === PHP_SESSION_ACTIVE)
 			{

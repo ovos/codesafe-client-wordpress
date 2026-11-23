@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Codesafe\Shield;
 
+use LengthException;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Entries;
 use Ovos\Codesafe\Legacy;
@@ -18,7 +19,10 @@ use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
 use ReflectionFunction;
 use Throwable;
+use WeakMap;
 use WP_Application_Passwords;
+use WP_Error;
+use WP_REST_Request;
 use WP_User;
 
 use function __;
@@ -27,6 +31,8 @@ use function add_action;
 use function add_filter;
 use function array_filter;
 use function array_map;
+use function array_slice;
+use function array_values;
 use function ceil;
 use function class_exists;
 use function constant;
@@ -56,6 +62,7 @@ use function is_int;
 use function is_main_network;
 use function is_main_site;
 use function is_multisite;
+use function is_object;
 use function is_scalar;
 use function is_string;
 use function is_user_logged_in;
@@ -77,6 +84,8 @@ use function sprintf;
 use function str_replace;
 use function strpos;
 use function strtolower;
+use function strtoupper;
+use function strtr;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
@@ -103,6 +112,7 @@ use const ABSPATH;
 use const DIRECTORY_SEPARATOR;
 use const LOGGED_IN_COOKIE;
 use const PHP_INT_MAX;
+use const PHP_INT_MIN;
 use const PHP_SAPI;
 use const PHP_URL_QUERY;
 use const WP_CONTENT_DIR;
@@ -170,6 +180,13 @@ catch(Throwable)
  * (judgeRequest()). What cannot be told is held, never refused, and never
  * counted as signed in on a guess.
  *
+ * Every REST handler WordPress dispatches — the request's own, each item of
+ * a batch, an internal dispatch — is judged again where WordPress hands it
+ * over (rest_request_before_callbacks, judgeRoute()), on the route its REST
+ * server matched, by the vpatches naming a REST route: no spelling of the
+ * URL reaches a handler past them. One request is counted, reported and
+ * tallied once for each rule and outcome, whichever layer found it.
+ *
  * Fails open on everything: the shield may never be why a page does not
  * load.
  *
@@ -190,6 +207,15 @@ final class Adapter
 	
 	/** rest_authentication_errors: the last callback, once every authentication method has read its credentials */
 	public const AUTHENTICATED_PRIORITY = PHP_INT_MAX;
+	
+	/** rest_request_before_callbacks: the first callback, before any other plugin's hears of the handler (judgeRoute()) */
+	public const ROUTE_PRIORITY = PHP_INT_MIN;
+	
+	/** rest_request_before_callbacks: the last callback, where a refusal a later one replaced comes back (holdRoute()) */
+	public const ROUTE_HOLD_PRIORITY = PHP_INT_MAX;
+	
+	/** the REST error code a refused handler answers with */
+	public const ROUTE_ERROR = 'ovos_codesafe_shield';
 	
 	public const DIR = 'ovos-codesafe';
 	
@@ -227,6 +253,29 @@ final class Adapter
 	 */
 	protected ?array $held = null;
 	
+	/**
+	 * The request as plugins_loaded read it, for the REST handlers judged
+	 * later (judgeRoute()): WordPress slashes the superglobals after it
+	 *
+	 * @var ?array{request: array{0: array, 1: array, 2: array, 3: array, 4: array, 5?: array}, ip: string, restPrefix: string}
+	 */
+	protected ?array $snapshot = null;
+	
+	/** the request read once for every REST handler it dispatches, its caller as WordPress settled it (routeFacts()) */
+	protected ?Facts $outer = null;
+	
+	/** @var array<string, true> what this request counted and reported, by `<rule id>:<outcome>`: once each (ledgered()) */
+	protected array $ledger = [];
+	
+	/** @var array<int, list<string>> the evidence this request's tallies counted, by rule id: once each (tallied()) */
+	protected array $tallies = [];
+	
+	/** the refusals of this request's REST handlers, by their WP_REST_Request (holdRoute()) */
+	protected ?WeakMap $refusals = null;
+	
+	/** the layer whose reports the kernel sends now, said in each (`route` at a REST handler); null for none */
+	protected ?string $layer = null;
+	
 	/** @var array<string, true> the store directories this request has made sure of */
 	protected static array $made = [];
 	
@@ -251,6 +300,9 @@ final class Adapter
 	public function register(): void
 	{
 		add_action('plugins_loaded', [$this, 'judge'], self::HOOK_PRIORITY);
+		// every REST handler WordPress dispatches, on the route its server matched
+		add_filter('rest_request_before_callbacks', [$this, 'judgeRoute'], self::ROUTE_PRIORITY, 3);
+		add_filter('rest_request_before_callbacks', [$this, 'holdRoute'], self::ROUTE_HOLD_PRIORITY, 3);
 		register_shutdown_function([$this, 'tick']);
 	}
 	
@@ -308,13 +360,16 @@ final class Adapter
 			$caller = self::caller($_SERVER, $_GET, $_POST, $signedIn, self::servesRest($_SERVER, $_GET, $_POST, $restPrefix), $xmlrpc);
 			// $_REQUEST as PHP built it: WordPress rebuilds it from the query and the form only after plugins_loaded
 			$request = [$_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_REQUEST];
+			$ip = $this->sender->clientIp();
+			// kept before an earlier layer's verdict is counted against it
+			$this->remember($request, $ip, $restPrefix);
 			// the prepend layer judged this request already: one verdict, one count —
 			// this hook only lends it the Sender, with the request's full context;
 			// claiming the stash tells the layer's shutdown that it need not queue it
 			if(defined(Prepend::MARK))
 			{
 				$this->sendClaimed();
-				$this->tallyRequest($request, $caller, $this->sender->clientIp(), $restPrefix, $xmlrpc);
+				$this->tallyRequest($request, $caller, $ip, $restPrefix, $xmlrpc);
 				
 				return;
 			}
@@ -322,11 +377,11 @@ final class Adapter
 			// here, a rate rule would count it twice — only its evidence is counted
 			if(defined(Prepend::JUDGED))
 			{
-				$this->tallyRequest($request, $caller, $this->sender->clientIp(), $restPrefix, $xmlrpc);
+				$this->tallyRequest($request, $caller, $ip, $restPrefix, $xmlrpc);
 				
 				return;
 			}
-			$this->judgeRequest($request, $caller, $this->sender->clientIp(), $restPrefix, $xmlrpc);
+			$this->judgeRequest($request, $caller, $ip, $restPrefix, $xmlrpc);
 		}
 		catch(Throwable)
 		{
@@ -341,6 +396,12 @@ final class Adapter
 	 */
 	public function sendClaimed(): int
 	{
+		// the layer counted every rule its verdict holds: a REST handler judged later counts and reports none of them again
+		$stashed = defined(Prepend::class . '::STASH') ? ($GLOBALS[Prepend::STASH]['verdict'] ?? null) : null;
+		if($stashed instanceof Verdict)
+		{
+			$this->ledgered($stashed);
+		}
 		// a Prepend.php older than this file, met while an upgrade copies the files, has claim() alone
 		$claimed = method_exists(Prepend::class, 'claimAll') ? Prepend::claimAll() : Prepend::claim();
 		$sent = 0;
@@ -349,6 +410,17 @@ final class Adapter
 			$extra = $report[2];
 			$extra['layer'] = 'prepend';
 			$this->sender->reportRefusal($report[0], $report[1], $extra);
+			// a stash without its verdict still names each report's rule and kind
+			$outcome = match($report[0])
+			{
+				Verdict::KIND_BLOCK => Verdict::BLOCK,
+				Verdict::KIND_OBSERVE => Verdict::OBSERVE,
+				default => null,
+			};
+			if($outcome !== null && is_int($extra['rule'] ?? null))
+			{
+				$this->ledger[$extra['rule'] . ':' . $outcome] = true;
+			}
 			$sent++;
 		}
 		
@@ -407,6 +479,7 @@ final class Adapter
 		bool $xmlrpc = false,
 	): ?Verdict
 	{
+		$this->remember($request, $ip, $restPrefix);
 		$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix, $request[5] ?? null);
 		$verdict = $this->kernel()->judge($facts, $this->consent());
 		if(($caller['known'] ?? true) === false)
@@ -476,19 +549,46 @@ final class Adapter
 	{
 		try
 		{
+			$this->remember($request, $ip, $restPrefix);
 			if(($caller['known'] ?? true) === false)
 			{
 				$this->hold($request, $ip, $restPrefix, $xmlrpc, null);
 				
 				return;
 			}
-			$this->kernel()->tally(self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix, $request[5] ?? null),
-				$this->consent());
+			$this->tallied($this->kernel()->tally(self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix,
+				$request[5] ?? null), $this->consent()));
 		}
 		catch(Throwable)
 		{
 			// a lost count never breaks the host site
 		}
+	}
+	
+	/**
+	 * The request as plugins_loaded read it, kept for the REST handlers it
+	 * dispatches (judgeRoute()): WordPress slashes the superglobals after
+	 * that hook, and its $_REQUEST is rebuilt. Another request read by the
+	 * same adapter starts its own count, reports and tallies
+	 *
+	 * @param array{0: array<string, mixed>, 1: array<string, mixed>, 2: array<string, mixed>, 3: array<string, mixed>, 4: array<string, mixed>, 5?: array<string, mixed>} $request
+	 */
+	protected function remember(
+		array $request,
+		string $ip,
+		string $restPrefix,
+	): void
+	{
+		$snapshot = ['request' => $request, 'ip' => $ip, 'restPrefix' => $restPrefix];
+		if($this->snapshot === $snapshot)
+		{
+			return;
+		}
+		$this->snapshot = $snapshot;
+		$this->outer = null;
+		$this->ledger = [];
+		$this->tallies = [];
+		$this->refusals = null;
 	}
 	
 	/** WordPress's shutdown: a held request nobody settled is settled for the caller WordPress ran it as, too late to refuse */
@@ -570,7 +670,7 @@ final class Adapter
 		$verdict = $held['verdict'];
 		if($verdict === null)
 		{
-			$this->kernel()->tally($facts, $consent);
+			$this->tallied($this->kernel()->tally($facts, $consent));
 			
 			return;
 		}
@@ -592,16 +692,250 @@ final class Adapter
 	): void
 	{
 		$kernel = $this->kernel();
-		if($verdict->isPass() === false)
+		$new = $this->ledgered($verdict);
+		if($new !== null)
 		{
-			$kernel->count($verdict);
-			$kernel->report($verdict, $facts);
+			$kernel->count($new);
+			$kernel->report($new, $facts);
 		}
 		// before the refusal: wp_die() ends the request
-		$kernel->tally($facts, $this->consent());
+		$this->tallied($kernel->tally($facts, $this->consent()));
 		if($verdict->isBlock() && $verdict->rule !== null)
 		{
 			$this->refuse((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
+		}
+	}
+	
+	/**
+	 * rest_request_before_callbacks, first: a REST handler WordPress
+	 * dispatches — the request's own, each item of a batch, an internal
+	 * dispatch — judged on the route its REST server matched
+	 * (Kernel::routed()) by the vpatches naming a REST route, before any
+	 * other plugin's callback, the handler's permission check and the
+	 * handler; a block refused with a REST error (refusedRoute()), which
+	 * spares the rest of the page an internal dispatch runs in. What this
+	 * request counted and reported already is not counted or reported again
+	 * (ledgered(), tallied()), and its rate rules counted it at
+	 * plugins_loaded alone. Nothing beside a kernel or a module that cannot
+	 * (routeReady()), nor for a request plugins_loaded did not judge. Fails
+	 * open: $response comes back as it came
+	 */
+	public function judgeRoute(
+		mixed $response,
+		mixed $handler = null,
+		mixed $request = null,
+	): mixed
+	{
+		try
+		{
+			if($this->snapshot === null || $request instanceof WP_REST_Request === false || self::routeReady() === false || $this->isEnabled() === false)
+			{
+				return $response;
+			}
+			$facts = $this->routeFacts($request, is_array($handler) ? $handler : []);
+			$kernel = $this->kernel();
+			$consent = $this->consent();
+			$verdict = $kernel->routed($facts, $consent);
+			$new = $this->ledgered($verdict);
+			if($new !== null)
+			{
+				$kernel->count($new);
+				// each report says it was found on the route WordPress matched
+				$this->layer = 'route';
+				$kernel->report($new, $facts);
+				$this->layer = null;
+			}
+			$this->tallied($kernel->tally($facts, $consent, null, $this->tallies));
+			if($verdict->isBlock() && $verdict->rule !== null)
+			{
+				return $this->refusedRoute($request, (int)$verdict->rule['id']);
+			}
+		}
+		catch(Throwable)
+		{
+			$this->layer = null;
+			// fail open: served as if the shield were not there
+		}
+		
+		return $response;
+	}
+	
+	/**
+	 * rest_request_before_callbacks, last: a refusal judgeRoute() made stands
+	 * whatever a callback after it answered — one that hands back null would
+	 * otherwise run the handler. Never throws
+	 */
+	public function holdRoute(
+		mixed $response,
+		mixed $handler = null,
+		mixed $request = null,
+	): mixed
+	{
+		try
+		{
+			if(is_object($request) && $this->refusals !== null && isset($this->refusals[$request]))
+			{
+				return $this->refusals[$request];
+			}
+		}
+		catch(Throwable)
+		{
+			// never break the host site
+		}
+		
+		return $response;
+	}
+	
+	/**
+	 * Whether the kernel and WordPress's module loaded judge a REST handler on
+	 * the route WordPress matched — Kernel::routed() and the module's
+	 * OPTION_ROUTE — which another plugin's older copy, loaded first, lacks:
+	 * the Shield then reads the URL alone. $kernel and $module stand in for
+	 * the classes loaded
+	 */
+	public static function routeReady(
+		string $kernel = Kernel::class,
+		string $module = Wordpress::class,
+	): bool
+	{
+		return method_exists($kernel, 'routed') && defined($module . '::OPTION_ROUTE');
+	}
+	
+	/**
+	 * A REST handler's dispatch as the kernel reads it (Kernel::routed()):
+	 * derived from the request plugins_loaded read, its caller as WordPress
+	 * has settled it (resolve()'s), read once for every dispatch of the
+	 * request, whose budget they all spend; the method WordPress dispatched,
+	 * the route its server matched under the REST prefix, the query, the
+	 * form, the JSON body (routeJson()) and the headers WordPress hands the
+	 * handler, and the route and the handler's other methods for WordPress's
+	 * module (Wordpress::OPTION_ROUTE, OPTION_METHODS)
+	 *
+	 * @param array<string, mixed> $handler the handler WordPress matched, its `methods` among it
+	 */
+	public function routeFacts(
+		WP_REST_Request $request,
+		array $handler,
+	): Facts
+	{
+		$snapshot = $this->snapshot ?? ['request' => [[], [], [], [], []], 'ip' => '', 'restPrefix' => 'wp-json'];
+		[$server, $get, $post, $cookies, $files] = $snapshot['request'];
+		$this->outer ??= self::facts($server, $get, $post, $cookies, $files,
+			self::caller($server, $get, $post, function_exists('is_user_logged_in') && is_user_logged_in(), false), $snapshot['ip'], $snapshot['restPrefix'],
+			$snapshot['request'][5] ?? null);
+		$method = strtoupper((string)$request->get_method());
+		$route = (string)$request->get_route();
+		$headers = [];
+		foreach((array)$request->get_headers() as $name => $values)
+		{
+			// WordPress keeps a header by its name lower-cased with `_` for `-`, its values a list: the first is the one read
+			$first = is_array($values) ? (array_values($values)[0] ?? '') : $values;
+			$headers[str_replace('_', '-', strtolower((string)$name))] = is_scalar($first) ? (string)$first : '';
+		}
+		// HEAD on a handler without a HEAD method runs its GET one (WP_REST_Server::match_request_to_handler())
+		$methods = $method === 'HEAD' && empty($handler['methods']['HEAD']) ? ['GET'] : [];
+		
+		// the route as a path, a `?` or `#` in it a character of it as Facts::decodeUri() keeps one
+		return $this->outer->derived($method, '/' . $snapshot['restPrefix'] . strtr($route, ['?' => '%3F', '#' => '%23']), (array)$request->get_query_params(),
+			(array)$request->get_body_params(), self::routeJson($request, $headers['content-type'] ?? '', $this->outer->platforms), $headers, null,
+			[Wordpress::OPTION_ROUTE => $route, Wordpress::OPTION_METHODS => $methods]);
+	}
+	
+	/**
+	 * The JSON body a REST handler reads: the body as sent, decoded as the
+	 * kernel decodes one (Facts::jsonReader()) where its type is JSON to
+	 * WordPress, within Facts::JSON_CAP — never the copy WordPress sanitized
+	 * for the route's arguments; past the cap WordPress's own JSON
+	 * parameters; else the body parameters, as a batch's item carries its
+	 * body (Wordpress::subRequest())
+	 *
+	 * @param list<Platform> $platforms
+	 */
+	protected static function routeJson(
+		WP_REST_Request $request,
+		string $contentType,
+		array $platforms,
+	): mixed
+	{
+		$body = (string)$request->get_body();
+		$reader = $body === '' ? null : Facts::jsonReader($contentType, static fn(): string => $body, platforms: $platforms);
+		try
+		{
+			$json = $reader === null ? null : $reader();
+		}
+		catch(LengthException)
+		{
+			$json = null;
+		}
+		
+		return $json ?? $request->get_json_params() ?? $request->get_body_params();
+	}
+	
+	/**
+	 * A REST handler refused with WordPress's own error, 403, its rule in
+	 * X-Shield-Rule where WordPress serves REST, kept by its request for
+	 * holdRoute(); the page an internal dispatch runs in goes on
+	 */
+	protected function refusedRoute(
+		WP_REST_Request $request,
+		int $ruleId,
+	): WP_Error
+	{
+		if(self::servingRest() && headers_sent() === false)
+		{
+			header(self::HEADER_RULE . ': ' . $ruleId);
+		}
+		$refusal = new WP_Error(self::ROUTE_ERROR, __('Forbidden', 'ovos-codesafe'), ['status' => 403]);
+		$this->refusals ??= new WeakMap();
+		$this->refusals[$request] = $refusal;
+		
+		return $refusal;
+	}
+	
+	/**
+	 * The part of a verdict this request has not counted and reported yet,
+	 * by rule and outcome — an observe an earlier layer reported is not
+	 * reported again, a block found later is — recorded as counted now; the
+	 * verdict itself when all of it is new, null when none is
+	 */
+	protected function ledgered(
+		Verdict $verdict,
+	): ?Verdict
+	{
+		$all = [$verdict, ...$verdict->also];
+		$new = [];
+		foreach($all as $one)
+		{
+			$key = $one->rule === null ? '' : (int)$one->rule['id'] . ':' . $one->outcome;
+			if($one->isPass() || $key === '' || isset($this->ledger[$key]))
+			{
+				continue;
+			}
+			$this->ledger[$key] = true;
+			$new[] = $one;
+		}
+		if($new === [] || count($new) === count($all))
+		{
+			return $new === [] ? null : $verdict;
+		}
+		
+		// the first new one stands for the verdict, the rest beside it
+		return new Verdict($new[0]->outcome, $new[0]->rule, $new[0]->matched, $new[0]->reason, $new[0]->count, $new[0]->retryAfter, array_slice($new, 1),
+			$verdict->rated);
+	}
+	
+	/** what a tally counted (Kernel::tally()), kept: no later reading of this request counts it again */
+	protected function tallied(
+		mixed $counted,
+	): void
+	{
+		// a kernel older than tally()'s answer says nothing
+		foreach(is_array($counted) ? $counted : [] as $id => $outcomes)
+		{
+			foreach(is_array($outcomes) ? $outcomes : [] as $outcome)
+			{
+				$this->tallies[(int)$id][] = (string)$outcome;
+			}
 		}
 	}
 	
@@ -677,7 +1011,7 @@ final class Adapter
 		{
 			return __('off — the codesafe URL and API key above are what the rules are pulled with.', 'ovos-codesafe');
 		}
-		$line = $this->storeLine();
+		$line = $this->storeLine() . self::routeLine(self::routeReady());
 		$dir ??= self::storeDir();
 		$consent = $dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
 		
@@ -691,6 +1025,18 @@ final class Adapter
 				__('WARNING: the layers before WordPress (the auto_prepend_file stub, the must-use plugin) judge by switches this page no longer shows: their consent file %s could not be rewritten. Check that the web server can write that file and its directory.', 'ovos-codesafe'), $consent),
 			default => $line,
 		};
+	}
+	
+	/**
+	 * What the settings line adds where REST handlers are not judged on the
+	 * route WordPress matched ($ready: routeReady()) — another plugin's older
+	 * Shield kernel or module loaded first; '' where they are
+	 */
+	public static function routeLine(
+		bool $ready,
+	): string
+	{
+		return $ready ? '' : ' ' . __('REST requests are judged on their URL alone, not on the route WordPress matched: another plugin loaded an older copy of the Shield kernel or its WordPress module first.', 'ovos-codesafe');
 	}
 	
 	/**
@@ -825,7 +1171,8 @@ final class Adapter
 			$this->config->apiKey(),
 			new Store($this->file(), $this->prefix()),
 			[$this, 'transport'],
-			fn(string $kind, string $message, array $extra) => $this->sender->reportRefusal($kind, $message, $extra),
+			// a report found at a REST handler says so (judgeRoute())
+			fn(string $kind, string $message, array $extra) => $this->sender->reportRefusal($kind, $message, $this->layer === null ? $extra : $extra + ['layer' => $this->layer]),
 			// WordPress's module: without it the pull would leave every REST, shortcode and block rule out
 			platforms: Prepend::platforms(),
 		);

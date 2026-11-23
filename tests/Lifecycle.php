@@ -265,7 +265,9 @@ class Lifecycle extends Test
 		$storesNothing = ['ovos_codesafe_sslverify', 'ovos_codesafe_sslverify_wporg', 'ovos_codesafe_test',
 			'ovos_codesafe_unsigned', 'ovos_codesafe_version', 'ovos_codesafe_shield_prepend', 'ovos_codesafe_',
 			// CONNECT's two admin-post actions
-			'ovos_codesafe_connect_start', 'ovos_codesafe_connect'];
+			'ovos_codesafe_connect_start', 'ovos_codesafe_connect',
+			// the REST error a refused handler answers with
+			'ovos_codesafe_shield'];
 		$known = array_merge(BaseLifecycle::OPTIONS, BaseLifecycle::TRANSIENTS, $storesNothing);
 		$src = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src';
 		$files = array_merge(glob($src . DIRECTORY_SEPARATOR . '*.php') ?: [], glob($src . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . '*.php') ?: []);

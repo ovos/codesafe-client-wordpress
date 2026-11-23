@@ -560,7 +560,27 @@ The must-use plugin, which runs inside WordPress, treats every request
 whose login cookie may sign its caller in as this layer treats one to a file
 WordPress runs through, whatever the script. A request to the REST API's `/batch/v1` has each
 request its body lists judged as a request of its own. Where the user cannot
-be told, a rule that asks only observes. Anywhere else — a direct hit on a
+be told, a rule that asks only observes.
+
+Every REST handler is judged again where WordPress hands it over
+(`rest_request_before_callbacks`, before any other plugin's callback, the
+route's permission check and the handler), on the route WordPress's REST
+server matched rather than on the URL — a server that cuts `PATH_INFO` off,
+a home path WordPress strips, a NUL a server cuts at, all reach the same
+route there. Only the rules naming a REST route are judged at that point, as
+the user WordPress has settled by then: the request's own handler, a batch's
+call (its items as sent; one hit refuses the batch whole), each item of a
+batch at its own call, and a REST request a page makes internally. A refusal
+is WordPress's own REST error, 403 with the rule in `X-Shield-Rule`, and
+spares the rest of the page an internal request runs in. A request counts
+against a rate rule once, as sent, and is counted and reported once for each
+rule and outcome whichever layer found it; a report found at a handler says
+`layer: route`. A REST handler WordPress runs as another method than the one
+sent (`_method`, `X-HTTP-Method-Override`) is judged as that method; a rule
+naming no REST handler — one for a plugin's `init` code — reads the
+method sent too, since that code runs before WordPress reads the override.
+Beside another plugin's older copy of the Shield kernel, loaded first, the URL
+is read alone, and the settings line says so. Anywhere else — a direct hit on a
 plugin's PHP file, or WordPress's installer pages (`wp-admin/install.php`,
 `upgrade.php`, `setup-config.php`, `wp-activate.php`), which load no
 plugins — no adapter will ever run and the cookie's name proves nothing, so
