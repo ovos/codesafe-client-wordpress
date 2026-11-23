@@ -91,6 +91,8 @@ function wp_shim_reset(): void
 		'doing_ajax' => false,
 		'logged_in' => false,
 		'rest_namespaces' => [],
+		// WP_REST_Server::get_routes(): route => its handlers
+		'rest_routes' => [],
 		// wp_is_serving_rest_request(): whether WordPress serves a REST request now (rest_api_loaded() has run)
 		'serving_rest' => false,
 		// a network's sites: the ids get_sites() finds, every args it was asked with,
@@ -648,12 +650,18 @@ function rest_get_url_prefix(): string
 	return apply_filters('rest_url_prefix', 'wp-json');
 }
 
-/** the REST server: its registered namespaces, from the shim's state */
+/** the REST server: its registered namespaces and routes, from the shim's state */
 class WP_REST_Server
 {
 	public function get_namespaces(): array
 	{
 		return $GLOBALS['wp']['rest_namespaces'];
+	}
+	
+	/** each route's handlers, as register_rest_route() keeps them: `methods` and `permission_callback` */
+	public function get_routes(): array
+	{
+		return $GLOBALS['wp']['rest_routes'];
 	}
 }
 
@@ -662,9 +670,14 @@ function rest_get_server(): WP_REST_Server
 	return new WP_REST_Server();
 }
 
-/** the answer serve_request() hands rest_pre_serve_request: its data and its status */
+/** a REST response: its data, its status, its headers, and the route and handler WordPress matched it to */
 class WP_REST_Response
 {
+	/** @var array<string, string> */
+	protected array $headers = [];
+	
+	protected string $matchedRoute = '';
+	
 	public function __construct(
 		protected mixed $data = null,
 		protected int $status = 200,
@@ -681,6 +694,71 @@ class WP_REST_Response
 	{
 		return $this->data;
 	}
+	
+	public function header(
+		string $key,
+		string $value,
+		bool $replace = true,
+	): void
+	{
+		$this->headers[$key] = $replace || isset($this->headers[$key]) === false ? $value : $this->headers[$key] . ', ' . $value;
+	}
+	
+	/** @return array<string, string> */
+	public function get_headers(): array
+	{
+		return $this->headers;
+	}
+	
+	public function set_matched_route(
+		string $route,
+	): void
+	{
+		$this->matchedRoute = $route;
+	}
+	
+	public function get_matched_route(): string
+	{
+		return $this->matchedRoute;
+	}
+}
+
+/** WordPress's own rest_post_dispatch callback at 10: the matched route's methods its permission callbacks allow, as the Allow header */
+function rest_send_allow_header(
+	WP_REST_Response $response,
+	WP_REST_Server $server,
+	WP_REST_Request $request,
+): WP_REST_Response
+{
+	$matched = $response->get_matched_route();
+	if($matched === '')
+	{
+		return $response;
+	}
+	$allowed = [];
+	foreach($server->get_routes()[$matched] ?? [] as $handler)
+	{
+		foreach($handler['methods'] as $method => $value)
+		{
+			$allowed[$method] = empty($handler['permission_callback']) || call_user_func($handler['permission_callback'], $request) === true;
+		}
+	}
+	$allowed = array_filter($allowed);
+	if($allowed !== [])
+	{
+		$response->header('Allow', implode(', ', array_map('strtoupper', array_keys($allowed))));
+	}
+	
+	return $response;
+}
+
+/** the headers WordPress sends to keep a response out of every cache, Last-Modified taken out */
+function wp_get_nocache_headers(): array
+{
+	$headers = (array)apply_filters('nocache_headers', ['Expires' => 'Wed, 11 Jan 1984 05:00:00 GMT', 'Cache-Control' => 'no-cache, must-revalidate, max-age=0, no-store, private']);
+	$headers['Last-Modified'] = false;
+	
+	return $headers;
 }
 
 /** a REST request as WordPress dispatches it: its method, the route it matched, its parameters, headers and body */
@@ -690,6 +768,8 @@ class WP_REST_Request
 	 * @param array<string, mixed> $query
 	 * @param array<string, mixed> $form
 	 * @param array<string, string|list<string>> $headers by their names as sent
+	 * @param array<string, mixed> $sanitized each parameter the route's sanitize callback rewrote, by name: WordPress keeps
+	 *     it in its parsed copies (sanitize_params(), before rest_request_before_callbacks), never in the body
 	 */
 	public function __construct(
 		protected string $method = 'GET',
@@ -698,6 +778,7 @@ class WP_REST_Request
 		protected array $form = [],
 		protected array $headers = [],
 		protected string $body = '',
+		protected array $sanitized = [],
 	)
 	{
 	}
@@ -714,12 +795,20 @@ class WP_REST_Request
 	
 	public function get_query_params(): array
 	{
-		return $this->query;
+		return $this->sanitizedOf($this->query);
 	}
 	
 	public function get_body_params(): array
 	{
-		return $this->form;
+		return $this->sanitizedOf($this->form);
+	}
+	
+	/** a parsed copy as the route's sanitize callbacks left it */
+	protected function sanitizedOf(
+		array $params,
+	): array
+	{
+		return array_intersect_key($this->sanitized, $params) + $params;
 	}
 	
 	/** each header by its name as WordPress keeps it, lower case with `_` for `-`, its values a list */
@@ -739,13 +828,13 @@ class WP_REST_Request
 		return $this->body;
 	}
 	
-	/** the body decoded where its Content-Type is JSON, as WordPress parses it; null otherwise */
+	/** the body decoded where its Content-Type is JSON, as WordPress parses it and the route's sanitize callbacks left it; null otherwise */
 	public function get_json_params(): ?array
 	{
 		$type = strtolower((string)($this->get_headers()['content_type'][0] ?? ''));
 		$json = str_contains($type, 'json') ? json_decode($this->body, true) : null;
 		
-		return is_array($json) ? $json : null;
+		return is_array($json) ? $this->sanitizedOf($json) : null;
 	}
 }
 
@@ -764,6 +853,17 @@ function wp_doing_ajax(): bool
 function is_user_logged_in(): bool
 {
 	return $GLOBALS['wp']['logged_in'] || (int)apply_filters('determine_current_user', false) > 0;
+}
+
+// the current user's id, 0 for no one: user_id while the login cookie signs them in, else a determine_current_user filter's
+function get_current_user_id(): int
+{
+	if($GLOBALS['wp']['logged_in'])
+	{
+		return (int)$GLOBALS['wp']['user_id'];
+	}
+	
+	return max(0, (int)apply_filters('determine_current_user', false));
 }
 
 function wp_is_serving_rest_request(): bool

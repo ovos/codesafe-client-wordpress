@@ -13,23 +13,39 @@ use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
 use Ovos\Test;
+use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 use RuntimeException;
 use WP_Error;
 use WP_REST_Request;
+use WP_REST_Response;
+use WP_REST_Server;
 
+use function array_diff;
 use function array_map;
+use function basename;
 use function count;
+use function dirname;
+use function explode;
+use function fclose;
+use function getenv;
 use function in_array;
 use function intdiv;
 use function is_dir;
 use function is_file;
+use function is_resource;
+use function json_decode;
 use function json_encode;
 use function ksort;
 use function mkdir;
+use function proc_close;
+use function proc_open;
+use function rest_send_allow_header;
 use function rmdir;
 use function scandir;
 use function str_contains;
+use function str_replace;
+use function stream_get_contents;
 use function sys_get_temp_dir;
 use function time;
 use function uniqid;
@@ -37,6 +53,7 @@ use function unlink;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
+use const PHP_BINARY;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
 
@@ -371,23 +388,67 @@ class ShieldRoute extends Test
 		{
 			public const OPTION_REST_PREFIX = 'rest_prefix';
 		};
+		$routeOnly = new class
+		{
+			public const OPTION_REST_PREFIX = 'rest_prefix';
+			
+			public const OPTION_ROUTE = 'route';
+		};
 		$reports = [];
-		$adapter = $this->adapter($reports, $this->store([$this->vpatch(72, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()])]));
+		$store = $this->store([$this->vpatch(72, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()])]);
+		$adapter = $this->adapter($reports, $store);
+		// plugins_loaded judged nothing: no request to read the dispatch against
+		$unjudged = $adapter->judgeRoute('kept', ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
+		// beside the kernel and module loaded here a NUL Caddy cut the URL at hides nothing from the handler's route
+		$adapter->judgeRequest([$this->server('POST', '/index.php/wp-json/fx/v1/save%00x'), [], ['x' => 'evil'], [], []], self::anonymous(), self::IP, 'wp-json');
+		$ready = $adapter->judgeRoute('kept', ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
+		// beside a module without the route option the same request: judged on the URL at plugins_loaded, handed back at the handler
+		$older = $this->stage('older-module');
 		
 		return Adapter::routeReady() && Adapter::routeReady(Kernel::class, Wordpress::class)
 			&& Adapter::routeReady($olderKernel::class, Wordpress::class) === false
 			&& Adapter::routeReady(Kernel::class, $olderModule::class) === false
+			&& Adapter::routeReady(Kernel::class, $routeOnly::class) === false
 			&& Adapter::routeLine(true) === '' && str_contains(Adapter::routeLine(false), 'URL alone')
-			// plugins_loaded judged nothing: no request to read the dispatch against
-			&& $adapter->judgeRoute('kept', ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'evil'])) === 'kept';
+			&& $unjudged === 'kept' && self::refused($ready)
+			&& $older === ['shape' => ['routed' => true, 'route' => false, 'ready' => false], 'block' => Verdict::BLOCK, 'blocked' => [[Verdict::KIND_BLOCK, 34]],
+				'cut' => Verdict::PASS, 'hook' => 'kept', 'after' => []];
+	}
+	
+	/**
+	 * RULE: beside a kernel older than the route reading — its Verdict
+	 * without `also` and `rated`, no rejudge(), no routed(), its module
+	 * without OPTION_ROUTE (another plugin's php-library up to v8.5.52, this
+	 * plugin's 1.0.0 to 1.0.2) — a request is judged as the adapter before
+	 * the route reading judged it: a block refused with one report, an
+	 * observe reported once, a held request refused once WordPress names its
+	 * caller, the prepend layer's report sent once; each REST handler hook
+	 * hands its response back. Falsify: read the verdict's `also` as every
+	 * kernel had it — the read throws, the hook's catch swallows it, and
+	 * nothing is counted, reported or refused.
+	 */
+	public function anOlderKernelIsJudgedAsBefore(): bool
+	{
+		$answer = $this->stage('older-verdict');
+		
+		return $answer === [
+			'shape' => ['also' => false, 'rated' => false, 'rejudge' => false, 'routed' => false, 'route' => false, 'ready' => false],
+			'block' => Verdict::BLOCK, 'blocked' => [[Verdict::KIND_BLOCK, 31]], 'observed' => [[Verdict::KIND_OBSERVE, 32]],
+			'held' => true, 'settled' => [[Verdict::KIND_BLOCK, 33]],
+			'sent' => 1, 'said' => [[Verdict::KIND_OBSERVE, ['rule' => 32, 'layer' => 'prepend']]], 'after' => [],
+			'hooks' => ['kept', 'kept', 'kept', 'kept', 'kept'],
+		];
 	}
 	
 	/**
 	 * RULE: the adapter hooks rest_request_before_callbacks twice, its
 	 * judgement first of all callbacks and its refusal's keeper last, each
-	 * handed the response, the handler and the request. Falsify: hook the
-	 * judgement at the default priority — a plugin's callback before it sees
-	 * the request first, and one that answers a response skips the Shield.
+	 * handed the response, the handler and the request; and
+	 * rest_post_dispatch before WordPress's rest_send_allow_header() at 10.
+	 * Falsify: hook the judgement at the default priority — a plugin's
+	 * callback before it sees the request first, and one that answers a
+	 * response skips the Shield; or close the route at 10 or later —
+	 * WordPress asks the refused handler's permission callback first.
 	 */
 	public function theHandlerHooksAreRegistered(): bool
 	{
@@ -397,7 +458,341 @@ class ShieldRoute extends Test
 		$hooked = $GLOBALS['wp']['hooked'];
 		
 		return in_array(['rest_request_before_callbacks', [$adapter, 'judgeRoute'], PHP_INT_MIN, 3], $hooked, true)
-			&& in_array(['rest_request_before_callbacks', [$adapter, 'holdRoute'], PHP_INT_MAX, 3], $hooked, true);
+			&& in_array(['rest_request_before_callbacks', [$adapter, 'holdRoute'], PHP_INT_MAX, 3], $hooked, true)
+			&& in_array(['rest_post_dispatch', [$adapter, 'closeRoute'], Adapter::ROUTE_CLOSE_PRIORITY, 3], $hooked, true)
+			&& Adapter::ROUTE_CLOSE_PRIORITY < 10;
+	}
+	
+	/**
+	 * RULE: a REST handler the hook refused never has its permission callback
+	 * asked: its response names no matched route by the time WordPress's
+	 * rest_send_allow_header() reads one for the Allow header, while an
+	 * honest response keeps its route and its Allow. The response that is
+	 * the refusal itself carries X-Shield-Rule and the no-cache headers
+	 * wp_die() sent — a batch's item inside its envelope, never the batch's
+	 * own 207 or a response a later callback put in the refusal's place.
+	 * Falsify: leave the matched route — WordPress calls the refused
+	 * handler's permission callback once per method; or put the rule on
+	 * every response of a refused request — a batch answered 207 names a
+	 * rule that refused one item.
+	 */
+	public function aRefusedHandlersPermissionCheckNeverRuns(): bool
+	{
+		$asked = 0;
+		$GLOBALS['wp']['rest_routes'] = ['/fx/v1/save' => [['methods' => ['POST' => true, 'PUT' => true],
+			'permission_callback' => static function() use (&$asked): bool
+			{
+				$asked++;
+				
+				return true;
+			}]]];
+		$reports = [];
+		$adapter = $this->adapter($reports, $this->store([$this->vpatch(47, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()])]));
+		// the page's own form is read behind each dispatch's: it carries nothing here
+		$adapter->judgeRequest([$this->server('POST', '/index.php/wp-json/fx/v1/save%00x'), [], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		$server = new WP_REST_Server();
+		$handler = ['methods' => ['POST' => true]];
+		// rest_post_dispatch: the Shield's callback, then WordPress's at 10
+		$dispatched = static fn(WP_REST_Response $response, WP_REST_Request $request): WP_REST_Response
+			=> rest_send_allow_header($adapter->closeRoute($response, $server, $request), $server, $request);
+		$evil = $this->route('POST', '/fx/v1/save', ['x' => 'evil']);
+		$refused = $dispatched($this->answered($adapter->judgeRoute(null, $handler, $evil), '/fx/v1/save'), $evil);
+		$askedRefused = $asked;
+		$plain = $this->route('POST', '/fx/v1/save', ['x' => 'plain']);
+		$honest = $dispatched($this->answered($adapter->judgeRoute(null, $handler, $plain) ?? new WP_REST_Response(['id' => 1]), '/fx/v1/save'), $plain);
+		// a batch that passed, one of its items refused at the item's own call
+		$batch = $this->route('POST', '/batch/v1', [], ['Content-Type' => 'application/json'],
+			(string)json_encode(['requests' => [['path' => '/fx/v1/save', 'body' => ['x' => 'plain']]]]));
+		$batchPassed = $adapter->judgeRoute(null, $handler, $batch);
+		$item = $this->route('POST', '/fx/v1/save', ['x' => 'evil']);
+		$itemResponse = $adapter->closeRoute($this->answered($adapter->judgeRoute(null, $handler, $item), '/fx/v1/save'), $server, $item);
+		$batchResponse = $adapter->closeRoute($this->answered(new WP_REST_Response(['responses' => []], 207), '/batch/v1'), $server, $batch);
+		// a later rest_request_after_callbacks answered in the refusal's place
+		$replaced = $this->route('POST', '/fx/v1/save', ['x' => 'evil']);
+		$adapter->judgeRoute(null, $handler, $replaced);
+		$other = $adapter->closeRoute($this->answered(new WP_REST_Response(['id' => 2]), '/fx/v1/save'), $server, $replaced);
+		$refusedHeaders = $refused->get_headers();
+		
+		return $askedRefused === 0 && $refused->get_status() === 403 && $refused->get_matched_route() === ''
+			&& ($refusedHeaders[Adapter::HEADER_RULE] ?? null) === '47' && str_contains($refusedHeaders['Cache-Control'] ?? '', 'no-store')
+			&& isset($refusedHeaders['Expires']) && isset($refusedHeaders['Allow']) === false
+			&& $asked === 2 && $honest->get_matched_route() === '/fx/v1/save' && $honest->get_headers() === ['Allow' => 'POST, PUT']
+			&& $batchPassed === null && ($itemResponse->get_headers()[Adapter::HEADER_RULE] ?? null) === '47'
+			&& $batchResponse->get_headers() === [] && $batchResponse->get_matched_route() === '/batch/v1'
+			&& $other->get_headers() === [] && $other->get_matched_route() === '';
+	}
+	
+	/**
+	 * RULE: a REST handler is judged as the user WordPress has signed in by
+	 * its own dispatch, not by an earlier one's: a caller an application
+	 * password signs in after an internal dispatch ran anonymous, or one
+	 * wp_set_current_user() switches, meets the rules as that user — a `who:
+	 * anonymous` rule and `lacks:edit_posts` spare them once they hold the
+	 * capability, and refuse them once they are signed out. Falsify: read the
+	 * caller once per request — the signed-in editor is refused for the
+	 * anonymous dispatch before them, and a signed-out caller passes as the
+	 * editor.
+	 */
+	public function theCallerIsReadForEachDispatch(): bool
+	{
+		$reports = [];
+		$store = $this->store([
+			$this->vpatch(58, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()], 'anonymous'),
+			$this->vpatch(59, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/edit'], self::evil()], 'lacks:edit_posts'),
+		]);
+		$request = [$this->server('POST', '/index.php/wp-json/fx/v1/save%00x'), [], ['x' => 'evil'], [], []];
+		$handler = ['methods' => ['POST' => true]];
+		$dispatch = fn(Adapter $adapter): array => [
+			self::refused($adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', ['x' => 'evil']))),
+			self::refused($adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/edit', ['x' => 'evil']))),
+		];
+		$signIn = static function(int $id, array $capabilities): void
+		{
+			$GLOBALS['wp']['logged_in'] = $id > 0;
+			$GLOBALS['wp']['user_id'] = $id;
+			$GLOBALS['wp']['current_caps'] = $capabilities;
+		};
+		$adapter = $this->adapter($reports, $store);
+		$adapter->judgeRequest($request, self::anonymous(), self::IP, 'wp-json');
+		$anonymous = $dispatch($adapter);
+		$signIn(5, ['edit_posts']);
+		$editor = $dispatch($adapter);
+		// signed in from the start, signed out between two dispatches
+		$adapter = $this->adapter($reports, $store);
+		$adapter->judgeRequest($request, ['authed' => true, 'user' => 'user:5', 'can' => static fn(string $capability): bool => true, 'nonce' => null, 'known' => true],
+			self::IP, 'wp-json');
+		$before = $dispatch($adapter);
+		$signIn(0, []);
+		$after = $dispatch($adapter);
+		
+		return $anonymous === [true, true] && $editor === [false, false] && $before === [false, false] && $after === [true, true];
+	}
+	
+	/**
+	 * RULE: a header the handler is handed is read by its name as sent, `-`
+	 * and all, though WordPress keeps it as `x_fx_token`: a vpatch on a
+	 * header only an internal dispatch carries refuses it. Falsify: keep
+	 * WordPress's names — `header:X-Fx-Token` reads nothing at the handler.
+	 */
+	public function theHandlersHeadersAreReadByTheirNames(): bool
+	{
+		$reports = [];
+		$adapter = $this->adapter($reports, $this->store([$this->vpatch(48, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'],
+			['target' => 'header:X-Fx-Token', 'test' => 'contains', 'value' => 'evil']])]));
+		$adapter->judgeRequest([$this->server('GET', '/'), [], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		
+		return self::refused($adapter->judgeRoute(null, ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', [], ['X-Fx-Token' => 'evil'])))
+			&& $adapter->judgeRoute(null, ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', [], ['X-Fx-Token' => 'plain'])) === null;
+	}
+	
+	/**
+	 * RULE: the query a dispatch carries is read at its handler, beside the
+	 * page's own: an internal dispatch with `q=evil` on a page that has none
+	 * is refused. Falsify: hand the handler no query of its own — only the
+	 * page's query is read, and the dispatch's goes unjudged.
+	 */
+	public function theDispatchsOwnQueryIsRead(): bool
+	{
+		$reports = [];
+		$adapter = $this->adapter($reports, $this->store([$this->vpatch(49, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/get'],
+			['target' => 'query:q', 'test' => 'contains', 'value' => 'evil']])]));
+		$adapter->judgeRequest([$this->server('GET', '/'), [], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		
+		return self::refused($adapter->judgeRoute(null, ['methods' => ['GET' => true]], $this->route('GET', '/fx/v1/get', [], [], '', ['q' => 'evil'])))
+			&& $adapter->judgeRoute(null, ['methods' => ['GET' => true]], $this->route('GET', '/fx/v1/get', [], [], '', ['q' => 'shoes'])) === null;
+	}
+	
+	/**
+	 * RULE: a JSON body is read as sent, never as the copy WordPress keeps
+	 * after the route's sanitize callback rewrote a value: `<evil>` the
+	 * callback stripped is still what the handler's own json_decode() of the
+	 * body reads, and refused. Falsify: read WordPress's parsed copy — a
+	 * sanitize callback hides the payload from the rule.
+	 */
+	public function theJsonIsReadAsSent(): bool
+	{
+		$reports = [];
+		$adapter = $this->adapter($reports, $this->store([$this->vpatch(50, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/json'],
+			['target' => 'json:x', 'test' => 'contains', 'value' => '<evil']])]));
+		$adapter->judgeRequest([$this->server('POST', '/index.php/wp-json/fx/v1/json%00x'), [], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		$sent = new WP_REST_Request('POST', '/fx/v1/json', [], [], ['Content-Type' => 'application/json'], '{"x":"<evil>"}', ['x' => '']);
+		
+		return $sent->get_json_params() === ['x' => ''] && self::refused($adapter->judgeRoute(null, ['methods' => ['POST' => true]], $sent));
+	}
+	
+	/**
+	 * RULE: a `?` or `#` in the route WordPress matched is a character of its
+	 * path (`?rest_route=/fx/v1/save%3Fevil` matches a route pattern taking
+	 * any character): a rule on the path reads it whole. Falsify: hand the
+	 * route on as written — the path ends at the `?` or `#`, and what follows
+	 * is read as a query or dropped.
+	 */
+	public function aQuestionMarkOrHashInTheRouteIsPartOfItsPath(): bool
+	{
+		$reports = [];
+		$adapter = $this->adapter($reports, $this->store([$this->vpatch(52, 'block', [['target' => 'rest', 'test' => 'regex', 'value' => '^/fx/v1/'],
+			['any' => [['target' => 'path', 'test' => 'contains', 'value' => 'save?evil'], ['target' => 'path', 'test' => 'contains', 'value' => 'save#evil']]]])]));
+		$adapter->judgeRequest([$this->server('GET', '/?rest_route=/fx/v1/save%3Fevil'), ['rest_route' => '/fx/v1/save?evil'], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		$handler = ['methods' => ['GET' => true]];
+		
+		return self::refused($adapter->judgeRoute(null, $handler, $this->route('GET', '/fx/v1/save?evil')))
+			&& self::refused($adapter->judgeRoute(null, $handler, $this->route('GET', '/fx/v1/save#evil')))
+			&& $adapter->judgeRoute(null, $handler, $this->route('GET', '/fx/v1/save')) === null;
+	}
+	
+	/**
+	 * RULE: the hook judges nothing while the Shield is off for this request
+	 * — the plugin switched off, its URL or key gone, the kill switch, or
+	 * detection off, any of them turned while the request runs — and with
+	 * enforcement off it observes and refuses nothing; none of them throws.
+	 * Falsify: drop the hook's own isEnabled() gate — a site owner who
+	 * switched the plugin off still has REST handlers refused.
+	 */
+	public function theHookJudgesNothingWhileTheShieldIsOff(): bool
+	{
+		$store = $this->store([$this->vpatch(73, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()])]);
+		$this->taken($store);
+		$off = [];
+		foreach(['switchedOn' => false, 'at' => '', 'key' => '', 'killed' => true, 'detects' => false] as $switch => $value)
+		{
+			$reports = [];
+			$config = $this->config();
+			$adapter = $this->adapter($reports, $store, $config);
+			$adapter->judgeRequest([$this->server('POST', '/index.php/wp-json/fx/v1/save%00x'), [], ['x' => 'evil'], [], []], self::anonymous(), self::IP, 'wp-json');
+			// turned off by this very request, before its REST handler runs
+			$config->$switch = $value;
+			$off[$switch] = [$adapter->judgeRoute('kept', ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'evil'])), $reports];
+		}
+		$reports = [];
+		$adapter = $this->adapter($reports, $store, $this->config(enforce: false));
+		$adapter->judgeRequest([$this->server('POST', '/index.php/wp-json/fx/v1/save%00x'), [], ['x' => 'evil'], [], []], self::anonymous(), self::IP, 'wp-json');
+		$observed = $adapter->judgeRoute('kept', ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
+		$counted = $this->taken($store);
+		
+		return $off === ['switchedOn' => ['kept', []], 'at' => ['kept', []], 'key' => ['kept', []], 'killed' => ['kept', []], 'detects' => ['kept', []]]
+			&& $observed === 'kept' && $this->reported($reports) === [[Verdict::KIND_OBSERVE, 73]]
+			&& ($counted[73]['block'] ?? 0) === 0 && ($counted[73]['observe'] ?? 0) === 1;
+	}
+	
+	/**
+	 * RULE: another request read by the same adapter starts anew: the
+	 * cookies its handlers are judged with, the evidence it tallies and the
+	 * refusals it keeps are its own, never the request before it. Falsify:
+	 * keep the first request's reading — its cookies stand in for the
+	 * second's; keep its tallies — the second request's evidence goes
+	 * uncounted; keep its refusals — a request object met again is refused
+	 * for the request before.
+	 */
+	public function anotherRequestStartsItsOwnReading(): bool
+	{
+		$reports = [];
+		$store = $this->store([
+			$this->vpatch(54, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], ['target' => 'cookie:fx', 'test' => 'equals', 'value' => 'evil']]),
+			$this->vpatch(56, 'observe', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/obs'], self::evil()]),
+			$this->vpatch(60, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/other'], self::evil()]),
+		]);
+		$handler = ['methods' => ['POST' => true]];
+		$adapter = $this->adapter($reports, $store);
+		$adapter->judgeRequest([$this->server('POST', '/index.php/wp-json/fx/v1/obs%00x'), [], ['x' => 'evil'], [], []], self::anonymous(), self::IP, 'wp-json');
+		$cookieless = $adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save'));
+		$adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/obs', ['x' => 'evil']));
+		$kept = $this->route('POST', '/fx/v1/other', ['x' => 'evil']);
+		$first = $adapter->judgeRoute(null, $handler, $kept);
+		$this->taken($store);
+		// the next request: a cookie, the same observed handler, the refused request object met again
+		$adapter->judgeRequest([$this->server('POST', '/index.php/wp-json/fx/v1/obs%00y'), [], ['x' => 'evil'], ['fx' => 'evil'], []], self::anonymous(), self::IP, 'wp-json');
+		$cookied = $adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save'));
+		$adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/obs', ['x' => 'evil']));
+		
+		return $cookieless === null && self::refused($cookied) && self::refused($first)
+			&& $adapter->holdRoute('kept', $handler, $kept) === 'kept'
+			&& ($this->taken($store)[56] ?? null) === $this->counts(observe: 1, entry: 1, match: 1);
+	}
+	
+	/**
+	 * RULE: the prepend layer's reports count for the request by their rule
+	 * and kind even when its stash holds no verdict (an older Prepend.php
+	 * met mid-upgrade): a handler that observes the same rule reports it no
+	 * second time. Falsify: count only the stash's verdict — each such report
+	 * reaches codesafe twice.
+	 */
+	public function aClaimWithoutItsVerdictStillCountsItsReports(): bool
+	{
+		$reports = [];
+		$store = $this->store([$this->vpatch(55, 'observe', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()])]);
+		$sender = $this->recorder();
+		$adapter = $this->adapter($reports, $store, null, $sender);
+		$adapter->tallyRequest([$this->server('POST', '/wp-json/fx/v1/save'), [], ['x' => 'evil'], [], []], self::anonymous(), self::IP, 'wp-json');
+		$GLOBALS[Prepend::STASH] = ['reports' => [[Verdict::KIND_OBSERVE, 'shield rule 55 observed POST /wp-json/fx/v1/save', ['rule' => 55]]], 'claimed' => false];
+		$sent = $adapter->sendClaimed();
+		unset($GLOBALS[Prepend::STASH]);
+		$this->taken($store);
+		$adapter->judgeRoute(null, ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
+		
+		return $sent === 1 && $sender->said === [[Verdict::KIND_OBSERVE, ['rule' => 55, 'layer' => 'prepend']]] && $reports === []
+			&& ($this->taken($store)[55]['observe'] ?? 0) === 0;
+	}
+	
+	/**
+	 * RULE: what the prepend layer reported is not reported again at a REST
+	 * handler of the request judge() claimed it for: the claim enters the
+	 * request's count before anything else reads the request. Falsify: read
+	 * the request only after the claim — the reading starts the request's
+	 * count anew, and the handler reports the layer's observe again.
+	 */
+	public function aMarkedRequestsObserveIsNotReportedAgainAtItsHandler(): bool
+	{
+		$answer = $this->stage('marked-route', $this->cgiBinary());
+		
+		return $answer === ['said' => [[Verdict::KIND_OBSERVE, ['rule' => 22, 'layer' => 'prepend']]], 'hook' => null, 'route' => []];
+	}
+	
+	/**
+	 * RULE: a REST handler WordPress dispatches while the request waits for
+	 * its caller (an internal dispatch before WordPress authenticates a
+	 * token) is tallied after the request's own tally, never beside it: each
+	 * rule's evidence is counted once — the URL's and the handler's reading
+	 * of one rule once, a rule only the handler reaches once, whether
+	 * plugins_loaded judged the request or an earlier layer did — and never
+	 * for another request the same adapter reads before this one is settled.
+	 * Falsify: tally the handler as it is dispatched — the request's tally,
+	 * which counts every rule, counts the handler's rule a second time; or
+	 * drop what waits — a rule only the handler reached goes uncounted.
+	 */
+	public function aRouteTallyMadeWhileHeldCountsOnce(): bool
+	{
+		$reports = [];
+		$store = $this->store([$this->vpatch(57, 'observe', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()])]);
+		$this->taken($store);
+		$handler = ['methods' => ['POST' => true]];
+		$held = [];
+		$counted = [];
+		// the URL names the route; then a NUL Caddy cuts at hides it from the URL, judged at plugins_loaded and by an earlier layer
+		foreach(['/wp-json/fx/v1/save' => 'judge', '/index.php/wp-json/fx/v1/save%00x' => 'judge', '/index.php/wp-json/fx/v1/save%00y' => 'tally'] as $uri => $how)
+		{
+			$adapter = $this->adapter($reports, $store);
+			$token = $this->server('POST', $uri, ['HTTP_AUTHORIZATION' => 'Bearer fx-token']);
+			$caller = Adapter::caller($token, [], ['x' => 'evil'], false, true);
+			$held[] = $how === 'judge' ? $adapter->judgeRequest([$token, [], ['x' => 'evil'], [], []], $caller, self::IP, 'wp-json') : null;
+			if($how === 'tally')
+			{
+				$adapter->tallyRequest([$token, [], ['x' => 'evil'], [], []], $caller, self::IP, 'wp-json');
+			}
+			$adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
+			$adapter->judgeAgain(null, self::anonymous());
+			$counted[] = $this->taken($store)[57] ?? [];
+		}
+		// a handler that waits, then another request read before the first is settled
+		$adapter = $this->adapter($reports, $store);
+		$token = $this->server('POST', '/index.php/wp-json/fx/v1/save%00z', ['HTTP_AUTHORIZATION' => 'Bearer fx-token']);
+		$adapter->judgeRequest([$token, [], ['x' => 'evil'], [], []], Adapter::caller($token, [], ['x' => 'evil'], false, true), self::IP, 'wp-json');
+		$adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
+		$this->taken($store);
+		$adapter->judgeRequest([$this->server('GET', '/'), [], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		$once = $this->counts(observe: 1, entry: 1, match: 1);
+		
+		return $held === [null, null, null] && $counted === [$once, $once, $once]
+			&& isset($this->taken($store)[57]) === false;
 	}
 	
 	/**
@@ -543,10 +938,16 @@ class ShieldRoute extends Test
 		return $store;
 	}
 	
-	/** an adapter judging with the store's rules, blocking on, its kernel's reports recorded into $reports */
+	/**
+	 * An adapter judging with the store's rules, its kernel's reports
+	 * recorded into $reports; every switch on unless $config says otherwise,
+	 * and the Sender $sender where given
+	 */
 	protected function adapter(
 		array &$reports,
 		Store $store,
+		?Config $config = null,
+		?Sender $sender = null,
 	): Adapter
 	{
 		$kernel = new Kernel('', '', $store,
@@ -555,44 +956,165 @@ class ShieldRoute extends Test
 			{
 				$reports[] = [$kind, $message, $extra];
 			}, sealKey: Kernel::sealKey(self::KEY), platforms: [new Wordpress]);
-		$config = new class extends Config
+		
+		return new Adapter($config ?? $this->config(), $sender ?? new Sender(new Config), $kernel);
+	}
+	
+	/**
+	 * The plugin's switch, its URL and key, and the site owner's three, as
+	 * given; each a public property a test may turn while a request runs
+	 */
+	protected function config(
+		bool $enabled = true,
+		string $url = 'https://codesafe.invalid',
+		string $key = self::KEY,
+		bool $detect = true,
+		bool $enforce = true,
+		bool $kill = false,
+	): Config
+	{
+		return new class($enabled, $url, $key, $detect, $enforce, $kill) extends Config
 		{
-			public function __construct()
+			public function __construct(
+				public bool $switchedOn,
+				public string $at,
+				public string $key,
+				public bool $detects,
+				public bool $enforces,
+				public bool $killed,
+			)
 			{
 			}
 			
 			public function enabled(): bool
 			{
-				return true;
+				return $this->switchedOn;
 			}
 			
 			public function url(): string
 			{
-				return 'https://codesafe.invalid';
+				return $this->at;
 			}
 			
 			public function apiKey(): string
 			{
-				return ShieldRoute::KEY;
+				return $this->key;
 			}
 			
 			public function shieldDetect(): bool
 			{
-				return true;
+				return $this->detects;
 			}
 			
 			public function shieldEnforce(): bool
 			{
-				return true;
+				return $this->enforces;
 			}
 			
 			public function shieldKill(): bool
 			{
-				return false;
+				return $this->killed;
 			}
 		};
+	}
+	
+	/** a Sender that keeps what it is handed, as [kind, extra], in `said` */
+	protected function recorder(): Sender
+	{
+		return new class extends Sender
+		{
+			/** @var list<array{0: string, 1: array}> */
+			public array $said = [];
+			
+			public function __construct()
+			{
+			}
+			
+			public function reportRefusal(
+				string $kind,
+				string $message = '',
+				array $extra = [],
+				array $context = [],
+				?int $priority = null,
+			): void
+			{
+				$this->said[] = [$kind, $extra];
+			}
+		};
+	}
+	
+	/**
+	 * What WordPress's respond_to_request() makes of a hook's answer: a
+	 * WP_Error as error_to_response() turns it into a response, its status
+	 * from its data; the route it matched set on it
+	 */
+	protected function answered(
+		mixed $result,
+		string $route,
+	): WP_REST_Response
+	{
+		$response = $result instanceof WP_Error
+			? new WP_REST_Response(['code' => $result->code, 'message' => $result->message, 'data' => $result->data], (int)($result->data['status'] ?? 500))
+			: ($result instanceof WP_REST_Response ? $result : new WP_REST_Response($result));
+		$response->set_matched_route($route);
 		
-		return new Adapter($config, new Sender(new Config), $kernel);
+		return $response;
+	}
+	
+	/**
+	 * tests/files/adapter-stage.file.php in a process of its own ($binary:
+	 * PHP_BINARY, or php-cgi where judge() must run) in mode $mode, its
+	 * output decoded
+	 */
+	protected function stage(
+		string $mode,
+		string $binary = PHP_BINARY,
+	): mixed
+	{
+		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'adapter-stage.file.php';
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-stage-' . uniqid();
+		mkdir($dir, 0700, true);
+		$cgi = str_contains(basename($binary), 'cgi');
+		$environment = ['OVOS_ADAPTER_STAGE' => (string)json_encode(['mode' => $mode, 'dir' => $dir])]
+			+ ($cgi ? ['GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $file, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/x.php'] : []);
+		// Windows' own libraries need it in any process
+		if(getenv('SYSTEMROOT') !== false)
+		{
+			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
+		}
+		$command = $cgi ? [$binary, '-n', '-d', 'cgi.force_redirect=0'] : [$binary, '-d', 'opcache.enable_cli=0', $file];
+		$output = '';
+		$process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $dir, $environment);
+		if(is_resource($process))
+		{
+			$output = (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			proc_close($process);
+		}
+		foreach(array_diff((array)scandir($dir), ['.', '..']) as $left)
+		{
+			unlink($dir . DIRECTORY_SEPARATOR . $left);
+		}
+		rmdir($dir);
+		
+		return json_decode($cgi ? (explode("\r\n\r\n", $output, 2)[1] ?? '') : $output, true);
+	}
+	
+	/** php-cgi beside this PHP, the SAPI a site's plugins_loaded runs in; the test is skipped without one */
+	protected function cgiBinary(): string
+	{
+		$dir = dirname(PHP_BINARY);
+		foreach([$dir . DIRECTORY_SEPARATOR . 'php-cgi.exe', $dir . DIRECTORY_SEPARATOR . str_replace('php', 'php-cgi', basename(PHP_BINARY)),
+			$dir . DIRECTORY_SEPARATOR . 'php-cgi'] as $candidate)
+		{
+			if(is_file($candidate))
+			{
+				return $candidate;
+			}
+		}
+		
+		throw new SkipException('No php-cgi beside ' . PHP_BINARY . '.');
 	}
 	
 	/**

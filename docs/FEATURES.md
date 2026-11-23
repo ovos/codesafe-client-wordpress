@@ -564,15 +564,24 @@ be told, a rule that asks only observes.
 
 Every REST handler is judged again where WordPress hands it over
 (`rest_request_before_callbacks`, before any other plugin's callback, the
-route's permission check and the handler), on the route WordPress's REST
-server matched rather than on the URL — a server that cuts `PATH_INFO` off,
-a home path WordPress strips, a NUL a server cuts at, all reach the same
-route there. Only the rules naming a REST route are judged at that point, as
-the user WordPress has settled by then: the request's own handler, a batch's
-call (its items as sent; one hit refuses the batch whole), each item of a
-batch at its own call, and a REST request a page makes internally. A refusal
-is WordPress's own REST error, 403 with the rule in `X-Shield-Rule`, and
-spares the rest of the page an internal request runs in. A request counts
+route's permission check and the handler; WordPress has validated and
+sanitized the route's arguments with the route's own callbacks by then), on
+the route WordPress's REST server matched rather than on the URL — a server
+that cuts `PATH_INFO` off, a home path WordPress strips, a NUL a server cuts
+at, all reach the same route there. Only the vpatches with a `rest`
+condition are judged at that point; a rule naming a REST route by its path
+or by a `rest_route` field keeps the URL reading. WordPress matches a
+route's registered pattern, so a route registered with a pattern character
+(`/gx/v1.0/save`) also runs for a route the rule's value does not spell
+(`/gx/v1x0/save`), which the rule then does not refuse. The rules are judged
+as the user WordPress has signed in by each dispatch: the request's own
+handler, a batch's call (its items as sent; one hit refuses the batch
+whole), each item of a batch at its own call, and a REST request a page
+makes internally. A refusal
+is WordPress's own REST error, 403 with the rule in `X-Shield-Rule` and the
+headers that keep it out of any cache, and spares the rest of the page an
+internal request runs in; WordPress does not call the refused handler's
+permission callback for the response's `Allow` header. A request counts
 against a rate rule once, as sent, and is counted and reported once for each
 rule and outcome whichever layer found it; a report found at a handler says
 `layer: route`. A REST handler WordPress runs as another method than the one
