@@ -349,6 +349,21 @@ class Rollup
 	}
 	
 	/**
+	 * The route name the rollup gives a request, for the sender to stamp on
+	 * an event — before the per-minute cap: only count() applies it, since a
+	 * new name takes one of the minute's places. Past ROUTE_NAMES_MAX the
+	 * traffic row counts a REST namespace or an ajax action under its family
+	 * while the event keeps the full name.
+	 * Only meaningful once the response status is final (the shutdown flush).
+	 */
+	public function route(
+		int|false $status,
+	): string
+	{
+		return $this->routeFor($status);
+	}
+	
+	/**
 	 * The resolved query as a route name — WordPress's own vocabulary,
 	 * never the URI. The response status is consulted FIRST: a 404 answer
 	 * matched nothing this site serves (that counter IS the probe signal),

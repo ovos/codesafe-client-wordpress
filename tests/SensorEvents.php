@@ -273,7 +273,9 @@ class SensorEvents extends Test
 			}
 			
 			/** a web request's context, the saved form in it — what a settings event must not carry */
-			protected function buildContext(): array
+			protected function buildContext(
+				bool $ended = false,
+			): array
 			{
 				return ['type' => 'http', 'entry' => '/wp-admin/options.php', 'context' => [
 					'uri' => '/wp-admin/options.php?page=ovos-codesafe-leak', 'ip' => '203.0.113.77', 'ua' => 'leak-agent/1.0',

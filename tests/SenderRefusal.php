@@ -4,14 +4,22 @@ declare(strict_types=1);
 namespace Tests;
 
 use Ovos\Codesafe\Config;
+use Ovos\Codesafe\Rollup;
 use Ovos\Codesafe\Sender;
+use Ovos\Codesafe\Sensors;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use RuntimeException;
 
+use function add_action;
 use function array_flip;
 use function array_intersect_key;
+use function array_key_exists;
+use function count;
 use function gmdate;
+use function http_response_code;
 use function str_contains;
+use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
 
@@ -69,6 +77,128 @@ class SenderRefusal extends Test
 	}
 	
 	/**
+	 * A connected sender on buildContext()'s web branch that keeps every
+	 * context it builds and every batch it sends. Given a route name, its
+	 * rollup names every request so and keeps the statuses it was asked at;
+	 * without one, the plugin's own Rollup names the request
+	 */
+	protected function webSender(
+		?string $routeName = null,
+	): object
+	{
+		$GLOBALS['wp']['options'][Config::OPTION] = [
+			'enabled' => true,
+			'url' => 'https://console.example.test',
+			'api_key' => 'key0000000000000000000000000000000000000',
+			'security_events' => true,
+		] + Config::DEFAULTS;
+		
+		return new class(new Config, $routeName) extends Sender
+		{
+			/** @var list<array{type: string, entry: string, context: array}> */
+			public array $built = [];
+			
+			/** @var list<string> */
+			public array $sent = [];
+			
+			/** naming the route throws, as it may before WordPress resolved the query */
+			public bool $broken = false;
+			
+			/** the stand-in rollup, once asked */
+			public ?Rollup $rollup = null;
+			
+			public function __construct(
+				Config $config,
+				protected ?string $routeName,
+			)
+			{
+				parent::__construct($config);
+			}
+			
+			/** a context as the shutdown flush (ended) or a mid-request caller builds it */
+			public function context(
+				bool $ended = false,
+			): array
+			{
+				return $this->buildContext($ended);
+			}
+			
+			/** the route part of an ended context at a status the test names */
+			public function named(
+				int|false $status,
+			): array
+			{
+				return $this->routeContext(true, $status);
+			}
+			
+			public function report(
+				string $message,
+			): void
+			{
+				$this->reportRefusal('csrf_reject', $message);
+			}
+			
+			protected function isCli(): bool
+			{
+				return false;
+			}
+			
+			protected function buildContext(
+				bool $ended = false,
+			): array
+			{
+				$built = parent::buildContext($ended);
+				$this->built[] = $built;
+				
+				return $built;
+			}
+			
+			protected function routes(): Rollup
+			{
+				if($this->broken)
+				{
+					throw new RuntimeException('no query yet');
+				}
+				
+				if($this->routeName === null)
+				{
+					return parent::routes();
+				}
+				
+				return $this->rollup ??= new class(new Config, $this->routeName) extends Rollup
+				{
+					/** @var list<int|false> */
+					public array $asked = [];
+					
+					public function __construct(
+						Config $config,
+						protected string $routeName,
+					)
+					{
+						parent::__construct($config);
+					}
+					
+					public function route(
+						int|false $status,
+					): string
+					{
+						$this->asked[] = $status;
+						
+						return $this->routeName;
+					}
+				};
+			}
+			
+			protected function send(
+				string $json,
+			): void
+			{
+				$this->sent[] = $json;
+			}
+		};
+	}
+	
+	/**
 	 * A report another request queued — its context carries `at` — wears
 	 * that request's facts and nothing of the request sending it: no status,
 	 * session, account, trace or referrer of the sender; the site's host and
@@ -90,6 +220,7 @@ class SenderRefusal extends Test
 			'ip' => '198.51.100.7',
 			'ua' => 'Mozilla/5.0',
 			'status' => 301,
+			'route' => '/front-page',
 			'sessionId' => 's1',
 			'userId' => '1',
 			'request' => ['get' => ['lang' => 'de']],
@@ -101,10 +232,11 @@ class SenderRefusal extends Test
 			&& $foreign['ip'] === '203.0.113.9'
 			&& $foreign['host'] === 'site.test'
 			&& $foreign['dir'] === '/srv/site'
-			&& array_intersect_key($foreign, array_flip(['method', 'referer', 'ua', 'status', 'sessionId', 'userId', 'traceId', 'request'])) === []
+			&& array_intersect_key($foreign, array_flip(['method', 'referer', 'ua', 'status', 'route', 'sessionId', 'userId', 'traceId', 'request'])) === []
 			&& $queued['timestamp'] === gmdate('c', 1789390120)
 			&& $mine['userId'] === '7'
 			&& $mine['status'] === 301
+			&& $mine['route'] === '/front-page'
 			&& $mine['sessionId'] === 's1'
 			&& $mine['uri'] === '/de/';
 	}
@@ -147,6 +279,7 @@ class SenderRefusal extends Test
 			'ip' => '198.51.100.7',
 			'ua' => 'Mozilla/5.0',
 			'status' => 200,
+			'route' => '/front-page',
 			'sessionId' => 's1',
 			'userId' => '1',
 			'request' => ['get' => ['controller' => '../../etc/passwd']],
@@ -171,5 +304,131 @@ class SenderRefusal extends Test
 			&& $clamped['priority'] === 7
 			&& $plain['priority'] === 6
 			&& $plain['message'] === 'csrf_reject';
+	}
+	
+	/**
+	 * The context the shutdown flush builds names the request's route, asked
+	 * of the rollup at the response's status; one built mid-request names
+	 * none and asks nothing. Falsify: drop the route from buildContext() —
+	 * the ended context has none; name it whatever `ended` says — the
+	 * mid-request one has one.
+	 */
+	public function theEndedContextCarriesTheRouteAndAMidRequestOneNone(): bool
+	{
+		$sender = $this->webSender('/singular/page');
+		$ended = $sender->context(true);
+		$midRequest = $sender->context();
+		
+		return $ended['type'] === 'http'
+			&& ($ended['context']['route'] ?? null) === '/singular/page'
+			&& $sender->rollup?->asked === [http_response_code()]
+			&& $midRequest['type'] === 'http'
+			&& array_key_exists('route', $midRequest['context']) === false;
+	}
+	
+	/**
+	 * The shutdown flush builds the one context that names the route, and its
+	 * batch carries it; a naming that throws leaves the batch without a
+	 * route, never unsent. Falsify: let flush() build its context without
+	 * `ended` — the batch names no route; drop the try around the naming —
+	 * the throw ends the flush and nothing is sent.
+	 */
+	public function onlyTheFlushAtTheEndOfARequestCarriesTheRoute(): bool
+	{
+		$sender = $this->webSender('/singular/page');
+		$sender->report('bad nonce');
+		$sender->flush();
+		$sender->broken = true;
+		$sender->report('bad nonce again');
+		$sender->flush();
+		[$named, $unnamed] = $sender->sent + ['', ''];
+		
+		return count($sender->sent) === 2
+			&& str_contains($named, '"route":"\/singular\/page"')
+			&& str_contains($unnamed, 'bad nonce again')
+			&& str_contains($unnamed, '"route"') === false;
+	}
+	
+	/**
+	 * tell() runs mid-request, from the settings save that pointed the site
+	 * away: the context it builds names no route, while the same sender's
+	 * ended context does. Falsify: let tell() build an ended context — it
+	 * names the save's route; drop the route from buildContext() — the ended
+	 * context has none either.
+	 */
+	public function tellBuildsItsContextWithoutTheRoute(): bool
+	{
+		$sender = $this->webSender('/admin');
+		$status = $sender->tell('https://old.example.test', 'oldkey', Sensors::KIND_SETTINGS, 'pointed away');
+		$told = $sender->built;
+		$posted = $GLOBALS['wp']['posted'];
+		
+		return $status === 202
+			&& count($told) === 1
+			&& array_key_exists('route', $told[0]['context']) === false
+			&& count($posted) === 1
+			&& $posted[0][0] === 'https://old.example.test/api/v1/ingest'
+			&& ($sender->context(true)['context']['route'] ?? null) === '/admin';
+	}
+	
+	/**
+	 * sendTest() runs mid-request, from the settings page: the test report
+	 * names no route, neither in the context it builds nor on the wire, while
+	 * the same sender's ended context does. Falsify: let sendTest() build an
+	 * ended context — the report names the page's route; drop the route from
+	 * buildContext() — the ended context has none either.
+	 */
+	public function theTestReportBuildsItsContextWithoutTheRoute(): bool
+	{
+		$sender = $this->webSender('/admin');
+		$status = $sender->sendTest();
+		$built = $sender->built;
+		$posted = $GLOBALS['wp']['posted'];
+		
+		return $status === 202
+			&& count($built) === 1
+			&& array_key_exists('route', $built[0]['context']) === false
+			&& count($posted) === 1
+			&& str_contains((string)($posted[0][1]['body'] ?? ''), '"route"') === false
+			&& ($sender->context(true)['context']['route'] ?? null) === '/admin';
+	}
+	
+	/**
+	 * A query WordPress found nothing for (is_404()) but answered 2xx sends no
+	 * route: plugin code may have answered on template_redirect, and codesafe
+	 * reads __unmatched as its error page answering. Its 404, and admin-ajax's
+	 * 400 for an action nobody handles, keep __unmatched; a handled action's
+	 * 200 keeps its name. Falsify: drop the 2xx test — the 200 sends
+	 * __unmatched; drop the name test — the handled action loses its name;
+	 * widen the range — the 404 and the 400 lose theirs.
+	 */
+	public function aNotFoundQueryAnswered2xxSendsNoRoute(): bool
+	{
+		$sender = $this->webSender();
+		$GLOBALS['wp']['did']['wp'] = 1;
+		$GLOBALS['wp']['is_404'] = true;
+		$notFound = [
+			$sender->named(200),
+			$sender->named(299),
+			$sender->named(404),
+			$sender->named(199),
+			$sender->named(300),
+			$sender->named(false),
+		];
+		$saved = $_REQUEST;
+		$GLOBALS['wp']['doing_ajax'] = true;
+		$GLOBALS['pagenow'] = 'admin-ajax.php';
+		$_REQUEST = ['action' => 'zz'];
+		$unhandled = $sender->named(400);
+		add_action('wp_ajax_nopriv_zz', 'strlen');
+		$handled = $sender->named(200);
+		$_REQUEST = $saved;
+		unset($GLOBALS['pagenow']);
+		
+		$miss = ['route' => '__unmatched'];
+		
+		return $notFound === [[], [], $miss, $miss, $miss, $miss]
+			&& $unhandled === ['route' => '__unmatched']
+			&& $handled === ['route' => '/admin/ajax/zz'];
 	}
 }

@@ -339,6 +339,25 @@ class Rollup extends Test
 	}
 	
 	/**
+	 * RULE: the sender asks the rollup for a request's route name through a
+	 * public method that answers what the rollup counts the request under — a
+	 * 404 is __unmatched, a REST request its namespace. Falsify: remove the
+	 * method, or let it skip the status — a 404 reads as the namespace.
+	 */
+	public function theRouteNameIsPublicForTheSender(): bool
+	{
+		$rollup = $this->rollup();
+		$rollup->rest = true;
+		$rollup->route = '/wp/v2/posts';
+		$rollup->namespaces = ['wp/v2'];
+		
+		return $rollup->route(200) === '/rest/wp/v2'
+			&& $rollup->route(404) === '__unmatched'
+			&& $rollup->route(false) === '/rest/wp/v2'
+			&& $rollup->route(200) === $rollup->routeNow(200);
+	}
+	
+	/**
 	 * RULE: at most ROUTE_NAMES_MAX distinct REST namespace and ajax action
 	 * routes count in one minute, the rest under their family; a name
 	 * already counted keeps counting without taking another place; the

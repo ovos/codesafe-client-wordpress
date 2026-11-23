@@ -188,7 +188,7 @@ class Sender
 	 * request queued (its context carries `at`) takes none of them from the
 	 * request sending it — host and dir are the site's and stay
 	 */
-	protected const REQUEST_BOUND = ['uri', 'method', 'referer', 'ip', 'ua', 'status', 'sessionId', 'userId', 'traceId', 'request'];
+	protected const REQUEST_BOUND = ['uri', 'method', 'referer', 'ip', 'ua', 'status', 'sessionId', 'userId', 'traceId', 'request', 'route'];
 	
 	protected const MAX_QUEUE = 100;
 	
@@ -846,7 +846,7 @@ class Sender
 					continue;
 				}
 				
-				$context ??= $this->buildContext();
+				$context ??= $this->buildContext(ended: true);
 				
 				$errors[] = $this->decorate($payload, $context);
 				
@@ -986,9 +986,11 @@ class Sender
 	/**
 	 * @return array{type: string, context: array}
 	 */
-	protected function buildContext(): array
+	protected function buildContext(
+		bool $ended = false,
+	): array
 	{
-		$isCli = PHP_SAPI === 'cli' || defined('WP_CLI');
+		$isCli = $this->isCli();
 		
 		$context = [
 			'dir' => defined('ABSPATH') ? rtrim(ABSPATH, '/\\') : '',
@@ -1015,17 +1017,20 @@ class Sender
 			$context['referer'] = $this->url('HTTP_REFERER');
 			$context['ip'] = $this->clientIp();
 			$context['ua'] = $this->server('HTTP_USER_AGENT');
-			// the response status the request ended with — final here, since
-			// buildContext() runs from the shutdown flush after the response
-			// went out (WordPress' own 404 page has set 404 by then). Only an
-			// HTTP status counts; false (none decided) sends nothing rather
-			// than a guess — the console indexes it as the STATUS filter
+			// the response status: final when the shutdown flush builds this,
+			// after the response went out (WordPress' own 404 page has set 404
+			// by then); tell() and sendTest() run mid-request and read the
+			// status so far. Only an HTTP status counts; false (none decided)
+			// sends nothing rather than a guess — the console indexes it as the
+			// STATUS filter
 			$status = http_response_code();
 			
 			if(is_int($status) && $status >= 100 && $status <= 599)
 			{
 				$context['status'] = $status;
 			}
+			
+			$context += $this->routeContext($ended, $status);
 			
 			if(session_status() === PHP_SESSION_ACTIVE)
 			{
@@ -1050,6 +1055,63 @@ class Sender
 			'entry' => $isCli ? 'cli' : 'web',
 			'context' => $context,
 		];
+	}
+	
+	/**
+	 * The request's `route` for the context: the rollup's name for it before
+	 * its per-minute cap, only once the response is over, when the status is
+	 * final and the conditional tags are resolved. Mid-request there is no
+	 * honest answer, so none is sent (nor when naming it fails: no route
+	 * rather than a broken report)
+	 *
+	 * @return array{route?: string}
+	 */
+	protected function routeContext(
+		bool $ended,
+		int|false $status,
+	): array
+	{
+		if($ended === false)
+		{
+			return [];
+		}
+		
+		try
+		{
+			$route = $this->routes()->route($status);
+		}
+		catch(Throwable)
+		{
+			return [];
+		}
+		
+		// is_404() under a 2xx answer: plugin code may have answered on
+		// template_redirect, and codesafe reads __unmatched as its error page
+		// answering, which would hide a served attack. A 404, and admin-ajax's
+		// 400 for an action nobody handles, keep the name
+		if($route === '__unmatched' && is_int($status) && $status >= 200 && $status <= 299)
+		{
+			return [];
+		}
+		
+		return ['route' => $route];
+	}
+	
+	/**
+	 * The route namer: the rollup's own, so an event's route is the name the
+	 * rollup gives its request before the per-minute cap (past it, the traffic
+	 * row counts a REST namespace or an ajax action under its family). Only
+	 * its naming is used, nothing is counted
+	 */
+	protected function routes(): Rollup
+	{
+		return new Rollup($this->config);
+	}
+	
+	/** a WP-CLI run or another CLI process, whose context is its argv — a method so a test can take the web branch */
+	protected function isCli(): bool
+	{
+		return PHP_SAPI === 'cli' || defined('WP_CLI');
 	}
 	
 	/**
