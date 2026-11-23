@@ -6,6 +6,7 @@ namespace Tests;
 use Closure;
 use Ovos\Codesafe\Redactor;
 use Ovos\Codesafe\Shield\Adapter;
+use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend as BasePrepend;
 use Ovos\Codesafe\Shield\Ruleset;
@@ -49,6 +50,7 @@ use function preg_match;
 use function proc_close;
 use function proc_open;
 use function range;
+use function rawurldecode;
 use function realpath;
 use function rmdir;
 use function scandir;
@@ -243,6 +245,178 @@ class Prepend extends Test
 		
 		return ($moved['verdict'] ?? null)?->outcome === Verdict::BLOCK && (int)$moved['verdict']->rule['id'] === 14
 			&& $default === null;
+	}
+	
+	/**
+	 * RULE: this layer reads the request's path as the kernel reads
+	 * REQUEST_URI (Facts::decodeUri()): an encoded `?` stays part of the
+	 * path, in either case, so a vpatch on a script meets it behind
+	 * `/x%3F/..` as the server runs it, while a raw `?` still starts the
+	 * query; and the name a wp-login.php POST tries is counted where the
+	 * path, decoded once, is the sign-in script. Falsify: decode the URI
+	 * whole before cutting it — the vpatch is dodged with /x%3F/../<script>;
+	 * read the login name off the raw path — /wp-login%2Ephp sprays
+	 * passwords uncounted
+	 */
+	public function anEncodedQueryMarkStaysInThePath(): bool
+	{
+		$script = '/wp-content/plugins/some-plugin/file.php';
+		$rules = [['id' => 15, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null,
+			'who' => 'anyone', 'conditions' => [['target' => 'path', 'test' => 'suffix', 'value' => $script]]]];
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+			'contract' => 1,
+			'dialect' => 're2-2026',
+			'project' => 'harness',
+			'rules' => $rules,
+		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$refused = array_map(fn(string $uri): bool => (BasePrepend::judge($this->dir, $this->server('Mozilla/5.0', $uri))['verdict'] ?? null)?->outcome === Verdict::BLOCK,
+			['/x%3F/..' . $script, '/x%3f/..' . $script, $script . '?next=%3F', '/x?/..' . $script]);
+		
+		return $refused === [true, true, true, false]
+			&& BasePrepend::loginName(['REQUEST_URI' => '/wp-login%2Ephp?action=login'], ['log' => 'Anna']) === 'login:anna'
+			&& BasePrepend::loginName(['REQUEST_URI' => '/wp-login.php%3F/../xmlrpc.php'], ['log' => 'anna']) === ''
+			&& BasePrepend::isRest(['REQUEST_URI' => '/x%3F/wp-json/fx/v1/save'], [], [], 'wp-json');
+	}
+	
+	/**
+	 * RULE: this layer reads the path as the kernel reads REQUEST_URI, and
+	 * beside a kernel older than this file — one without decodeUri(), which
+	 * another plugin's php-library may load first — decoded once, as that
+	 * kernel reads it, never a call that throws; a raw `#` ends it either
+	 * way, as nginx ends it. Falsify: call decodeUri() whatever the kernel —
+	 * beside an older one every request this layer judges throws
+	 */
+	public function thePathIsReadBesideAnOlderKernelToo(): bool
+	{
+		$older = new class
+		{
+			public static function decodeOnce(
+				string $value,
+			): string
+			{
+				return rawurldecode($value);
+			}
+		};
+		
+		return BasePrepend::pathOf(['REQUEST_URI' => '/x%3F/wp-json/a#b?c'], $older::class) === '/x?/wp-json/a'
+			&& BasePrepend::pathOf(['REQUEST_URI' => '/x%3F/wp-json/a#b?c']) === '/x%3F/wp-json/a';
+	}
+	
+	/**
+	 * RULE: where the host hands no parsed query, this layer reads the one
+	 * nginx hands PHP: from a raw `?` before any raw `#` to the next `#`.
+	 * Falsify: parse all past the first `?` — /x?a=evil#y passes a vpatch on
+	 * the `evil` PHP reads, and /x#?a=evil is refused for one it never sees
+	 */
+	public function theQueryIsReadAsTheServerHandsIt(): bool
+	{
+		$rules = [['id' => 16, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null,
+			'who' => 'anyone', 'conditions' => [['target' => 'path', 'test' => 'prefix', 'value' => '/x'], ['target' => 'query:a', 'test' => 'equals', 'value' => 'evil']]]];
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+			'contract' => 1,
+			'dialect' => 're2-2026',
+			'project' => 'harness',
+			'rules' => $rules,
+		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$refused = array_map(fn(string $uri): bool => (BasePrepend::judge($this->dir, $this->server('Mozilla/5.0', $uri))['verdict'] ?? null)?->outcome === Verdict::BLOCK,
+			['/x?a=evil#y', '/x#?a=evil', '/x?a=evil']);
+		
+		return $refused === [true, false, true];
+	}
+	
+	/**
+	 * RULE: the name a wp-login.php POST tries is counted where the script
+	 * that runs is wp-login.php, as the kernel's scriptPath() reads it —
+	 * /wp-login.php/x runs it with PATH_INFO on Apache, //wp-login.php and
+	 * /wp-login.php#x run it too — in every reading of the path, a raw `#`
+	 * read both ways (LiteSpeed runs wp-login.php for /x#/../wp-login.php,
+	 * nginx /x), and the path resolved before it is decoded (Apache runs
+	 * wp-login.php for /a.php/x%2Fy/../../wp-login.php), never where another
+	 * script runs. Falsify: match the end of the path — a spray at
+	 * /wp-login.php/x goes uncounted; read the path cut at the `#` alone — a
+	 * spray at /x#/../wp-login.php goes uncounted on LiteSpeed; or decode
+	 * before resolving alone — one at /a.php/x%2Fy/../../wp-login.php goes
+	 * uncounted on Apache beside a kernel that cannot say the script
+	 */
+	public function aLoginNameIsReadOffTheScriptThatRuns(): bool
+	{
+		$name = static fn(string $uri): string => BasePrepend::loginName(['REQUEST_URI' => $uri], ['log' => 'Anna']);
+		
+		return $name('/wp-login.php/x') === 'login:anna' && $name('//wp-login.php') === 'login:anna' && $name('/wp-login.php#x') === 'login:anna'
+			&& $name('/blog/wp-login.php/./x?a=1') === 'login:anna' && $name('/xmlrpc.php#/../wp-login.php') === 'login:anna'
+			&& $name('/x#/../wp-login.php') === 'login:anna' && $name('/x#/../wp-login.php?a=1#/../../y') === 'login:anna'
+			&& $name('/a.php/x%2Fy/../../wp-login.php') === 'login:anna' && $name('/a.php/x%2Fy/wp-login.php') === ''
+			&& $name('/xmlrpc.php/wp-login.php') === '' && $name('/x?a=#/../wp-login.php') === '';
+	}
+	
+	/**
+	 * RULE: the script the server says runs (SCRIPT_NAME, where
+	 * SCRIPT_FILENAME agrees, as the kernel's serverScriptOf() reads it)
+	 * counts beside the readings of the path, and so does every reading for
+	 * a REST request (isRest()); beside a kernel older than this file — one
+	 * without decodeUri() or serverScriptOf(), which another plugin's
+	 * php-library may load first — the path is read decoded once and the
+	 * server's script is unknown, never a call that throws. Falsify: leave
+	 * the server's script unread — a spray at a wp-login.php the URI does not
+	 * name goes uncounted; call serverScriptOf() whatever the kernel — beside
+	 * an older one every POST with a `log` field throws
+	 */
+	public function aLoginNameIsReadOffTheServersScriptToo(): bool
+	{
+		$older = new class
+		{
+			public static function decodeOnce(
+				string $value,
+			): string
+			{
+				return rawurldecode($value);
+			}
+			
+			public static function normalPath(
+				string $path,
+			): string
+			{
+				return Facts::normalPath($path);
+			}
+		};
+		$ran = ['REQUEST_URI' => '/x', 'SCRIPT_NAME' => '/wp-login.php', 'SCRIPT_FILENAME' => '/var/www/html/wp-login.php'];
+		
+		return BasePrepend::loginName($ran, ['log' => 'Anna']) === 'login:anna'
+			&& BasePrepend::loginName(['SCRIPT_FILENAME' => '/var/www/html/index.php'] + $ran, ['log' => 'Anna']) === ''
+			&& BasePrepend::loginName($ran, ['log' => 'Anna'], $older::class) === ''
+			&& BasePrepend::loginName(['REQUEST_URI' => '/x#/../wp-login.php'], ['log' => 'Anna'], $older::class) === 'login:anna'
+			&& BasePrepend::loginName(['REQUEST_URI' => '/wp-login%2Ephp'], ['log' => 'Anna'], $older::class) === 'login:anna'
+			&& BasePrepend::loginName(['REQUEST_URI' => '/x#/../wp-login%2Ephp'], ['log' => 'Anna'], $older::class) === 'login:anna'
+			&& BasePrepend::loginName(['REQUEST_URI' => '/a.php/x%2Fy/../../wp-login.php'], ['log' => 'Anna'], $older::class) === 'login:anna'
+			&& BasePrepend::isRest(['REQUEST_URI' => '/x#/../wp-json/fx/v1/save'], [], [], 'wp-json')
+			&& BasePrepend::isRest(['REQUEST_URI' => '/x#/../wp-json/fx/v1/save'], [], [], 'wp-json', $older::class)
+			&& BasePrepend::isRest(['REQUEST_URI' => '/x?a=#/../wp-json/fx/v1/save'], [], [], 'wp-json') === false;
+	}
+	
+	/**
+	 * RULE: this layer hands the kernel the script the server runs
+	 * (SCRIPT_NAME, where SCRIPT_FILENAME agrees), so a listed address passes
+	 * only through the sign-in page that runs: /zz/wp-login.php, which Apache
+	 * runs as index.php on a site without it, is refused, the real one
+	 * passes. Falsify: leave SCRIPT_NAME unread — a listed address reaches
+	 * index.php behind any /<folder>/wp-login.php
+	 */
+	public function aListedAddressPassesOnlyTheSignInPageThatRuns(): bool
+	{
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+			'contract' => 1,
+			'dialect' => 're2-2026',
+			'project' => 'harness',
+			'rules' => [],
+			'threats' => ['mode' => 'block', 'pass' => ['/wp-login.php'], 'addresses' => ['203.0.113.9']],
+		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$judged = fn(string $uri, string $script): ?string => (BasePrepend::judge($this->dir,
+			['SCRIPT_NAME' => $script, 'SCRIPT_FILENAME' => '/srv/www' . $script] + $this->server('Mozilla/5.0', $uri))['verdict'] ?? null)?->outcome;
+		
+		return $judged('/zz/wp-login.php', '/index.php') === Verdict::BLOCK && $judged('/wp-login.php', '/wp-login.php') === null;
 	}
 	
 	/**

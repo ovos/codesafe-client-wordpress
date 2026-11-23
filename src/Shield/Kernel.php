@@ -127,7 +127,11 @@ declare(strict_types=1);
  * addresses}`, the addresses codesafe saw send exploits. They are judged
  * first: a request from one that is not signed in and not on its way to
  * sign in (where a person behind the same NAT signs in: the script it runs
- * ends in a `pass` path, or its whole path is a `pass_exact` one) is
+ * ends in a `pass` path — and so does the script the server says it runs,
+ * where it says one, for a `pass` naming a `.php` — or its whole path, as
+ * mapped and as sent, is a `pass_exact` one, no PATH_INFO follows the
+ * script, no raw `#` stands in the path, and no platform module routes it
+ * to a handler of its own) is
  * blocked under enforce when the mode blocks, else observed — counted as
  * hits of the reserved rule 0, never reported as an event, so a refusal
  * never feeds the score that listed it.
@@ -259,6 +263,7 @@ use function str_repeat;
 use function str_replace;
 use function str_starts_with;
 use function strcasecmp;
+use function strcspn;
 use function stream_context_create;
 use function stream_get_contents;
 use function stripos;
@@ -300,7 +305,7 @@ use const PREG_OFFSET_CAPTURE;
  * `platforms`), it is asked where the core's own reading ends; a kernel
  * without it drops its rules at the pull and reads none of its words.
  *
- * Three members are optional, asked only of a module that has them, so a
+ * Five members are optional, asked only of a module that has them, so a
  * module written before them still loads: `prefixes(): list<string>`, its
  * targets that take a name (`xmlrpc:<path>`), read like a core parameter
  * and never a frame; `unread(string $target, Facts $facts): bool`, whether
@@ -308,7 +313,12 @@ use const PREG_OFFSET_CAPTURE;
  * holds as a JSON body past its cap does; `words(): list<string>`, what
  * X-Shield-Platforms names beside its name, the words it reads beyond its
  * first release, so a door serves a rule in them only to a kernel that
- * reads them
+ * reads them; `appMethods(Facts $facts): list<string>`, the methods its app
+ * may run the request as beside appMethod()'s where the server decides
+ * which runs (Facts::appMethods()); `routesElsewhere(Facts $facts): bool`,
+ * whether its app hands the request to a handler of its own whatever the
+ * path names (WordPress's REST route), so no sign-in path passes it — a
+ * module without it says so by any of its frame targets holding a value
  */
 interface Platform
 {
@@ -391,7 +401,7 @@ interface Platform
 /**
  * What the adapter tells the kernel about the request. The kernel never
  * reads a superglobal; fromServer() takes the arrays as arguments so the
- * shaping — the URI decoded once, the body flattened or capped — is shared
+ * shaping — the URI decoded once (decodeUri()), the body flattened or capped — is shared
  * and tested while the reading stays the adapter's.
  */
 final class Facts
@@ -498,7 +508,13 @@ final class Facts
 	 */
 	public const REGEX_WHOLE_BYTES_INTERPRETED = 16384;
 	
-	/** the weighted bytes a request's quantified regexes read whole past REGEX_SUBJECT_CAP without the JIT, every condition and match rule together: about 100 ms */
+	/**
+	 * the weighted bytes a request's quantified regexes read whole past
+	 * REGEX_SUBJECT_CAP without the JIT, every condition and match rule
+	 * together: about 100 ms. The spellings and path readings beyond the URI
+	 * decoded whole (wholeSubjects(), cutPaths()) spend as much again of
+	 * their own, so they never take what that reading had
+	 */
 	public const REGEX_WHOLE_BUDGET_INTERPRETED = 8192;
 	
 	/**
@@ -566,6 +582,9 @@ final class Facts
 	/** the weighted bytes quantified regexes read whole so far without the JIT (spendRegex()); a sub-request's and a copy's is its request's */
 	protected int $regexSpent = 0;
 	
+	/** the same, spent by the spellings and path readings beyond the URI decoded whole (spendRegex()'s $extra) */
+	protected int $regexExtraSpent = 0;
+	
 	/** @var array<string, mixed> what was computed once for this request (kept()): what judge() read, tally() reads again for free */
 	protected array $kept = [];
 	
@@ -573,6 +592,7 @@ final class Facts
 	protected ?Facts $root = null;
 	
 	/**
+	 * @param string $uri the request URI as decodeUri() reads it
 	 * @param array<string, mixed> $query the query as the platform parsed it ($_GET)
 	 * @param array<string, mixed> $form the form fields as the platform parsed them ($_POST); form() is what a rule reads
 	 * @param array<string, string> $headers lowercase names
@@ -594,6 +614,9 @@ final class Facts
 	 * @param ?Closure(): array{array<string, mixed>, bool} $formReader the form a rule reads where the platform parsed none
 	 *     (formReader()), and whether it ran past FORM_CAP; null = $form is the form
 	 * @param ?Closure(): ?string $rawReader the body as sent, whatever its type (raw()); null where the host hands none
+	 * @param string $serverScript the script the server says runs, as serverScriptOf() reads it; '' where the host does not say
+	 * @param ?string $sentUri the request URI as the host handed it, before any decoding (REQUEST_URI, the request target);
+	 *     null where the caller has only a decoded one
 	 */
 	public function __construct(
 		public readonly string $method,
@@ -620,6 +643,8 @@ final class Facts
 		public readonly ?array $request = null,
 		protected ?Closure $formReader = null,
 		protected ?Closure $rawReader = null,
+		protected string $serverScript = '',
+		protected ?string $sentUri = null,
 	)
 	{
 		$this->platforms = array_values(array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform));
@@ -635,6 +660,7 @@ final class Facts
 	 * sub-request's own (Kernel::values()), and its host is this request's
 	 *
 	 * @param array<string, string> $headers lowercase names
+	 * @param ?string $sentUri the sub-request's URI as the request sent it, before any decoding; null where the caller has none
 	 */
 	public function derived(
 		string $method,
@@ -643,10 +669,11 @@ final class Facts
 		array $form,
 		mixed $json,
 		array $headers,
+		?string $sentUri = null,
 	): self
 	{
 		$sub = new self($method, $uri, $this->ua, $this->ip, $this->authed, null, $this->user, $query, $form, [], $headers, [], static fn(): mixed => $json,
-			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $this->options);
+			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $this->options, sentUri: $sentUri);
 		$sub->outer = $this;
 		// a batch's thousand sub-requests spend their request's one budget
 		$sub->root = $this->root ?? $this;
@@ -680,7 +707,7 @@ final class Facts
 				fn(string $capability): ?bool => $this->can($capability), fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
 				$this->callerKnown, fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
 				$platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw());
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
 			$copy->root = $this->root ?? $this;
@@ -733,18 +760,28 @@ final class Facts
 	/**
 	 * Whether a quantified regex may read a value of these weighted bytes
 	 * whole without the JIT, which are spent only then: against
-	 * REGEX_WHOLE_BUDGET_INTERPRETED
+	 * REGEX_WHOLE_BUDGET_INTERPRETED, a spelling or path reading beyond the
+	 * URI decoded whole ($extra) against a budget of its own
 	 */
 	public function spendRegex(
 		int $bytes,
+		bool $extra = false,
 	): bool
 	{
 		$root = $this->root ?? $this;
-		if($bytes > self::REGEX_WHOLE_BUDGET_INTERPRETED - $root->regexSpent)
+		$spent = $extra ? $root->regexExtraSpent : $root->regexSpent;
+		if($bytes > self::REGEX_WHOLE_BUDGET_INTERPRETED - $spent)
 		{
 			return false;
 		}
-		$root->regexSpent+= $bytes;
+		if($extra)
+		{
+			$root->regexExtraSpent+= $bytes;
+		}
+		else
+		{
+			$root->regexSpent+= $bytes;
+		}
 		
 		return true;
 	}
@@ -892,8 +929,8 @@ final class Facts
 		$method = is_string($server['REQUEST_METHOD'] ?? null) ? $server['REQUEST_METHOD'] : 'GET';
 		if($get === null)
 		{
-			// the RAW query, as PHP would have parsed it — the URI is decoded once below
-			parse_str(explode('?', $uri, 2)[1] ?? '', $get);
+			// the RAW query, as PHP would have parsed it — the URI is decoded below (decodeUri())
+			parse_str(self::rawQuery($uri), $get);
 		}
 		$contentType = is_string($server['CONTENT_TYPE'] ?? null) ? $server['CONTENT_TYPE'] : '';
 		// the body's reader, the JSON readers and every copy's share one read: an input that cannot be rewound hands a second read nothing
@@ -903,7 +940,7 @@ final class Facts
 		
 		$facts = new self(
 			$method,
-			self::decodeOnce($uri),
+			self::decodeUri($uri),
 			is_string($server['HTTP_USER_AGENT'] ?? null) ? $server['HTTP_USER_AGENT'] : '',
 			$ip ?? (is_string($server['REMOTE_ADDR'] ?? null) ? $server['REMOTE_ADDR'] : ''),
 			$authed,
@@ -931,10 +968,56 @@ final class Facts
 				
 				return is_string($raw) ? $raw : null;
 			},
+			self::serverScriptOf($server),
+			$uri,
 		);
 		$facts->jsonFor = static fn(array $platforms): ?Closure => self::jsonReader($contentType, $input, platforms: $platforms);
 		
 		return $facts;
+	}
+	
+	/**
+	 * The script the server says runs — SCRIPT_NAME, set after its rewrite
+	 * (Apache, nginx's $fastcgi_script_name, LiteSpeed, Caddy) — in the
+	 * path's spelling: a `?` or `#` in it as `%3F` or `%23`, as decodeUri()
+	 * keeps them, slash runs and dot segments resolved. '' where it is unset,
+	 * no path, no `.php` (a CGI host names its php.cgi there), or names
+	 * another file than SCRIPT_FILENAME, the file that runs: a config that
+	 * gets it wrong reads as one that says nothing
+	 *
+	 * @param array<string, mixed> $server the request's server parameters ($_SERVER or a PSR-7 equivalent)
+	 */
+	public static function serverScriptOf(
+		array $server,
+	): string
+	{
+		$name = $server['SCRIPT_NAME'] ?? null;
+		$file = $server['SCRIPT_FILENAME'] ?? null;
+		if(is_string($name) === false || is_string($file) === false || str_starts_with($name, '/') === false || preg_match('~\.php$~i', $name) !== 1)
+		{
+			return '';
+		}
+		// the file's name, behind either separator: a Windows host's SCRIPT_FILENAME uses `\`
+		$base = substr($name, (int)strrpos($name, '/') + 1);
+		$tail = substr($file, -strlen($base) - 1);
+		if($base === '' || ($tail !== '/' . $base && $tail !== '\\' . $base))
+		{
+			return '';
+		}
+		
+		return self::normalPath(strtr($name, ['?' => '%3F', '#' => '%23']));
+	}
+	
+	/** the script the server says runs (serverScriptOf()); '' where the host does not say */
+	public function serverScript(): string
+	{
+		return $this->serverScript;
+	}
+	
+	/** the request URI as the host handed it, never decoded; null where the caller handed only a decoded one */
+	public function sentUri(): ?string
+	{
+		return $this->sentUri;
 	}
 	
 	/**
@@ -1268,6 +1351,67 @@ final class Facts
 		return rawurldecode($value);
 	}
 	
+	/**
+	 * A request URI as the server reads it: the query starts at the first
+	 * raw `?`; the path is decoded once, but an encoded `?` (`%3F`, `%3f`)
+	 * stays `%3F` and an encoded `#` stays `%23` — a character of its
+	 * segment, around which the server resolves the dot segments, never the
+	 * query's start nor the path's end (path() ends it at a raw `#`); the
+	 * query is decoded once. What follows a raw `#` stays for the rules that
+	 * read the URI. An absolute-form target, which Apache hands on as
+	 * REQUEST_URI as sent (`http://host/path`, `http:/path`), is read as its
+	 * origin form (originForm()). The Node twin's Facts.decodeUri(), byte
+	 * for byte
+	 */
+	public static function decodeUri(
+		string $raw,
+	): string
+	{
+		$raw = self::originForm($raw);
+		$at = strpos($raw, '?');
+		// escaped once more, an encoded `?` or `#` decodes back to `%3F` or `%23`
+		$path = self::decodeOnce(str_ireplace(['%3F', '%23'], ['%253F', '%2523'], $at === false ? $raw : substr($raw, 0, $at)));
+		
+		return $at === false ? $path : $path . '?' . self::decodeOnce(substr($raw, $at + 1));
+	}
+	
+	/**
+	 * A raw request target as its origin form, as Apache maps an absolute
+	 * form: `http://host/path` and `http:/path` lose the scheme and the
+	 * authority, an empty path is `/`; any other target as it is. The Node
+	 * twin's Facts.originForm(), byte for byte
+	 */
+	public static function originForm(
+		string $raw,
+	): string
+	{
+		// a scheme then `/` is no origin form, which starts with `/` itself
+		if(preg_match('~^[A-Za-z][A-Za-z0-9+.-]*:(?=/)~', $raw, $scheme) !== 1)
+		{
+			return $raw;
+		}
+		$rest = substr($raw, strlen($scheme[0]));
+		// `//` opens the authority, which runs to the next `/`, `?` or `#`
+		if(str_starts_with($rest, '//'))
+		{
+			$rest = substr($rest, 2 + strcspn($rest, '/?#', 2));
+		}
+		
+		return str_starts_with($rest, '/') ? $rest : '/' . $rest;
+	}
+	
+	/**
+	 * A request URI's raw query as nginx hands it to PHP and node's URL
+	 * parsers read it: from a `?` before any `#` to the next `#`; '' for none
+	 */
+	public static function rawQuery(
+		string $raw,
+	): string
+	{
+		$at = strcspn($raw, '?#');
+		
+		return $at < strlen($raw) && $raw[$at] === '?' ? explode('#', substr($raw, $at + 1), 2)[0] : '';
+	}
 	
 	/** the body as a rule reads it; null when the request has none the kernel can read */
 	public function body(): ?string
@@ -1355,14 +1499,43 @@ final class Facts
 	}
 	
 	/**
+	 * Every method the app may run the request as, upper-cased: appMethod()'s,
+	 * and those a platform module names beside it where the server decides
+	 * which runs (Platform's optional appMethods() — WordPress's override on
+	 * a script that may run itself or reach index.php); what the `method`
+	 * target reads, each value for itself
+	 *
+	 * @return list<string>
+	 */
+	public function appMethods(): array
+	{
+		return $this->kept('appMethods', function(): array
+		{
+			$methods = [$this->appMethod()];
+			foreach($this->platforms as $platform)
+			{
+				foreach(method_exists($platform, 'appMethods') ? (array)$platform->appMethods($this) : [] as $named)
+				{
+					if(is_string($named) && $named !== '')
+					{
+						$methods[] = strtoupper($named);
+					}
+				}
+			}
+			
+			return array_values(array_unique($methods));
+		});
+	}
+	
+	/**
 	 * The form a rule reads: the host's parsed fields ($form), or where the
 	 * host parsed none the body the kernel parses itself (formReader()) for
-	 * the method the app runs the request as (formMethod()), once when first
-	 * asked
+	 * a method the app may run the request as (formMethod(), appMethods()),
+	 * once when first asked
 	 */
 	public function form(): array
 	{
-		if($this->formReader === null || self::formMethod($this->appMethod()) === false)
+		if($this->formReader === null || array_filter($this->appMethods(), self::formMethod(...)) === [])
 		{
 			return $this->form;
 		}
@@ -1507,7 +1680,129 @@ final class Facts
 	 */
 	public function path(): string
 	{
-		return self::normalPath(explode('?', $this->uri, 2)[0]);
+		// a raw `?` or `#` ends it, as nginx ends it: decodeUri() keeps an encoded one as `%3F` or `%23`, a character of its segment
+		return self::normalPath(substr($this->uri, 0, strcspn($this->uri, '?#')));
+	}
+	
+	/**
+	 * Every path a server may run for this request: path(), and where a raw
+	 * `#` stands before the query, the path read with it as a character up
+	 * to the first raw `?` — LiteSpeed's reading, under which
+	 * /wp-login.php#/../xmlrpc.php runs xmlrpc.php — and Apache's, which
+	 * resolves the path before it decodes it (pathResolvedFirst()); what a
+	 * `path` condition reads, path() first
+	 *
+	 * @return list<string>
+	 */
+	public function paths(): array
+	{
+		$first = $this->pathResolvedFirst();
+		
+		// the first `?` of the URI as read is the raw one: decodeUri() keeps an encoded one as `%3F`
+		return array_values(array_unique([$this->path(), self::normalPath(explode('?', $this->uri, 2)[0]), ...($first === '' ? [] : [$first])]));
+	}
+	
+	/**
+	 * The path as Apache maps it: the dot segments resolved and slash runs
+	 * merged on the path as sent ($sentUri), only its unreserved characters
+	 * (RFC 3986) decoded, so an encoded `/` is still a character of its
+	 * segment; then decoded once as decodeUri() decodes a path. Apache runs
+	 * xmlrpc.php for /a.php/x%2Fy/../../xmlrpc.php, which a server that
+	 * decodes first (nginx, Caddy, LiteSpeed) reads as /a.php/xmlrpc.php.
+	 * '' where the caller handed no URI as sent
+	 */
+	public function pathResolvedFirst(): string
+	{
+		if($this->sentUri === null)
+		{
+			return '';
+		}
+		$raw = self::originForm($this->sentUri);
+		// the path ends at the raw `?`; Apache refuses a raw `#`
+		$path = substr($raw, 0, strcspn($raw, '?#'));
+		// letters, digits, `-`, `.`, `_` and `~`: Apache decodes these alone before it resolves the dot segments
+		$path = (string)preg_replace_callback('~%(?:2[DEde]|3[0-9]|4[1-9A-Fa-f]|5[0-9Aa]|5[Ff]|6[1-9A-Fa-f]|7[0-9Aa]|7[Ee])~',
+			static fn(array $match): string => rawurldecode($match[0]), $path);
+		
+		// escaped once more, an encoded `?` or `#` decodes back to `%3F` or `%23`, as decodeUri() keeps it
+		return self::decodeOnce(str_ireplace(['%3F', '%23'], ['%253F', '%2523'], self::normalPath($path)));
+	}
+	
+	/** whether a raw `#` stands in the path, before the query: an honest client never sends one, and servers read it apart */
+	public function hashInPath(): bool
+	{
+		return str_contains(explode('?', $this->uri, 2)[0], '#');
+	}
+	
+	/**
+	 * The URI decoded whole, an encoded `?` or `#` in the path a `?` or `#`
+	 * too — as an app that decodes REQUEST_URI reads it, and as PHP hands it
+	 * PATH_INFO — what a payload rule reads beside the URI as read: the URI
+	 * as sent ($sentUri) decoded once, scheme, authority and all. Where the
+	 * caller handed no URI as sent, it is read back off $uri, whose first
+	 * `?` is the raw one, which parts from it only where the path holds a
+	 * `%25` that spells a `%3F` or `%23` (`%253F` reads `?` there) or the
+	 * target is in absolute form. An honest URI reads the same every way
+	 */
+	public function wholeUri(): string
+	{
+		if($this->sentUri !== null)
+		{
+			return self::decodeOnce($this->sentUri);
+		}
+		$at = strpos($this->uri, '?');
+		$path = $at === false ? $this->uri : substr($this->uri, 0, $at);
+		
+		// decodeUri() writes every encoded `?` or `#` of the path as `%3F` or `%23`; a lower-case `%3f` was `%253f` as sent
+		return str_replace(['%3F', '%23'], ['?', '#'], $path) . ($at === false ? '' : substr($this->uri, $at));
+	}
+	
+	/**
+	 * The path in wholeUri()'s spelling, as a payload test on the path reads
+	 * it beside paths(): cut at its first `?`, as a reader that decodes
+	 * REQUEST_URI before cutting it finds the path, with that path's script,
+	 * and up to the raw `?` (PHP's PATH_INFO holds what follows the script
+	 * there: the origin form's path decoded once), each as normalPath() maps it
+	 *
+	 * @return list<string>
+	 */
+	public function wholePaths(): array
+	{
+		return array_values(array_unique([...$this->cutPaths(), self::normalPath($this->wholeReadings()[1])]));
+	}
+	
+	/**
+	 * The path as a reader that decodes REQUEST_URI whole before it cuts it
+	 * finds it — cut at its first `?`, as normalPath() maps it — and its
+	 * script: wholePaths()' first readings, which a regex test reads within
+	 * the request's own budget (spendRegex())
+	 *
+	 * @return list<string>
+	 */
+	public function cutPaths(): array
+	{
+		$cut = self::normalPath(explode('?', $this->wholeReadings()[0], 2)[0]);
+		
+		return array_values(array_unique([$cut, self::scriptOf($cut)]));
+	}
+	
+	/**
+	 * The URI decoded whole and its path up to the raw `?` so decoded (the
+	 * origin form's, as PHP hands PATH_INFO), off the URI as sent; read back
+	 * off $uri where the caller handed none
+	 *
+	 * @return array{string, string}
+	 */
+	protected function wholeReadings(): array
+	{
+		if($this->sentUri !== null)
+		{
+			return [self::decodeOnce($this->sentUri), self::decodeOnce(explode('?', self::originForm($this->sentUri), 2)[0])];
+		}
+		// the path up to the raw `?`: the first `?` of the URI as read is the raw one
+		$info = str_replace(['%3F', '%23'], ['?', '#'], explode('?', $this->uri, 2)[0]);
+		
+		return [$info, $info];
 	}
 	
 	/**
@@ -1518,8 +1813,14 @@ final class Facts
 	 */
 	public function scriptPath(): string
 	{
-		$path = $this->path();
-		
+		return self::scriptOf($this->path());
+	}
+	
+	/** a path's script as scriptPath() cuts it: up to its first `.php` segment that a path follows, else the path */
+	public static function scriptOf(
+		string $path,
+	): string
+	{
 		return preg_match('~^.*?\.php(?=/)~i', $path, $match) === 1 ? $match[0] : $path;
 	}
 	
@@ -1562,10 +1863,12 @@ final class Facts
 	}
 	
 	/**
-	 * The subjects a field reads: field()'s, and for the uri its query as
-	 * $_GET reads it too, every `+` a space, where that differs — a rule on
-	 * `union select` meets `union+select`, and one spelled with the `+`
-	 * still meets it; none when the request has none
+	 * The subjects a field reads: wholeSubjects() first, then for the uri
+	 * the URI as read and its query as $_GET reads it, every `+` a space,
+	 * each where it differs — a rule on `union select` meets `union+select`,
+	 * one spelled with the `+` still meets it, one on `1=1#` meets the `%23`
+	 * PHP hands an app decoded in PATH_INFO, and one on `%3F` the encoded
+	 * `?` the server keeps in the path; none when the request has none
 	 *
 	 * @return list<string>
 	 */
@@ -1574,13 +1877,35 @@ final class Facts
 	): array
 	{
 		$subject = $this->field($field);
-		if($subject === null)
+		if($subject === null || $field !== Ruleset::FIELD_URI)
 		{
-			return [];
+			return $subject === null ? [] : [$subject];
 		}
-		$spaced = $field === Ruleset::FIELD_URI ? self::querySpaced($subject) : $subject;
 		
-		return $spaced === $subject ? [$subject] : [$subject, $spaced];
+		return array_values(array_unique([...$this->wholeSubjects($field), $subject, self::querySpaced($subject)]));
+	}
+	
+	/**
+	 * The subjects a reader that decodes the URI whole reads: for the uri the
+	 * URI decoded whole (wholeUri()) and its query so read, every `+` a
+	 * space, where it differs; field() for any other. A regex reads these
+	 * first and within the request's own budget, the other spellings within
+	 * a budget of their own (spendRegex())
+	 *
+	 * @return list<string>
+	 */
+	public function wholeSubjects(
+		string $field,
+	): array
+	{
+		$subject = $this->field($field);
+		if($subject === null || $field !== Ruleset::FIELD_URI)
+		{
+			return $subject === null ? [] : [$subject];
+		}
+		$whole = $this->wholeUri();
+		
+		return array_values(array_unique([$whole, self::querySpaced($whole)]));
 	}
 	
 	/** a decoded URI with every `+` of its query read as a space, as PHP parses the query into $_GET */
@@ -6133,9 +6458,8 @@ final class Kernel
 	/**
 	 * The threat section's word on this request: the pseudo-rule it is judged
 	 * by (id THREAT_RULE, the section's mode) when the address is listed, the
-	 * request is not signed in, the script it runs ends in none of the `pass`
-	 * paths and its path (path()) is none of the `pass_exact` ones; null
-	 * otherwise
+	 * request is not signed in, and it is on no way to sign in (signsIn());
+	 * null otherwise
 	 *
 	 * @return ?array{id: int, kind: string, mode: string}
 	 */
@@ -6150,22 +6474,89 @@ final class Kernel
 		{
 			return null;
 		}
+		
+		return self::signsIn($threats, $facts) ? null : ['id' => Ruleset::THREAT_RULE, 'kind' => Ruleset::KIND_THREAT, 'mode' => (string)$threats['mode']];
+	}
+	
+	/**
+	 * Whether a request is on its way to sign in, which a listed address may
+	 * still reach: the script it runs ends in a `pass` path, or its whole path
+	 * is a `pass_exact` one, as the server maps it (path()) and as sent — an
+	 * app's router reads the URI as sent, so //login and /a/../login reach
+	 * another route — never with PATH_INFO behind the
+	 * script, a raw `#` in the path, or a platform module routing it to a
+	 * handler of its own (Platform's optional routesElsewhere(), else its
+	 * frame targets: framed()); and for a
+	 * `pass` naming a `.php`, the script the server says runs
+	 * (Facts::serverScript()), where it says one, ends in it too. The
+	 * server's word only takes a pass away: a path the URI alone does not
+	 * pass never passes. Public: codesafe's vpatch drafting asks it of a
+	 * stored request, so its sign-in paths are exactly the ones passed here
+	 *
+	 * @param array{pass?: list<string>, pass_exact?: list<string>} $threats
+	 */
+	public static function signsIn(
+		array $threats,
+		Facts $facts,
+	): bool
+	{
 		// the script that runs: /xmlrpc.php/wp-login.php is xmlrpc.php, its PATH_INFO no pass
 		$path = $facts->scriptPath();
+		// PATH_INFO behind a script passes nothing: nginx without fastcgi_split_path_info runs index.php for /wp-login.php/x, and an honest sign-in
+		// carries none; nor does a raw `#`, which LiteSpeed reads as part of the path and nginx as its end
+		if($path !== $facts->path() || $facts->hashInPath())
+		{
+			return false;
+		}
+		$ran = $facts->serverScript();
+		$passed = false;
 		foreach((array)($threats['pass'] ?? []) as $pass)
 		{
-			if(str_ends_with($path, (string)$pass))
+			$pass = (string)$pass;
+			// a sign-in script the site lacks runs index.php; a pass naming no script is a route, which the front controller runs
+			$passed = $passed || (str_ends_with($path, $pass) && ($ran === '' || preg_match('~\.php$~i', $pass) !== 1 || str_ends_with($ran, $pass)));
+		}
+		// a project's own sign-in route, the whole path: an app's router runs another action for /a/b/login or /login/x, and
+		// routes the path as sent, decoded once with its dot segments and slash runs as they came
+		$exact = (array)($threats['pass_exact'] ?? []);
+		$sent = substr($facts->uri, 0, strcspn($facts->uri, '?#'));
+		$passed = $passed || ($sent === $facts->path() && in_array($sent, $exact, true));
+		if($passed === false)
+		{
+			return false;
+		}
+		foreach($facts->platforms as $platform)
+		{
+			// a module written before the member says it by its frame targets
+			if(method_exists($platform, 'routesElsewhere') ? $platform->routesElsewhere($facts) === true : self::framed($platform, $facts))
 			{
-				return null;
+				return false;
 			}
 		}
-		// a project's own sign-in route, the whole path: an app's router runs another action for /a/b/login or /login/x
-		if(in_array($facts->path(), (array)($threats['pass_exact'] ?? []), true))
+		
+		return true;
+	}
+	
+	/**
+	 * Whether a request reaches a handler of a module's own by its frame
+	 * targets (Platform::targets(): each selects the handler a request
+	 * reaches), any of them holding a value: how a module written before
+	 * routesElsewhere() says it routes the request elsewhere
+	 */
+	protected static function framed(
+		Platform $platform,
+		Facts $facts,
+	): bool
+	{
+		foreach($platform->targets() as $target)
 		{
-			return null;
+			if($platform->values((string)$target, $facts) !== [])
+			{
+				return true;
+			}
 		}
 		
-		return ['id' => Ruleset::THREAT_RULE, 'kind' => Ruleset::KIND_THREAT, 'mode' => (string)$threats['mode']];
+		return false;
 	}
 	
 	/**
@@ -6182,12 +6573,13 @@ final class Kernel
 	): ?string
 	{
 		$unread = false;
+		$whole = $facts->wholeSubjects((string)$rule['field']);
 		foreach($facts->subjects((string)$rule['field']) as $subject)
 		{
 			if(($rule['op'] ?? '') === Ruleset::OP_REGEX)
 			{
-				// the request's budget lets a long subject be read whole without the JIT
-				$found = self::regexFind((string)($rule['value'] ?? ''), ($rule['ci'] ?? true) === true, $subject, false, $facts);
+				// the request's budget lets a long subject be read whole without the JIT; a spelling beyond the URI decoded whole spends its own
+				$found = self::regexFind((string)($rule['value'] ?? ''), ($rule['ci'] ?? true) === true, $subject, false, $facts, in_array($subject, $whole, true) === false);
 				if($found['found'] !== null)
 				{
 					return $found['found'];
@@ -7340,9 +7732,15 @@ final class Kernel
 			return self::uploaded($facts, $upload) ? ['matched' => '', 'resolved' => true] : null;
 		}
 		// unreadable: an upload the host could not read — the host's failure, never a cap; $fileCut: one past the upload budget
-		[$values, $unreadable, $fileCut] = $upload !== null
-			? self::contents($facts, $upload, Facts::fileWeight($test, self::patternOf($condition), ($condition['ci'] ?? true) === true))
-			: [self::values($target, $facts), false, false];
+		[$values, $unreadable, $fileCut] = match(true)
+		{
+			$upload !== null => self::contents($facts, $upload, Facts::fileWeight($test, self::patternOf($condition), ($condition['ci'] ?? true) === true)),
+			// the folder's index the server runs is no reading a `not_` test turns: GET / stays the home page to `not_in ["/"]`
+			$target === 'path' => [self::pathValues($facts, str_starts_with($test, 'not_') === false), false, false],
+			default => [self::values($target, $facts), false, false],
+		};
+		// a path reading beyond the URI decoded whole reads a long value within a regex budget of its own (Facts::spendRegex())
+		$first = $target === 'path' ? $facts->cutPaths() : null;
 		if($test === 'exists')
 		{
 			return $values === [] ? ($formCut ? $cut : null) : ['matched' => $values[0], 'resolved' => true];
@@ -7415,7 +7813,8 @@ final class Kernel
 				}
 				// an upload's regex runs over all of it, which its weight keeps short; any other value's past Facts::REGEX_SUBJECT_CAP may go unread without the JIT
 				$passed = $test === 'regex' || $test === 'not_regex'
-					? self::regexAnswer($test, $decoded, $condition, $upload !== null, $facts) : self::passes($test, $decoded, $condition, $facts->host());
+					? self::regexAnswer($test, $decoded, $condition, $upload !== null, $facts, $first !== null && in_array($value, $first, true) === false)
+					: self::passes($test, $decoded, $condition, $facts->host());
 				if($passed === true)
 				{
 					return ['matched' => $decoded, 'resolved' => true];
@@ -7473,7 +7872,11 @@ final class Kernel
 	 * own, then its batch's: the handler reads the superglobals too, which
 	 * stay the batch's — never the batch's JSON, which is the batch itself,
 	 * and an upload's bytes contents() reads both of. A module's target is
-	 * the module's to read, and none for a target no module given names
+	 * the module's to read, and none for a target no module given names.
+	 * The path's are every reading a server may run (Facts::paths()) with
+	 * its script, the folder's index the server says runs for a folder
+	 * (ranScript()), then the path decoded whole as an app reads it
+	 * (Facts::wholePaths())
 	 *
 	 * @return list<string>
 	 */
@@ -7484,13 +7887,12 @@ final class Kernel
 	{
 		if($target === 'method')
 		{
-			// the method the app runs the request as: WordPress's REST override, where a module reads one
-			return [$facts->appMethod()];
+			// the methods the app may run the request as: WordPress's REST override, where a module reads one, and the method sent where either may run
+			return $facts->appMethods();
 		}
 		if($target === 'path')
 		{
-			// a script reached with PATH_INFO behind it is that script too
-			return array_values(array_unique([$facts->path(), $facts->scriptPath()]));
+			return self::pathValues($facts, true);
 		}
 		$platform = Ruleset::targetOf($target, $facts->platforms);
 		if($platform !== null)
@@ -7522,6 +7924,66 @@ final class Kernel
 		}
 		
 		return [...$values, ...self::values($target, $outer)];
+	}
+	
+	/**
+	 * The path target's values (values()): every reading a server may run
+	 * (Facts::paths()) with its script, the folder's index the server says
+	 * runs ($server: ranScript()), then the path decoded whole as an app
+	 * reads it (Facts::wholePaths())
+	 *
+	 * @return list<string>
+	 */
+	protected static function pathValues(
+		Facts $facts,
+		bool $server,
+	): array
+	{
+		// a script reached with PATH_INFO behind it is that script too; every reading a server may run counts, path() first
+		$paths = [];
+		foreach($facts->paths() as $path)
+		{
+			$paths[] = $path;
+			$paths[] = Facts::scriptOf($path);
+		}
+		$ran = $server ? self::ranScript($facts) : '';
+		
+		// a payload in the path is read in the spelling PHP hands the app too
+		return array_values(array_unique([...$paths, ...($ran === '' ? [] : [$ran]), ...$facts->wholePaths()]));
+	}
+	
+	/**
+	 * The script the server says runs (Facts::serverScript()) where no
+	 * reading of the path names it, else '': a folder's own index, where a
+	 * reading is the script's folder, or ends in it behind a prefix the
+	 * server strips (a multisite's /site2); and a script the server found
+	 * by its name without the `.php`, where a reading is that name or lies
+	 * below it (Apache's MultiViews runs /xmlrpc.php for /xmlrpc and for
+	 * /xmlrpc/x). A reading below the folder is a
+	 * route its front controller runs, as is a `.php` the site lacks, which
+	 * the rewrite hands to index.php: a pretty URL — /hello-world/, a REST
+	 * route ending in `.php`, /blog/x/blog/ under a /blog/ install — names
+	 * no file, and a rule on the front controller's path never meets every
+	 * route
+	 */
+	protected static function ranScript(
+		Facts $facts,
+	): string
+	{
+		$ran = $facts->serverScript();
+		// the folder the script sits in, with its trailing slash
+		$folder = substr($ran, 0, (int)strrpos($ran, '/') + 1);
+		// the script without its `.php`: serverScriptOf() names none without one
+		$name = substr($ran, 0, -strlen('.php'));
+		foreach($ran === '' ? [] : $facts->paths() as $path)
+		{
+			if($path === $folder || (str_ends_with($path, $folder) && str_starts_with($path, $folder) === false) || $path === $name || str_starts_with($path, $name . '/'))
+			{
+				return $ran;
+			}
+		}
+		
+		return '';
 	}
 	
 	/**
@@ -8051,7 +8513,8 @@ final class Kernel
 	 * A regex or not_regex test over a value as a condition reads it
 	 * (regexFind()): true or false, null where the answer is not known,
 	 * which leaves the condition unread; an upload's whole ($whole), within
-	 * its weight
+	 * its weight; a path reading beyond the URI decoded whole ($extra) within
+	 * a budget of its own
 	 */
 	protected static function regexAnswer(
 		string $test,
@@ -8059,10 +8522,11 @@ final class Kernel
 		array $condition,
 		bool $whole,
 		Facts $facts,
+		bool $extra = false,
 	): ?bool
 	{
 		$value = $condition['value'] ?? '';
-		$found = self::regexFind(is_string($value) ? $value : '', ($condition['ci'] ?? true) === true, $subject, $whole, $facts);
+		$found = self::regexFind(is_string($value) ? $value : '', ($condition['ci'] ?? true) === true, $subject, $whole, $facts, $extra);
 		if($found['unread'])
 		{
 			return null;
@@ -8082,7 +8546,8 @@ final class Kernel
 	 * within its weight; with the JIT any other pattern, and a pattern
 	 * without a quantifier, reads all of it always; with the request's $facts, a
 	 * pattern with one reads all of it within what the request may still
-	 * spend (Facts::spendRegex()), its bytes weighted by the pattern's cost,
+	 * spend (Facts::spendRegex(), its own budget for a spelling or path
+	 * reading beyond the URI decoded whole: $extra), its bytes weighted by the pattern's cost,
 	 * up to Facts::REGEX_WHOLE_MAX_INTERPRETED, and up to
 	 * Facts::REGEX_WHOLE_BYTES_INTERPRETED bytes whatever the cost
 	 *
@@ -8094,6 +8559,7 @@ final class Kernel
 		string $subject,
 		bool $whole,
 		?Facts $facts = null,
+		bool $extra = false,
 	): array
 	{
 		// cut BEFORE the engine sees it: the interpreter's backtracking runs within pcre.backtrack_limit at every start,
@@ -8103,7 +8569,7 @@ final class Kernel
 		if($cut && $facts !== null)
 		{
 			$weighted = self::weighted(strlen($subject), $value, $ci);
-			$cut = strlen($subject) > Facts::REGEX_WHOLE_BYTES_INTERPRETED || $weighted > Facts::REGEX_WHOLE_MAX_INTERPRETED || $facts->spendRegex($weighted) === false;
+			$cut = strlen($subject) > Facts::REGEX_WHOLE_BYTES_INTERPRETED || $weighted > Facts::REGEX_WHOLE_MAX_INTERPRETED || $facts->spendRegex($weighted, $extra) === false;
 		}
 		$pattern = self::regexPattern($value, $ci);
 		// @: a pattern PCRE refuses warns and returns false, as does one it gives up on

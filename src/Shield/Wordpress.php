@@ -35,8 +35,10 @@ use Closure;
 
 use function abs;
 use function array_filter;
+use function array_map;
 use function array_pop;
 use function array_slice;
+use function array_unique;
 use function array_values;
 use function base64_decode;
 use function count;
@@ -48,7 +50,9 @@ use function is_infinite;
 use function is_scalar;
 use function is_string;
 use function json_decode;
+use function method_exists;
 use function parse_str;
+use function parse_url;
 use function preg_match;
 use function preg_match_all;
 use function preg_replace;
@@ -119,6 +123,18 @@ final class Wordpress implements Platform
 	
 	/** WordPress's batch route: each request it lists reaches its own route's handler */
 	public const BATCH_ROUTE = '/batch/v1';
+	
+	/**
+	 * the scripts every WordPress has at the site's root that never run
+	 * WP::parse_request(), where rest_route and the REST method override
+	 * mean nothing: index.php, wp-activate.php, wp-signup.php,
+	 * wp-trackback.php and wp-blog-header.php run it, and so do admin-ajax.php
+	 * (its fetch-list) and wp-admin's list screens through wp(). A script a
+	 * site may lack is none of them — xmlrpc.php, wp-mail.php and
+	 * wp-links-opml.php, which hardening deletes, and wp-config.php, which may
+	 * sit above the root — since Apache runs a missing one as index.php
+	 */
+	public const SCRIPTS_NO_ROUTER = ['/wp-login.php', '/wp-cron.php', '/wp-comments-post.php', '/wp-load.php', '/wp-settings.php', '/wp-admin/admin-post.php'];
 	
 	/**
 	 * the batch's sub-requests judged at most — WordPress refuses a batch of
@@ -296,18 +312,72 @@ final class Wordpress implements Platform
 		return self::jsonMediaType($contentType);
 	}
 	
+	/** the method WordPress runs a REST request as (override()) */
+	public function appMethod(
+		Facts $facts,
+	): ?string
+	{
+		return self::override($facts);
+	}
+	
+	/**
+	 * The methods WordPress may run the request as beside appMethod()
+	 * (Platform's optional appMethods()): the method sent beside the
+	 * override, where the script the path names may run itself rather than
+	 * WordPress's front controller (scriptMayRun()) — the server decides
+	 * which runs, and the script runs as sent; and GET for a REST request
+	 * run as HEAD, whose route WordPress serves with its GET handler where
+	 * it has no HEAD one
+	 *
+	 * @return list<string>
+	 */
+	public function appMethods(
+		Facts $facts,
+	): array
+	{
+		$methods = self::override($facts) !== null && self::scriptMayRun($facts) ? [strtoupper($facts->method)] : [];
+		if(in_array('HEAD', [$facts->appMethod(), ...$methods], true) && self::routes($facts) !== [])
+		{
+			$methods[] = 'GET';
+		}
+		
+		return $methods;
+	}
+	
+	/**
+	 * Whether WordPress hands the request to a REST handler whatever script
+	 * the path names (Platform's optional routesElsewhere()): it reads a REST
+	 * route of it (routes()), so no sign-in path passes it
+	 */
+	public function routesElsewhere(
+		Facts $facts,
+	): bool
+	{
+		return self::routes($facts) !== [];
+	}
+	
 	/**
 	 * The method WordPress runs a REST request as
 	 * (WP_REST_Server::serve_request()): $_GET['_method'], else the
 	 * X-HTTP-Method-Override header, upper-cased by set_method(). Null off a
 	 * REST route (routes()), for a batch's sub-request — serve_batch_request_v1()
-	 * takes the method the item names — and where neither is sent
+	 * takes the method the item names — where neither is sent, and beside a
+	 * kernel older than this module where the `.php` the path names, other
+	 * than index.php, may run itself: that kernel never asks appMethods() for
+	 * the method sent, and the override alone would turn a vpatch on the
+	 * script's method off. Only there: a folder or an index.php under
+	 * wp-content/ may fall to the front controller, which runs the override,
+	 * and that kernel reads one method alone, as it always did. $kernel is the
+	 * kernel's Facts class, a test's stand-in for an older one
 	 */
-	public function appMethod(
+	public static function override(
 		Facts $facts,
+		string $kernel = Facts::class,
 	): ?string
 	{
-		if($facts->outer() !== null || self::routes($facts) === [])
+		$script = $facts->scriptPath();
+		$named = preg_match('~\.php$~i', $script) === 1 && preg_match('~(^|/)index\.php$~i', $script) !== 1;
+		if($facts->outer() !== null || self::routes($facts) === [] || (method_exists($kernel, 'appMethods') === false && $named))
 		{
 			return null;
 		}
@@ -353,10 +423,43 @@ final class Wordpress implements Platform
 	}
 	
 	/**
+	 * A batch item's path as serve_batch_request_v1() reads it, through
+	 * wp_parse_url(): PHP's parse_url() behind a placeholder scheme for a
+	 * path from `//`, behind a placeholder authority too for one from `/`,
+	 * else as sent — so a scheme and an authority before the path
+	 * (`http://h/ns/r`, `//h/ns/r`, `http:/ns/r`, `h:80/ns/r`) are dropped,
+	 * the fragment too, and each control byte reads as `_`. The route and
+	 * the query, null for none; null when WordPress refuses the path, or
+	 * when the route it reads lacks the leading slash every route has, so
+	 * that no route matches it
+	 *
+	 * @return ?array{string, ?string}
+	 */
+	public static function itemPath(
+		string $path,
+	): ?array
+	{
+		// wp_parse_url()'s placeholders: parse_url() alone refuses `/a:80` and `//h/a:65536`, which WordPress routes
+		$url = str_starts_with($path, '//') ? 'placeholder:' . $path : (str_starts_with($path, '/') ? 'placeholder://placeholder' . $path : $path);
+		$parts = parse_url($url);
+		// a path parse_url() refuses is an error to WordPress, and a route without its leading slash matches none
+		if($parts === false || str_starts_with($parts['path'] ?? '', '/') === false)
+		{
+			return null;
+		}
+		
+		return [$parts['path'], $parts['query'] ?? null];
+	}
+	
+	/**
 	 * A batch's sub-request as its route's handler sees it: its method, its
-	 * path under this site's REST prefix with its query, its body as the
-	 * form and the JSON, its headers — and the batch's caller, whom WordPress
-	 * runs every sub-request as (Facts::derived())
+	 * route (itemPath()) under this site's REST prefix with its query, read
+	 * as a request's URI is (uriOf(): an encoded `?` stays in the route, as
+	 * WordPress matches it) beside the path as the item sent it, its query's
+	 * parameters, its body as the form
+	 * and the JSON, its headers — and the batch's caller, whom WordPress runs
+	 * every sub-request as (Facts::derived()). Null for an item that runs
+	 * nothing (itemPath())
 	 *
 	 * @param array<string, mixed> $headers
 	 */
@@ -366,9 +469,20 @@ final class Wordpress implements Platform
 		string $path,
 		mixed $body,
 		array $headers,
-	): Facts
+	): ?Facts
 	{
-		parse_str(explode('?', $path, 2)[1] ?? '', $query);
+		$item = self::itemPath($path);
+		if($item === null)
+		{
+			return null;
+		}
+		[$route, $raw] = $item;
+		$query = [];
+		// WordPress's empty(): a query of '' or '0' sets no parameter
+		if($raw !== null && $raw !== '' && $raw !== '0')
+		{
+			parse_str($raw, $query);
+		}
 		$names = [];
 		foreach($headers as $name => $value)
 		{
@@ -377,17 +491,44 @@ final class Wordpress implements Platform
 			$names[strtolower((string)$name)] = is_scalar($first) ? (string)$first : '';
 		}
 		
-		return $facts->derived(strtoupper($method), Facts::decodeOnce('/' . self::restPrefix($facts) . $path), $query, is_array($body) ? $body : [], $body,
-			$names);
+		// the item's path as the batch sent it is the URI a payload rule reads decoded whole; a kernel older than derived()'s last argument ignores it
+		return $facts->derived(strtoupper($method), self::uriOf('/' . self::restPrefix($facts) . $route . ($raw === null ? '' : '?' . $raw)), $query,
+			is_array($body) ? $body : [], $body, $names, '/' . self::restPrefix($facts) . $path);
+	}
+	
+	/**
+	 * A URI read as the kernel reads a request's (Facts::decodeUri()); beside
+	 * a kernel older than this module, which has none — another plugin's
+	 * php-library loaded first — decoded once, as that kernel reads every
+	 * URI. $facts is the kernel's Facts class, a test's stand-in for an
+	 * older one
+	 */
+	public static function uriOf(
+		string $raw,
+		string $facts = Facts::class,
+	): string
+	{
+		return method_exists($facts, 'decodeUri') ? $facts::decodeUri($raw) : $facts::decodeOnce($raw);
 	}
 	
 	/**
 	 * The REST routes a request addresses, as WordPress finds them: the
 	 * path's spelling decoded once and, when that differs, twice (WordPress
 	 * matches a percent-encoded prefix on the decoded path and decodes the
-	 * capture again), then `rest_route` from the query and the body; each
-	 * ending in one newline also without it, since WordPress matches a route
-	 * as `@^route$@i`, whose `$` ends before a final newline
+	 * capture again), the same with what follows a raw `#` (WordPress's
+	 * router cuts REQUEST_URI at the `?` alone, and nginx hands the `#` on),
+	 * then both as sent — WordPress matches REQUEST_URI with its dot
+	 * segments and slash runs unresolved, which the server resolves to find
+	 * index.php — and Apache's reading (Facts::pathResolvedFirst()); each
+	 * with PATH_INFO behind a script also decoded and cut at its first `?`,
+	 * as WP::parse_request() cuts PATH_INFO, which the server decoded
+	 * (/index.php/wp-json/fx/v1/save%3Fx runs /fx/v1/save); then the
+	 * URI as sent (sentSpellings()); each route also cut at its first
+	 * newline, where WordPress's rewrite ends the route it captures
+	 * (/%77p-json/fx/v1/save%0Ax runs /fx/v1/save); then
+	 * `rest_route` from the query and the body; each ending
+	 * in one newline also without it, since WordPress matches a route as
+	 * `@^route$@i`, whose `$` ends before a final newline
 	 *
 	 * @return list<string>
 	 */
@@ -397,17 +538,51 @@ final class Wordpress implements Platform
 	{
 		$routes = [];
 		$path = $facts->path();
+		// the path with its `#` tail: the first `?` of the URI as read is the raw one
+		$tailed = Facts::normalPath(explode('?', $facts->uri, 2)[0]);
+		// both as sent: decoded once, nothing resolved
+		$sent = substr($facts->uri, 0, strcspn($facts->uri, '?#'));
+		$sentTailed = explode('?', $facts->uri, 2)[0];
 		$prefix = self::restPrefix($facts);
-		foreach([$path, rawurldecode($path)] as $spelling)
+		$spellings = [$path, rawurldecode($path), $tailed, rawurldecode($tailed), $sent, rawurldecode($sent), $sentTailed, rawurldecode($sentTailed)];
+		// Apache's reading, which resolves the path before it decodes it, where the kernel has it
+		$first = method_exists($facts, 'pathResolvedFirst') ? $facts->pathResolvedFirst() : '';
+		if($first !== '')
 		{
-			$route = self::routeIn($spelling, $prefix);
-			if($route !== null && in_array($route, $routes, true) === false)
+			$spellings = [...$spellings, $first, rawurldecode($first)];
+		}
+		foreach($spellings as $spelling)
+		{
+			// WP::parse_request() cuts PATH_INFO, which the server hands it decoded, at its first `?`
+			if(self::scriptOf($spelling) !== $spelling)
 			{
-				$routes[] = $route;
+				$spellings[] = explode('?', rawurldecode($spelling), 2)[0];
 			}
 		}
-		// rest_route is a query var WP::parse_request() reads, from $_POST then $_GET, and parse_request() runs through the front
-		// controller alone (frontController()); PHP fills $_POST on POST alone, and a batch's sub-request has no query vars of its own
+		$spellings = [...$spellings, ...self::sentSpellings($facts)];
+		foreach($spellings as $spelling)
+		{
+			// the index rule `^wp-json/?$` matches before a final newline too
+			foreach(str_ends_with($spelling, "\n") ? [$spelling, substr($spelling, 0, -1)] : [$spelling] as $one)
+			{
+				$route = self::routeIn($one, $prefix);
+				if($route !== null && in_array($route, $routes, true) === false)
+				{
+					$routes[] = $route;
+				}
+			}
+		}
+		foreach($routes as $route)
+		{
+			// the rewrite captures the route with `(.*)?`, whose `.` stops at a newline, then untrails it; a CR is a character to PHP's PCRE
+			$cut = self::untrailed(explode("\n", $route, 2)[0]);
+			if(in_array($cut, $routes, true) === false)
+			{
+				$routes[] = $cut;
+			}
+		}
+		// rest_route is a query var WP::parse_request() reads, from $_POST then $_GET, where the request may reach it
+		// (frontController()); PHP fills $_POST on POST alone, and a batch's sub-request has no query vars of its own
 		$bags = $facts->outer() === null && self::frontController($facts) ? (strtoupper($facts->method) === 'POST' ? [$facts->query, $facts->form] : [$facts->query]) : [];
 		foreach($bags as $bag)
 		{
@@ -435,10 +610,44 @@ final class Wordpress implements Platform
 	}
 	
 	/**
+	 * The path as the request sent it, never decoded, where the kernel has
+	 * it (Facts::sentUri()): WordPress matches its rewrite on REQUEST_URI as
+	 * sent before it tries it decoded, and hands the route on so spelled, so
+	 * /wp-json/fx/v1/file/a%2Fb runs a wildcard route on `a%2Fb` — cut at
+	 * the first `?` as WordPress cuts it, and at a `#` too. A batch's item
+	 * is routed on its path as wp_parse_url() reads it (itemPath()), never
+	 * decoded either
+	 *
+	 * @return list<string>
+	 */
+	protected static function sentSpellings(
+		Facts $facts,
+	): array
+	{
+		// a kernel older than this module keeps no URI as sent
+		$raw = method_exists($facts, 'sentUri') ? $facts->sentUri() : null;
+		if($raw === null)
+		{
+			return [];
+		}
+		if($facts->outer() !== null)
+		{
+			// subRequest() hands the item's path as sent behind the REST prefix
+			$prefix = '/' . self::restPrefix($facts);
+			$item = str_starts_with($raw, $prefix) ? self::itemPath(substr($raw, strlen($prefix))) : null;
+			
+			return $item === null ? [] : [$prefix . $item[0]];
+		}
+		
+		return array_values(array_unique([explode('?', $raw, 2)[0], substr($raw, 0, strcspn($raw, '?#'))]));
+	}
+	
+	/**
 	 * The sub-requests of a WordPress batch — a request to `/batch/v1` whose
 	 * `requests` list them (batchList()) — each as its route's handler sees
-	 * it (subRequest(): POST when it names no method); none for any other
-	 * request, and none past BATCH_MAX (batchUnread())
+	 * it (subRequest(): POST when it names no method); none for an item that
+	 * runs nothing, none for any other request, and none past BATCH_MAX
+	 * (batchUnread())
 	 *
 	 * @return list<Facts>
 	 */
@@ -455,10 +664,11 @@ final class Wordpress implements Platform
 		$subs = [];
 		foreach(array_slice(array_values($list), 0, self::BATCH_MAX) as $request)
 		{
-			if(is_array($request) && is_string($request['path'] ?? null))
+			$sub = is_array($request) && is_string($request['path'] ?? null) ? self::subRequest($facts, is_string($request['method'] ?? null) ? $request['method'] : 'POST',
+				$request['path'], $request['body'] ?? null, is_array($request['headers'] ?? null) ? $request['headers'] : []) : null;
+			if($sub !== null)
 			{
-				$subs[] = self::subRequest($facts, is_string($request['method'] ?? null) ? $request['method'] : 'POST', $request['path'], $request['body'] ?? null,
-					is_array($request['headers'] ?? null) ? $request['headers'] : []);
+				$subs[] = $sub;
 			}
 		}
 		
@@ -466,19 +676,104 @@ final class Wordpress implements Platform
 	}
 	
 	/**
-	 * Whether a path reaches WordPress's front controller — index.php by
-	 * name, or a pretty path a rewrite hands it — the one place wp() runs
-	 * WP::parse_request() (wp-blog-header.php): wp-admin's scripts,
-	 * wp-login.php, xmlrpc.php and a plugin's own file never do, so
-	 * rest_route and the REST method override mean nothing there
+	 * Whether a request may reach WP::parse_request(), where rest_route and
+	 * the REST method override take effect: on every server but for a script
+	 * of SCRIPTS_NO_ROUTER reached without PATH_INFO, in every reading of
+	 * the path (readings()), and that the server says runs where it says one
+	 * (Facts::serverScript()). Apache under WordPress's .htaccess runs a .php
+	 * the site does not have as index.php, and nginx without
+	 * fastcgi_split_path_info runs index.php for any path behind a `.php`, so
+	 * a script's name alone tells nothing. $kernel is the kernel's Facts
+	 * class, a test's stand-in for an older one, whose Facts say no script
 	 */
 	public static function frontController(
 		Facts $facts,
+		string $kernel = Facts::class,
 	): bool
 	{
-		$script = $facts->scriptPath();
+		// beside a kernel older than this module the server's script is unknown, and the path alone answers as before
+		$ran = method_exists($kernel, 'serverScript') ? $facts->serverScript() : '';
+		foreach(self::readings($facts) as $path)
+		{
+			$script = self::scriptOf($path);
+			// PATH_INFO behind the script, a script that runs the router, or a listed one the server does not run (a deleted one runs index.php)
+			if($script !== $path || in_array($script, self::SCRIPTS_NO_ROUTER, true) === false || ($ran !== '' && $ran !== $script))
+			{
+				return true;
+			}
+		}
 		
-		return preg_match('~\.php$~i', $script) !== 1 || preg_match('~(^|/)index\.php$~i', $script) === 1;
+		return false;
+	}
+	
+	/**
+	 * Whether a script a path names may run itself rather than WordPress's
+	 * front controller, in any reading of it or as the server says
+	 * (scripts()): a `.php` other than index.php,
+	 * which runs as sent where the site has it and the server splits
+	 * PATH_INFO off, and anything under wp-content/, wp-admin/ or
+	 * wp-includes/, whose index.php — named, or a folder's — is no front
+	 * controller
+	 */
+	protected static function scriptMayRun(
+		Facts $facts,
+	): bool
+	{
+		foreach(self::scripts($facts) as $script)
+		{
+			if((preg_match('~\.php$~i', $script) === 1 && preg_match('~(^|/)index\.php$~i', $script) !== 1) || preg_match('~/wp-(?:content|admin|includes)/~i', $script . '/') === 1)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * The script of every reading of the path (readings()), then the one the
+	 * server says runs where the kernel has it (Facts::serverScript()):
+	 * Apache's MultiViews runs /xmlrpc.php for /xmlrpc, which no reading
+	 * names
+	 *
+	 * @return list<string>
+	 */
+	protected static function scripts(
+		Facts $facts,
+	): array
+	{
+		$scripts = array_map(self::scriptOf(...), self::readings($facts));
+		$ran = method_exists($facts, 'serverScript') ? $facts->serverScript() : '';
+		
+		return array_values(array_unique($ran === '' ? $scripts : [...$scripts, $ran]));
+	}
+	
+	/**
+	 * Every path a server may run for a request, as the kernel's
+	 * Facts::paths() reads them: path(), and where a raw `#` stands before
+	 * the query, the path read with it as a character up to the first raw
+	 * `?`, as LiteSpeed reads it, and Apache's, which resolves the path
+	 * before it decodes it (Facts::pathResolvedFirst()). Read off the URI
+	 * with what every kernel has, so an older kernel's Facts read the same
+	 * way, Apache's where the kernel has it
+	 *
+	 * @return list<string>
+	 */
+	public static function readings(
+		Facts $facts,
+	): array
+	{
+		$first = method_exists($facts, 'pathResolvedFirst') ? $facts->pathResolvedFirst() : '';
+		
+		return array_values(array_unique([$facts->path(), Facts::normalPath(explode('?', $facts->uri, 2)[0]), ...($first === '' ? [] : [$first])]));
+	}
+	
+	/** a path's script as the kernel's scriptPath() cuts it: up to its first `.php` segment that a path follows, else the path */
+	protected static function scriptOf(
+		string $path,
+	): string
+	{
+		return preg_match('~^.*?\.php(?=/)~i', $path, $match) === 1 ? $match[0] : $path;
 	}
 	
 	/** whether a request addresses WordPress's batch route as the method it runs (appMethod()): the route answers POST alone */
@@ -978,7 +1273,9 @@ final class Wordpress implements Platform
 	/**
 	 * The XML-RPC call a request carries, as WordPress's server reads it
 	 * (xmlrpc.php, IXR_Server::serve()): on a POST to a script ending in
-	 * /xmlrpc.php, the body as sent whatever its Content-Type, trimmed,
+	 * /xmlrpc.php in any reading of the path or as the server says
+	 * (scripts()), the body as sent
+	 * whatever its Content-Type, trimmed,
 	 * through IXR_Message's reading (ixr()) — the method it names and each
 	 * one system.multicall lists (IXR_Server::multiCall(), one level: a
 	 * nested multicall runs nothing), and the parameters of the call and of
@@ -996,7 +1293,8 @@ final class Wordpress implements Platform
 	{
 		return $facts->kept('xmlrpc', static function() use ($facts): array|false|null
 		{
-			if($facts->outer() !== null || strtoupper($facts->method) !== 'POST' || str_ends_with(strtolower($facts->scriptPath()), self::XMLRPC_SCRIPT) === false)
+			if($facts->outer() !== null || strtoupper($facts->method) !== 'POST'
+				|| array_filter(self::scripts($facts), static fn(string $script): bool => str_ends_with(strtolower($script), self::XMLRPC_SCRIPT)) === [])
 			{
 				return null;
 			}

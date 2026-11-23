@@ -21,6 +21,7 @@ use function array_reverse;
 use function array_shift;
 use function array_slice;
 use function array_splice;
+use function array_unique;
 use function array_values;
 use function basename;
 use function bin2hex;
@@ -57,6 +58,7 @@ use function json_encode;
 use function max;
 use function md5;
 use function md5_file;
+use function method_exists;
 use function mkdir;
 use function parse_str;
 use function preg_match;
@@ -74,8 +76,10 @@ use function sprintf;
 use function stat;
 use function str_contains;
 use function str_ends_with;
+use function str_ireplace;
 use function str_replace;
 use function str_starts_with;
+use function strcspn;
 use function strlen;
 use function strpos;
 use function strtolower;
@@ -974,10 +978,12 @@ final class Prepend
 	
 	/**
 	 * Whether a request is addressed to WordPress's REST API: the prefix as a
-	 * path segment anywhere in the path — a site in a subdirectory and
-	 * /index.php/<prefix>/ included — decoded once or twice, as WordPress
-	 * matches it, or a rest_route in the form or the query that WordPress's
-	 * empty() takes. Which file runs is not asked here
+	 * path segment anywhere in a reading of the path (pathsOf()) — a site in
+	 * a subdirectory and /index.php/<prefix>/ included — decoded once or
+	 * twice, as WordPress matches it, or a rest_route in the form or the
+	 * query that WordPress's empty() takes. Which file runs is not asked
+	 * here. $facts is the kernel's Facts class, a test's stand-in for an
+	 * older one
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $get
@@ -988,6 +994,7 @@ final class Prepend
 		array $get,
 		array $post,
 		string $prefix,
+		string $facts = Facts::class,
 	): bool
 	{
 		foreach([$post['rest_route'] ?? null, $get['rest_route'] ?? null] as $route)
@@ -997,11 +1004,75 @@ final class Prepend
 				return true;
 			}
 		}
-		$uri = is_string($server['REQUEST_URI'] ?? null) ? $server['REQUEST_URI'] : '';
-		$path = Facts::decodeOnce(explode('?', $uri, 2)[0]);
 		$needle = '/' . self::restPrefixOf($prefix) . '/';
+		foreach(self::pathsOf($server, $facts) as $path)
+		{
+			if(str_contains($path . '/', $needle) || str_contains(rawurldecode($path) . '/', $needle))
+			{
+				return true;
+			}
+		}
 		
-		return str_contains($path . '/', $needle) || str_contains(rawurldecode($path) . '/', $needle);
+		return false;
+	}
+	
+	/**
+	 * The request's path as the kernel reads REQUEST_URI (Facts::decodeUri()):
+	 * cut at the first raw `?` or `#`, decoded once, an encoded `?` or `#`
+	 * kept as `%3F` or `%23`. $facts is the kernel's Facts class, a test's
+	 * stand-in for an older one
+	 *
+	 * @param array<string, mixed> $server
+	 */
+	public static function pathOf(
+		array $server,
+		string $facts = Facts::class,
+	): string
+	{
+		$uri = is_string($server['REQUEST_URI'] ?? null) ? $server['REQUEST_URI'] : '';
+		// a kernel older than this file (another plugin's php-library loaded first, or this plugin's mid-upgrade) has no
+		// decodeUri(): the path cut at the raw `?` or `#` and decoded once is its reading
+		if(method_exists($facts, 'decodeUri') === false)
+		{
+			return $facts::decodeOnce(substr($uri, 0, strcspn($uri, '?#')));
+		}
+		$read = $facts::decodeUri($uri);
+		
+		// decodeUri() keeps an encoded `?` or `#`: the first one the reading holds is raw
+		return substr($read, 0, strcspn($read, '?#'));
+	}
+	
+	/**
+	 * Every path a server may run for the request, as the kernel's
+	 * Facts::paths() reads them before they are mapped: pathOf(), and where
+	 * a raw `#` stands before the query, the path read with it as a
+	 * character up to the first raw `?` — LiteSpeed runs wp-login.php for
+	 * /x#/../wp-login.php — and Apache's, as the kernel's
+	 * Facts::pathResolvedFirst() reads it: resolved before it is decoded,
+	 * only its unreserved characters decoded first — Apache runs
+	 * wp-login.php for /a.php/x%2Fy/../../wp-login.php. Read here with what
+	 * every kernel has, so it holds beside an older one. $facts as for
+	 * pathOf()
+	 *
+	 * @param array<string, mixed> $server
+	 * @return list<string>
+	 */
+	public static function pathsOf(
+		array $server,
+		string $facts = Facts::class,
+	): array
+	{
+		$uri = is_string($server['REQUEST_URI'] ?? null) ? $server['REQUEST_URI'] : '';
+		// beside a kernel without decodeUri(): the path cut at the raw `?` alone and decoded once, as pathOf() reads it there
+		$hashed = method_exists($facts, 'decodeUri') ? explode('?', $facts::decodeUri($uri), 2)[0] : $facts::decodeOnce(explode('?', $uri, 2)[0]);
+		$origin = method_exists($facts, 'originForm') ? $facts::originForm($uri) : $uri;
+		// letters, digits, `-`, `.`, `_` and `~`: Apache decodes these alone before it resolves the dot segments
+		$unreserved = (string)preg_replace_callback('~%(?:2[DEde]|3[0-9]|4[1-9A-Fa-f]|5[0-9Aa]|5[Ff]|6[1-9A-Fa-f]|7[0-9Aa]|7[Ee])~',
+			static fn(array $match): string => rawurldecode($match[0]), substr($origin, 0, strcspn($origin, '?#')));
+		// an encoded `?` or `#` kept as the kernel keeps it
+		$apache = $facts::decodeOnce(str_ireplace(['%3F', '%23'], ['%253F', '%2523'], $facts::normalPath($unreserved)));
+		
+		return array_values(array_unique([self::pathOf($server, $facts), $hashed, $apache]));
 	}
 	
 	/**
@@ -2689,7 +2760,13 @@ final class Prepend
 	/**
 	 * Who a `user`-keyed rate rule counts on an anonymous request: the name a
 	 * wp-login.php POST tries (`log`) — the spray against one account from
-	 * many addresses; '' for anything else, and the rule skips the request
+	 * many addresses; '' for anything else, and the rule skips the request.
+	 * The script is the one the kernel reads in any reading of the path
+	 * (pathsOf(), as Facts::scriptPath() cuts it), so an encoded spelling of
+	 * it is it, and so is /wp-login.php/x, which Apache runs as wp-login.php,
+	 * or the one the server says runs (SCRIPT_NAME, as the kernel's
+	 * serverScriptOf() reads it). $facts is the kernel's Facts class, a
+	 * test's stand-in for an older one
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $post
@@ -2697,16 +2774,31 @@ final class Prepend
 	public static function loginName(
 		array $server,
 		array $post,
+		string $facts = Facts::class,
 	): string
 	{
-		$path = explode('?', (string)($server['REQUEST_URI'] ?? ''), 2)[0];
 		$name = $post['log'] ?? null;
-		if(str_ends_with($path, '/wp-login.php') === false || is_string($name) === false || trim($name) === '')
+		if(is_string($name) === false || trim($name) === '')
 		{
 			return '';
 		}
+		// beside a kernel without serverScriptOf() the server's script is unknown, and the path alone answers
+		$scripts = [method_exists($facts, 'serverScriptOf') ? $facts::serverScriptOf($server) : ''];
+		foreach(self::pathsOf($server, $facts) as $path)
+		{
+			// the path a server maps, cut after its first `.php` segment as the kernel's scriptPath() is
+			$mapped = $facts::normalPath($path);
+			$scripts[] = preg_match('~^.*?\.php(?=/)~i', $mapped, $match) === 1 ? $match[0] : $mapped;
+		}
+		foreach($scripts as $script)
+		{
+			if(str_ends_with($script, '/wp-login.php'))
+			{
+				return 'login:' . strtolower(trim($name));
+			}
+		}
 		
-		return 'login:' . strtolower(trim($name));
+		return '';
 	}
 	
 	/**
