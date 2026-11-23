@@ -6,6 +6,7 @@ namespace Tests;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
+use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Codesafe\Shield\Ruleset;
@@ -44,6 +45,7 @@ use function rest_send_allow_header;
 use function rmdir;
 use function scandir;
 use function str_contains;
+use function str_ends_with;
 use function str_replace;
 use function stream_get_contents;
 use function sys_get_temp_dir;
@@ -437,6 +439,155 @@ class ShieldRoute extends Test
 			'held' => true, 'settled' => [[Verdict::KIND_BLOCK, 33]],
 			'sent' => 1, 'said' => [[Verdict::KIND_OBSERVE, ['rule' => 32, 'layer' => 'prepend']]], 'after' => [],
 			'hooks' => ['kept', 'kept', 'kept', 'kept', 'kept'],
+		];
+	}
+	
+	/**
+	 * RULE: a kernel is too old for the adapter when it lacks any one member
+	 * the adapter reads without asking — Facts::fromServer()'s `request`
+	 * argument, Facts::normalPath(), Kernel::BODY_MAX — and the class that
+	 * lacks it is named; one with all three is not, nor is a kernel not
+	 * loaded at all; the kernel loaded here has them all. Falsify: drop any
+	 * one of the three — a kernel without it is judged and throws on every
+	 * request; or answer for a kernel that is not loaded — a site whose
+	 * upgrade is still copying the files is told another plugin's copy is
+	 * too old.
+	 */
+	public function aKernelIsTooOldByAnyMemberItLacks(): bool
+	{
+		$kernel = new class
+		{
+			public const BODY_MAX = 1;
+		};
+		$olderKernel = new class
+		{
+		};
+		$facts = new class
+		{
+			public static function fromServer(
+				array $server,
+				?array $request = null,
+			): void
+			{
+			}
+			
+			public static function normalPath(
+				string $path,
+			): string
+			{
+				return $path;
+			}
+		};
+		$withoutRequest = new class
+		{
+			public static function fromServer(
+				array $server,
+				?array $get = null,
+			): void
+			{
+			}
+			
+			public static function normalPath(
+				string $path,
+			): string
+			{
+				return $path;
+			}
+		};
+		$withoutNormalPath = new class
+		{
+			public static function fromServer(
+				array $server,
+				?array $request = null,
+			): void
+			{
+			}
+		};
+		$withoutFromServer = new class
+		{
+			public static function normalPath(
+				string $path,
+			): string
+			{
+				return $path;
+			}
+		};
+		
+		return Adapter::tooOld() === '' && Adapter::tooOld(Kernel::class, Facts::class) === ''
+			&& Adapter::tooOld($kernel::class, $facts::class) === ''
+			&& Adapter::tooOld($kernel::class, $withoutRequest::class) === $withoutRequest::class
+			&& Adapter::tooOld($kernel::class, $withoutNormalPath::class) === $withoutNormalPath::class
+			&& Adapter::tooOld($kernel::class, $withoutFromServer::class) === $withoutFromServer::class
+			&& Adapter::tooOld($olderKernel::class, $facts::class) === $olderKernel::class
+			&& Adapter::tooOld('Tests\\NoKernelLoaded', $facts::class) === ''
+			&& Adapter::tooOld($kernel::class, 'Tests\\NoFactsLoaded') === '';
+	}
+	
+	/**
+	 * RULE: beside another plugin's kernel too old for the adapter (plugin
+	 * 1.0.0's, php-library's up to v8.5.47) no hook throws and none judges,
+	 * holds, counts, reports, takes hits or nudges a pull; the settings line
+	 * says the Shield is off because of that copy and names the file it was
+	 * loaded from — from the content directory's name on, else from the
+	 * site root, else whole. Falsify: drop the gate at judgeRequest() — the
+	 * kernel throws on the request; at tallyRequest() — a token's request is
+	 * held and WordPress hooks are added for it; at hits() or nudge() — the
+	 * minute's hits are taken and a pull is forced through the older kernel;
+	 * or keep the store's line — the owner reads of rules a Shield that is
+	 * not running holds.
+	 */
+	public function aKernelTooOldIsSaidAndNothingIsJudged(): bool
+	{
+		$answer = $this->stage('too-old');
+		
+		return $answer === [
+			'shape' => ['request' => false, 'normalPath' => false, 'BODY_MAX' => false, 'sealKey' => false],
+			'lacks' => Facts::class,
+			'status' => Adapter::tooOldLine('wp-content/plugins/other/vendor/ovos/php-library/src/Codesafe/Shield/Kernel.php'),
+			'site' => 'vendor/probe/Probe.php', 'elsewhere' => true,
+			'judged' => null, 'hooked' => [], 'route' => 'kept', 'hits' => [], 'nudged' => false, 'asked' => 0, 'reports' => [], 'said' => [],
+		] && Adapter::loadedFrom('Tests\\NoClassLoaded') === '' && str_ends_with(Adapter::loadedFrom(self::class), 'tests/ShieldRoute.php')
+			&& str_contains(Adapter::tooOldLine('wp-content/plugins/x/Kernel.php'), 'first (wp-content/plugins/x/Kernel.php), too old for this plugin')
+			&& str_contains(Adapter::tooOldLine(''), 'too old for this plugin') && str_contains(Adapter::tooOldLine(''), '(') === false;
+	}
+	
+	/**
+	 * RULE: at plugins_loaded beside a kernel too old for the adapter the
+	 * reports the prepend layer queued still reach the Sender — that layer
+	 * runs its own kernel — but nothing of the request is read, and the
+	 * shutdown tick asks for no pull; a site not connected yet still gets
+	 * the consent the early layers read, which needs no seal. Falsify: drop
+	 * the gate at judge() — the request is read up to a kernel member that
+	 * is not there; or at tick() — the older kernel pulls; or put the gate
+	 * before the drain — the queued report waits for a request that never
+	 * comes; or keep every site's consent back — one not connected yet never
+	 * gets one.
+	 */
+	public function aKernelTooOldIsNotJudgedAtPluginsLoaded(): bool
+	{
+		$answer = $this->stage('too-old-judge', $this->cgiBinary());
+		
+		return $answer === ['said' => [[Verdict::KIND_BLOCK, ['rule' => 9, 'layer' => 'prepend']]], 'asked' => 0, 'pulled' => 0, 'reports' => [],
+			'consent' => false];
+	}
+	
+	/**
+	 * RULE: a kernel older than the adapter that still has what it reads —
+	 * php-library v8.5.48's shape: no sealKey(), isRefused(), decodeUri(),
+	 * originForm() or route reading, but fromServer()'s `request`,
+	 * normalPath() and BODY_MAX — is not too old: a block is refused with
+	 * one report, its hit is counted, a nudge forces the pull, and the
+	 * settings line keeps the route sentence. Falsify: count sealKey() or
+	 * isRefused() among the members asked — beside php-library v8.5.48 to
+	 * v8.5.50 and plugin 1.0.1 the Shield goes off.
+	 */
+	public function aWorkingOlderKernelIsNotTooOld(): bool
+	{
+		$answer = $this->stage('older-fits');
+		
+		return $answer === [
+			'shape' => ['request' => true, 'normalPath' => true, 'BODY_MAX' => true, 'sealKey' => false, 'isRefused' => false, 'routed' => false],
+			'fits' => '', 'route' => true, 'block' => Verdict::BLOCK, 'reports' => [[Verdict::KIND_BLOCK, 31]], 'hits' => 1, 'nudged' => true,
 		];
 	}
 	

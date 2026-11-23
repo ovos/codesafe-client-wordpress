@@ -455,6 +455,11 @@ The **Shield status** line on the settings page says what this site holds:
 how many rules are live and how many of them may block, when the ruleset was
 last pulled, and whether blocking is on — or why the Shield is off.
 
+When another plugin loads an older copy of the Shield's code first that is too
+old for this plugin (this plugin's 1.0.0, or the ovos php-library up to
+v8.5.47), the Shield judges, pulls and counts nothing, and the status line says
+so and names the file that copy came from.
+
 The Shield needs the software inventory (the rules follow the findings) and
 the project's CVE switch in codesafe. Hits are counted into the traffic
 rollups where APCu is available.

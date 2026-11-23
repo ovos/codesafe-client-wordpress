@@ -17,7 +17,10 @@ use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
+use ReflectionClass;
 use ReflectionFunction;
+use ReflectionMethod;
+use ReflectionParameter;
 use Throwable;
 use WeakMap;
 use WP_Application_Passwords;
@@ -40,6 +43,7 @@ use function constant;
 use function count;
 use function current_user_can;
 use function defined;
+use function dirname;
 use function esc_html__;
 use function file_get_contents;
 use function file_put_contents;
@@ -54,6 +58,7 @@ use function hash_equals;
 use function header;
 use function headers_sent;
 use function human_time_diff;
+use function in_array;
 use function is_admin;
 use function is_array;
 use function is_dir;
@@ -83,6 +88,8 @@ use function rtrim;
 use function sanitize_text_field;
 use function sprintf;
 use function str_replace;
+use function str_starts_with;
+use function strlen;
 use function strpos;
 use function strtolower;
 use function strtoupper;
@@ -195,7 +202,9 @@ catch(Throwable)
  * found it.
  *
  * Fails open on everything: the shield may never be why a page does not
- * load.
+ * load. Beside another plugin's copy of the kernel too old for this class
+ * (tooOld()), loaded first, nothing is judged, pulled or counted, and the
+ * settings line says so.
  *
  * The optional layer BEFORE this one (Prepend, ovos/console docs/plans/
  * shield-prepend.md): an operator may point PHP's auto_prepend_file at the
@@ -295,6 +304,9 @@ final class Adapter
 	/** @var array<string, true> the store directories this request has made sure of */
 	protected static array $made = [];
 	
+	/** @var array<string, string> what tooOld() answered, by the kernel classes it was asked about: read once a request */
+	protected static array $older = [];
+	
 	/**
 	 * What hears the software version the pull's answer carries
 	 * (X-Codesafe-Software) — the inventory's nudge; null = nothing listens
@@ -367,6 +379,11 @@ final class Adapter
 			if($dir !== '')
 			{
 				Prepend::drain($dir, fn(string $kind, string $message, array $extra, array $context) => $this->sender->reportRefusal($kind, $message, $extra, self::drained($context)));
+			}
+			// another plugin's older kernel, loaded first, lacks what the rest reads: the request goes unjudged without a throw
+			if(self::tooOld() !== '')
+			{
+				return;
 			}
 			// asked first: it settles the current user, and with it $wp_rest_auth_cookie
 			$signedIn = function_exists('is_user_logged_in') && is_user_logged_in();
@@ -482,7 +499,8 @@ final class Adapter
 	 * is held: settled where WordPress has settled the user (judgeAgain(), the
 	 * last rest_authentication_errors callback for REST, xmlrpc_call after an
 	 * XML-RPC method's login), else on WordPress's shutdown (settleHeld()).
-	 * The verdict, null while held
+	 * The verdict, null while held; null and nothing judged beside a kernel
+	 * too old for this adapter (tooOld())
 	 *
 	 * @param array{0: array<string, mixed>, 1: array<string, mixed>, 2: array<string, mixed>, 3: array<string, mixed>, 4: array<string, mixed>} $request
 	 *     the server parameters, the query, the form, the cookies and the uploads
@@ -496,6 +514,10 @@ final class Adapter
 		bool $xmlrpc = false,
 	): ?Verdict
 	{
+		if(self::tooOld() !== '')
+		{
+			return null;
+		}
 		$this->remember($request, $ip, $restPrefix);
 		$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix, $request[5] ?? null);
 		$verdict = $this->kernel()->judge($facts, $this->consent());
@@ -551,7 +573,8 @@ final class Adapter
 	 * reached and the counting's heartbeat (Kernel::tally()) — for the caller
 	 * WordPress runs it as, which the layer before WordPress could not tell;
 	 * an unknown caller's is held until WordPress has settled the user
-	 * (resolve()). Judged nothing, counted nothing else; never throws
+	 * (resolve()). Judged nothing, counted nothing else, and nothing at all
+	 * beside a kernel too old for this adapter (tooOld()); never throws
 	 *
 	 * @param array{0: array<string, mixed>, 1: array<string, mixed>, 2: array<string, mixed>, 3: array<string, mixed>, 4: array<string, mixed>} $request
 	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool} $caller
@@ -566,6 +589,10 @@ final class Adapter
 	{
 		try
 		{
+			if(self::tooOld() !== '')
+			{
+				return;
+			}
 			$this->remember($request, $ip, $restPrefix);
 			if(($caller['known'] ?? true) === false)
 			{
@@ -1041,12 +1068,12 @@ final class Adapter
 		}
 	}
 	
-	/** shutdown: the conditional GET when the interval is due — off under kill or without detection */
+	/** shutdown: the conditional GET when the interval is due — off under kill, without detection, or beside a kernel too old for this adapter (tooOld()) */
 	public function tick(): void
 	{
 		try
 		{
-			if(PHP_SAPI === 'cli' || $this->isEnabled() === false)
+			if(PHP_SAPI === 'cli' || $this->isEnabled() === false || self::tooOld() !== '')
 			{
 				return;
 			}
@@ -1061,7 +1088,8 @@ final class Adapter
 	/**
 	 * The rules' hits of one minute as rollup fields — `so:<id>` observed,
 	 * `sb:<id>` blocked — taken from the kernel store once, for the Rollup's
-	 * flush hook; nothing while the shield is not enabled
+	 * flush hook; nothing while the shield is not enabled, nor beside a
+	 * kernel too old for this adapter (tooOld())
 	 *
 	 * @return array<string, int>
 	 */
@@ -1069,7 +1097,7 @@ final class Adapter
 		int $minute,
 	): array
 	{
-		if($this->isEnabled() === false)
+		if($this->isEnabled() === false || self::tooOld() !== '')
 		{
 			return [];
 		}
@@ -1095,7 +1123,9 @@ final class Adapter
 	 * whether this site blocks. Read off the store alone, no network, and only
 	 * a record sealed under this site's key counts; a consent file the early
 	 * layers judge by that the plugin could not rewrite is said with it.
-	 * $dir is the store directory, storeDir() by default
+	 * Beside another plugin's kernel too old for this adapter, that copy
+	 * alone (tooOldLine()). $dir is the store directory, storeDir() by
+	 * default
 	 */
 	public function status(
 		?string $dir = null,
@@ -1112,6 +1142,12 @@ final class Adapter
 		if($this->config->enabled() === false || $this->config->url() === '' || $this->config->apiKey() === '')
 		{
 			return __('off — the codesafe URL and API key above are what the rules are pulled with.', 'ovos-codesafe');
+		}
+		// nothing is judged then: the store's rules and the route sentence would describe a Shield that is not running
+		$older = self::tooOld();
+		if($older !== '')
+		{
+			return self::tooOldLine(self::loadedFrom($older));
 		}
 		$line = $this->storeLine() . self::routeLine(self::routeReady());
 		$dir ??= self::storeDir();
@@ -1139,6 +1175,103 @@ final class Adapter
 	): string
 	{
 		return $ready ? '' : ' ' . __('REST requests are judged on their URL alone, not on the route WordPress matched: another plugin loaded an older copy of the Shield kernel or its WordPress module first.', 'ovos-codesafe');
+	}
+	
+	/**
+	 * The class of the kernel loaded that lacks a member this adapter reads
+	 * without asking first — Facts::fromServer()'s `request` argument
+	 * (facts()), Facts::normalPath() (servesRest(), through
+	 * Prepend::pathsOf()) and Kernel::BODY_MAX (transport()) — '' when it has
+	 * them all, or when no kernel is loaded at all. Another plugin's copy,
+	 * loaded first, that is this plugin's 1.0.0 or php-library's up to
+	 * v8.5.47 lacks all three, and every kernel before those lacks `request`:
+	 * beside one the Shield judges, pulls and counts nothing, and the
+	 * settings line says so (tooOldLine()). Read once a request; $kernel and
+	 * $facts stand in for the classes loaded
+	 */
+	public static function tooOld(
+		string $kernel = Kernel::class,
+		string $facts = Facts::class,
+	): string
+	{
+		return self::$older[$kernel . '|' . $facts] ??= self::lacking($kernel, $facts);
+	}
+	
+	/** tooOld(), read now */
+	protected static function lacking(
+		string $kernel,
+		string $facts,
+	): string
+	{
+		// no kernel at all (an upgrade still copying its file): every hook fails open on its own
+		if(class_exists($kernel, false) === false || class_exists($facts, false) === false)
+		{
+			return '';
+		}
+		$parameters = method_exists($facts, 'fromServer') ? (new ReflectionMethod($facts, 'fromServer'))->getParameters() : [];
+		$named = array_map(static fn(ReflectionParameter $parameter): string => $parameter->getName(), $parameters);
+		if(in_array('request', $named, true) === false || method_exists($facts, 'normalPath') === false)
+		{
+			return $facts;
+		}
+		
+		return defined($kernel . '::BODY_MAX') ? '' : $kernel;
+	}
+	
+	/**
+	 * The settings line beside a kernel too old for this adapter
+	 * (tooOld()): the Shield is off, and $file names where that copy was
+	 * loaded from (loadedFrom()) when PHP can tell
+	 */
+	public static function tooOldLine(
+		string $file,
+	): string
+	{
+		if($file === '')
+		{
+			return __('off — another plugin loaded an older copy of the Shield\'s code first, too old for this plugin: no rules are pulled and no request is matched while it is loaded.', 'ovos-codesafe');
+		}
+		
+		return sprintf(
+			/* translators: %s: the file the older copy was loaded from, such as wp-content/plugins/another-plugin/vendor/…/Kernel.php */
+			__('off — another plugin loaded an older copy of the Shield\'s code first (%s), too old for this plugin: no rules are pulled and no request is matched while it is loaded.', 'ovos-codesafe'), $file);
+	}
+	
+	/**
+	 * The file $class was loaded from, as the settings line names it: under
+	 * the content directory's own name (wp-content/plugins/…), else under
+	 * the site root, else whole; '' where PHP cannot tell
+	 */
+	public static function loadedFrom(
+		string $class,
+	): string
+	{
+		try
+		{
+			$file = class_exists($class, false) ? (new ReflectionClass($class))->getFileName() : false;
+		}
+		catch(Throwable)
+		{
+			$file = false;
+		}
+		if(is_string($file) === false || $file === '')
+		{
+			return '';
+		}
+		$file = str_replace('\\', '/', $file);
+		$content = defined('WP_CONTENT_DIR') ? realpath((string)WP_CONTENT_DIR) : false;
+		$site = defined('ABSPATH') ? realpath((string)ABSPATH) : false;
+		// the content directory's parent, so the path starts with that directory's own name
+		foreach(array_filter([$content === false ? false : dirname($content), $site], is_string(...)) as $root)
+		{
+			$root = rtrim(str_replace('\\', '/', $root), '/') . '/';
+			if(str_starts_with($file, $root))
+			{
+				return substr($file, strlen($root));
+			}
+		}
+		
+		return $file;
 	}
 	
 	/**
@@ -1250,7 +1383,7 @@ final class Adapter
 	 * codesafe's answer said the project's ruleset version (an ingest answer's
 	 * `shield`, ovos/codesafe docs/plans/shield-auto-deploy.md P7.d): the
 	 * kernel pulls on its next tick when it differs. Nothing while the
-	 * shield is off
+	 * shield is off, nor beside a kernel too old for this adapter (tooOld())
 	 */
 	public function nudge(
 		string $version,
@@ -1258,7 +1391,7 @@ final class Adapter
 	{
 		try
 		{
-			return $this->isEnabled() && $this->kernel()->nudge($version);
+			return $this->isEnabled() && self::tooOld() === '' && $this->kernel()->nudge($version);
 		}
 		catch(Throwable)
 		{
@@ -1448,8 +1581,9 @@ final class Adapter
 	 * the consent file with the two checkboxes, the kill constant and the store
 	 * prefix as this request read them, rewritten only when it changed, and
 	 * the stub the directive points at. Runs on every request whether or not
-	 * detection is on — an unticked box has to reach the layer too. Never
-	 * throws
+	 * detection is on — an unticked box has to reach the layer too; beside a
+	 * kernel too old for this adapter (tooOld()) only for a site not
+	 * connected yet, whose consent needs no seal. Never throws
 	 */
 	public static function syncPrepend(
 		Config $config,
@@ -1466,6 +1600,12 @@ final class Adapter
 			$dir = self::storeDir();
 			$stubDir = self::stubDir();
 			if($dir === '' || $stubDir === '')
+			{
+				return;
+			}
+			// a connected site's consent is sealed by Kernel::sealKey(), which another plugin's older kernel lacks:
+			// the early layers keep the consent they have, without a throw on every request
+			if(self::tooOld() !== '' && $config->enabled() && $config->url() !== '' && $config->apiKey() !== '')
 			{
 				return;
 			}
