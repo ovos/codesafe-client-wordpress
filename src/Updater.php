@@ -11,8 +11,10 @@ use ZipArchive;
 use function __;
 use function add_filter;
 use function base64_decode;
+use function basename;
 use function class_exists;
 use function defined;
+use function dirname;
 use function download_url;
 use function explode;
 use function file_get_contents;
@@ -28,8 +30,10 @@ use function plugin_basename;
 use function preg_match;
 use function preg_replace;
 use function rawurldecode;
+use function rtrim;
 use function set_transient;
 use function sodium_crypto_sign_verify_detached;
+use function sprintf;
 use function str_starts_with;
 use function strlen;
 use function substr;
@@ -48,8 +52,8 @@ use function wp_remote_retrieve_response_code;
  * transient, and the answer — version and zip of the latest GitHub
  * release — feeds the normal wp-admin update flow. No update server and
  * no updater plugin on the sites: the release workflow's zip IS the
- * package (git archive with the ovos-codesafe/ prefix, so the install
- * directory survives the swap).
+ * package (git archive with the ovos-codesafe/ prefix), and keepFolder()
+ * installs it under the folder name the plugin already has.
  *
  * Fire-and-forget for the CHECK, like the rest of the plugin: any failure —
  * offline host, API rate limit, renamed asset, the repository not (yet)
@@ -116,6 +120,8 @@ class Updater
 	{
 		add_filter('update_plugins_github.com', [$this, 'check'], 10, 3);
 		add_filter('upgrader_pre_download', [$this, 'download'], 10, 4);
+		// four arguments: the plugin being updated arrives in the fourth
+		add_filter('upgrader_source_selection', [$this, 'keepFolder'], 10, 4);
 	}
 	
 	/**
@@ -134,11 +140,11 @@ class Updater
 		string $pluginFile,
 	)
 	{
-		if($pluginFile !== plugin_basename($this->file))
+		if($pluginFile !== $this->pluginFile())
 		{
 			return $update;
 		}
-		
+
 		$release = $this->latestRelease();
 		
 		if($release === null)
@@ -156,9 +162,13 @@ class Updater
 			return $update;
 		}
 		
+		$folder = dirname($pluginFile);
+
 		return [
 			'id' => 'github.com/ovos/codesafe-client-wordpress',
-			'slug' => 'ovos-codesafe',
+			// the auto-updater restores a failed update's backup under this slug, and
+			// WordPress keeps that backup under the installed folder's name
+			'slug' => $folder === '.' ? 'ovos-codesafe' : $folder,
 			'plugin' => $pluginFile,
 			'version' => $release['version'],
 			'url' => $release['url'],
@@ -229,6 +239,77 @@ class Updater
 		}
 		
 		return $file;
+	}
+	
+	/**
+	 * upgrader_source_selection, for this plugin's own update only. WordPress
+	 * installs an update into the folder its zip unpacks into, ovos-codesafe/,
+	 * and removes the installed folder. A plugin installed under another name
+	 * (a GitHub source zip, a clone, a renamed folder) would then lose the path
+	 * active_plugins and auto_update_plugins know it by, and WordPress would
+	 * deactivate it. So the unpacked folder takes the installed folder's name.
+	 * The update screen, the Plugins list, bulk updates and auto-updates all
+	 * pass through here.
+	 *
+	 * @param mixed $source the unpacked folder with a trailing slash, or a WP_Error
+	 * @param mixed $remoteSource the working directory the package was unpacked in
+	 * @param mixed $upgrader the WP_Upgrader that runs the update
+	 * @param mixed $hookExtra the upgrader's arguments; `plugin` names the plugin being updated
+	 * @return mixed the folder to install from, a WP_Error that installs nothing, or $source unchanged
+	 */
+	public function keepFolder(
+		$source,
+		$remoteSource,
+		$upgrader = null,
+		$hookExtra = [],
+	)
+	{
+		global $wp_filesystem;
+		
+		$plugin = $this->pluginFile();
+		
+		// a WP_Error is handed on; another plugin, a theme, core or a translation is not this plugin's business
+		if(is_string($source) === false || ($hookExtra['plugin'] ?? null) !== $plugin)
+		{
+			return $source;
+		}
+		
+		$folder = dirname($plugin);
+		$unpacked = rtrim($source, '/\\');
+		
+		// a plugin in the plugins root has no folder to keep, and one unpacked under its own name needs nothing
+		if($folder === '.' || basename($unpacked) === $folder)
+		{
+			return $source;
+		}
+		
+		// active_plugins names the main file inside the folder: a package without it would lose the plugin all the same
+		if($wp_filesystem->is_file($unpacked . '/' . basename($plugin)) === false)
+		{
+			return new WP_Error('ovos_codesafe_package',
+				sprintf(__('ovos codesafe: the update package does not hold %s. Nothing was installed.', 'ovos-codesafe'), basename($plugin)));
+		}
+		
+		$kept = rtrim($remoteSource, '/\\') . '/' . $folder;
+		
+		// the error returns before WordPress touches the installed folder, so the installed version stays
+		if($wp_filesystem->move($unpacked, $kept) === false)
+		{
+			return new WP_Error('ovos_codesafe_folder',
+				sprintf(__('ovos codesafe: the update could not be given the plugin\'s folder name, %s. Nothing was installed.', 'ovos-codesafe'), $folder));
+		}
+		
+		// with the trailing slash WordPress gives $source: Plugin_Upgrader::check_package() globs $source . '*.php'
+		return $kept . '/';
+	}
+	
+	/**
+	 * This plugin's main file as WordPress names it in active_plugins and in an
+	 * update's arguments — a method so a test can install the plugin elsewhere
+	 */
+	protected function pluginFile(): string
+	{
+		return plugin_basename($this->file);
 	}
 	
 	/**

@@ -267,7 +267,9 @@ class Lifecycle extends Test
 			// CONNECT's two admin-post actions
 			'ovos_codesafe_connect_start', 'ovos_codesafe_connect',
 			// the REST error a refused handler answers with
-			'ovos_codesafe_shield'];
+			'ovos_codesafe_shield',
+			// the update errors that keep the plugin's folder: a package without the main file, a refused move
+			'ovos_codesafe_package', 'ovos_codesafe_folder'];
 		$known = array_merge(BaseLifecycle::OPTIONS, BaseLifecycle::TRANSIENTS, $storesNothing);
 		$src = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src';
 		$files = array_merge(glob($src . DIRECTORY_SEPARATOR . '*.php') ?: [], glob($src . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . '*.php') ?: []);

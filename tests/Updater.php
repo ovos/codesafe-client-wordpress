@@ -8,6 +8,8 @@ use Ovos\Codesafe\Updater as BaseUpdater;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
+use Tests\Files\FolderFilesystem;
+use Tests\Files\FolderUpdater;
 use Tests\Files\TestUpdater;
 use WP_Error;
 use ZipArchive;
@@ -19,10 +21,13 @@ use function chr;
 use function count;
 use function end;
 use function file_get_contents;
+use function file_put_contents;
 use function hex2bin;
 use function is_array;
+use function is_dir;
 use function is_file;
 use function is_string;
+use function mkdir;
 use function openssl_pkey_get_details;
 use function openssl_pkey_get_private;
 use function openssl_sign;
@@ -31,6 +36,8 @@ use function preg_match;
 use function preg_replace;
 use function random_bytes;
 use function restore_error_handler;
+use function rmdir;
+use function scandir;
 use function set_error_handler;
 use function sodium_crypto_sign_detached;
 use function sodium_crypto_sign_keypair;
@@ -50,6 +57,7 @@ use const PHP_VERSION_ID;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'TestUpdater.file.php';
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'UpdateFolder.file.php';
 
 /**
  * The Updater, driven without WordPress: a REAL Ed25519 pair is generated per
@@ -71,6 +79,9 @@ class Updater extends Test
 	
 	protected const string PLUGIN_FILE = '/srv/wp/wp-content/plugins/ovos-codesafe/ovos-codesafe.php';
 	
+	/** the plugin installed from GitHub's source zip of a branch: its folder is not ovos-codesafe */
+	protected const string DEVELOP = 'codesafe-client-wordpress-develop/ovos-codesafe.php';
+	
 	/** a sodium secret key (seed + public key, 64 bytes) */
 	protected string $secret;
 	
@@ -81,6 +92,9 @@ class Updater extends Test
 	protected string $zip;
 	
 	protected string $good;
+	
+	/** the working directories a test unpacked into, removed after it */
+	protected array $folders = [];
 	
 	public function __construct()
 	{
@@ -112,6 +126,13 @@ class Updater extends Test
 				unlink($path);
 			}
 		}
+		
+		foreach($this->folders as $folder)
+		{
+			$this->remove($folder);
+		}
+		$this->folders = [];
+		unset($GLOBALS['wp_filesystem']);
 	}
 	
 	// ---- origin and downgrade floor ----------------------------------------
@@ -125,7 +146,29 @@ class Updater extends Test
 	{
 		return ($this->offered($this->release('v9.9.9', self::OURS), '0.6.4')['package'] ?? '') === self::OURS;
 	}
-	
+
+	/**
+	 * RULE: the offer's slug is the installed folder's name. The auto-updater
+	 * restores the backup of an update that broke the site under that slug,
+	 * and WordPress keeps the backup under the installed folder's name.
+	 * Falsify: answer ovos-codesafe for every folder — a plugin in
+	 * codesafe-client-wordpress-develop/ is not restored after a fatal update.
+	 */
+	public function theOfferNamesTheInstalledFolderAsItsSlug(): bool
+	{
+		$slugs = [];
+		foreach([self::DEVELOP => 'codesafe-client-wordpress-develop', 'ovos-codesafe/ovos-codesafe.php' => 'ovos-codesafe'] as $installed => $folder)
+		{
+			$GLOBALS['wp']['api'] = $this->release('v9.9.9', self::OURS);
+			$GLOBALS['wp']['transient'] = null;
+			FolderUpdater::$installed = $installed;
+			$offer = (new FolderUpdater(self::PLUGIN_FILE))->check(false, ['Version' => '0.6.4'], $installed);
+			$slugs[] = ($offer['slug'] ?? '') === $folder && ($offer['plugin'] ?? '') === $installed;
+		}
+
+		return $slugs === [true, true];
+	}
+
 	public function refusesPackageFromAnotherRepositoryUnderOurName(): bool
 	{
 		return $this->offered($this->release('v9.9.9', self::THEIRS), '0.6.4') === false;
@@ -388,6 +431,151 @@ class Updater extends Test
 			&& BaseUpdater::headerVersion((string)file_get_contents(__DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'ovos-codesafe.php')) === Plugin::VERSION;
 	}
 	
+	// ---- the plugin's folder ---------------------------------------------------
+	
+	/**
+	 * RULE: this plugin's update installs into the folder the plugin sits in:
+	 * the release zip's ovos-codesafe/ takes the installed folder's name, under
+	 * the update screen's and auto-updates' arguments and under the Plugins
+	 * list's, also from a source an earlier filter handed on without its
+	 * trailing slash, and the path handed back keeps WordPress's trailing slash.
+	 * Falsify: hand $source back — WordPress installs into ovos-codesafe/,
+	 * removes the installed folder and deactivates the plugin; drop the slash —
+	 * the Plugins list's check_package() globs no plugin and refuses the update.
+	 */
+	public function theUpdateTakesTheInstalledFoldersName(): bool
+	{
+		$cases = [
+			[['plugin' => self::DEVELOP, 'type' => 'plugin', 'action' => 'update'], true],
+			[['plugin' => self::DEVELOP], true],
+			[['plugin' => self::DEVELOP], false],
+		];
+		$kept = true;
+		foreach($cases as [$hookExtra, $slashed])
+		{
+			[$working, $source] = $this->unpacked('ovos-codesafe');
+			$source = $slashed ? $source : $working . '/ovos-codesafe';
+			$kept = $kept
+				&& $this->kept(self::DEVELOP, $source, $working, $hookExtra) === $working . '/codesafe-client-wordpress-develop/'
+				&& is_file($working . '/codesafe-client-wordpress-develop/ovos-codesafe.php')
+				&& is_file($working . '/codesafe-client-wordpress-develop/src/Plugin.php')
+				&& is_dir($working . '/ovos-codesafe') === false;
+		}
+		
+		return $kept;
+	}
+	
+	/** a WP_Error an earlier filter returned is handed on as it came, nothing moved */
+	public function anEarlierErrorIsHandedOn(): bool
+	{
+		[$working] = $this->unpacked('ovos-codesafe');
+		$error = new WP_Error('earlier', 'refused before the folder filter');
+		
+		return $this->kept(self::DEVELOP, $error, $working, ['plugin' => self::DEVELOP]) === $error
+			&& $GLOBALS['wp_filesystem']->moves === [];
+	}
+	
+	/**
+	 * Another plugin's update (a second copy of this one in ovos-codesafe/
+	 * included), a theme's, core's or a translation's, and a new install,
+	 * which names no plugin, are left alone: $source unchanged, nothing moved
+	 */
+	public function anotherPackageIsLeftAlone(): bool
+	{
+		[$working, $source] = $this->unpacked('ovos-codesafe');
+		$others = [
+			['plugin' => 'akismet/akismet.php'],
+			['plugin' => 'ovos-codesafe/ovos-codesafe.php'],
+			['theme' => 'twentytwentyfive', 'type' => 'theme', 'action' => 'update'],
+			['type' => 'core', 'action' => 'update'],
+			['language_update_type' => 'plugin', 'language_update' => null],
+			['type' => 'plugin', 'action' => 'install'],
+			[],
+		];
+		$untouched = true;
+		foreach($others as $hookExtra)
+		{
+			$untouched = $untouched && $this->kept(self::DEVELOP, $source, $working, $hookExtra) === $source;
+		}
+		
+		return $untouched
+			&& $GLOBALS['wp_filesystem']->moves === []
+			&& is_file($working . '/ovos-codesafe/ovos-codesafe.php');
+	}
+	
+	/** a plugin in the plugins root has no folder of its own to keep */
+	public function aPluginInThePluginsRootIsLeftAlone(): bool
+	{
+		[$working, $source] = $this->unpacked('ovos-codesafe');
+		
+		return $this->kept('ovos-codesafe.php', $source, $working, ['plugin' => 'ovos-codesafe.php']) === $source
+			&& $GLOBALS['wp_filesystem']->moves === [];
+	}
+	
+	/** the release zip on a site whose folder is ovos-codesafe/ installs as it always did */
+	public function aFolderUnpackedUnderTheInstalledNameIsLeftAlone(): bool
+	{
+		[$working, $source] = $this->unpacked('ovos-codesafe');
+		
+		return $this->kept('ovos-codesafe/ovos-codesafe.php', $source, $working, ['plugin' => 'ovos-codesafe/ovos-codesafe.php']) === $source
+			&& $GLOBALS['wp_filesystem']->moves === [];
+	}
+	
+	/**
+	 * RULE: a package without the plugin's main file is refused before
+	 * anything moves: active_plugins names that file, so installing it would
+	 * lose the plugin all the same.
+	 * Falsify: move it anyway — the update installs and the plugin is deactivated.
+	 */
+	public function aPackageWithoutTheMainFileInstallsNothing(): bool
+	{
+		[$working, $source] = $this->unpacked('ovos-codesafe', false);
+		$result = $this->kept(self::DEVELOP, $source, $working, ['plugin' => self::DEVELOP]);
+		
+		return $result instanceof WP_Error
+			&& $result->code === 'ovos_codesafe_package'
+			&& $GLOBALS['wp_filesystem']->moves === []
+			&& is_file($working . '/ovos-codesafe/src/Plugin.php');
+	}
+	
+	/**
+	 * RULE: a move the filesystem refuses is a WP_Error, which WordPress
+	 * returns before it touches the installed folder.
+	 * Falsify: hand $source back — the update lands in ovos-codesafe/ and the
+	 * plugin is deactivated, the very failure the filter is there to prevent.
+	 */
+	public function aRefusedMoveInstallsNothing(): bool
+	{
+		[$working, $source] = $this->unpacked('ovos-codesafe');
+		$GLOBALS['wp_filesystem']->refuse = true;
+		$result = $this->kept(self::DEVELOP, $source, $working, ['plugin' => self::DEVELOP]);
+		
+		return $result instanceof WP_Error
+			&& $result->code === 'ovos_codesafe_folder'
+			&& count($GLOBALS['wp_filesystem']->moves) === 1
+			&& is_file($working . '/ovos-codesafe/ovos-codesafe.php');
+	}
+	
+	/**
+	 * The folder filter is hooked with four arguments: with fewer, WordPress
+	 * never passes the plugin being updated and nothing is kept
+	 */
+	public function theFolderFilterIsHookedWithTheUpdatesArguments(): bool
+	{
+		$updater = new TestUpdater(self::PLUGIN_FILE);
+		$updater->register();
+		
+		foreach($GLOBALS['wp']['hooked'] as [$hook, $callback, $priority, $arguments])
+		{
+			if($hook === 'upgrader_source_selection')
+			{
+				return $callback === [$updater, 'keepFolder'] && $arguments === 4;
+			}
+		}
+		
+		return false;
+	}
+	
 	// ---- helpers --------------------------------------------------------------
 	
 	/**
@@ -469,6 +657,71 @@ class Updater extends Test
 		
 		return (new TestUpdater(self::PLUGIN_FILE))
 			->download($reply, $package, null, []);
+	}
+	
+	/**
+	 * A working directory as WordPress unpacks a package into, holding one
+	 * folder, $name, with the plugin's main file unless $main is false, and a
+	 * fresh $wp_filesystem: [the working directory, the folder as $source]
+	 */
+	protected function unpacked(
+		string $name,
+		bool $main = true,
+	): array
+	{
+		$working = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-codesafe-update-' . bin2hex(random_bytes(6));
+		$this->folders[] = $working;
+		mkdir($working . '/' . $name . '/src', 0777, true);
+		file_put_contents($working . '/' . $name . '/src/Plugin.php', "<?php\n");
+		if($main)
+		{
+			file_put_contents($working . '/' . $name . '/ovos-codesafe.php', "<?php\n/**\n * Plugin Name: ovos codesafe\n * Version: 9.9.9\n */\n");
+		}
+		$GLOBALS['wp_filesystem'] = new FolderFilesystem();
+		
+		return [$working, $working . '/' . $name . '/'];
+	}
+	
+	/**
+	 * What the folder filter answers for a plugin installed as $installed
+	 */
+	protected function kept(
+		string $installed,
+		mixed $source,
+		string $working,
+		array $hookExtra,
+	): mixed
+	{
+		FolderUpdater::$installed = $installed;
+		
+		return (new FolderUpdater(self::PLUGIN_FILE))->keepFolder($source, $working, null, $hookExtra);
+	}
+	
+	/**
+	 * Removes what a test unpacked, folders and all
+	 */
+	protected function remove(
+		string $path,
+	): void
+	{
+		if(is_dir($path) === false)
+		{
+			if(is_file($path))
+			{
+				unlink($path);
+			}
+			
+			return;
+		}
+		
+		foreach(scandir($path) ?: [] as $entry)
+		{
+			if($entry !== '.' && $entry !== '..')
+			{
+				$this->remove($path . DIRECTORY_SEPARATOR . $entry);
+			}
+		}
+		rmdir($path);
 	}
 	
 	/**
