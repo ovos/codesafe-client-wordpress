@@ -13,6 +13,7 @@ use function defined;
 use function delete_option;
 use function delete_site_option;
 use function delete_transient;
+use function dirname;
 use function file_get_contents;
 use function file_put_contents;
 use function function_exists;
@@ -26,6 +27,7 @@ use function is_file;
 use function is_link;
 use function is_multisite;
 use function is_object;
+use function plugin_basename;
 use function restore_current_blog;
 use function rmdir;
 use function rtrim;
@@ -117,10 +119,12 @@ final class Lifecycle
 		. "// then delete this directory. Until then this file does nothing.\n";
 	
 	/**
-	 * register_deactivation_hook: the goodbye first, while the sender still
-	 * speaks for a live site, then every box of the consent off — unless this
-	 * is one site of a network deactivating its own copy, whose word never
-	 * drove the shared store (Config::ownsSharedStore)
+	 * register_deactivation_hook: the plugin's cached update offer withdrawn,
+	 * since a deactivated plugin verifies no update (Updater::withdraw()); the
+	 * goodbye, while the sender still speaks for a live site; then every box
+	 * of the consent off — unless this is one site of a network deactivating
+	 * its own copy, whose word never drove the shared store
+	 * (Config::ownsSharedStore)
 	 *
 	 * @param ?Sender $sender the plugin's, unless a test hands its own
 	 * @param string $dir the store directory, unless a test hands its own
@@ -133,6 +137,8 @@ final class Lifecycle
 	{
 		try
 		{
+			// the main file beside src/, named as active_plugins names it
+			Updater::withdraw(plugin_basename(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'ovos-codesafe.php'));
 			self::goodbye($sender ?? Plugin::instance()?->sender);
 			if($networkWide !== true && (new Config())->ownsSharedStore() === false)
 			{

@@ -14,18 +14,24 @@ use Tests\Files\TestUpdater;
 use WP_Error;
 use ZipArchive;
 
+use function array_diff;
+use function array_keys;
+use function array_values;
 use function base64_decode;
 use function base64_encode;
 use function bin2hex;
 use function chr;
 use function count;
 use function end;
+use function escapeshellarg;
+use function exec;
 use function file_get_contents;
 use function file_put_contents;
 use function hex2bin;
 use function is_array;
 use function is_dir;
 use function is_file;
+use function is_link;
 use function is_string;
 use function mkdir;
 use function openssl_pkey_get_details;
@@ -44,8 +50,10 @@ use function sodium_crypto_sign_keypair;
 use function sodium_crypto_sign_publickey;
 use function sodium_crypto_sign_secretkey;
 use function str_repeat;
+use function str_replace;
 use function substr;
 use function substr_replace;
+use function symlink;
 use function sys_get_temp_dir;
 use function tempnam;
 use function time;
@@ -53,9 +61,11 @@ use function unlink;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
+use const PHP_OS_FAMILY;
 use const PHP_VERSION_ID;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress-extra.file.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'TestUpdater.file.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'UpdateFolder.file.php';
 
@@ -96,6 +106,9 @@ class Updater extends Test
 	/** the working directories a test unpacked into, removed after it */
 	protected array $folders = [];
 	
+	/** the links a test made, taken away before its folders: never what they point at */
+	protected array $links = [];
+	
 	public function __construct()
 	{
 		$pair = sodium_crypto_sign_keypair();
@@ -114,6 +127,7 @@ class Updater extends Test
 	public function prepare(): void
 	{
 		wp_shim_reset();
+		FolderUpdater::$plugins = '';
 	}
 	
 	#[Internal]
@@ -126,6 +140,13 @@ class Updater extends Test
 				unlink($path);
 			}
 		}
+		
+		// the links first: removing a folder recurses, and through a link it would empty the target
+		foreach($this->links as $link)
+		{
+			$this->dropLink($link);
+		}
+		$this->links = [];
 		
 		foreach($this->folders as $folder)
 		{
@@ -146,18 +167,22 @@ class Updater extends Test
 	{
 		return ($this->offered($this->release('v9.9.9', self::OURS), '0.6.4')['package'] ?? '') === self::OURS;
 	}
-
+	
 	/**
 	 * RULE: the offer's slug is the installed folder's name. The auto-updater
 	 * restores the backup of an update that broke the site under that slug,
-	 * and WordPress keeps the backup under the installed folder's name.
+	 * and WordPress keeps the backup under the installed folder's name. A
+	 * plugin in the plugins root has no folder: its slug is ovos-codesafe.
 	 * Falsify: answer ovos-codesafe for every folder — a plugin in
-	 * codesafe-client-wordpress-develop/ is not restored after a fatal update.
+	 * codesafe-client-wordpress-develop/ is not restored after a fatal update;
+	 * drop the root's fallback — the slug is `.`, and WordPress restores a
+	 * backup to the plugins directory joined with the slug, deleting what is
+	 * there first.
 	 */
 	public function theOfferNamesTheInstalledFolderAsItsSlug(): bool
 	{
 		$slugs = [];
-		foreach([self::DEVELOP => 'codesafe-client-wordpress-develop', 'ovos-codesafe/ovos-codesafe.php' => 'ovos-codesafe'] as $installed => $folder)
+		foreach([self::DEVELOP => 'codesafe-client-wordpress-develop', 'ovos-codesafe/ovos-codesafe.php' => 'ovos-codesafe', 'ovos-codesafe.php' => 'ovos-codesafe'] as $installed => $folder)
 		{
 			$GLOBALS['wp']['api'] = $this->release('v9.9.9', self::OURS);
 			$GLOBALS['wp']['transient'] = null;
@@ -165,10 +190,73 @@ class Updater extends Test
 			$offer = (new FolderUpdater(self::PLUGIN_FILE))->check(false, ['Version' => '0.6.4'], $installed);
 			$slugs[] = ($offer['slug'] ?? '') === $folder && ($offer['plugin'] ?? '') === $installed;
 		}
-
-		return $slugs === [true, true];
+		
+		return $slugs === [true, true, true];
 	}
-
+	
+	/**
+	 * RULE: the GitHub check answers for this plugin only. WordPress asks it
+	 * for every installed plugin whose Update URI points at GitHub, and another
+	 * plugin keeps whatever an earlier filter answered, without a call to
+	 * GitHub. Falsify: drop the plugin test — another plugin is offered this
+	 * plugin's release, and its update installs this plugin in its place.
+	 */
+	public function anotherPluginsCheckIsLeftAlone(): bool
+	{
+		$GLOBALS['wp']['api'] = $this->release('v9.9.9', self::OURS);
+		$updater = new TestUpdater(self::PLUGIN_FILE);
+		$earlier = ['version' => '2.0.0', 'package' => 'https://github.com/someone-else/other/releases/download/v2.0.0/other.zip'];
+		
+		return $updater->check(false, ['Version' => '1.0.0'], 'other/other.php') === false
+			&& $updater->check($earlier, ['Version' => '1.0.0'], 'other/other.php') === $earlier
+			&& $GLOBALS['wp']['got'] === [];
+	}
+	
+	/**
+	 * RULE: no update is offered while the plugin's folder is a link to a
+	 * folder outside the plugins directory: a symlink, or a Windows junction,
+	 * which is_link() does not see and realpath() resolves. WordPress moves
+	 * the folder aside before the update and deletes it afterwards, and
+	 * through the link that empties the folder it points at. A real folder is
+	 * offered its update, in a plugins directory that is itself a link too,
+	 * and so is one whose paths cannot be resolved: no update is hidden on a
+	 * guess. Falsify: offer it anyway — the clone a developer linked in is
+	 * emptied by the update; compare the folder with the plugins directory as
+	 * configured, not resolved — a site whose plugins directory is a link is
+	 * never offered an update; compare without the separator — a target in
+	 * plugins-elsewhere/ reads as inside plugins/.
+	 */
+	public function aFolderLinkedFromOutsideThePluginsDirectoryIsOfferedNothing(): bool
+	{
+		$base = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-codesafe-link-' . bin2hex(random_bytes(6));
+		$this->folders[] = $base;
+		mkdir($base . '/plugins/ovos-codesafe', 0777, true);
+		mkdir($base . '/plugins-elsewhere/clone', 0777, true);
+		file_put_contents($base . '/plugins-elsewhere/clone/ovos-codesafe.php', "<?php\n");
+		if($this->makeLink($base . '/plugins-elsewhere/clone', $base . '/plugins/codesafe-client-wordpress-develop') === false
+			|| $this->makeLink($base . '/plugins', $base . '/linked-plugins') === false)
+		{
+			throw new SkipException('Neither a symlink nor a junction can be made here.');
+		}
+		
+		$offered = function(string $plugins, string $installed): bool
+		{
+			$GLOBALS['wp']['api'] = $this->release('v9.9.9', self::OURS);
+			$GLOBALS['wp']['transient'] = null;
+			FolderUpdater::$plugins = $plugins;
+			FolderUpdater::$installed = $installed;
+			
+			return is_array((new FolderUpdater(self::PLUGIN_FILE))->check(false, ['Version' => '0.6.4'], $installed));
+		};
+		
+		return $offered($base . '/plugins', self::DEVELOP) === false
+			&& $offered($base . '/plugins', 'ovos-codesafe/ovos-codesafe.php') === true
+			&& $offered($base . '/linked-plugins', 'ovos-codesafe/ovos-codesafe.php') === true
+			&& $offered($base . '/linked-plugins', self::DEVELOP) === false
+			&& $offered($base . '/missing', 'ovos-codesafe/ovos-codesafe.php') === true
+			&& is_file($base . '/plugins-elsewhere/clone/ovos-codesafe.php');
+	}
+	
 	public function refusesPackageFromAnotherRepositoryUnderOurName(): bool
 	{
 		return $this->offered($this->release('v9.9.9', self::THEIRS), '0.6.4') === false;
@@ -512,7 +600,7 @@ class Updater extends Test
 			&& $GLOBALS['wp_filesystem']->moves === [];
 	}
 	
-	/** the release zip on a site whose folder is ovos-codesafe/ installs as it always did */
+	/** the release zip on a site whose folder is ovos-codesafe/ is handed to WordPress untouched */
 	public function aFolderUnpackedUnderTheInstalledNameIsLeftAlone(): bool
 	{
 		[$working, $source] = $this->unpacked('ovos-codesafe');
@@ -557,8 +645,53 @@ class Updater extends Test
 	}
 	
 	/**
-	 * The folder filter is hooked with four arguments: with fewer, WordPress
-	 * never passes the plugin being updated and nothing is kept
+	 * RULE: a folder whose name differs from the zip's only by case takes its
+	 * own name too, the very spelling active_plugins knows, moved through a
+	 * name of its own in between: on a case-insensitive filesystem (Windows',
+	 * macOS's) the folder's name "exists" while the zip's folder holds it, and
+	 * the move is refused. FolderFilesystem answers as such a filesystem does.
+	 * Falsify: move straight to the folder's name — the update installs
+	 * nothing, every time; compare the names whatever their case — the update
+	 * lands in ovos-codesafe/, a folder active_plugins does not name.
+	 */
+	public function aFolderDifferingOnlyByCaseTakesItsOwnName(): bool
+	{
+		[$working, $source] = $this->unpacked('ovos-codesafe');
+		$installed = 'Ovos-Codesafe/ovos-codesafe.php';
+		$result = $this->kept($installed, $source, $working, ['plugin' => $installed]);
+		
+		return $result === $working . '/Ovos-Codesafe/'
+			&& array_values(array_diff(scandir($working) ?: [], ['.', '..'])) === ['Ovos-Codesafe']
+			&& is_file($working . '/Ovos-Codesafe/ovos-codesafe.php');
+	}
+	
+	/**
+	 * RULE: the folder WordPress installs from is put in the working
+	 * directory, which WordPress removes after the install, wherever the
+	 * source sat: beside a source an earlier filter found one folder down
+	 * would do too, but beside a package that unpacked flat — WordPress then
+	 * hands the working directory itself — it lands outside, and stays.
+	 * Falsify: put it beside the source — the nested source's folder is kept
+	 * one folder down.
+	 */
+	public function theFolderIsKeptInTheWorkingDirectory(): bool
+	{
+		[$working, $source] = $this->unpacked('wrap/ovos-codesafe');
+		
+		return $this->kept(self::DEVELOP, $source, $working, ['plugin' => self::DEVELOP]) === $working . '/codesafe-client-wordpress-develop/'
+			&& is_file($working . '/codesafe-client-wordpress-develop/ovos-codesafe.php')
+			&& is_dir($working . '/wrap/ovos-codesafe') === false;
+	}
+	
+	/**
+	 * RULE: the folder filter is hooked with four arguments, at priority 11.
+	 * With fewer arguments WordPress never passes the plugin being updated and
+	 * nothing is kept. At 11 it runs after core's check_package(), which the
+	 * Plugins list's and bulk updates hook at 10 after this plugin hooked in:
+	 * that check globs the folder WordPress is handed, and a folder name with
+	 * a glob character (`ovos-codesafe[1]`) matches no file, so the update is
+	 * refused as "no valid plugins".
+	 * Falsify: hook at 10 — check_package() runs on the renamed folder.
 	 */
 	public function theFolderFilterIsHookedWithTheUpdatesArguments(): bool
 	{
@@ -569,11 +702,54 @@ class Updater extends Test
 		{
 			if($hook === 'upgrader_source_selection')
 			{
-				return $callback === [$updater, 'keepFolder'] && $arguments === 4;
+				return $callback === [$updater, 'keepFolder'] && $priority === 11 && $arguments === 4;
 			}
 		}
 		
 		return false;
+	}
+	
+	/**
+	 * RULE: a deactivation withdraws this plugin's cached update offer, under
+	 * response and under no_update, and leaves every other plugin's. The checks
+	 * here run only while the plugin is loaded: an update WordPress runs for a
+	 * deactivated plugin installs the package unverified and into the zip's
+	 * folder. A transient that holds no entry of this plugin is not written.
+	 * Falsify: leave the offer — "update now" on the deactivated plugin
+	 * installs whatever the cached offer names.
+	 */
+	public function aDeactivationWithdrawsTheCachedOffer(): bool
+	{
+		$offer = static fn(string $slug): object => (object)['slug' => $slug, 'new_version' => '9.9.9'];
+		$GLOBALS['wp']['site_transients']['update_plugins'] = (object)[
+			'last_checked' => 1_790_000_000,
+			'response' => [self::DEVELOP => $offer('codesafe-client-wordpress-develop'), 'akismet/akismet.php' => $offer('akismet')],
+			'no_update' => ['hello.php' => $offer('hello')],
+			'checked' => [self::DEVELOP => '1.0.3', 'akismet/akismet.php' => '5.0', 'hello.php' => '1.7'],
+		];
+		BaseUpdater::withdraw(self::DEVELOP);
+		$offered = $GLOBALS['wp']['site_transients']['update_plugins'];
+		$written = $GLOBALS['wp']['site_transients_written'] ?? [];
+		
+		$GLOBALS['wp']['site_transients_written'] = [];
+		$GLOBALS['wp']['site_transients']['update_plugins'] = (object)[
+			'response' => [],
+			'no_update' => ['ovos-codesafe/ovos-codesafe.php' => $offer('ovos-codesafe'), 'hello.php' => $offer('hello')],
+		];
+		BaseUpdater::withdraw('ovos-codesafe/ovos-codesafe.php');
+		$current = $GLOBALS['wp']['site_transients']['update_plugins'];
+		BaseUpdater::withdraw('ovos-codesafe/ovos-codesafe.php');
+		$GLOBALS['wp']['site_transients']['update_plugins'] = false;
+		BaseUpdater::withdraw('ovos-codesafe/ovos-codesafe.php');
+		
+		return $written === ['update_plugins']
+			&& array_keys($offered->response) === ['akismet/akismet.php']
+			&& array_keys($offered->no_update) === ['hello.php']
+			&& $offered->checked[self::DEVELOP] === '1.0.3'
+			&& $current->response === []
+			&& array_keys($current->no_update) === ['hello.php']
+			// the second call found nothing of this plugin's, and false is no transient
+			&& $GLOBALS['wp']['site_transients_written'] === ['update_plugins'];
 	}
 	
 	// ---- helpers --------------------------------------------------------------
@@ -704,6 +880,14 @@ class Updater extends Test
 		string $path,
 	): void
 	{
+		// a link goes by itself, never what it points at
+		if(is_link($path))
+		{
+			$this->dropLink($path);
+			
+			return;
+		}
+		
 		if(is_dir($path) === false)
 		{
 			if(is_file($path))
@@ -722,6 +906,49 @@ class Updater extends Test
 			}
 		}
 		rmdir($path);
+	}
+	
+	/**
+	 * A link at $link to the directory $target, recorded for finalize(): a
+	 * symlink, or on Windows without the right to make one, a directory
+	 * junction, which realpath() resolves the same way. False when neither
+	 * can be made
+	 */
+	protected function makeLink(
+		string $target,
+		string $link,
+	): bool
+	{
+		if(@symlink($target, $link))
+		{
+			$this->links[] = $link;
+			
+			return true;
+		}
+		if(PHP_OS_FAMILY !== 'Windows')
+		{
+			return false;
+		}
+		$output = [];
+		exec('cmd /c mklink /J ' . escapeshellarg(str_replace('/', '\\', $link)) . ' ' . escapeshellarg(str_replace('/', '\\', $target)) . ' 2>&1', $output, $status);
+		if($status !== 0)
+		{
+			return false;
+		}
+		$this->links[] = $link;
+		
+		return true;
+	}
+	
+	/** a link taken away, never what it points at: a junction goes with rmdir(), a symlink with unlink() */
+	protected function dropLink(
+		string $link,
+	): void
+	{
+		if(@rmdir($link) === false)
+		{
+			@unlink($link);
+		}
 	}
 	
 	/**

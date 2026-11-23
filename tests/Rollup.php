@@ -28,6 +28,7 @@ use function wp_shim_reset;
 use const DIRECTORY_SEPARATOR;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress-extra.file.php';
 
 /**
  * The duration histogram the rollup ships: the coarse bucket every sender
@@ -336,6 +337,131 @@ class Rollup extends Test
 			&& $anonymous === '/admin/ajax/zz'
 			&& $handledElsewhere === '/admin/ajax'
 			&& $signedIn === '__unmatched';
+	}
+	
+	/**
+	 * RULE: a token that ends in a line break is no token: `$` lets one
+	 * through, `\z` does not. Falsify: anchor with `$` — an ajax action, a
+	 * REST namespace or a post type registered with a trailing "\n" carries
+	 * it into a field name.
+	 */
+	public function aTokenWithATrailingLineBreakIsRefused(): bool
+	{
+		$rollup = $this->rollup();
+		$GLOBALS['wp']['did']['wp'] = 1;
+		$GLOBALS['wp']['query'] = ['singular' => true, 'post_type' => "page\n"];
+		
+		return CodesafeRollup::actionToken("zz\n") === ''
+			&& CodesafeRollup::namespaceToken("wp/v2\n") === ''
+			&& CodesafeRollup::ajaxRouteName("zz\n", true, 200) === '/admin/ajax'
+			&& CodesafeRollup::restRouteName("/wp/v2\n", ["wp/v2\n"]) === '/rest'
+			&& $rollup->route(200) === '/singular/post';
+	}
+	
+	/**
+	 * RULE: a route token takes no address characters: an `@` in an ajax
+	 * action, a REST namespace, a post type or a taxonomy, and a `.` in an
+	 * action, make the name the family's or the generic word. Falsify: let any
+	 * of the charsets take `@` — `user@example.com` rides a field name.
+	 */
+	public function aRouteTokenTakesNoAddressCharacters(): bool
+	{
+		$rollup = $this->rollup();
+		$GLOBALS['wp']['did']['wp'] = 1;
+		$named = static function(array $query) use ($rollup): string
+		{
+			$GLOBALS['wp']['query'] = $query;
+			
+			return $rollup->route(200);
+		};
+		
+		return CodesafeRollup::ajaxRouteName('user@example.com', true, 200) === '/admin/ajax'
+			&& CodesafeRollup::ajaxRouteName('zz.php', true, 200) === '/admin/ajax'
+			&& CodesafeRollup::restRouteName('/user@example.com/v1/x', ['user@example.com/v1']) === '/rest'
+			&& $named(['singular' => true, 'post_type' => 'user@example']) === '/singular/post'
+			&& $named(['tax' => true, 'queried' => (object)['taxonomy' => 'user@example']]) === '/archive/term';
+	}
+	
+	/**
+	 * RULE: a front-end request is named by the query WordPress resolved, in
+	 * core's template-loader order — a feed or a search before the front-page
+	 * and home flags they can carry — and in WordPress's words, never the
+	 * request's: not the search term, not the author's login, not the URI. A
+	 * post type or taxonomy is named only in the route-token shape, a post
+	 * type archive only for a registered type (core keeps the query var to
+	 * registered ones; this does not rely on it); anything doubtful takes the
+	 * generic word. Falsify: name the search term or the author — a visitor's
+	 * words reach a field name; let token() answer its input — `Bad Type`
+	 * does; append the URI in route(); drop post_type_exists() —
+	 * `/archive/secret-token-123`.
+	 */
+	public function routeForNamesTheFrontEndByTheResolvedQuery(): bool
+	{
+		$saved = $_SERVER['REQUEST_URI'] ?? null;
+		$_SERVER['REQUEST_URI'] = '/?s=user%40example.com&author_name=admin';
+		$rollup = $this->rollup();
+		$GLOBALS['wp']['did']['wp'] = 1;
+		$named = static function(array $query) use ($rollup): string
+		{
+			$GLOBALS['wp']['query'] = $query;
+			
+			return $rollup->route(200);
+		};
+		$types = ['post', 'page', 'attachment', 'book'];
+		
+		try
+		{
+			$routes = [
+				$named(['feed' => true, 'search' => true, 'home' => true]),
+				$named(['search' => true, 'front_page' => true, 'vars' => ['s' => 'user@example.com']]),
+				$named(['front_page' => true, 'home' => true]),
+				$named(['home' => true]),
+				$named(['singular' => true, 'post_type' => 'book']),
+				$named(['singular' => true]),
+				$named(['singular' => true, 'post_type' => 'Bad Type']),
+				$named(['category' => true, 'archive' => true]),
+				$named(['tag' => true, 'archive' => true]),
+				$named(['author' => true, 'archive' => true, 'vars' => ['author_name' => 'admin', 'author' => 1]]),
+				$named(['date' => true, 'archive' => true]),
+				$named(['post_type_archive' => true, 'archive' => true, 'vars' => ['post_type' => 'book'], 'post_types' => $types]),
+				$named(['post_type_archive' => true, 'archive' => true, 'vars' => ['post_type' => ['book', 'page']], 'post_types' => $types]),
+				$named(['post_type_archive' => true, 'archive' => true, 'vars' => ['post_type' => 'secret-token-123'], 'post_types' => $types]),
+				$named(['tax' => true, 'archive' => true, 'queried' => (object)['taxonomy' => 'genre']]),
+				$named(['archive' => true]),
+				$named([]),
+			];
+		}
+		finally
+		{
+			if($saved === null)
+			{
+				unset($_SERVER['REQUEST_URI']);
+			}
+			else
+			{
+				$_SERVER['REQUEST_URI'] = $saved;
+			}
+		}
+		
+		return $routes === [
+			'/feed',
+			'/search',
+			'/front-page',
+			'/home',
+			'/singular/book',
+			'/singular/post',
+			'/singular/post',
+			'/archive/category',
+			'/archive/tag',
+			'/archive/author',
+			'/archive/date',
+			'/archive/book',
+			'/archive/book',
+			'/archive/post',
+			'/archive/genre',
+			'/archive',
+			'__other',
+		];
 	}
 	
 	/**

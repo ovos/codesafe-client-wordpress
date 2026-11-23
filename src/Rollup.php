@@ -63,6 +63,7 @@ use function json_encode;
 use function ksort;
 use function md5;
 use function microtime;
+use function post_type_exists;
 use function preg_match;
 use function preg_quote;
 use function preg_replace;
@@ -485,10 +486,11 @@ class Rollup
 		
 		if(is_post_type_archive())
 		{
+			// a query var: core keeps it to registered types, and this does not rely on that
 			$queried = get_query_var('post_type');
 			$type = $this->token((string)(is_array($queried) ? reset($queried) : $queried));
 			
-			return '/archive/' . ($type !== '' ? $type : 'post');
+			return '/archive/' . ($type !== '' && post_type_exists($type) ? $type : 'post');
 		}
 		
 		if(is_tax())
@@ -594,7 +596,7 @@ class Rollup
 	{
 		$name = strtolower($name);
 		
-		return strlen($name) <= 64 && preg_match('~^[a-z0-9._-]+(?:/[a-z0-9._-]+)*$~', $name) === 1 ? $name : '';
+		return strlen($name) <= 64 && preg_match('~^[a-z0-9._-]+(?:/[a-z0-9._-]+)*\z~', $name) === 1 ? $name : '';
 	}
 	
 	/** a registered ajax action in the route-token shape — [a-z0-9_-], 1 to 64, lowercase — or '' */
@@ -604,7 +606,7 @@ class Rollup
 	{
 		$name = strtolower($name);
 		
-		return preg_match('~^[a-z0-9_-]{1,64}$~', $name) === 1 ? $name : '';
+		return preg_match('~^[a-z0-9_-]{1,64}\z~', $name) === 1 ? $name : '';
 	}
 	
 	/**
@@ -617,7 +619,7 @@ class Rollup
 		string $name,
 	): string
 	{
-		return preg_match('~^[a-z0-9_-]{1,40}$~', $name) === 1 ? $name : '';
+		return preg_match('~^[a-z0-9_-]{1,40}\z~', $name) === 1 ? $name : '';
 	}
 	
 	/**

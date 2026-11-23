@@ -10,18 +10,22 @@ use ZipArchive;
 
 use function __;
 use function add_filter;
+use function array_key_exists;
 use function base64_decode;
 use function basename;
 use function class_exists;
+use function constant;
 use function defined;
 use function dirname;
 use function download_url;
 use function explode;
 use function file_get_contents;
+use function get_site_transient;
 use function get_transient;
 use function hex2bin;
 use function is_array;
 use function is_file;
+use function is_object;
 use function is_string;
 use function is_wp_error;
 use function json_decode;
@@ -30,7 +34,9 @@ use function plugin_basename;
 use function preg_match;
 use function preg_replace;
 use function rawurldecode;
+use function realpath;
 use function rtrim;
+use function set_site_transient;
 use function set_transient;
 use function sodium_crypto_sign_verify_detached;
 use function sprintf;
@@ -44,6 +50,8 @@ use function version_compare;
 use function wp_remote_get;
 use function wp_remote_retrieve_body;
 use function wp_remote_retrieve_response_code;
+
+use const DIRECTORY_SEPARATOR;
 
 /**
  * Self-update through WordPress core's Update URI mechanism (WP 5.8+):
@@ -66,9 +74,14 @@ use function wp_remote_retrieve_response_code;
  * before WordPress unpacks a byte. A package that does not verify is a
  * WP_Error, which WordPress renders in the update screen — nothing is
  * installed, and the admin sees why. There is no degraded mode: the check
- * runs on every install because WordPress bundles sodium_compat for its own
- * update signing, so sodium_crypto_sign_verify_detached() exists whether or
- * not ext/sodium does. A successful answer is cached for twelve hours: core's own
+ * runs on every install while the plugin is loaded, because WordPress bundles
+ * sodium_compat for its own update signing, so
+ * sodium_crypto_sign_verify_detached() exists whether or not ext/sodium does.
+ * The filters exist only while the plugin is loaded: an update WordPress runs
+ * without it (the plugin deactivated, WP-CLI's --skip-plugins, a network
+ * admin where only sub-sites run it) installs whatever the offer names,
+ * unverified, into the zip's folder. A deactivation therefore withdraws the
+ * cached offer (withdraw()). A successful answer is cached for twelve hours: core's own
  * rebuild schedule is about as frequent, but the "Check again" button
  * bypasses it, and the unauthenticated GitHub API budget (60 requests
  * per hour) is shared by every site behind the same egress IP.
@@ -120,8 +133,10 @@ class Updater
 	{
 		add_filter('update_plugins_github.com', [$this, 'check'], 10, 3);
 		add_filter('upgrader_pre_download', [$this, 'download'], 10, 4);
-		// four arguments: the plugin being updated arrives in the fourth
-		add_filter('upgrader_source_selection', [$this, 'keepFolder'], 10, 4);
+		// four arguments: the plugin being updated arrives in the fourth. Priority 11: after core's
+		// check_package(), which bulk updates hook at 10 and which globs the folder, so a folder name
+		// with a glob character (`ovos-codesafe[1]`) would hold no plugin there
+		add_filter('upgrader_source_selection', [$this, 'keepFolder'], 11, 4);
 	}
 	
 	/**
@@ -144,7 +159,14 @@ class Updater
 		{
 			return $update;
 		}
-
+		
+		// WordPress moves the folder aside before an update and deletes it afterwards: through a link
+		// that empties the folder the link points at
+		if($this->linkedOut($pluginFile))
+		{
+			return $update;
+		}
+		
 		$release = $this->latestRelease();
 		
 		if($release === null)
@@ -163,7 +185,7 @@ class Updater
 		}
 		
 		$folder = dirname($pluginFile);
-
+		
 		return [
 			'id' => 'github.com/ovos/codesafe-client-wordpress',
 			// the auto-updater restores a failed update's backup under this slug, and
@@ -249,7 +271,8 @@ class Updater
 	 * active_plugins and auto_update_plugins know it by, and WordPress would
 	 * deactivate it. So the unpacked folder takes the installed folder's name.
 	 * The update screen, the Plugins list, bulk updates and auto-updates all
-	 * pass through here.
+	 * pass through here while the plugin is loaded; an update run without it
+	 * (see the class) installs into ovos-codesafe/.
 	 *
 	 * @param mixed $source the unpacked folder with a trailing slash, or a WP_Error
 	 * @param mixed $remoteSource the working directory the package was unpacked in
@@ -290,10 +313,15 @@ class Updater
 				sprintf(__('ovos codesafe: the update package does not hold %s. Nothing was installed.', 'ovos-codesafe'), basename($plugin)));
 		}
 		
+		// in the working directory, which WordPress removes after the install: beside a source that is that
+		// directory itself (a flat package) it would stay outside
 		$kept = rtrim($remoteSource, '/\\') . '/' . $folder;
 		
-		// the error returns before WordPress touches the installed folder, so the installed version stays
-		if($wp_filesystem->move($unpacked, $kept) === false)
+		// through a name of its own: on a case-insensitive filesystem a folder name differing only by case
+		// exists while the unpacked folder holds it, and the move is refused. The error returns before
+		// WordPress touches the installed folder, so the installed version stays
+		if($wp_filesystem->move($unpacked, $kept . '.moving') === false
+			|| $wp_filesystem->move($kept . '.moving', $kept) === false)
 		{
 			return new WP_Error('ovos_codesafe_folder',
 				sprintf(__('ovos codesafe: the update could not be given the plugin\'s folder name, %s. Nothing was installed.', 'ovos-codesafe'), $folder));
@@ -310,6 +338,83 @@ class Updater
 	protected function pluginFile(): string
 	{
 		return plugin_basename($this->file);
+	}
+	
+	/** WordPress's plugins directory, '' where none is defined — a method so a test can name one */
+	protected function pluginsDir(): string
+	{
+		return defined('WP_PLUGIN_DIR') ? (string)constant('WP_PLUGIN_DIR') : '';
+	}
+	
+	/**
+	 * Whether the plugin's folder resolves outside the plugins directory: a
+	 * symlink, or a Windows junction, which is_link() does not see and
+	 * realpath() resolves. Both sides are resolved, so a plugins directory
+	 * that is itself a link holds its folders. A link to another folder inside
+	 * the plugins directory is not told apart. False where a path cannot be
+	 * resolved, and for a plugin in the plugins root, which has no folder
+	 */
+	protected function linkedOut(
+		string $pluginFile,
+	): bool
+	{
+		$folder = dirname($pluginFile);
+		$plugins = $this->pluginsDir();
+		if($folder === '.' || $plugins === '')
+		{
+			return false;
+		}
+		
+		$root = realpath($plugins);
+		$real = realpath($plugins . DIRECTORY_SEPARATOR . $folder);
+		if($root === false || $real === false)
+		{
+			return false;
+		}
+		
+		return str_starts_with($real . DIRECTORY_SEPARATOR, rtrim($root, '/\\') . DIRECTORY_SEPARATOR) === false;
+	}
+	
+	/**
+	 * register_deactivation_hook's part (Lifecycle::deactivate()): $plugin's
+	 * cached offer gone from the update_plugins site transient, response and
+	 * no_update alike, every other plugin's kept. Deactivated, the plugin's
+	 * filters are gone, and an offer still cached would be installed
+	 * unverified. The transient is written only when it held an entry of
+	 * $plugin; a failure leaves it as it was, a deactivation never fails on
+	 * its account
+	 */
+	public static function withdraw(
+		string $plugin,
+	): void
+	{
+		try
+		{
+			$offers = get_site_transient('update_plugins');
+			if(is_object($offers) === false)
+			{
+				return;
+			}
+			
+			$held = false;
+			foreach(['response', 'no_update'] as $part)
+			{
+				if(is_array($offers->{$part} ?? null) && array_key_exists($plugin, $offers->{$part}))
+				{
+					unset($offers->{$part}[$plugin]);
+					$held = true;
+				}
+			}
+			
+			if($held)
+			{
+				set_site_transient('update_plugins', $offers);
+			}
+		}
+		catch(Throwable)
+		{
+			// the offer stays; WordPress asks again within twelve hours
+		}
 	}
 	
 	/**

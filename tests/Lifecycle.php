@@ -45,6 +45,7 @@ use const DIRECTORY_SEPARATOR;
 use const PHP_BINARY;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress-extra.file.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php';
 
 /**
@@ -383,6 +384,33 @@ class Lifecycle extends Test
 		return count($sender->said) === 1
 			&& $kept['detect'] === true
 			&& $off['detect'] === false;
+	}
+	
+	/**
+	 * RULE: a deactivation withdraws the plugin's cached update offer, on a
+	 * network's site as on a single site: deactivated, the plugin verifies no
+	 * update and keeps no folder. Falsify: leave Updater::withdraw() out of
+	 * deactivate() — the offer stays for "update now" on the Plugins screen.
+	 */
+	public function aDeactivationWithdrawsThePluginsUpdateOffer(): bool
+	{
+		$cached = static fn(): object => (object)[
+			'response' => ['ovos-codesafe/ovos-codesafe.php' => (object)['slug' => 'ovos-codesafe', 'new_version' => '9.9.9']],
+			'no_update' => ['hello.php' => (object)['slug' => 'hello']],
+		];
+		$GLOBALS['wp']['site_transients']['update_plugins'] = $cached();
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$single = $GLOBALS['wp']['site_transients']['update_plugins'];
+		
+		$GLOBALS['wp']['multisite'] = true;
+		$GLOBALS['wp']['main_site'] = false;
+		$GLOBALS['wp']['site_transients']['update_plugins'] = $cached();
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$network = $GLOBALS['wp']['site_transients']['update_plugins'];
+		
+		return $single->response === [] && isset($single->no_update['hello.php'])
+			&& $network->response === [] && isset($network->no_update['hello.php'])
+			&& ($GLOBALS['wp']['site_transients_written'] ?? []) === ['update_plugins', 'update_plugins'];
 	}
 	
 	/** a Sender that records what it was told, with the consent's detect as it stood at that moment */

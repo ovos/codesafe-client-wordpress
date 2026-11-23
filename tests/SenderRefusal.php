@@ -24,6 +24,7 @@ use function wp_shim_reset;
 use const DIRECTORY_SEPARATOR;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress-extra.file.php';
 
 /**
  * Sender::reportRefusal and the site's word on how much one matters (codesafe
@@ -430,5 +431,38 @@ class SenderRefusal extends Test
 		return $notFound === [[], [], $miss, $miss, $miss, $miss]
 			&& $unhandled === ['route' => '__unmatched']
 			&& $handled === ['route' => '/admin/ajax/zz'];
+	}
+	
+	/**
+	 * RULE: the route a report carries is the rollup's name for the request,
+	 * never its URI: a search for an address is `/search`. Falsify: append the
+	 * URI to the name, or send the URI in its place — the address rides
+	 * context.route.
+	 */
+	public function theRouteAReportCarriesIsTheNameNeverTheUri(): bool
+	{
+		$sender = $this->webSender();
+		$saved = $_SERVER['REQUEST_URI'] ?? null;
+		$_SERVER['REQUEST_URI'] = '/?s=user%40example.com';
+		$GLOBALS['wp']['did']['wp'] = 1;
+		$GLOBALS['wp']['query'] = ['search' => true, 'vars' => ['s' => 'user@example.com']];
+		
+		try
+		{
+			$named = $sender->named(200);
+		}
+		finally
+		{
+			if($saved === null)
+			{
+				unset($_SERVER['REQUEST_URI']);
+			}
+			else
+			{
+				$_SERVER['REQUEST_URI'] = $saved;
+			}
+		}
+		
+		return $named === ['route' => '/search'];
 	}
 }
