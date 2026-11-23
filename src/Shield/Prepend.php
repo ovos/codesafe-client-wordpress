@@ -6,6 +6,7 @@ namespace Ovos\Codesafe\Shield;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
+use Ovos\Codesafe\Shield\Platform;
 use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Wordpress;
 use stdClass;
@@ -43,9 +44,11 @@ use function has_filter;
 use function header;
 use function headers_sent;
 use function http_response_code;
+use function implode;
 use function in_array;
 use function inet_pton;
 use function ini_get;
+use function interface_exists;
 use function is_array;
 use function is_dir;
 use function is_file;
@@ -107,8 +110,9 @@ try
 		require_once __DIR__ . DIRECTORY_SEPARATOR . 'Kernel.php';
 	}
 	// WordPress's kernel module, right after the kernel and by path: it implements the
-	// kernel's Platform, which no autoloader finds, and the stubs include this file with none
-	if(class_exists(Wordpress::class, false) === false && is_file(__DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php'))
+	// kernel's Platform, which no autoloader finds, and the stubs include this file with none;
+	// another plugin's kernel older than Platform (php-library up to v8.5.46) takes no module at all
+	if(class_exists(Wordpress::class, false) === false && interface_exists(Platform::class, false) && is_file(__DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php'))
 	{
 		require_once __DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php';
 	}

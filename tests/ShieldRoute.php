@@ -23,18 +23,22 @@ use WP_REST_Response;
 use WP_REST_Server;
 
 use function array_diff;
+use function array_intersect_key;
 use function array_map;
 use function basename;
 use function count;
 use function dirname;
 use function explode;
 use function fclose;
+use function filesize;
 use function getenv;
 use function in_array;
 use function intdiv;
+use function is_array;
 use function is_dir;
 use function is_file;
 use function is_resource;
+use function is_string;
 use function json_decode;
 use function json_encode;
 use function ksort;
@@ -47,6 +51,7 @@ use function scandir;
 use function str_contains;
 use function str_ends_with;
 use function str_replace;
+use function str_starts_with;
 use function stream_get_contents;
 use function sys_get_temp_dir;
 use function time;
@@ -371,12 +376,15 @@ class ShieldRoute extends Test
 	
 	/**
 	 * RULE: the route is judged only beside a kernel and a module that read
-	 * it — Kernel::routed() and the module's OPTION_ROUTE — another plugin's
-	 * older copy loaded first leaving the URL reading alone, which the
-	 * settings line then says; and only for a request plugins_loaded judged.
-	 * Falsify: drop the gate — beside a module that ignores the option the
-	 * hook judges the dispatch's URI as a route, and beside an older kernel
-	 * it throws on every REST request.
+	 * it — Kernel::routed() and the module's OPTION_ROUTE and OPTION_METHODS
+	 * (routeReady()) — another plugin's older copy loaded first leaving the
+	 * URL reading alone, which the settings line then says; and only for a
+	 * request plugins_loaded judged. Falsify: let routeReady() answer true
+	 * without any one of the three — the settings line says nothing of the
+	 * URL reading beside such a copy; or read a dispatch plugins_loaded did
+	 * not judge — it is read against no request. The hook's own routeReady()
+	 * gate changes no answer here: without it the dispatch's reading throws
+	 * beside such a copy, and the hook's catch hands the response back.
 	 */
 	public function theRouteIsJudgedOnlyWhereTheKernelAndModuleReadIt(): bool
 	{
@@ -447,14 +455,172 @@ class ShieldRoute extends Test
 	 * the adapter reads without asking — Facts::fromServer()'s `request`
 	 * argument, Facts::normalPath(), Kernel::BODY_MAX — and the class that
 	 * lacks it is named; one with all three is not, nor is a kernel not
-	 * loaded at all; the kernel loaded here has them all. Falsify: drop any
-	 * one of the three — a kernel without it is judged and throws on every
-	 * request; or answer for a kernel that is not loaded — a site whose
-	 * upgrade is still copying the files is told another plugin's copy is
-	 * too old.
+	 * loaded at all; the kernel loaded here has them all. While the module
+	 * loaded is this plugin's own file, Facts lacking any one member that
+	 * module reads unasked — appMethod(), kept(), raw(), RAW_CAP — is too old
+	 * too; beside another copy's module, or none, it is not. Falsify: drop
+	 * any one of them — a kernel without it is judged and throws on every
+	 * request; or ask the module's members whatever module is loaded —
+	 * php-library v8.5.48 to v8.5.50 beside their own module go off; or
+	 * answer for a kernel that is not loaded — a site whose upgrade is still
+	 * copying the files is told another plugin's copy is too old.
 	 */
 	public function aKernelIsTooOldByAnyMemberItLacks(): bool
 	{
+		$module = new class
+		{
+		};
+		$reads = [
+			'appMethod' => new class
+			{
+				public const RAW_CAP = 1;
+				
+				public static function fromServer(
+					array $server,
+					?array $request = null,
+				): void
+				{
+				}
+				
+				public static function normalPath(
+					string $path,
+				): string
+				{
+					return $path;
+				}
+				
+				public function kept(): void
+				{
+				}
+				
+				public function raw(): void
+				{
+				}
+			},
+			'kept' => new class
+			{
+				public const RAW_CAP = 1;
+				
+				public static function fromServer(
+					array $server,
+					?array $request = null,
+				): void
+				{
+				}
+				
+				public static function normalPath(
+					string $path,
+				): string
+				{
+					return $path;
+				}
+				
+				public function appMethod(): void
+				{
+				}
+				
+				public function raw(): void
+				{
+				}
+			},
+			'raw' => new class
+			{
+				public const RAW_CAP = 1;
+				
+				public static function fromServer(
+					array $server,
+					?array $request = null,
+				): void
+				{
+				}
+				
+				public static function normalPath(
+					string $path,
+				): string
+				{
+					return $path;
+				}
+				
+				public function appMethod(): void
+				{
+				}
+				
+				public function kept(): void
+				{
+				}
+			},
+			'RAW_CAP' => new class
+			{
+				public static function fromServer(
+					array $server,
+					?array $request = null,
+				): void
+				{
+				}
+				
+				public static function normalPath(
+					string $path,
+				): string
+				{
+					return $path;
+				}
+				
+				public function appMethod(): void
+				{
+				}
+				
+				public function kept(): void
+				{
+				}
+				
+				public function raw(): void
+				{
+				}
+			},
+			'none' => new class
+			{
+				public const RAW_CAP = 1;
+				
+				public static function fromServer(
+					array $server,
+					?array $request = null,
+				): void
+				{
+				}
+				
+				public static function normalPath(
+					string $path,
+				): string
+				{
+					return $path;
+				}
+				
+				public function appMethod(): void
+				{
+				}
+				
+				public function kept(): void
+				{
+				}
+				
+				public function raw(): void
+				{
+				}
+			},
+		];
+		$lacking = [];
+		foreach($reads as $lacks => $facts)
+		{
+			// the stand-in module is declared in this file: the module loaded from it is "this plugin's own", from any other another copy's
+			$lacking[$lacks] = [Adapter::tooOld(Kernel::class, $facts::class, $module::class, __FILE__) !== '',
+				Adapter::tooOld(Kernel::class, $facts::class, $module::class, __DIR__ . DIRECTORY_SEPARATOR . 'Shield.php') !== '',
+				Adapter::tooOld(Kernel::class, $facts::class, 'Tests\\NoModuleLoaded', __FILE__) !== ''];
+		}
+		if($lacking !== ['appMethod' => [true, false, false], 'kept' => [true, false, false], 'raw' => [true, false, false], 'RAW_CAP' => [true, false, false],
+			'none' => [false, false, false]])
+		{
+			return false;
+		}
 		$kernel = new class
 		{
 			public const BODY_MAX = 1;
@@ -513,12 +679,15 @@ class ShieldRoute extends Test
 			}
 		};
 		
+		// the adapter's own reads, beside another copy's module
+		$other = 'Tests\\NoModuleLoaded';
+		
 		return Adapter::tooOld() === '' && Adapter::tooOld(Kernel::class, Facts::class) === ''
-			&& Adapter::tooOld($kernel::class, $facts::class) === ''
-			&& Adapter::tooOld($kernel::class, $withoutRequest::class) === $withoutRequest::class
-			&& Adapter::tooOld($kernel::class, $withoutNormalPath::class) === $withoutNormalPath::class
-			&& Adapter::tooOld($kernel::class, $withoutFromServer::class) === $withoutFromServer::class
-			&& Adapter::tooOld($olderKernel::class, $facts::class) === $olderKernel::class
+			&& Adapter::tooOld($kernel::class, $facts::class, $other) === ''
+			&& Adapter::tooOld($kernel::class, $withoutRequest::class, $other) === $withoutRequest::class
+			&& Adapter::tooOld($kernel::class, $withoutNormalPath::class, $other) === $withoutNormalPath::class
+			&& Adapter::tooOld($kernel::class, $withoutFromServer::class, $other) === $withoutFromServer::class
+			&& Adapter::tooOld($olderKernel::class, $facts::class, $other) === $olderKernel::class
 			&& Adapter::tooOld('Tests\\NoKernelLoaded', $facts::class) === ''
 			&& Adapter::tooOld($kernel::class, 'Tests\\NoFactsLoaded') === '';
 	}
@@ -575,11 +744,12 @@ class ShieldRoute extends Test
 	 * RULE: a kernel older than the adapter that still has what it reads —
 	 * php-library v8.5.48's shape: no sealKey(), isRefused(), decodeUri(),
 	 * originForm() or route reading, but fromServer()'s `request`,
-	 * normalPath() and BODY_MAX — is not too old: a block is refused with
-	 * one report, its hit is counted, a nudge forces the pull, and the
-	 * settings line keeps the route sentence. Falsify: count sealKey() or
-	 * isRefused() among the members asked — beside php-library v8.5.48 to
-	 * v8.5.50 and plugin 1.0.1 the Shield goes off.
+	 * normalPath() and BODY_MAX — beside a module of its own, loaded from its
+	 * own copy, is not too old: a block is refused with one report, its hit
+	 * is counted, a nudge forces the pull, and the settings line keeps the
+	 * route sentence. Falsify: count sealKey() or isRefused() among the
+	 * members asked — beside php-library v8.5.48 to v8.5.50 and plugin 1.0.1
+	 * with their own module the Shield goes off.
 	 */
 	public function aWorkingOlderKernelIsNotTooOld(): bool
 	{
@@ -589,6 +759,176 @@ class ShieldRoute extends Test
 			'shape' => ['request' => true, 'normalPath' => true, 'BODY_MAX' => true, 'sealKey' => false, 'isRefused' => false, 'routed' => false],
 			'fits' => '', 'route' => true, 'block' => Verdict::BLOCK, 'reports' => [[Verdict::KIND_BLOCK, 31]], 'hits' => 1, 'nudged' => true,
 		];
+	}
+	
+	/**
+	 * RULE: beside a released kernel loaded first — the plugin's own 1.0.0
+	 * to 1.0.3 as their git tags hold them, each in a process of its own —
+	 * with this plugin's module, as the adapter loads it where the other copy
+	 * brought none, the Shield judges what the pair can judge and says off
+	 * where it cannot: 1.0.0 lacks what the adapter reads, 1.0.1 what the
+	 * module reads on every request (Facts::appMethod()), and nothing is
+	 * judged beside either; 1.0.1 beside its own module, 1.0.2 and 1.0.3
+	 * block with one report. Beside 1.0.1 the consent carries no seal and
+	 * the settings line counts the rules the store holds, unsealed; every
+	 * line ends its sentence before the route sentence; no request raises a
+	 * warning. Falsify: leave the module's reads out of tooOld() — beside
+	 * 1.0.1 every request passes through a module that throws; call
+	 * sealKey() whatever the kernel — the consent throws and the line says
+	 * no ruleset; read a tally that answers nothing as a list — a warning on
+	 * every request beside 1.0.2.
+	 */
+	public function aReleasedKernelIsJudgedOrSaidTooOld(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-released-' . uniqid();
+		mkdir($dir, 0700, true);
+		try
+		{
+			$answers = [];
+			foreach([['v1.0.0', false], ['v1.0.1', false], ['v1.0.1', true], ['v1.0.2', false], ['v1.0.3', false]] as [$tag, $own])
+			{
+				$answers[$tag . ($own ? ' own' : '')] = $this->stage('real-older', PHP_BINARY, ['kernel' => $this->released($tag, 'src/Shield/Kernel.php', $dir),
+					'module' => $own ? $this->released($tag, 'src/Shield/Wordpress.php', $dir) : ''], $dir);
+			}
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		$off = static fn(array $answer): bool => str_starts_with($answer['status'], 'off — another plugin, a must-use plugin or a drop-in loaded an older copy');
+		$judged = static fn(array $answer): bool => str_starts_with($answer['status'], '3 rules live, 2 of them set to BLOCK — ')
+			&& str_contains($answer['status'], ' is answered 403.' . Adapter::routeLine(false));
+		$nothing = ['block' => null, 'reports' => [], 'warnings' => []];
+		$blocked = ['lacks' => '', 'block' => Verdict::BLOCK, 'reports' => [[Verdict::KIND_BLOCK, 31]], 'warnings' => []];
+		$read = static fn(array $answer): array => array_intersect_key($answer, ['kernel' => 0, 'module' => 0, 'lacks' => 0, 'block' => 0, 'reports' => 0, 'sealed' => 0,
+			'warnings' => 0]);
+		
+		return $read($answers['v1.0.0']) == ['kernel' => 'older', 'module' => 'plugin', 'lacks' => Facts::class, 'sealed' => false] + $nothing && $off($answers['v1.0.0'])
+			&& $read($answers['v1.0.1']) == ['kernel' => 'older', 'module' => 'plugin', 'lacks' => Facts::class, 'sealed' => false] + $nothing && $off($answers['v1.0.1'])
+			&& $read($answers['v1.0.1 own']) == ['kernel' => 'older', 'module' => 'older', 'sealed' => false] + $blocked && $judged($answers['v1.0.1 own'])
+			&& $read($answers['v1.0.2']) == ['kernel' => 'older', 'module' => 'plugin', 'sealed' => true] + $blocked && $judged($answers['v1.0.2'])
+			&& $read($answers['v1.0.3']) == ['kernel' => 'older', 'module' => 'plugin', 'sealed' => true] + $blocked && $judged($answers['v1.0.3']);
+	}
+	
+	/**
+	 * RULE: beside a kernel too old for the adapter, loaded first, the
+	 * plugin still writes its must-use file while the Shield is on — it
+	 * needs no kernel — and the next request, which WordPress starts with
+	 * that file, loads the plugin's own kernel and module before the older
+	 * copy, which php-library's loader then leaves out: that request is
+	 * judged, a block refused with one report. Falsify: write the file only
+	 * after the too-old gate, or after the consent — beside plugin 1.0.1's
+	 * kernel it is never written, and every request stays unjudged.
+	 */
+	public function theMustUseFileCuresAKernelTooOld(): bool
+	{
+		$binary = $this->cgiBinary();
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-cure-' . uniqid();
+		mkdir($dir, 0700, true);
+		try
+		{
+			$kernel = $this->released('v1.0.1', 'src/Shield/Kernel.php', $dir);
+			// a site of its own: the stage clears its `site` folder on the way out, and the next request needs the must-use file
+			$written = $this->stage('real-older-sync', $binary, ['kernel' => $kernel, 'site' => $dir . DIRECTORY_SEPARATOR . 'cured'], $dir);
+			$next = is_string($written['mu'] ?? null) && $written['mu'] !== '' ? $this->stage('real-older-cured', PHP_BINARY, ['kernel' => $kernel, 'mu' => $written['mu']], $dir) : null;
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		
+		return ($written['lacks'] ?? null) === Facts::class && is_array($next)
+			&& array_intersect_key($next, ['kernel' => 0, 'module' => 0, 'lacks' => 0, 'block' => 0, 'reports' => 0, 'warnings' => 0])
+				== ['kernel' => 'plugin', 'module' => 'plugin', 'lacks' => '', 'block' => Verdict::BLOCK, 'reports' => [[Verdict::KIND_BLOCK, 31]], 'warnings' => []];
+	}
+	
+	/**
+	 * RULE: the must-use file is kept while the Shield judges — detection
+	 * on, the kill constant not set, the site connected — and taken away
+	 * as soon as any one of them is not. Falsify: keep it under the kill
+	 * constant, with detection off or before the site is connected — the
+	 * layer before the other plugins loads where the owner switched it off.
+	 */
+	public function theMustUseFileIsKeptWhileTheShieldJudges(): bool
+	{
+		return $this->stage('mu-switches', $this->cgiBinary()) === [true, false, true, false, false];
+	}
+	
+	/**
+	 * RULE: beside a kernel without Platform (php-library up to v8.5.46),
+	 * neither the adapter nor Prepend.php includes the plugin's module, which
+	 * implements Platform: no Error is thrown and caught on every request.
+	 * Falsify: drop either guard — that file includes the module, and its
+	 * class declaration throws.
+	 */
+	public function aKernelWithoutPlatformLoadsNoModule(): bool
+	{
+		return $this->stage('no-platform') === ['platform' => false, 'included' => false, 'module' => false];
+	}
+	
+	/**
+	 * RULE: a header the handler is handed is read as WordPress reads it
+	 * (WP_REST_Request::get_header()): its values joined with `,` — a batch's
+	 * item may send a list — as the module reads the item at the batch's
+	 * call. Falsify: read the first value alone — `["a", "evil"]` hides `evil`
+	 * from a header rule at the item's own call.
+	 */
+	public function aDispatchsHeaderIsItsValuesJoined(): bool
+	{
+		$reports = [];
+		$adapter = $this->adapter($reports, $this->store([$this->vpatch(58, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'],
+			['target' => 'header:X-Foo', 'test' => 'contains', 'value' => 'evil']])]));
+		$adapter->judgeRequest([$this->server('GET', '/'), [], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		$handler = ['methods' => ['POST' => true]];
+		
+		return self::refused($adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', [], ['X-Foo' => ['a', 'evil']])))
+			&& $adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', [], ['X-Foo' => ['a', 'b']])) === null
+			&& $this->reported($reports) === [[Verdict::KIND_BLOCK, 58]] && $reports[0][2]['matched'] === 'a,evil';
+	}
+	
+	/**
+	 * RULE: a batch's item carries its body as parameters, no JSON of its
+	 * own: at the item's call a json: condition reads them, as the module
+	 * reads the item at the batch's call (Wordpress::subRequest()). Falsify:
+	 * read the body and WordPress's JSON alone — the item's `json:` payload
+	 * is never read at its own call.
+	 */
+	public function aBatchItemsJsonIsItsBodyAtItsCall(): bool
+	{
+		$reports = [];
+		$adapter = $this->adapter($reports, $this->store([$this->vpatch(59, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'],
+			['target' => 'json:x', 'test' => 'contains', 'value' => 'evil']])]));
+		$adapter->judgeRequest([$this->server('GET', '/'), [], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		$handler = ['methods' => ['POST' => true]];
+		
+		return self::refused($adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', ['x' => 'evil'])))
+			&& $adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', ['x' => 'fine'])) === null;
+	}
+	
+	/**
+	 * RULE: a verdict at the handler that is new in part — one rule of it
+	 * reported at plugins_loaded, two found only on the route — reports each
+	 * rule it has not reported yet, the rest beside the first. Falsify: keep
+	 * the first new rule alone — the third rule's observe never reaches
+	 * codesafe.
+	 */
+	public function aVerdictNewInPartReportsEachNewRule(): bool
+	{
+		$reports = [];
+		$route = ['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'];
+		$adapter = $this->adapter($reports, $this->store([
+			$this->vpatch(71, 'observe', [['any' => [$route, ['target' => 'query:k', 'test' => 'equals', 'value' => 'evil']]], self::evil()]),
+			$this->vpatch(72, 'observe', [$route, self::evil()]),
+			$this->vpatch(73, 'observe', [$route, self::evil()]),
+		]));
+		// a NUL Caddy cuts PATH_INFO at: the URL names no route, the query names rule 71 alone
+		$adapter->judgeRequest([$this->server('POST', '/index.php/wp-json/fx/v1/save%00x?k=evil'), ['k' => 'evil'], ['x' => 'evil'], [], []], self::anonymous(), self::IP,
+			'wp-json');
+		$early = $this->reported($reports);
+		$reports = [];
+		$adapter->judgeRoute(null, ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
+		
+		return $early === [[Verdict::KIND_OBSERVE, 71]] && $this->reported($reports) === [[Verdict::KIND_OBSERVE, 72], [Verdict::KIND_OBSERVE, 73]];
 	}
 	
 	/**
@@ -1214,19 +1554,26 @@ class ShieldRoute extends Test
 	
 	/**
 	 * tests/files/adapter-stage.file.php in a process of its own ($binary:
-	 * PHP_BINARY, or php-cgi where judge() must run) in mode $mode, its
-	 * output decoded
+	 * PHP_BINARY, or php-cgi where judge() must run) in mode $mode, with the
+	 * fields $given adds, its output decoded. Its scratch directory is its
+	 * own and removed after it, or $dir, which the caller keeps and removes
 	 */
 	protected function stage(
 		string $mode,
 		string $binary = PHP_BINARY,
+		array $given = [],
+		?string $dir = null,
 	): mixed
 	{
 		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'adapter-stage.file.php';
-		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-stage-' . uniqid();
-		mkdir($dir, 0700, true);
+		$kept = $dir !== null;
+		$dir ??= sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-stage-' . uniqid();
+		if(is_dir($dir) === false)
+		{
+			mkdir($dir, 0700, true);
+		}
 		$cgi = str_contains(basename($binary), 'cgi');
-		$environment = ['OVOS_ADAPTER_STAGE' => (string)json_encode(['mode' => $mode, 'dir' => $dir])]
+		$environment = ['OVOS_ADAPTER_STAGE' => (string)json_encode(['mode' => $mode, 'dir' => $dir] + $given)]
 			+ ($cgi ? ['GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $file, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/x.php'] : []);
 		// Windows' own libraries need it in any process
 		if(getenv('SYSTEMROOT') !== false)
@@ -1243,13 +1590,60 @@ class ShieldRoute extends Test
 			fclose($pipes[2]);
 			proc_close($process);
 		}
-		foreach(array_diff((array)scandir($dir), ['.', '..']) as $left)
+		if($kept === false)
 		{
-			unlink($dir . DIRECTORY_SEPARATOR . $left);
+			self::clear($dir);
 		}
-		rmdir($dir);
 		
 		return json_decode($cgi ? (explode("\r\n\r\n", $output, 2)[1] ?? '') : $output, true);
+	}
+	
+	/** a scratch directory removed with everything in it */
+	protected static function clear(
+		string $dir,
+	): void
+	{
+		foreach(array_diff((array)scandir($dir), ['.', '..']) as $name)
+		{
+			$path = $dir . DIRECTORY_SEPARATOR . $name;
+			if(is_dir($path))
+			{
+				self::clear($path);
+			}
+			else
+			{
+				unlink($path);
+			}
+		}
+		rmdir($dir);
+	}
+	
+	/**
+	 * A file of one of the plugin's released versions, as its git tag holds
+	 * it, written under $dir; the test is skipped where git or the tag is not
+	 * there (a shallow checkout)
+	 */
+	protected function released(
+		string $tag,
+		string $file,
+		string $dir,
+	): string
+	{
+		$path = $dir . DIRECTORY_SEPARATOR . str_replace('.', '-', $tag) . '-' . basename($file);
+		$process = proc_open(['git', '-C', dirname(__DIR__), 'show', $tag . ':' . $file], [1 => ['file', $path, 'w'], 2 => ['pipe', 'w']], $pipes);
+		$status = 1;
+		if(is_resource($process))
+		{
+			stream_get_contents($pipes[2]);
+			fclose($pipes[2]);
+			$status = proc_close($process);
+		}
+		if($status !== 0 || is_file($path) === false || filesize($path) === 0)
+		{
+			throw new SkipException('No ' . $tag . ':' . $file . ' in this checkout.');
+		}
+		
+		return $path;
 	}
 	
 	/** php-cgi beside this PHP, the SAPI a site's plugins_loaded runs in; the test is skipped without one */

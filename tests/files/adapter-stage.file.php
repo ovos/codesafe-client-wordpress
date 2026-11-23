@@ -36,7 +36,22 @@ declare(strict_types=1);
  *   queued, and tick();
  * - `older-fits`: the kernel and module shaped as php-library v8.5.48's —
  *   the `too-old` shape with fromServer()'s `request`, normalPath() and
- *   BODY_MAX — judging a block, the settings line, the hits and a nudge.
+ *   BODY_MAX — judging a block, the settings line, the hits and a nudge;
+ * - `real-older`: a released kernel (`kernel`, a file the test took from
+ *   git) loaded first, and its own module where `module` names one, else
+ *   the plugin's as the adapter loads it: a block judged, the settings
+ *   line, the consent's seal and every warning raised;
+ * - `real-older-sync` (php-cgi): the same kernel and the plugin's module,
+ *   then syncPrepend() on a site under `site`: whether the must-use file
+ *   was written;
+ * - `real-older-cured`: the next request on that site — the must-use file
+ *   (`mu`) first, then the released kernel only where no kernel is loaded,
+ *   as php-library's loader does — judging as `real-older`;
+ * - `no-platform`: a kernel without Platform, as php-library's up to
+ *   v8.5.46: whether the adapter and Prepend.php include the module;
+ * - `mu-switches` (php-cgi): syncPrepend() with the plugin's own kernel
+ *   as the Shield is on, killed, on, detection off, not connected: whether
+ *   the must-use file is there after each.
  *
  * Prints what reached the Sender, or the kernel's reporter, as JSON.
  *
@@ -50,11 +65,13 @@ use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
+use Ovos\Codesafe\Shield\Platform;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
+use ReflectionClass;
 use ReflectionMethod;
 use ReflectionParameter;
 use Throwable;
@@ -70,11 +87,13 @@ use function defined;
 use function dirname;
 use function file_get_contents;
 use function file_put_contents;
+use function get_included_files;
 use function getenv;
 use function getmypid;
 use function implode;
 use function in_array;
 use function intdiv;
+use function interface_exists;
 use function is_dir;
 use function is_file;
 use function json_decode;
@@ -84,10 +103,14 @@ use function mkdir;
 use function preg_replace;
 use function preg_replace_callback;
 use function property_exists;
+use function realpath;
+use function restore_error_handler;
 use function rmdir;
 use function scandir;
+use function set_error_handler;
 use function spl_autoload_register;
 use function str_ends_with;
+use function str_repeat;
 use function str_replace;
 use function str_starts_with;
 use function substr;
@@ -97,6 +120,8 @@ use function unlink;
 use const DIRECTORY_SEPARATOR;
 
 $given = json_decode((string)getenv('OVOS_ADAPTER_STAGE'), true);
+// the site a stage that syncs the early layers writes under, unless the test keeps one of its own
+$given['site'] ??= $given['dir'] . DIRECTORY_SEPARATOR . 'site';
 $src = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
 
 if($given['mode'] === 'older-kernel')
@@ -111,6 +136,28 @@ if($given['mode'] === 'older-kernel')
 if($given['mode'] === 'older-prepend')
 {
 	require __DIR__ . DIRECTORY_SEPARATOR . 'older-prepend.file.php';
+}
+// a released kernel loaded first, as another plugin's copy, and its own module where the test took one too
+$released = in_array($given['mode'], ['real-older', 'real-older-sync', 'real-older-cured'], true);
+if($given['mode'] === 'real-older-sync' || $given['mode'] === 'mu-switches')
+{
+	$content = $given['site'] . DIRECTORY_SEPARATOR . 'wp-content';
+	define('WP_CONTENT_DIR', $content);
+	define('WPMU_PLUGIN_DIR', $content . DIRECTORY_SEPARATOR . 'mu-plugins');
+}
+if($given['mode'] === 'real-older-cured')
+{
+	// WordPress loads the must-use plugins before the others: the file the plugin wrote first, then the older copy as
+	// php-library's loader takes it, only where no kernel is loaded yet
+	require $given['mu'];
+}
+if($released && class_exists(Kernel::class, false) === false)
+{
+	require $given['kernel'];
+	if(($given['module'] ?? '') !== '')
+	{
+		require $given['module'];
+	}
 }
 // the members a kernel or a module of an older shape lacks, renamed out of reach; the rest of the file works as it is
 $gone = static fn(string ...$members): string => '~\b(' . implode('|', $members) . ')\b~';
@@ -129,6 +176,8 @@ $renamed = match($given['mode'])
 			'~\bsealKey\(~' => 'sealKeyGone('],
 		'Wordpress' => [$gone('normalPath', 'decodeUri', 'originForm', 'OPTION_ROUTE', 'OPTION_METHODS') => '$1Gone'],
 	],
+	// no module of the plugin's can implement a Platform that is not there
+	'no-platform' => ['Kernel' => [$gone('Platform') => '$1Gone']],
 	default => [],
 };
 // the module implements its kernel's Platform: the kernel comes first
@@ -182,6 +231,11 @@ $config = new class extends Config
 {
 	public string $key = 'stage-key';
 	
+	/** the site owner's detection switch and the kill constant, which a stage may turn */
+	public bool $detects = true;
+	
+	public bool $kills = false;
+	
 	public function __construct()
 	{
 	}
@@ -203,7 +257,7 @@ $config = new class extends Config
 	
 	public function shieldDetect(): bool
 	{
-		return true;
+		return $this->detects;
 	}
 	
 	public function shieldEnforce(): bool
@@ -213,7 +267,7 @@ $config = new class extends Config
 	
 	public function shieldKill(): bool
 	{
-		return false;
+		return $this->kills;
 	}
 	
 	public function ownsSharedStore(): bool
@@ -278,7 +332,7 @@ $vpatch = static fn(int $id, string $mode, string $target, string $value, string
 	'conditions' => [['target' => $target, 'test' => $target === 'rest' ? 'equals' : 'prefix', 'value' => $value], ['target' => 'body:x', 'test' => 'contains', 'value' => 'evil']]];
 $rules = match($given['mode'])
 {
-	'older-verdict', 'older-fits', 'too-old', 'too-old-judge' => [$vpatch(31, 'block', 'path', '/wp-json/fx/v1/save'), $vpatch(32, 'observe', 'path', '/wp-json/fx/v1/obs'),
+	'older-verdict', 'older-fits', 'too-old', 'too-old-judge', 'real-older', 'real-older-sync', 'real-older-cured' => [$vpatch(31, 'block', 'path', '/wp-json/fx/v1/save'), $vpatch(32, 'observe', 'path', '/wp-json/fx/v1/obs'),
 		$vpatch(33, 'block', 'path', '/wp-json/fx/v1/held', 'anonymous')],
 	'older-module' => [$vpatch(34, 'block', 'rest', '/fx/v1/save')],
 	'marked-route' => [$vpatch(22, 'observe', 'rest', '/fx/v1/save')],
@@ -286,10 +340,15 @@ $rules = match($given['mode'])
 	default => [['id' => 21, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anonymous',
 		'conditions' => [['target' => 'path', 'test' => 'prefix', 'value' => '/wp-json/fx/v1/']]]],
 };
+// beside a released kernel the module is the one the adapter's own require leaves loaded, the plugin's or the kernel's own
+if($released)
+{
+	class_exists(Adapter::class);
+}
 // the modes that judge REST handlers judge with WordPress's module, as Adapter::kernel() builds the kernel
-$platforms = isset($rules[0]['conditions'][1]) ? [new Wordpress()] : [];
-// a shape before sealKey() keeps it under its renamed name: the store is sealed all the same
-$seal = method_exists(Kernel::class, 'sealKey') ? Kernel::sealKey('stage-key') : Kernel::sealKeyGone('stage-key');
+$platforms = isset($rules[0]['conditions'][1]) && ($released === false || class_exists(Wordpress::class, false)) ? [new Wordpress()] : [];
+// a shape before sealKey() keeps it under its renamed name: the store is sealed all the same; a released one before it seals nothing
+$seal = method_exists(Kernel::class, 'sealKey') ? Kernel::sealKey('stage-key') : (method_exists(Kernel::class, 'sealKeyGone') ? Kernel::sealKeyGone('stage-key') : null);
 // the hits are counted in APCu, which a prefix switches on
 $store = new Store($given['dir'] . DIRECTORY_SEPARATOR . 'shield-stage-' . getmypid() . '.json', in_array($given['mode'], ['too-old', 'older-fits'], true) ? 'shield-stage:' : '');
 // the version a nudge compares against
@@ -308,7 +367,7 @@ $kernel = new Kernel('https://console.invalid', 'stage-key', $store, static func
 	) use (&$reports): void
 	{
 		$reports[] = [$kind, $extra['rule'] ?? 0];
-	}, sealKey: $seal, platforms: $platforms);
+	}, ...['platforms' => $platforms] + ($seal === null ? [] : ['sealKey' => $seal]));
 $adapter = new Adapter($config, $sender, $kernel);
 $anonymous = ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true];
 $handler = ['methods' => ['POST' => true]];
@@ -449,13 +508,67 @@ elseif($given['mode'] === 'older-fits')
 	$hits = 0;
 	foreach([-1, 0, 1] as $off)
 	{
-		$hits += $adapter->hits(intdiv(time(), 60) + $off)['sb:31'] ?? 0;
+		$hits+= $adapter->hits(intdiv(time(), 60) + $off)['sb:31'] ?? 0;
 	}
 	echo json_encode(['shape' => ['request' => in_array('request', array_map(static fn(ReflectionParameter $parameter): string => $parameter->getName(),
 		(new ReflectionMethod(Facts::class, 'fromServer'))->getParameters()), true), 'normalPath' => method_exists(Facts::class, 'normalPath'),
 		'BODY_MAX' => defined(Kernel::class . '::BODY_MAX'), 'sealKey' => method_exists(Kernel::class, 'sealKey'), 'isRefused' => method_exists(Ruleset::class, 'isRefused'),
 		'routed' => method_exists(Kernel::class, 'routed')], 'fits' => Adapter::tooOld(), 'route' => str_ends_with($status, Adapter::routeLine(false)),
 		'block' => $block?->outcome, 'reports' => $reports, 'hits' => $hits, 'nudged' => $adapter->nudge(str_repeat('b', 64))]);
+}
+elseif($given['mode'] === 'real-older' || $given['mode'] === 'real-older-cured')
+{
+	// whatever a request raises, which a site with WP_DEBUG logs on every request
+	$warnings = [];
+	set_error_handler(static function(int $level, string $message) use (&$warnings): bool
+	{
+		$warnings[] = $message;
+		
+		return true;
+	});
+	$block = $adapter->judgeRequest([$server('/wp-json/fx/v1/save'), [], ['x' => 'evil'], [], []], $anonymous, '203.0.113.9', 'wp-json');
+	$status = $adapter->status();
+	try
+	{
+		$sealed = Adapter::consentOf($config)['seal'] !== '';
+	}
+	catch(Throwable $thrown)
+	{
+		$sealed = 'thrown: ' . $thrown->getMessage();
+	}
+	restore_error_handler();
+	// the plugin's own file, or the released copy the test took
+	$whose = static fn(string $class): string => class_exists($class, false)
+		? (str_starts_with((string)realpath((string)(new ReflectionClass($class))->getFileName()), (string)realpath($src)) ? 'plugin' : 'older') : 'none';
+	echo json_encode(['kernel' => $whose(Kernel::class), 'module' => $whose(Wordpress::class), 'lacks' => Adapter::tooOld(), 'block' => $block?->outcome,
+		'reports' => $reports, 'status' => $status, 'sealed' => $sealed, 'warnings' => $warnings]);
+}
+elseif($given['mode'] === 'real-older-sync')
+{
+	Adapter::syncPrepend($config);
+	$mu = $given['site'] . '/wp-content/mu-plugins/' . Prepend::MU_PLUGIN;
+	echo json_encode(['lacks' => Adapter::tooOld(), 'mu' => is_file($mu) ? $mu : '']);
+}
+elseif($given['mode'] === 'mu-switches')
+{
+	// the must-use file after each request's sync: the Shield on, killed, on again, detection off, then a site not connected
+	$mu = $given['site'] . '/wp-content/mu-plugins/' . Prepend::MU_PLUGIN;
+	$kept = [];
+	foreach([[true, false, 'stage-key'], [true, true, 'stage-key'], [true, false, 'stage-key'], [false, false, 'stage-key'], [true, false, '']] as [$detects, $kills, $key])
+	{
+		[$config->detects, $config->kills, $config->key] = [$detects, $kills, $key];
+		Adapter::syncPrepend($config);
+		$kept[] = is_file($mu);
+	}
+	echo json_encode($kept);
+}
+elseif($given['mode'] === 'no-platform')
+{
+	// Prepend.php loads beside the adapter at the plugin's start, and requires the module on its own
+	class_exists(Prepend::class);
+	$module = realpath($src . 'Shield' . DIRECTORY_SEPARATOR . 'Wordpress.php');
+	echo json_encode(['platform' => interface_exists(Platform::class, false), 'included' => in_array($module, array_map(realpath(...), get_included_files()), true),
+		'module' => class_exists(Wordpress::class, false)]);
 }
 else
 {

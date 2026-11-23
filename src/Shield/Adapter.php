@@ -58,7 +58,9 @@ use function hash_equals;
 use function header;
 use function headers_sent;
 use function human_time_diff;
+use function implode;
 use function in_array;
+use function interface_exists;
 use function is_admin;
 use function is_array;
 use function is_dir;
@@ -138,8 +140,9 @@ try
 		require_once __DIR__ . DIRECTORY_SEPARATOR . 'Kernel.php';
 	}
 	// WordPress's kernel module (Wordpress.php, byte-identical as client-php/Shield/Wordpress.php),
-	// right after the kernel and by path: autoloaded first, it would not find the kernel's Platform
-	if(class_exists(Wordpress::class, false) === false && is_file(__DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php'))
+	// right after the kernel and by path: autoloaded first, it would not find the kernel's Platform;
+	// another plugin's kernel older than Platform (php-library up to v8.5.46) takes no module at all
+	if(class_exists(Wordpress::class, false) === false && interface_exists(Platform::class, false) && is_file(__DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php'))
 	{
 		require_once __DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php';
 	}
@@ -960,9 +963,10 @@ final class Adapter
 		$headers = [];
 		foreach((array)$request->get_headers() as $name => $values)
 		{
-			// WordPress keeps a header by its name lower-cased with `_` for `-`, its values a list: the first is the one read
-			$first = is_array($values) ? (array_values($values)[0] ?? '') : $values;
-			$headers[str_replace('_', '-', strtolower((string)$name))] = is_scalar($first) ? (string)$first : '';
+			// WordPress keeps a header by its name lower-cased with `_` for `-`, its values a list it reads joined with `,`
+			// (WP_REST_Request::get_header()): each a scalar as PHP writes it, anything else empty, as the module reads a batch's item
+			$headers[str_replace('_', '-', strtolower((string)$name))] = implode(',', array_map(static fn(mixed $one): string => is_scalar($one) ? (string)$one : '',
+				is_array($values) ? array_values($values) : [$values]));
 		}
 		// HEAD on a handler without a HEAD method runs its GET one (WP_REST_Server::match_request_to_handler())
 		$methods = $method === 'HEAD' && empty($handler['methods']['HEAD']) ? ['GET'] : [];
@@ -1174,33 +1178,42 @@ final class Adapter
 		bool $ready,
 	): string
 	{
-		return $ready ? '' : ' ' . __('REST requests are judged on their URL alone, not on the route WordPress matched: another plugin loaded an older copy of the Shield kernel or its WordPress module first.', 'ovos-codesafe');
+		return $ready ? '' : ' ' . __('REST requests are judged on their URL alone, not on the route WordPress matched: another plugin, a must-use plugin or a drop-in loaded an older copy of the Shield kernel or its WordPress module first.', 'ovos-codesafe');
 	}
 	
 	/**
 	 * The class of the kernel loaded that lacks a member this adapter reads
 	 * without asking first — Facts::fromServer()'s `request` argument
 	 * (facts()), Facts::normalPath() (servesRest(), through
-	 * Prepend::pathsOf()) and Kernel::BODY_MAX (transport()) — '' when it has
-	 * them all, or when no kernel is loaded at all. Another plugin's copy,
-	 * loaded first, that is this plugin's 1.0.0 or php-library's up to
-	 * v8.5.47 lacks all three, and every kernel before those lacks `request`:
-	 * beside one the Shield judges, pulls and counts nothing, and the
-	 * settings line says so (tooOldLine()). Read once a request; $kernel and
-	 * $facts stand in for the classes loaded
+	 * Prepend::pathsOf()) and Kernel::BODY_MAX (transport()) — or, while the
+	 * module loaded is this plugin's own (ownModule()), one that module reads
+	 * on every request without asking: Facts::appMethod(), kept(), raw() and
+	 * RAW_CAP. '' when it has them all, or when no kernel is loaded at all.
+	 * Another plugin's copy, loaded first, that is this plugin's 1.0.0 or
+	 * php-library's up to v8.5.47 lacks the first three, and every kernel
+	 * before those lacks `request`; this plugin's 1.0.1 and php-library's
+	 * v8.5.48 to v8.5.50, loaded without their own module (php-library's
+	 * default), lack the module's: beside one the Shield judges, pulls and
+	 * counts nothing, and the settings line says so (tooOldLine()). Read
+	 * once a request; $kernel, $facts and $module stand in for the classes
+	 * loaded, $own for this plugin's module file
 	 */
 	public static function tooOld(
 		string $kernel = Kernel::class,
 		string $facts = Facts::class,
+		string $module = Wordpress::class,
+		string $own = __DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php',
 	): string
 	{
-		return self::$older[$kernel . '|' . $facts] ??= self::lacking($kernel, $facts);
+		return self::$older[$kernel . '|' . $facts . '|' . $module . '|' . $own] ??= self::lacking($kernel, $facts, $module, $own);
 	}
 	
 	/** tooOld(), read now */
 	protected static function lacking(
 		string $kernel,
 		string $facts,
+		string $module,
+		string $own,
 	): string
 	{
 		// no kernel at all (an upgrade still copying its file): every hook fails open on its own
@@ -1214,8 +1227,33 @@ final class Adapter
 		{
 			return $facts;
 		}
+		if(defined($kernel . '::BODY_MAX') === false)
+		{
+			return $kernel;
+		}
+		// this plugin's module beside another plugin's kernel that came without one: the module's own unasked reads
+		$reads = method_exists($facts, 'appMethod') && method_exists($facts, 'kept') && method_exists($facts, 'raw') && defined($facts . '::RAW_CAP');
 		
-		return defined($kernel . '::BODY_MAX') ? '' : $kernel;
+		return $reads || self::ownModule($module, $own) === false ? '' : $facts;
+	}
+	
+	/** whether $module is loaded from $own, this plugin's module file, rather than from another plugin's copy */
+	protected static function ownModule(
+		string $module,
+		string $own,
+	): bool
+	{
+		try
+		{
+			$file = class_exists($module, false) ? (new ReflectionClass($module))->getFileName() : false;
+		}
+		catch(Throwable)
+		{
+			$file = false;
+		}
+		$own = realpath($own);
+		
+		return is_string($file) && $own !== false && realpath($file) === $own;
 	}
 	
 	/**
@@ -1229,12 +1267,12 @@ final class Adapter
 	{
 		if($file === '')
 		{
-			return __('off — another plugin loaded an older copy of the Shield\'s code first, too old for this plugin: no rules are pulled and no request is matched while it is loaded.', 'ovos-codesafe');
+			return __('off — another plugin, a must-use plugin or a drop-in loaded an older copy of the Shield\'s code first, too old for this plugin: no rules are pulled and no request is matched while it is loaded.', 'ovos-codesafe');
 		}
 		
 		return sprintf(
 			/* translators: %s: the file the older copy was loaded from, such as wp-content/plugins/another-plugin/vendor/…/Kernel.php */
-			__('off — another plugin loaded an older copy of the Shield\'s code first (%s), too old for this plugin: no rules are pulled and no request is matched while it is loaded.', 'ovos-codesafe'), $file);
+			__('off — another plugin, a must-use plugin or a drop-in loaded an older copy of the Shield\'s code first (%s), too old for this plugin: no rules are pulled and no request is matched while it is loaded.', 'ovos-codesafe'), $file);
 	}
 	
 	/**
@@ -1284,9 +1322,10 @@ final class Adapter
 		{
 			$kernel = $this->kernel();
 			$record = $kernel->store()->read();
-			// as the kernel judges by it: sealed under this site's key and pulled with its modules, else no ruleset at all
-			$ruleset = Ruleset::fromRecord($record, Kernel::sealKey($this->config->apiKey()),
-				array_map(static fn(Platform $platform): string => $platform->name(), $kernel->platforms()));
+			// as the kernel judges by it: sealed under this site's key and pulled with its modules, else no ruleset at all; another
+			// plugin's kernel without sealKey() (this plugin's 1.0.1, php-library's up to v8.5.50) reads its record unsealed
+			$ruleset = method_exists(Kernel::class, 'sealKey') ? Ruleset::fromRecord($record, Kernel::sealKey($this->config->apiKey()),
+				array_map(static fn(Platform $platform): string => $platform->name(), $kernel->platforms())) : Ruleset::fromRecord($record);
 		}
 		catch(Throwable)
 		{
@@ -1302,8 +1341,8 @@ final class Adapter
 		{
 			return __('no ruleset in use — the stored one is not sealed under this site\'s key (another key, an older plugin version, or not written by this plugin) and is ignored; the ruleset is pulled whole from codesafe at the end of this request.', 'ovos-codesafe');
 		}
-		// what the pull writes in a refused record's place while the console does not answer
-		if($ruleset->isRefused())
+		// what the pull writes in a refused record's place while the console does not answer; a kernel without isRefused() writes none
+		if(method_exists($ruleset, 'isRefused') && $ruleset->isRefused())
 		{
 			return __('no ruleset in use — the stored one was not sealed under this site\'s key and codesafe has not answered the pull that replaces it yet; it is asked again every five minutes.', 'ovos-codesafe');
 		}
@@ -1326,10 +1365,11 @@ final class Adapter
 		$blocking = $this->config->shieldEnforce()
 			? __('blocking ON — a request a rule set to BLOCK matches is answered 403', 'ovos-codesafe')
 			: __('blocking off — every match is reported, nothing is refused', 'ovos-codesafe');
+		// a sentence of its own: the line may go on with another (the route sentence, the unusable pull)
 		$line = sprintf(
 			/* translators: 1: number of live rules, 2: number of rules set to block, 3: when the ruleset was pulled, 4: the blocking state */
 			_n('%1$d rule live, %2$d of them set to BLOCK — %3$s · %4$s', '%1$d rules live, %2$d of them set to BLOCK — %3$s · %4$s', count($rules), 'ovos-codesafe'),
-			count($rules), $blocks, $pulled, $blocking);
+			count($rules), $blocks, $pulled, $blocking) . '.';
 		if($ruleset->usable === false)
 		{
 			$line .= ' ' . __('The last pull carried a ruleset this version cannot run; the rules above are the ones kept.', 'ovos-codesafe');
@@ -1580,10 +1620,12 @@ final class Adapter
 	 * The prepend layer kept fed (ovos/console docs/plans/shield-prepend.md):
 	 * the consent file with the two checkboxes, the kill constant and the store
 	 * prefix as this request read them, rewritten only when it changed, and
-	 * the stub the directive points at. Runs on every request whether or not
-	 * detection is on — an unticked box has to reach the layer too; beside a
-	 * kernel too old for this adapter (tooOld()) only for a site not
-	 * connected yet, whose consent needs no seal. Never throws
+	 * the stub the directive points at, and the must-use stage. Runs on every
+	 * request whether or not detection is on — an unticked box has to reach
+	 * the layer too. Beside a kernel too old for this adapter (tooOld()) the
+	 * must-use stage is kept all the same, since it loads this plugin's
+	 * kernel first from the next request on, and the rest only for a site
+	 * not connected yet, whose consent needs no seal. Never throws
 	 */
 	public static function syncPrepend(
 		Config $config,
@@ -1603,9 +1645,25 @@ final class Adapter
 			{
 				return;
 			}
+			$connected = $config->enabled() && $config->url() !== '' && $config->apiKey() !== '';
+			// the must-use stage: the judge before the other plugins load, kept while the Shield is on. It loads this plugin's
+			// own kernel before any other plugin's copy, so it is written before anything here needs a kernel: beside an older
+			// copy loaded first it is what makes this plugin's kernel the one loaded from the next request on
+			$judges = $config->shieldDetect() && $connected && $config->shieldKill() === false;
+			if(defined('WPMU_PLUGIN_DIR'))
+			{
+				if($judges)
+				{
+					Prepend::ensureMuPlugin($dir, (string)constant('WPMU_PLUGIN_DIR'));
+				}
+				else
+				{
+					Prepend::removeMuPlugin((string)constant('WPMU_PLUGIN_DIR'));
+				}
+			}
 			// a connected site's consent is sealed by Kernel::sealKey(), which another plugin's older kernel lacks:
 			// the early layers keep the consent they have, without a throw on every request
-			if(self::tooOld() !== '' && $config->enabled() && $config->url() !== '' && $config->apiKey() !== '')
+			if(self::tooOld() !== '' && $connected)
 			{
 				return;
 			}
@@ -1624,20 +1682,6 @@ final class Adapter
 			// the one ovos-console left: kept running this plugin, never deleted
 			// while named, since PHP fails every request whose prepend file is gone
 			Prepend::tendOldStub($dir, $stubDir, Prepend::status($stubDir, null, self::legacyStub() ?: null));
-			$judges = $consent['detect'] && $consent['kill'] === false;
-			// the mu-plugin stage (ovos/codesafe docs/plans/shield-auto-deploy.md P7.g):
-			// the judge before the other plugins load, kept while the Shield is on
-			if(defined('WPMU_PLUGIN_DIR'))
-			{
-				if($judges)
-				{
-					Prepend::ensureMuPlugin($dir, (string)constant('WPMU_PLUGIN_DIR'));
-				}
-				else
-				{
-					Prepend::removeMuPlugin((string)constant('WPMU_PLUGIN_DIR'));
-				}
-			}
 			// the REST prefix the early layers tell a REST request by, the login
 			// cookie the must-use stage checks and the uploads directories the
 			// guard refuses scripts under: known only once the other plugins and
@@ -1687,8 +1731,9 @@ final class Adapter
 			// the visitor's address behind a proxy the site trusts
 			'proxy_header' => $config->trustedProxyHeader(),
 			'proxies' => $config->trustedProxies(),
-			// the key kernel() seals the store under: the layer reads the record with it and the same modules (Prepend::platforms())
-			'seal' => $connected && class_exists(Kernel::class, false) ? Kernel::sealKey($config->apiKey()) : '',
+			// the key kernel() seals the store under: the layer reads the record with it and the same modules (Prepend::platforms());
+			// another plugin's kernel without sealKey() (this plugin's 1.0.1, php-library's up to v8.5.50) seals nothing
+			'seal' => $connected && class_exists(Kernel::class, false) && method_exists(Kernel::class, 'sealKey') ? Kernel::sealKey($config->apiKey()) : '',
 		];
 	}
 	

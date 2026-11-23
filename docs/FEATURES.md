@@ -455,10 +455,14 @@ The **Shield status** line on the settings page says what this site holds:
 how many rules are live and how many of them may block, when the ruleset was
 last pulled, and whether blocking is on — or why the Shield is off.
 
-When another plugin loads an older copy of the Shield's code first that is too
-old for this plugin (this plugin's 1.0.0, or the ovos php-library up to
-v8.5.47), the Shield judges, pulls and counts nothing, and the status line says
-so and names the file that copy came from.
+When another plugin, a must-use plugin or a drop-in loads an older copy of the
+Shield's code first that is too old for this plugin (this plugin's 1.0.0 or
+1.0.1, the ovos php-library up to v8.5.47, or v8.5.48 to v8.5.50 loaded
+without its WordPress module, as it loads by default), the Shield judges, pulls
+and counts nothing, and the status line says so and names the file that copy
+came from. While the Shield is switched on, the plugin keeps its must-use file
+all the same: it loads this plugin's own copy first from the next request on,
+unless a drop-in or an earlier must-use plugin loads the older one.
 
 The Shield needs the software inventory (the rules follow the findings) and
 the project's CVE switch in codesafe. Hits are counted into the traffic
@@ -1234,5 +1238,8 @@ and install like any directory plugin, straight from the release zip.
 - The check is fire-and-forget: an offline host, a rate-limited GitHub API or a missing asset just means "no update visible right now", never an error on your dashboard.
 - A successful answer is cached for twelve hours. **Check again** on the updates screen bypasses core's own cache; to also drop the plugin's, `wp transient delete ovos_codesafe_latest_release`.
 - **Updates keep the plugin's folder.** The release zip unpacks into `ovos-codesafe/`; on a site where the plugin sits in another folder (a GitHub source zip, a clone, a renamed folder), the update is moved to that folder's name before WordPress installs it, so the plugin stays active and its auto-update toggle is kept — on the update screen, the Plugins list, bulk updates and auto-updates. A package without `ovos-codesafe.php`, or a move the filesystem refuses, installs nothing. The update offer names that folder as its slug, which is where the auto-updater looks for the version to restore when an update breaks the site.
+- **No update through a link.** While the plugin's folder is a link (a symlink, or a Windows junction) to a folder outside the plugins directory, no update is offered: WordPress moves the folder aside and deletes it after the update, and through the link that empties the folder it points at. Update such a copy where it lives, with git or by hand.
 
-**Every release is signed, and the plugin verifies the signature before WordPress installs a byte**. The release workflow signs the zip — Ed25519, over the whole file — with a key that lives in a GitHub environment admitting release tags only, and publishes the signature beside the zip (`ovos-codesafe.zip.sig`). On update the plugin downloads both, verifies with `sodium_crypto_sign_verify_detached()` (WordPress bundles it for its own update signing, so it exists on every install) and hands WordPress the verified file. A package that does not verify is refused with a message on the update screen and nothing is installed; a release without a signature is not offered at all. There is no degraded mode. The public key is in the source (`Updater::PUBLIC_KEY`, `0d91f295…919c04`) and in [`RELEASE.md`](RELEASE.md).
+**Every release is signed, and while the plugin is active it verifies the signature before WordPress installs a byte**. The release workflow signs the zip — Ed25519, over the whole file — with a key that lives in a GitHub environment admitting release tags only, and publishes the signature beside the zip (`ovos-codesafe.zip.sig`). On update the plugin downloads both, verifies with `sodium_crypto_sign_verify_detached()` (WordPress bundles it for its own update signing, so it exists on every install) and hands WordPress the verified file. A package that does not verify is refused with a message on the update screen and nothing is installed; a release without a signature is not offered at all. There is no degraded mode. The public key is in the source (`Updater::PUBLIC_KEY`, `0d91f295…919c04`) and in [`RELEASE.md`](RELEASE.md).
+
+The signature check and the folder are the plugin's own work, so they happen only while WordPress has the plugin loaded: **a deactivated plugin is updated by WordPress alone**, unverified and into `ovos-codesafe/`. Deactivating the plugin therefore withdraws its cached update offer, and the offer comes back once the plugin is active again and has asked GitHub. An update WordPress runs with the plugin not loaded in some other way is not covered either: run `wp plugin update` without `--skip-plugins`, and on a multisite network activate the plugin network-wide or on the main site, since the network admin, where updates run, loads the network's plugins and the main site's, not those of the other sites.

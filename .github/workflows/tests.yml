@@ -27,9 +27,13 @@ jobs:
     
     name: PHP ${{ matrix.php-version }}
     steps:
+      # the release tags too: a test loads the kernels released before this one
       - name: Checkout Code
         uses: actions/checkout@v6
-      
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
       - name: Setup PHP ${{ matrix.php-version }}
         uses: shivammathur/setup-php@v2
         with:

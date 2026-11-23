@@ -46,6 +46,7 @@ use function base64_decode;
 use function count;
 use function explode;
 use function html_entity_decode;
+use function implode;
 use function in_array;
 use function is_array;
 use function is_infinite;
@@ -570,9 +571,10 @@ final class Wordpress implements Platform
 		$names = [];
 		foreach($headers as $name => $value)
 		{
-			// WordPress keeps a header's values as a list: the first is the one read, a scalar as PHP writes it, anything else empty
-			$first = is_array($value) ? (array_values($value)[0] ?? null) : $value;
-			$names[strtolower((string)$name)] = is_scalar($first) ? (string)$first : '';
+			// WordPress keeps a header by its name with `-` and `_` as one, a later such name in an earlier one's place, and reads
+			// its values joined with `,` (WP_REST_Request::get_header()): each a scalar as PHP writes it, anything else empty
+			$values = array_map(static fn(mixed $one): string => is_scalar($one) ? (string)$one : '', is_array($value) ? array_values($value) : [$value]);
+			$names[str_replace('_', '-', strtolower((string)$name))] = implode(',', $values);
 		}
 		
 		// the item's path as the batch sent it is the URI a payload rule reads decoded whole; at a dispatch the item is routed on that
