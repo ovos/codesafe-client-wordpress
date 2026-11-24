@@ -37,6 +37,7 @@ use function array_filter;
 use function array_map;
 use function array_slice;
 use function array_values;
+use function call_user_func;
 use function ceil;
 use function class_exists;
 use function constant;
@@ -63,6 +64,7 @@ use function in_array;
 use function interface_exists;
 use function is_admin;
 use function is_array;
+use function is_callable;
 use function is_dir;
 use function is_email;
 use function is_file;
@@ -89,6 +91,7 @@ use function rest_get_url_prefix;
 use function rtrim;
 use function sanitize_text_field;
 use function sprintf;
+use function status_header;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
@@ -106,6 +109,7 @@ use function var_export;
 use function wp_check_password;
 use function wp_date;
 use function wp_die;
+use function wp_get_current_user;
 use function wp_get_nocache_headers;
 use function wp_get_upload_dir;
 use function wp_is_application_passwords_available;
@@ -189,10 +193,15 @@ catch(Throwable)
  * user; a login cookie without a valid wp_rest nonce is no one, as
  * WordPress runs it. A caller WordPress tells only later — a REST request
  * with a token another plugin reads, every XML-RPC call — is unknown to the
- * kernel: only a rule for anyone refuses it here; anything else is judged
- * again, counted and reported where WordPress has settled the user
- * (judgeRequest()). What cannot be told is held, never refused, and never
- * counted as signed in on a guess.
+ * kernel. But code outside a handler, every plugin's init hook, runs before
+ * WordPress settles that caller, as the user WordPress holds at
+ * plugins_loaded (standing()): a REST or XML-RPC request stands as that
+ * user, and a rule that names no REST or XML-RPC handler is judged as it
+ * too, here (Kernel::callerOf()) — no one for an XML-RPC call, an
+ * application password or a token WordPress has not checked. A rule on a
+ * handler that cannot be answered yet is judged again, counted and
+ * reported where WordPress has settled the user (judgeRequest()): held,
+ * never refused, and never counted as signed in on a guess.
  *
  * Every REST handler WordPress dispatches — the request's own, each item of
  * a batch, an internal dispatch — is judged again where WordPress hands it
@@ -269,11 +278,12 @@ final class Adapter
 	
 	/**
 	 * The request held until WordPress has settled its caller: what it was
-	 * judged on, whether it is an XML-RPC call, and the verdict that waits —
-	 * null for a request an earlier layer judged, which waits for its tally
-	 * alone (judgeRequest(), tallyRequest())
+	 * judged on, whether it is an XML-RPC call, the verdict that waits — null
+	 * for a request an earlier layer judged, which waits for its tally alone
+	 * (judgeRequest(), tallyRequest()) — and whom code outside a handler runs
+	 * as, kept as plugins_loaded read it (standing())
 	 *
-	 * @var ?array{request: array{0: array, 1: array, 2: array, 3: array, 4: array, 5?: array}, ip: string, restPrefix: string, xmlrpc: bool, verdict: ?Verdict}
+	 * @var ?array{request: array{0: array, 1: array, 2: array, 3: array, 4: array, 5?: array}, ip: string, restPrefix: string, xmlrpc: bool, verdict: ?Verdict, standing: ?array}
 	 */
 	protected ?array $held = null;
 	
@@ -281,7 +291,7 @@ final class Adapter
 	 * The request as plugins_loaded read it, for the REST handlers judged
 	 * later (judgeRoute()): WordPress slashes the superglobals after it
 	 *
-	 * @var ?array{request: array{0: array, 1: array, 2: array, 3: array, 4: array, 5?: array}, ip: string, restPrefix: string}
+	 * @var ?array{request: array{0: array, 1: array, 2: array, 3: array, 4: array, 5?: array}, ip: string, restPrefix: string, standing: ?array}
 	 */
 	protected ?array $snapshot = null;
 	
@@ -311,6 +321,9 @@ final class Adapter
 	
 	/** @var array<string, string> what tooOld() answered, by the kernel classes it was asked about: read once a request */
 	protected static array $older = [];
+	
+	/** @var array<string, bool> what standsReady() answered, by the classes it was asked about: read once a request */
+	protected static array $stands = [];
 	
 	/**
 	 * What hears the software version the pull's answer carries
@@ -395,20 +408,23 @@ final class Adapter
 			$restPrefix = self::restPrefix();
 			// xmlrpc.php says so before it loads WordPress
 			$xmlrpc = defined('XMLRPC_REQUEST') && constant('XMLRPC_REQUEST') === true;
+			$rest = self::servesRest($_SERVER, $_GET, $_POST, $restPrefix);
 			// plugins_loaded runs before wp_magic_quotes(): the superglobals are still unslashed
-			$caller = self::caller($_SERVER, $_GET, $_POST, $signedIn, self::servesRest($_SERVER, $_GET, $_POST, $restPrefix), $xmlrpc);
+			$caller = self::caller($_SERVER, $_GET, $_POST, $signedIn, $rest, $xmlrpc);
+			// whom code outside a REST or XML-RPC handler runs as: the user WordPress holds now, until a handler signs one in
+			$standing = $rest || $xmlrpc ? self::standing($signedIn) : null;
 			// $_REQUEST as PHP built it: WordPress rebuilds it from the query and the form only after plugins_loaded
 			$request = [$_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_REQUEST];
 			$ip = $this->sender->clientIp();
 			// kept before an earlier layer's verdict is counted against it
-			$this->remember($request, $ip, $restPrefix);
+			$this->remember($request, $ip, $restPrefix, $standing);
 			// the prepend layer judged this request already: one verdict, one count —
 			// this hook only lends it the Sender, with the request's full context;
 			// claiming the stash tells the layer's shutdown that it need not queue it
 			if(defined(Prepend::MARK))
 			{
 				$this->sendClaimed();
-				$this->tallyRequest($request, $caller, $ip, $restPrefix, $xmlrpc);
+				$this->tallyRequest($request, $caller, $ip, $restPrefix, $xmlrpc, $standing);
 				
 				return;
 			}
@@ -416,11 +432,11 @@ final class Adapter
 			// here, a rate rule would count it twice — only its evidence is counted
 			if(defined(Prepend::JUDGED))
 			{
-				$this->tallyRequest($request, $caller, $ip, $restPrefix, $xmlrpc);
+				$this->tallyRequest($request, $caller, $ip, $restPrefix, $xmlrpc, $standing);
 				
 				return;
 			}
-			$this->judgeRequest($request, $caller, $ip, $restPrefix, $xmlrpc);
+			$this->judgeRequest($request, $caller, $ip, $restPrefix, $xmlrpc, $standing);
 		}
 		catch(Throwable)
 		{
@@ -497,19 +513,27 @@ final class Adapter
 	
 	/**
 	 * One request judged — counted, reported, a block refused — for the
-	 * caller WordPress runs it as. A caller WordPress tells only later
-	 * (caller() `known` false) is refused here only by a rule that holds for
-	 * anyone, and that refusal counts no one signed in: WordPress has signed
-	 * no one in yet and never reads the credentials. Any other verdict on it
-	 * is held: settled where WordPress has settled the user (judgeAgain(), the
-	 * last rest_authentication_errors callback for REST, xmlrpc_call after an
-	 * XML-RPC method's login), else on WordPress's shutdown (settleHeld()).
-	 * The verdict, null while held; null and nothing judged beside a kernel
-	 * too old for this adapter (tooOld())
+	 * caller WordPress runs it as. A REST or XML-RPC request also stands as
+	 * the caller WordPress holds at plugins_loaded ($standing, standing()):
+	 * code outside a handler — every plugin's init hook — runs as that one,
+	 * and the kernel judges each rule that names no handler as it too
+	 * (Kernel::callerOf()). A caller WordPress tells only later (caller()
+	 * `known` false) is refused here by a rule that holds for anyone or for
+	 * the standing caller, and that refusal counts no one signed in:
+	 * WordPress has signed no one in yet and never reads the credentials. Any
+	 * other verdict on it is held: settled where WordPress has settled the
+	 * user (judgeAgain(): the last rest_authentication_errors callback for
+	 * REST; for XML-RPC set_current_user after a method's login, xmlrpc_call
+	 * for a method that signs no one in, and a plugin's own method as it is
+	 * called, guarded()), else on WordPress's shutdown (settleHeld()). The
+	 * verdict, null while held; null and nothing judged beside a kernel too
+	 * old for this adapter (tooOld())
 	 *
 	 * @param array{0: array<string, mixed>, 1: array<string, mixed>, 2: array<string, mixed>, 3: array<string, mixed>, 4: array<string, mixed>} $request
 	 *     the server parameters, the query, the form, the cookies and the uploads
 	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool} $caller
+	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool} $standing whom code outside a handler
+	 *     runs as (standing()); null where that is the caller itself
 	 */
 	public function judgeRequest(
 		array $request,
@@ -517,25 +541,26 @@ final class Adapter
 		string $ip,
 		string $restPrefix,
 		bool $xmlrpc = false,
+		?array $standing = null,
 	): ?Verdict
 	{
 		if(self::tooOld() !== '')
 		{
 			return null;
 		}
-		$this->remember($request, $ip, $restPrefix);
-		$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix, $request[5] ?? null);
+		$this->remember($request, $ip, $restPrefix, $standing);
+		$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix, $request[5] ?? null, $standing);
 		$verdict = $this->kernel()->judge($facts, $this->consent());
 		if(($caller['known'] ?? true) === false)
 		{
 			if($verdict->isBlock() === false)
 			{
-				$this->hold($request, $ip, $restPrefix, $xmlrpc, $verdict);
+				$this->hold($request, $ip, $restPrefix, $xmlrpc, $verdict, $standing);
 				
 				return null;
 			}
 			// the kernel tallies an unknown caller's match as signed in: one junk token would then hold every rule it matches
-			$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], self::anonymous(), $ip, $restPrefix, $request[5] ?? null);
+			$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], self::anonymous(), $ip, $restPrefix, $request[5] ?? null, $standing);
 		}
 		$this->settle($facts, $verdict);
 		
@@ -583,6 +608,8 @@ final class Adapter
 	 *
 	 * @param array{0: array<string, mixed>, 1: array<string, mixed>, 2: array<string, mixed>, 3: array<string, mixed>, 4: array<string, mixed>} $request
 	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool} $caller
+	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool} $standing whom code outside a handler
+	 *     runs as (standing()); null where that is the caller itself
 	 */
 	public function tallyRequest(
 		array $request,
@@ -590,6 +617,7 @@ final class Adapter
 		string $ip,
 		string $restPrefix,
 		bool $xmlrpc = false,
+		?array $standing = null,
 	): void
 	{
 		try
@@ -598,15 +626,15 @@ final class Adapter
 			{
 				return;
 			}
-			$this->remember($request, $ip, $restPrefix);
+			$this->remember($request, $ip, $restPrefix, $standing);
 			if(($caller['known'] ?? true) === false)
 			{
-				$this->hold($request, $ip, $restPrefix, $xmlrpc, null);
+				$this->hold($request, $ip, $restPrefix, $xmlrpc, null, $standing);
 				
 				return;
 			}
 			$this->tallied($this->kernel()->tally(self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix,
-				$request[5] ?? null), $this->consent()));
+				$request[5] ?? null, $standing), $this->consent()));
 		}
 		catch(Throwable)
 		{
@@ -621,14 +649,16 @@ final class Adapter
 	 * same adapter starts its own count, reports and tallies
 	 *
 	 * @param array{0: array<string, mixed>, 1: array<string, mixed>, 2: array<string, mixed>, 3: array<string, mixed>, 4: array<string, mixed>, 5?: array<string, mixed>} $request
+	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool} $standing whom code outside a handler runs as
 	 */
 	protected function remember(
 		array $request,
 		string $ip,
 		string $restPrefix,
+		?array $standing = null,
 	): void
 	{
-		$snapshot = ['request' => $request, 'ip' => $ip, 'restPrefix' => $restPrefix];
+		$snapshot = ['request' => $request, 'ip' => $ip, 'restPrefix' => $restPrefix, 'standing' => $standing];
 		if($this->snapshot === $snapshot)
 		{
 			return;
@@ -659,9 +689,14 @@ final class Adapter
 	
 	/**
 	 * The request kept for the hook where WordPress settles its caller, and
-	 * for WordPress's shutdown should that hook never fire
+	 * for WordPress's shutdown should that hook never fire. An XML-RPC call is
+	 * settled at the first of: a method's login signing a user in
+	 * (set_current_user, judgeSignedIn()), xmlrpc_call, which the methods that
+	 * sign no one in fire first, and a plugin's own method as it is called
+	 * (guardMethods()), while a rule waits on who calls
 	 *
 	 * @param array{0: array<string, mixed>, 1: array<string, mixed>, 2: array<string, mixed>, 3: array<string, mixed>, 4: array<string, mixed>} $request
+	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool} $standing whom code outside a handler runs as
 	 */
 	protected function hold(
 		array $request,
@@ -669,17 +704,25 @@ final class Adapter
 		string $restPrefix,
 		bool $xmlrpc,
 		?Verdict $verdict,
+		?array $standing = null,
 	): void
 	{
-		$this->held = ['request' => $request, 'ip' => $ip, 'restPrefix' => $restPrefix, 'xmlrpc' => $xmlrpc, 'verdict' => $verdict];
+		$this->held = ['request' => $request, 'ip' => $ip, 'restPrefix' => $restPrefix, 'xmlrpc' => $xmlrpc, 'verdict' => $verdict, 'standing' => $standing];
 		if(function_exists('add_filter') === false || function_exists('add_action') === false)
 		{
 			return;
 		}
 		if($xmlrpc)
 		{
-			// each XML-RPC method fires xmlrpc_call after its own login
+			// a method's login signs its user in through wp_set_current_user(), before the method's own work
+			add_action('set_current_user', [$this, 'judgeSignedIn'], self::HOOK_PRIORITY);
+			// the methods that sign no one in fire xmlrpc_call first; the others fire it after their login
 			add_action('xmlrpc_call', [$this, 'judgeAgain'], self::HOOK_PRIORITY);
+			// a plugin's own method may do neither: judged as it is called, for the caller it stands as then
+			if($verdict !== null && self::waits($verdict))
+			{
+				add_filter('xmlrpc_methods', [$this, 'guardMethods'], PHP_INT_MAX);
+			}
 		}
 		else
 		{
@@ -689,6 +732,114 @@ final class Adapter
 		}
 		// WordPress's shutdown action runs before the plugins' shutdown functions, the Sender's flush among them
 		add_action('shutdown', [$this, 'settleHeld'], self::HOOK_PRIORITY);
+	}
+	
+	/**
+	 * set_current_user, while an XML-RPC call is held: a method's login
+	 * signed its user in, before the method's own work — the held request is
+	 * settled as that user. A user set to no one (WordPress's own user 0
+	 * for an XML-RPC call) settles nothing. Never throws
+	 */
+	public function judgeSignedIn(): void
+	{
+		try
+		{
+			if($this->held !== null && $this->held['xmlrpc'] && function_exists('is_user_logged_in') && is_user_logged_in())
+			{
+				$this->judgeAgain();
+			}
+		}
+		catch(Throwable)
+		{
+			// fail open: served as if the shield were not there
+		}
+	}
+	
+	/**
+	 * xmlrpc_methods, last, while a rule waits on who calls: each method a
+	 * plugin adds — a function's name or an object's method, what IXR_Server
+	 * calls — is called through a guard (guarded()) that settles the held
+	 * request as the caller stands then: no one, until the method's own
+	 * login. Core's methods (`this:` strings), which sign their caller in
+	 * through login(), and anything IXR_Server would not call stay as they
+	 * are. Never throws
+	 *
+	 * @param mixed $methods method name => callback
+	 */
+	public function guardMethods(
+		mixed $methods,
+	): mixed
+	{
+		try
+		{
+			if(is_array($methods) === false)
+			{
+				return $methods;
+			}
+			foreach($methods as $name => $callback)
+			{
+				$plugins = (is_string($callback) && str_starts_with($callback, 'this:') === false && function_exists($callback))
+					|| (is_array($callback) && is_callable($callback));
+				if($plugins)
+				{
+					$methods[$name] = $this->guarded($callback);
+				}
+			}
+		}
+		catch(Throwable)
+		{
+			// fail open: the methods as WordPress built them
+		}
+		
+		return $methods;
+	}
+	
+	/**
+	 * A plugin's XML-RPC method behind the guard: an object whose call()
+	 * settles the held request (judgeAgain()) — refused there as any
+	 * refusal, with an XML-RPC fault — then runs the method with the
+	 * arguments IXR_Server hands it, its answer the method's
+	 *
+	 * @return array{0: object, 1: string}
+	 */
+	protected function guarded(
+		callable $method,
+	): array
+	{
+		$guard = new class($this, $method)
+		{
+			public function __construct(
+				protected Adapter $adapter,
+				protected mixed $method,
+			)
+			{
+			}
+			
+			public function call(
+				mixed $arguments,
+			): mixed
+			{
+				$this->adapter->judgeAgain();
+				
+				return call_user_func($this->method, $arguments);
+			}
+		};
+		
+		return [$guard, 'call'];
+	}
+	
+	/**
+	 * Whether a held verdict is one settling judges again (resolve()): a rule
+	 * matched it, or it waits on who calls; a pass, a rate rule's verdict and
+	 * an observed listed address stand as they are
+	 */
+	protected static function waits(
+		Verdict $verdict,
+	): bool
+	{
+		$ruled = $verdict->rule !== null && $verdict->isRate() === false && ($verdict->rule['kind'] ?? '') !== Ruleset::KIND_THREAT;
+		
+		return $ruled || $verdict->reason === Verdict::REASON_UNANSWERED;
 	}
 	
 	/**
@@ -715,7 +866,8 @@ final class Adapter
 		}
 		[$server, $get, $post, $cookies, $files] = $held['request'];
 		$caller ??= self::caller($server, $get, $post, function_exists('is_user_logged_in') && is_user_logged_in(), false);
-		$facts = self::facts($server, $get, $post, $cookies, $files, $caller, $held['ip'], $held['restPrefix'], $held['request'][5] ?? null);
+		// the standing caller as plugins_loaded read it: a rule judged as it gives its first answer, which the ledger drops
+		$facts = self::facts($server, $get, $post, $cookies, $files, $caller, $held['ip'], $held['restPrefix'], $held['request'][5] ?? null, $held['standing'] ?? null);
 		$consent = $this->consent();
 		$verdict = $held['verdict'];
 		if($verdict === null)
@@ -725,8 +877,7 @@ final class Adapter
 			
 			return;
 		}
-		$ruled = $verdict->rule !== null && $verdict->isRate() === false && ($verdict->rule['kind'] ?? '') !== Ruleset::KIND_THREAT;
-		if($ruled || $verdict->reason === Verdict::REASON_UNANSWERED)
+		if(self::waits($verdict))
 		{
 			$kernel = $this->kernel();
 			$judgedUnder = $refuses ? $consent : new Consent($consent->detect, false, $consent->kill);
@@ -957,7 +1108,7 @@ final class Adapter
 		if($this->outer === null || $this->outerCaller !== $caller)
 		{
 			$this->outer = self::facts($server, $get, $post, $cookies, $files, self::caller($server, $get, $post, $signedIn, false), $snapshot['ip'],
-				$snapshot['restPrefix'], $snapshot['request'][5] ?? null);
+				$snapshot['restPrefix'], $snapshot['request'][5] ?? null, $snapshot['standing'] ?? null);
 			$this->outerCaller = $caller;
 		}
 		$method = strtoupper((string)$request->get_method());
@@ -1158,7 +1309,7 @@ final class Adapter
 		{
 			return self::tooOldLine(self::loadedFrom($older));
 		}
-		$line = $this->storeLine() . self::routeLine(self::routeReady());
+		$line = $this->storeLine() . self::routeLine(self::routeReady()) . self::standLine(self::standsReady());
 		$dir ??= self::storeDir();
 		$consent = $dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
 		$muDir ??= defined('WPMU_PLUGIN_DIR') ? (string)constant('WPMU_PLUGIN_DIR') : '';
@@ -1221,6 +1372,18 @@ final class Adapter
 	): string
 	{
 		return $ready ? '' : ' ' . __('REST requests are judged on their URL alone, not on the route WordPress matched: another plugin, a must-use plugin or a drop-in loaded an older copy of the Shield kernel or its WordPress module first.', 'ovos-codesafe');
+	}
+	
+	/**
+	 * What the settings line adds where rules are not judged as the caller
+	 * their code runs as ($ready: standsReady()) — another plugin's older
+	 * Shield kernel or module loaded first; '' where they are
+	 */
+	public static function standLine(
+		bool $ready,
+	): string
+	{
+		return $ready ? '' : ' ' . __('For XML-RPC calls and REST requests whose credentials WordPress checks later, rules that ask who calls are judged only once WordPress has signed the caller in, after the init code of other plugins has run: another plugin, a must-use plugin or a drop-in loaded an older copy of the Shield kernel or its WordPress module first.', 'ovos-codesafe');
 	}
 	
 	/**
@@ -2078,6 +2241,8 @@ final class Adapter
 	 * @param array<string, mixed> $cookies
 	 * @param array<string, mixed> $files
 	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool} $caller
+	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool} $standing whom code outside a handler
+	 *     runs as (standing()), handed to a kernel that reads it (standsReady()); null where that is the caller itself
 	 */
 	public static function facts(
 		array $server,
@@ -2089,6 +2254,7 @@ final class Adapter
 		string $ip,
 		string $restPrefix = 'wp-json',
 		?array $request = null,
+		?array $standing = null,
 	): Facts
 	{
 		return Facts::fromServer(
@@ -2096,6 +2262,8 @@ final class Adapter
 			$post,
 			static fn(): string => (string)file_get_contents('php://input'),
 			$caller['authed'],
+			// an older kernel has no such argument: named to it, the call would throw
+			...($standing !== null && self::standsReady() ? ['standing' => $standing] : []),
 			ip: $ip,
 			user: $caller['user'],
 			get: $get,
@@ -2223,6 +2391,82 @@ final class Adapter
 	protected static function anonymous(): array
 	{
 		return ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true];
+	}
+	
+	/**
+	 * Whom code outside a REST or XML-RPC handler runs as — every plugin's
+	 * init hook: the user WordPress holds at plugins_loaded ($signedIn, read
+	 * by is_user_logged_in() there), who stays until the REST server
+	 * authenticates or an XML-RPC method signs one in. That user's answers,
+	 * kept: a capability asked of that very user (user_can()), a nonce
+	 * answered as first asked — WordPress checks one for its current user,
+	 * who may change before the request is judged again. No one lacks every
+	 * capability. Null where WordPress cannot say who that is: what asks who
+	 * calls then waits for WordPress to sign the caller in
+	 *
+	 * @return ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool}
+	 */
+	public static function standing(
+		bool $signedIn,
+	): ?array
+	{
+		try
+		{
+			$user = $signedIn && function_exists('wp_get_current_user') ? wp_get_current_user() : null;
+		}
+		catch(Throwable)
+		{
+			return null;
+		}
+		$nonces = [];
+		
+		return [
+			'authed' => $signedIn,
+			// a user WordPress signed in but who cannot be read is asked nothing: what lacks a capability then waits
+			'can' => match(true)
+			{
+				$signedIn === false => static fn(string $capability): bool => false,
+				$user instanceof WP_User && function_exists('user_can') => static fn(string $capability): bool => user_can($user, $capability),
+				default => static fn(string $capability): ?bool => null,
+			},
+			'nonce' => function_exists('wp_verify_nonce')
+				? static function(string $action, string $value) use (&$nonces): bool
+				{
+					return $nonces[$action . "\0" . $value] ??= wp_verify_nonce($value, $action) !== false;
+				}
+				: null,
+		];
+	}
+	
+	/**
+	 * Whether the kernel and WordPress's module loaded judge a rule as the
+	 * caller its code runs as — Facts::fromServer()'s `standing` and the
+	 * module's behindSignIn() — which another plugin's older copy, loaded
+	 * first, lacks: no standing caller is handed to it, and a rule that asks
+	 * who calls waits for WordPress to sign the caller in. $facts and $module stand in for
+	 * the classes loaded; read once a request
+	 */
+	public static function standsReady(
+		string $facts = Facts::class,
+		string $module = Wordpress::class,
+	): bool
+	{
+		return self::$stands[$facts . '|' . $module] ??= self::standingRead($facts, $module);
+	}
+	
+	/** standsReady(), read now */
+	protected static function standingRead(
+		string $facts,
+		string $module,
+	): bool
+	{
+		if(method_exists($facts, 'fromServer') === false || method_exists($module, 'behindSignIn') === false)
+		{
+			return false;
+		}
+		$named = array_map(static fn(ReflectionParameter $parameter): string => $parameter->getName(), (new ReflectionMethod($facts, 'fromServer'))->getParameters());
+		
+		return in_array('standing', $named, true);
 	}
 	
 	/** whether WordPress is serving a REST request now: rest_api_loaded() defines REST_REQUEST just before it does */
@@ -2526,6 +2770,11 @@ final class Adapter
 			if($limited)
 			{
 				header('Retry-After: ' . max(1, $retryAfter));
+			}
+			// before xmlrpc.php has built its server, wp_die() prints nothing for an XML-RPC call and sets no status (_xmlrpc_wp_die_handler())
+			if(defined('XMLRPC_REQUEST') && constant('XMLRPC_REQUEST') === true && empty($GLOBALS['wp_xmlrpc_server']) && function_exists('status_header'))
+			{
+				status_header($limited ? 429 : 403);
 			}
 		}
 		$words = $limited ? esc_html__('Too Many Requests', 'ovos-codesafe') : esc_html__('Forbidden', 'ovos-codesafe');

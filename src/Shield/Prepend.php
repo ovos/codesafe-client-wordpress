@@ -637,11 +637,15 @@ final class Prepend
 		$deferred = $loads && ($cookie || (self::carriesBasicAuth($server) && self::isRest($server, $query, $post, $restPrefix)));
 		// who WordPress will run it as is told only later for a deferred request, an XML-RPC call (inside each
 		// method) and a REST request with a token another plugin reads; the adapter cannot name that caller
-		// either, so the rules for anyone are judged here and what depends on who waits for the adapter
+		// either, so the rules for anyone are judged here and what depends on who waits for the adapter, but
+		// for the code an XML-RPC call runs before its method, which runs as no one
 		$known = ($deferred || ($loads && (self::isXmlRpc($server) || (self::carriesToken($server) && self::isRest($server, $query, $post, $restPrefix))))) === false;
+		// an XML-RPC call is no one until a method signs its caller in, a cookie or Basic credentials included: what runs
+		// before the method — every plugin's init hook — runs as no one, and a rule naming no XML-RPC method is judged so here
+		$standing = $loads && self::isXmlRpc($server) && self::stands() ? ['standing' => ['authed' => false, 'can' => static fn(string $capability): bool => false]] : [];
 		// before WordPress: no user (the request is anonymous here) and no nonce check — a
 		// virtual patch that needs one only observes
-		$facts = Facts::fromServer($server, $post, static fn(): string => (string)file_get_contents('php://input'), false,
+		$facts = Facts::fromServer($server, $post, static fn(): string => (string)file_get_contents('php://input'), false, ...$standing,
 			ip: self::clientIp($server, (string)($consent['proxy_header'] ?? ''), (array)($consent['proxies'] ?? [])),
 			user: self::loginName($server, $post), get: $get, cookies: $cookies, files: $files, callerKnown: $known, platforms: $counting->platforms(),
 			options: [Wordpress::OPTION_REST_PREFIX => $restPrefix], request: $request);
@@ -978,6 +982,21 @@ final class Prepend
 	public static function ready(): bool
 	{
 		return class_exists(Kernel::class, false) && class_exists(Wordpress::class, false);
+	}
+	
+	/**
+	 * Whether the kernel and WordPress's module loaded judge a rule as the
+	 * caller its code runs as (Facts::stood(), the module's behindSignIn()):
+	 * a copy older than this file, mid-upgrade, takes no standing caller and
+	 * leaves what asks who calls to the adapter. $facts and $module stand in for
+	 * the classes loaded
+	 */
+	public static function stands(
+		string $facts = Facts::class,
+		string $module = Wordpress::class,
+	): bool
+	{
+		return method_exists($facts, 'stood') && method_exists($module, 'behindSignIn');
 	}
 	
 	/**

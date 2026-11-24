@@ -1058,3 +1058,8 @@ class WP_User_Meta_Session_Tokens extends WP_Session_Tokens
 		return $this->get_sessions()[$verifier] ?? null;
 	}
 }
+
+function wp_get_current_user(): WP_User
+{
+	return new WP_User((int)$GLOBALS['wp']['user_id'], '', '', $GLOBALS['wp']['current_caps']);
+}

@@ -420,6 +420,106 @@ final class Wordpress implements Platform
 	}
 	
 	/**
+	 * Whether a rule's code is a handler WordPress runs only once it has
+	 * signed the caller in (Platform's optional behindSignIn(),
+	 * Kernel::callerOf()): one of its conditions, which all must hold, names
+	 * a REST handler or the XML-RPC call (signsInFirst()). A group counts by
+	 * its members that hold on this request (Kernel::condition()): one at
+	 * least, and every one that holds names one — `any: [rest, body:action]`
+	 * is the handler's for a save to the route, and code on init's once
+	 * `action` is sent, whatever URL comes with it. Anything else runs before
+	 * WordPress has signed anyone in — an init hook for an XML-RPC call or an
+	 * application password — and is judged as the caller the request stands
+	 * as: a REST rule spelled so this does not see the prefix (`path contains
+	 * /fx/v1/`) too, and a `path` that merely holds on a REST URL, which the
+	 * sender picks
+	 */
+	public function behindSignIn(
+		array $rule,
+		Facts $facts,
+	): bool
+	{
+		$prefix = strtolower('/' . self::restPrefix($facts));
+		$handled = Kernel::namesHandler($rule, $facts);
+		// whether any of the members holds on this request, the first that does ending the reading
+		$holds = static function(array $members) use ($facts, $handled): bool
+		{
+			foreach($members as $member)
+			{
+				if(Kernel::condition($member, $facts, $handled) !== null)
+				{
+					return true;
+				}
+			}
+			
+			return false;
+		};
+		foreach((array)($rule['conditions'] ?? []) as $entry)
+		{
+			$entry = (array)$entry;
+			if(isset($entry[Ruleset::GROUP_ANY]) === false)
+			{
+				if(self::signsInFirst($entry, $prefix))
+				{
+					return true;
+				}
+				
+				continue;
+			}
+			$members = array_map(static fn(mixed $member): array => (array)$member, (array)$entry[Ruleset::GROUP_ANY]);
+			$naming = array_values(array_filter($members, static fn(array $member): bool => self::signsInFirst($member, $prefix)));
+			$other = array_values(array_filter($members, static fn(array $member): bool => self::signsInFirst($member, $prefix) === false));
+			// the naming members first: a group none of them holds in costs no read of the others
+			if($naming !== [] && $holds($naming) && $holds($other) === false)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * Whether one condition names a handler WordPress signs the caller in
+	 * for first (behindSignIn()): it reads `rest`, `xmlrpc` or
+	 * `xmlrpc:<path>`; names rest_route by a test that is no `not_` test; or
+	 * is a `path` naming the REST prefix ($prefix, lower case with its
+	 * leading slash) by a test that names a value, a regex read without its
+	 * backslashes (`^/wp\-json/`)
+	 */
+	protected static function signsInFirst(
+		array $condition,
+		string $prefix,
+	): bool
+	{
+		$target = (string)($condition['target'] ?? '');
+		$test = (string)($condition['test'] ?? '');
+		if($target === 'rest' || $target === 'xmlrpc' || str_starts_with($target, 'xmlrpc:'))
+		{
+			return true;
+		}
+		if(in_array($target, self::ROUTE_TARGETS, true))
+		{
+			return str_starts_with($test, 'not_') === false;
+		}
+		if($target !== 'path' || in_array($test, self::NAMING_TESTS, true) === false)
+		{
+			return false;
+		}
+		foreach((array)($condition['value'] ?? []) as $value)
+		{
+			$value = strtolower(is_string($value) ? ($test === 'regex' ? rtrim(str_replace('\\', '', $value), '$') : $value) : '');
+			// a path under the prefix, or the prefix itself (the index route)
+			if(str_contains($value, $prefix . '/') || str_ends_with($value, $prefix))
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
 	 * Whether WordPress hands the request to a REST handler whatever script
 	 * the path names (Platform's optional routesElsewhere()): it reads a REST
 	 * route of it (routes()), so no sign-in path passes it
@@ -774,11 +874,13 @@ final class Wordpress implements Platform
 	 * the REST method override take effect: on every server but for a script
 	 * of SCRIPTS_NO_ROUTER reached without PATH_INFO, in every reading of
 	 * the path (readings()), and that the server says runs where it says one
-	 * (Facts::serverScript()). Apache under WordPress's .htaccess runs a .php
-	 * the site does not have as index.php, and nginx without
-	 * fastcgi_split_path_info runs index.php for any path behind a `.php`, so
-	 * a script's name alone tells nothing. $kernel is the kernel's Facts
-	 * class, a test's stand-in for an older one, whose Facts say no script
+	 * (Facts::serverScript()). Such a script is one at the site's root, or one
+	 * below it — a site at /blog — that the server says runs: Apache under
+	 * WordPress's .htaccess runs a .php the site does not have as index.php,
+	 * and nginx without fastcgi_split_path_info runs index.php for any path
+	 * behind a `.php`, so a script's name alone tells nothing. $kernel is the
+	 * kernel's Facts class, a test's stand-in for an older one, whose Facts
+	 * say no script
 	 */
 	public static function frontController(
 		Facts $facts,
@@ -791,7 +893,29 @@ final class Wordpress implements Platform
 		{
 			$script = self::scriptOf($path);
 			// PATH_INFO behind the script, a script that runs the router, or a listed one the server does not run (a deleted one runs index.php)
-			if($script !== $path || in_array($script, self::SCRIPTS_NO_ROUTER, true) === false || ($ran !== '' && $ran !== $script))
+			if($script !== $path || self::noRouter($script, $ran) === false || ($ran !== '' && $ran !== $script))
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * Whether a script is one of SCRIPTS_NO_ROUTER (frontController()): one
+	 * at the site's root, or one under a home path that the server says runs
+	 * ($ran, Facts::serverScript()) — a suffix alone never, as a script a site
+	 * lacks runs index.php, which the server then names
+	 */
+	protected static function noRouter(
+		string $script,
+		string $ran,
+	): bool
+	{
+		foreach(self::SCRIPTS_NO_ROUTER as $listed)
+		{
+			if($script === $listed || ($ran === $script && str_ends_with($script, $listed)))
 			{
 				return true;
 			}

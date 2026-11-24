@@ -24,14 +24,17 @@ use WP_REST_Server;
 
 use function array_diff;
 use function array_intersect_key;
+use function array_key_exists;
 use function array_map;
 use function basename;
 use function count;
 use function dirname;
 use function explode;
 use function fclose;
+use function fwrite;
 use function filesize;
 use function getenv;
+use function hash;
 use function in_array;
 use function intdiv;
 use function is_array;
@@ -43,6 +46,7 @@ use function json_decode;
 use function json_encode;
 use function ksort;
 use function mkdir;
+use function parse_url;
 use function proc_close;
 use function proc_open;
 use function rest_send_allow_header;
@@ -52,6 +56,7 @@ use function str_contains;
 use function str_ends_with;
 use function str_replace;
 use function str_starts_with;
+use function strlen;
 use function stream_get_contents;
 use function sys_get_temp_dir;
 use function time;
@@ -63,6 +68,7 @@ use const DIRECTORY_SEPARATOR;
 use const PHP_BINARY;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
+use const PHP_URL_QUERY;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 // the kernel file holds Facts, Store and Ruleset beside Kernel: the adapter's require brings it
@@ -1378,6 +1384,299 @@ class ShieldRoute extends Test
 			&& $reports === [];
 	}
 	
+	/**
+	 * RULE: code a plugin runs on init runs before WordPress settles an
+	 * XML-RPC call's or an unchecked token's caller, as no one: a rule for
+	 * anonymous callers that names no handler refuses such a request at
+	 * plugins_loaded, before that code, counted and reported as no one signed
+	 * in, and nothing waits on a later hook. Falsify: hand the kernel no
+	 * standing caller — the request is held, and the init hook runs.
+	 */
+	public function codeOnInitIsRefusedBeforeItRuns(): bool
+	{
+		$reports = [];
+		$store = $this->store([$this->vpatch(71, 'block', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']], 'anonymous')]);
+		$xmlrpc = [$this->server('POST', '/xmlrpc.php?fx_hook=evil'), ['fx_hook' => 'evil'], [], [], [], ['fx_hook' => 'evil']];
+		$token = [$this->server('POST', '/?rest_route=/', ['HTTP_AUTHORIZATION' => 'Bearer junk']), ['rest_route' => '/'], ['fx_hook' => 'evil'], [], [],
+			['rest_route' => '/', 'fx_hook' => 'evil']];
+		$call = $this->adapter($reports, $store)->judgeRequest($xmlrpc, Adapter::caller($xmlrpc[0], [], [], false, false, true), self::IP, 'wp-json', true,
+			Adapter::standing(false));
+		$rest = $this->adapter($reports, $store)->judgeRequest($token, Adapter::caller($token[0], $token[1], $token[2], false, true), self::IP, 'wp-json', false,
+			Adapter::standing(false));
+		$hooks = $GLOBALS['wp']['hooked'];
+		$refused = $reports;
+		$reports = [];
+		$held = $this->adapter($reports, $store)->judgeRequest($xmlrpc, Adapter::caller($xmlrpc[0], [], [], false, false, true), self::IP, 'wp-json', true);
+		
+		return $call?->isBlock() === true && $call->rule['id'] === 71 && $rest?->isBlock() === true && $rest->rule['id'] === 71 && $hooks === []
+			&& array_map(static fn(array $report): array => [$report[0], $report[2]['rule'], $report[2]['authed']], $refused) === [[Verdict::KIND_BLOCK, 71, false], [Verdict::KIND_BLOCK, 71, false]]
+			&& $held === null && $reports === [];
+	}
+	
+	/**
+	 * RULE: plugins_loaded hands the kernel the standing caller of a REST
+	 * request too: a token WordPress has not checked is no one to code on
+	 * init, refused there by a rule for anonymous callers that names no
+	 * handler. Falsify: read a standing caller for XML-RPC alone — the token
+	 * request is held, and the init hook runs.
+	 */
+	public function aTokensInitCodeIsRefusedAtPluginsLoaded(): bool
+	{
+		$rules = [$this->vpatch(81, 'block', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']], 'anonymous')];
+		$answer = $this->callerStage(['mode' => 'door', 'rest' => true, 'rules' => $rules, 'uri' => '/wp-json/?fx_hook=evil', 'authorization' => 'Bearer junk'], '');
+		
+		return ($answer['died'] ?? null) === 403 && ($answer['hooks'] ?? null) === [] && ($answer['reports'] ?? null) === [[Verdict::KIND_BLOCK, 81, false]];
+	}
+	
+	/**
+	 * RULE: a rule on a REST handler is judged as the caller WordPress runs
+	 * the handler as: a token WordPress has not checked yet holds it for the
+	 * last rest_authentication_errors callback, whoever the request stands as
+	 * — refused once the token signs no one in, spared once it signs in a
+	 * user holding the capability. Falsify: judge every rule as the standing
+	 * caller — a token integration's honest save is refused before its
+	 * plugin signs it in.
+	 */
+	public function aHandlerRuleStillWaitsForWordPress(): bool
+	{
+		$reports = [];
+		$store = $this->store([$this->vpatch(72, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()], 'lacks:edit_posts')]);
+		$token = [$this->server('POST', '/wp-json/fx/v1/save', ['HTTP_AUTHORIZATION' => 'Bearer t']), [], ['x' => 'evil'], [], []];
+		$unknown = Adapter::caller($token[0], [], $token[2], false, true);
+		$refusing = $this->adapter($reports, $store);
+		$held = $refusing->judgeRequest($token, $unknown, self::IP, 'wp-json', false, Adapter::standing(false));
+		$waits = $GLOBALS['wp']['hooked'][0][0] ?? '';
+		$refusing->judgeAgain(null, self::anonymous());
+		$refused = $this->reported($reports);
+		$reports = [];
+		$sparing = $this->adapter($reports, $store);
+		$sparing->judgeRequest($token, $unknown, self::IP, 'wp-json', false, Adapter::standing(false));
+		$sparing->judgeAgain(null, ['authed' => true, 'user' => 'user:8', 'can' => static fn(string $capability): bool => $capability === 'edit_posts', 'nonce' => null,
+			'known' => true]);
+		
+		return $held === null && $waits === 'rest_authentication_errors' && $refused === [[Verdict::KIND_BLOCK, 72]] && $reports === [];
+	}
+	
+	/**
+	 * RULE: a rule judged as the standing caller has one answer for the
+	 * request: judged again once WordPress has signed the token's user in, it
+	 * says what it said first, and the request reports it once, as no one
+	 * signed in, and counts it once. Falsify: build the facts of the second
+	 * judgement without the standing caller — the rule is judged as the user
+	 * the token signed in, and its observe is never reported.
+	 */
+	public function aRuleIsJudgedAsOneCallerOnce(): bool
+	{
+		$reports = [];
+		$store = $this->store([
+			$this->vpatch(73, 'observe', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']], 'anonymous'),
+			$this->vpatch(74, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/']], 'lacks:manage_options'),
+		]);
+		$token = [$this->server('GET', '/wp-json/?fx_hook=evil', ['HTTP_AUTHORIZATION' => 'Bearer t']), ['fx_hook' => 'evil'], [], [], [], ['fx_hook' => 'evil']];
+		$adapter = $this->adapter($reports, $store);
+		$this->taken($store);
+		$held = $adapter->judgeRequest($token, Adapter::caller($token[0], $token[1], [], false, true), self::IP, 'wp-json', false, Adapter::standing(false));
+		// the token signs an administrator in as the REST server authenticates it
+		$GLOBALS['wp']['serving_rest'] = true;
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 7;
+		$GLOBALS['wp']['current_caps'] = ['manage_options'];
+		$adapter->judgeAgain(null);
+		$adapter->judgeAgain(null);
+		$adapter->settleHeld();
+		$counted = $this->taken($store);
+		
+		return $held === null && array_map(static fn(array $report): array => [$report[0], $report[2]['rule'], $report[2]['authed']], $reports) === [[Verdict::KIND_OBSERVE, 73, false]]
+			&& ($counted[73] ?? null) === $this->counts(observe: 1, entry: 1, match: 1) && ($counted[0]['entry'] ?? 0) === 1;
+	}
+	
+	/**
+	 * RULE: a listed threat address is refused at once where WordPress
+	 * cannot tell the caller and the request stands as no one — an XML-RPC
+	 * call, whatever its method — and spared where it stands signed in.
+	 * Falsify: keep the section waiting for an unknown caller — a password
+	 * guess over XML-RPC from the address is served.
+	 */
+	public function aListedAddressIsRefusedOnXmlRpc(): bool
+	{
+		$reports = [];
+		$store = new Store($this->dir . DIRECTORY_SEPARATOR . 'shield-' . uniqid() . '.json', 'shield-route-' . uniqid());
+		$store->write(Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => [],
+			'threats' => ['mode' => 'block', 'pass' => ['/wp-login.php'], 'addresses' => [self::IP]]], time(), platforms: [new Wordpress])->toRecord(Kernel::sealKey(self::KEY)));
+		$xmlrpc = [$this->server('POST', '/xmlrpc.php'), [], [], [], []];
+		$unknown = Adapter::caller($xmlrpc[0], [], [], false, false, true);
+		$refused = $this->adapter($reports, $store)->judgeRequest($xmlrpc, $unknown, self::IP, 'wp-json', true, Adapter::standing(false));
+		$token = [$this->server('GET', '/wp-json/wp/v2/posts', ['HTTP_AUTHORIZATION' => 'Bearer t']), [], [], [], []];
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 8;
+		// a token another plugin signs in as WordPress determines the user: signed in at plugins_loaded
+		$spared = $this->adapter($reports, $store)->judgeRequest($token, Adapter::caller($token[0], [], [], true, true), self::IP, 'wp-json', false,
+			Adapter::standing(true));
+		$GLOBALS['wp']['logged_in'] = false;
+		$held = $this->adapter($reports, $store)->judgeRequest($xmlrpc, $unknown, self::IP, 'wp-json', true);
+		
+		return $refused?->isBlock() === true && $refused->rule['id'] === 0 && $spared?->isPass() === true && $held === null && $reports === [];
+	}
+	
+	/**
+	 * RULE: an application password is its user at the REST handler and no
+	 * one before it: a rule on the handler for callers lacking a capability
+	 * spares the editor holding it, at plugins_loaded and at the route,
+	 * while a rule for anonymous callers that names no handler refuses the
+	 * same request at plugins_loaded, as init runs it as no one. Falsify:
+	 * judge every rule as the told caller — the init exploit passes with any
+	 * account's password; or as the standing one — the editor's save is
+	 * refused.
+	 */
+	public function anApplicationPasswordIsItsUserAtTheHandlerAndNobodyBefore(): bool
+	{
+		$reports = [];
+		$GLOBALS['wp']['users'] = ['editor' => [8, 'editor@example.com', ['edit_posts']]];
+		$GLOBALS['wp']['app_passwords'] = [8 => [['uuid' => 'u8', 'password' => hash('sha256', 'abcd1234')]]];
+		$store = $this->store([
+			$this->vpatch(75, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save']], 'lacks:edit_posts'),
+			$this->vpatch(76, 'block', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']], 'anonymous'),
+		]);
+		$basic = ['PHP_AUTH_USER' => 'editor', 'PHP_AUTH_PW' => 'abcd1234'];
+		$save = [$this->server('POST', '/wp-json/fx/v1/save', $basic), [], ['x' => 'Honest'], [], []];
+		$editor = Adapter::caller($save[0], [], $save[2], false, true);
+		$honest = $this->adapter($reports, $store);
+		$served = $honest->judgeRequest($save, $editor, self::IP, 'wp-json', false, Adapter::standing(false));
+		// the REST server has signed the password's user in by the dispatch
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 8;
+		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
+		$routed = $honest->judgeRoute(null, ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'Honest']));
+		$GLOBALS['wp']['logged_in'] = false;
+		$init = [$this->server('POST', '/wp-json/fx/v1/save?fx_hook=evil', $basic), ['fx_hook' => 'evil'], ['x' => 'Honest'], [], [], ['fx_hook' => 'evil']];
+		$refused = $this->adapter($reports, $store)->judgeRequest($init, $editor, self::IP, 'wp-json', false, Adapter::standing(false));
+		
+		return $editor['authed'] === true && $served?->isPass() === true && $routed === null && $refused?->isBlock() === true && $refused->rule['id'] === 76
+			&& $this->reported($reports) === [[Verdict::KIND_BLOCK, 76]];
+	}
+	
+	/**
+	 * RULE: WordPress's application of a standing caller to a kernel that
+	 * cannot read one: none is handed over, so a rule that asks who calls
+	 * waits for WordPress as before, and the settings line says so; beside
+	 * the kernel and module that read it the line says nothing. Falsify: hand
+	 * an older kernel the argument — fromServer() throws, and the request
+	 * goes unjudged.
+	 */
+	public function aStandingCallerIsHandedOnlyToAKernelThatReadsIt(): bool
+	{
+		$older = new class
+		{
+			public static function fromServer(
+				array $server,
+				?array $request = null,
+			): void
+			{
+			}
+		};
+		$module = new class
+		{
+			public function behindSignIn(): bool
+			{
+				return false;
+			}
+		};
+		
+		return Adapter::standsReady() && Adapter::standsReady($older::class, $module::class) === false
+			&& Adapter::standsReady(Facts::class, $older::class) === false && Adapter::standLine(true) === ''
+			&& str_contains(Adapter::standLine(false), 'older copy of the Shield kernel or its WordPress module');
+	}
+	
+	/**
+	 * RULE: a refusal of an XML-RPC call before xmlrpc.php has built its
+	 * server is a 403: WordPress's handler prints nothing there and sets no
+	 * status, so the adapter sets it; a listed address is refused so at
+	 * plugins_loaded, whatever the method. Falsify: leave the status to
+	 * wp_die() — the call is answered an empty 200.
+	 */
+	public function anXmlRpcRefusalBeforeTheServerIsA403(): bool
+	{
+		$answer = $this->callerStage(['mode' => 'door', 'rules' => [], 'threats' => ['mode' => 'block', 'pass' => ['/wp-login.php'], 'addresses' => [self::IP]]],
+			'<?xml version="1.0"?><methodCall><methodName>demo.sayHello</methodName><params></params></methodCall>');
+		
+		return ($answer['died'] ?? null) === 403 && ($answer['status'] ?? null) === [403] && ($answer['reports'] ?? null) === [];
+	}
+	
+	/**
+	 * RULE: an XML-RPC method that signs its caller in but fires no
+	 * xmlrpc_call (wp.setOptions) is judged once its login has signed the
+	 * user in, as that user: an editor is refused by a rule for callers
+	 * lacking manage_options, an administrator served, whom a user set to no
+	 * one before the login does not stand for. Falsify: wait for xmlrpc_call
+	 * alone — the editor's call is never judged before it runs; or settle on
+	 * any set_current_user — the administrator is refused as no one.
+	 */
+	public function aMethodWithoutXmlrpcCallIsJudgedAfterItsLogin(): bool
+	{
+		$rules = [$this->vpatch(77, 'block', [['target' => 'xmlrpc', 'test' => 'equals', 'value' => 'wp.setOptions']], 'lacks:manage_options')];
+		$call = '<?xml version="1.0"?><methodCall><methodName>wp.setOptions</methodName><params><param><value><string>1</string></value></param>'
+			. '<param><value><string>who</string></value></param><param><value><string>pass</string></value></param></params></methodCall>';
+		$editor = $this->callerStage(['mode' => 'door', 'rules' => $rules, 'user' => ['edit_posts']], $call);
+		$admin = $this->callerStage(['mode' => 'door', 'rules' => $rules, 'zero' => true, 'user' => ['manage_options']], $call);
+		
+		return ($editor['died'] ?? null) === 403 && ($editor['reports'] ?? null) === [[Verdict::KIND_BLOCK, 77, true]] && in_array('set_current_user', $editor['hooks'] ?? [], true)
+			&& is_array($admin) && array_key_exists('died', $admin) && $admin['died'] === null && ($admin['reports'] ?? null) === [];
+	}
+	
+	/**
+	 * RULE: while a rule waits on who calls, a plugin's own XML-RPC method —
+	 * a function's name or an object's method — is called through a guard
+	 * that judges the held call as the caller stands then, no one: a rule for
+	 * anonymous callers on it refuses before the method runs; core's
+	 * `this:` methods and what IXR_Server would not call are left as they
+	 * are; and with no rule waiting no guard is placed. Falsify: guard
+	 * nothing — a plugin's method that signs no one in and fires no
+	 * xmlrpc_call runs unjudged.
+	 */
+	public function aPluginsXmlRpcMethodIsJudgedBeforeItRuns(): bool
+	{
+		$rules = [$this->vpatch(78, 'block', [['target' => 'xmlrpc', 'test' => 'equals', 'value' => 'cw.nologin'], ['target' => 'xmlrpc:0', 'test' => 'equals', 'value' => 'evil']],
+			'anonymous')];
+		$call = static fn(string $value): string => '<?xml version="1.0"?><methodCall><methodName>cw.nologin</methodName><params><param><value><string>' . $value
+			. '</string></value></param></params></methodCall>';
+		$evil = $this->callerStage(['mode' => 'guard', 'rules' => $rules, 'arguments' => 'evil'], $call('evil'));
+		$plain = $this->callerStage(['mode' => 'guard', 'rules' => $rules, 'arguments' => 'plain'], $call('plain'));
+		
+		return ($evil['died'] ?? null) === 403 && ($evil['ran'] ?? null) === [] && in_array('xmlrpc_methods', $evil['hooks'] ?? [], true)
+			&& is_array($plain) && array_key_exists('died', $plain) && $plain['died'] === null && ($plain['ran'] ?? null) === ['cw.nologin'] && in_array('xmlrpc_methods', $plain['hooks'] ?? [], true) === false
+			&& ($plain['kept'] ?? null) === ['this:wp_getOptions', 'no_such_function', 'Tests\Files\Nothing::method'] && ($plain['guarded'] ?? null) === [true, true];
+	}
+	
+	/**
+	 * RULE: beside a released kernel that reads no standing caller — another
+	 * plugin's copy, loaded first — an XML-RPC call is judged as that kernel
+	 * judges it: a rule for anonymous callers waits on the method's hooks,
+	 * and a rule for anyone still refuses at plugins_loaded. Falsify: hand
+	 * that kernel the standing caller — fromServer() throws, and judge()
+	 * serves the call unjudged.
+	 */
+	public function aStandingCallerWaitsBesideAnOlderKernel(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-caller-older-' . uniqid();
+		mkdir($dir, 0700, true);
+		try
+		{
+			$kernel = $this->released('v1.0.3', 'src/Shield/Kernel.php', $dir);
+			$rules = [$this->vpatch(79, 'block', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']], 'anonymous'),
+				$this->vpatch(80, 'block', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'worse']])];
+			$hello = '<?xml version="1.0"?><methodCall><methodName>demo.sayHello</methodName><params></params></methodCall>';
+			$held = $this->callerStage(['mode' => 'door', 'rules' => $rules, 'kernel' => $kernel, 'uri' => '/xmlrpc.php?fx_hook=evil'], $hello);
+			$refused = $this->callerStage(['mode' => 'door', 'rules' => $rules, 'kernel' => $kernel, 'uri' => '/xmlrpc.php?fx_hook=worse'], $hello);
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		
+		// held at plugins_loaded: the hooks it waits on were placed before xmlrpc_call settled it
+		return in_array('xmlrpc_call', $held['hooks'] ?? [], true) && ($refused['died'] ?? null) === 403 && ($refused['hooks'] ?? null) === [];
+	}
+	
 	/** a value a test's vpatch reads as the exploit */
 	protected static function evil(): array
 	{
@@ -1622,6 +1921,45 @@ class ShieldRoute extends Test
 		}
 		
 		return json_decode($cgi ? (explode("\r\n\r\n", $output, 2)[1] ?? '') : $output, true);
+	}
+	
+	/**
+	 * tests/files/caller-stage.file.php under php-cgi, as WordPress's
+	 * xmlrpc.php runs: $body the call on stdin, $given its mode, rules and
+	 * threat section; its output decoded. The test is skipped without php-cgi
+	 */
+	protected function callerStage(
+		array $given,
+		string $body,
+	): mixed
+	{
+		$binary = $this->cgiBinary();
+		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'caller-stage.file.php';
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-caller-stage-' . uniqid();
+		mkdir($dir, 0700, true);
+		$environment = ['OVOS_CALLER_STAGE' => (string)json_encode(['dir' => $dir] + $given), 'GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $file,
+			'REQUEST_METHOD' => 'POST', 'REQUEST_URI' => $given['uri'] ?? '/xmlrpc.php', 'QUERY_STRING' => (string)parse_url($given['uri'] ?? '', PHP_URL_QUERY),
+			'CONTENT_TYPE' => 'text/xml', 'CONTENT_LENGTH' => (string)strlen($body),
+			'REMOTE_ADDR' => self::IP, 'HTTP_USER_AGENT' => 'fx-xmlrpc/1.0'] + (isset($given['authorization']) ? ['HTTP_AUTHORIZATION' => $given['authorization']] : []);
+		// Windows' own libraries need it in any process
+		if(getenv('SYSTEMROOT') !== false)
+		{
+			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
+		}
+		$output = '';
+		$process = proc_open([$binary, '-n', '-d', 'cgi.force_redirect=0'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $dir, $environment);
+		if(is_resource($process))
+		{
+			fwrite($pipes[0], $body);
+			fclose($pipes[0]);
+			$output = (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			proc_close($process);
+		}
+		self::clear($dir);
+		
+		return json_decode(explode("\r\n\r\n", $output, 2)[1] ?? '', true);
 	}
 	
 	/** a scratch directory removed with everything in it */

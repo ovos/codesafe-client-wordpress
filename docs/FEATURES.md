@@ -557,25 +557,65 @@ set theirs. A REST request the login cookie alone signs in, without a valid
 REST nonce, is judged anonymous at `plugins_loaded`, as WordPress runs it.
 A caller WordPress signs in only later — a REST request with a token another
 plugin reads (Bearer, JWT, OAuth), every XML-RPC call, whose credentials
-each method checks — is unknown to the kernel at `plugins_loaded`. Only a
-rule for anyone refuses it there, and that refusal counts no one signed in:
-WordPress has signed no one in yet and never reads the token. Everything
-else waits for the user WordPress settles — the last
+each method checks — is unknown to the kernel at `plugins_loaded`. But the
+code that runs before WordPress signs that caller in — every plugin's `init`
+hook — runs as the user WordPress holds at `plugins_loaded`, so a REST or
+XML-RPC request also stands as that user: no one for an XML-RPC call, a
+token WordPress has not checked yet or an application password, the
+cookie's user for a login cookie. A rule that names a REST handler (by
+`rest`, a `rest_route` field, or a path under the REST prefix) or the
+XML-RPC call is judged as the caller its handler runs as. Every other rule
+is judged at once as that standing user where WordPress cannot tell the
+caller yet, and else holds when it holds for either: a rule for anonymous
+visitors that names no handler refuses an XML-RPC call or an unchecked
+token at `plugins_loaded`, before any plugin's `init` code runs, and an
+application password's call too, which that code runs as no one; a cookie
+without its REST nonce is still judged as the anonymous caller WordPress
+runs the handler as. A REST rule spelled so the plugin does not see the
+prefix (`path contains /fx/v1/`) is judged as the standing user too. Such a
+refusal counts no one signed in. A rule on a handler that cannot be
+answered yet waits for the user WordPress settles — the last
 `rest_authentication_errors` callback while WordPress serves the REST
 request, after every authentication method and also when one refuses the
-token, or `xmlrpc_call` after an XML-RPC method's login — and the request is
+token; for XML-RPC the method's login as it signs the user in
+(`set_current_user`, before the method's own work), `xmlrpc_call` for the
+methods that sign no one in, and a plugin's own XML-RPC method as WordPress
+calls it, as no one until that method's own login — and the request is
 judged, reported and counted then, once, as that user: a junk token is the
-anonymous caller WordPress runs, a valid one its user. A request that never
-gets there — a failed XML-RPC login, a body no method reads — is settled on
-WordPress's shutdown as the user it ran as, anonymous unless a method signed
-one in, and too late to refuse: the observe it was. A forged `Authorization`
+anonymous caller WordPress runs, a valid one its user. A rule judged as the
+standing user gives the same answer then and is not reported again. A
+request that never gets there — a failed XML-RPC login, a body no method
+reads — is settled on WordPress's shutdown as the user it ran as, anonymous
+unless a method signed one in, and too late to refuse: the observe it was.
+A refusal of an XML-RPC call before WordPress has built its XML-RPC server
+answers 403; inside a method, as an XML-RPC fault 403 in a 200.
+
+What this means for a site:
+
+- **A listed attacking address on XML-RPC is refused at once**, and so is
+  one sending a token WordPress has not checked yet — an XML-RPC app with
+  the right password included, for as long as the address is listed. A
+  signed-in browser, an application password and the block editor from a
+  listed address are spared.
+- **An application password counts as no one for a rule that does not name
+  the REST route it calls.** WordPress runs the other plugins' `init` code
+  for such a call as no one, so a rule for anonymous visitors that matches
+  the call refuses it. A rule on the route itself still judges the
+  password's user.
+- **A plugin's own XML-RPC method is judged as no one when WordPress calls
+  it**, even where the method checks the password itself afterwards: a rule
+  for anonymous callers on such a method refuses every call that matches
+  it. Core's own methods are judged as the user their login signs in. A forged `Authorization`
 header so never reads as a signed-in caller in codesafe, whose promotion and
 alarm weigh signed-in matches and refusals. A plugin that signs its users in
 later than that — inside a route's `permission_callback` or on
 `rest_pre_dispatch` — is read as anonymous: a rule for anonymous callers
-refuses it, as it must refuse before the route's own code runs. The early layers judge such a
-request by the rules for anyone and leave the rest to the adapter the same
-way; the evidence of one they passed is counted once WordPress has the user.
+refuses it, as it must refuse before the route's own code runs. The early layers judge a
+request with a token by the rules for anyone and leave the rest to the adapter
+the same way; an XML-RPC call they judge as no one, so a rule that names no
+XML-RPC method and a listed address refuse it there, before any plugin's code,
+and a rule on a method is left to the adapter. The evidence of a request they
+passed is counted once WordPress has the user.
 The must-use plugin, which runs inside WordPress, treats every request
 whose login cookie may sign its caller in as this layer treats one to a file
 WordPress runs through, whatever the script. A request to the REST API's `/batch/v1` has each

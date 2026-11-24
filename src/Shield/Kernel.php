@@ -136,6 +136,19 @@ declare(strict_types=1);
  * hits of the reserved rule 0, never reported as an event, so a refusal
  * never feeds the score that listed it.
  *
+ * Two callers. An app may run code before it settles whom a handler runs
+ * as (WordPress: every plugin's init hook before an XML-RPC method signs its
+ * caller in, or before a REST request's credentials are checked). A host
+ * that knows whom that code runs as names it beside the caller it tells:
+ * Facts' `standing`. A vpatch whose code a module says waits for sign-in
+ * (Platform's optional behindSignIn()) is judged as the told caller; any
+ * other as the standing caller where the told one is unknown, else as
+ * whichever of the two it is for, so it holds when it holds for either
+ * (Kernel::callerOf()). The threat section, a match rule's report and a
+ * rate rule's are told by the told caller where it is known, else by the
+ * standing one (Facts::known()). Facts without `standing` are one caller:
+ * every rule is judged as the told one.
+ *
  * Platform modules (Platform): what one platform's app makes of a request —
  * WordPress's REST routes and batches, its shortcode and block attributes,
  * the JSON types it reads — lives in a module of its own (Shield/Wordpress.php),
@@ -234,6 +247,7 @@ use function inet_pton;
 use function intdiv;
 use function is_array;
 use function is_bool;
+use function is_callable;
 use function is_file;
 use function is_int;
 use function is_link;
@@ -311,7 +325,7 @@ use const PREG_OFFSET_CAPTURE;
  * `platforms`), it is asked where the core's own reading ends; a kernel
  * without it drops its rules at the pull and reads none of its words.
  *
- * Six members are optional, asked only of a module that has them, so a
+ * Seven members are optional, asked only of a module that has them, so a
  * module written before them still loads: `prefixes(): list<string>`, its
  * targets that take a name (`xmlrpc:<path>`), read like a core parameter
  * and never a frame; `unread(string $target, Facts $facts): bool`, whether
@@ -327,7 +341,11 @@ use const PREG_OFFSET_CAPTURE;
  * module without it says so by any of its frame targets holding a value;
  * `namesHandler(array $rule, Facts $facts): bool`, whether a rule names a
  * handler of its app by the URL that reaches it, beside its frame targets
- * (Kernel::namesHandler()) — a module without it is taken to say yes
+ * (Kernel::namesHandler()) — a module without it is taken to say yes;
+ * `behindSignIn(array $rule, Facts $facts): bool`, whether a rule's code is
+ * a handler its app runs only once it has signed the caller in, so the rule
+ * is judged as the caller the host tells and never as the one the request
+ * stands as (Kernel::callerOf()) — a module without it says no
  */
 interface Platform
 {
@@ -627,6 +645,9 @@ final class Facts
 	 * @param string $serverScript the script the server says runs, as serverScriptOf() reads it; '' where the host does not say
 	 * @param ?string $sentUri the request URI as the host handed it, before any decoding (REQUEST_URI, the request target);
 	 *     null where the caller has only a decoded one
+	 * @param ?array{authed: bool, can?: ?Closure(string): ?bool, nonce?: ?Closure(string, string): ?bool} $standing the caller the
+	 *     request stands as until its handler signs one in — who code outside a handler runs as (WordPress's user at
+	 *     plugins_loaded) — signed in or not, and the host's answers for them; null where the host tells one caller (stood())
 	 */
 	public function __construct(
 		public readonly string $method,
@@ -655,9 +676,73 @@ final class Facts
 		protected ?Closure $rawReader = null,
 		protected string $serverScript = '',
 		protected ?string $sentUri = null,
+		protected ?array $standing = null,
 	)
 	{
 		$this->platforms = array_values(array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform));
+		$this->standing = self::standingOf($standing);
+	}
+	
+	/**
+	 * A standing caller as stood() reads it: signed in only when `authed` is
+	 * true, each answer a closure or none; null for none given
+	 *
+	 * @return ?array{authed: bool, can: ?Closure, nonce: ?Closure}
+	 */
+	protected static function standingOf(
+		?array $standing,
+	): ?array
+	{
+		if($standing === null)
+		{
+			return null;
+		}
+		$can = $standing['can'] ?? null;
+		$nonce = $standing['nonce'] ?? null;
+		
+		return ['authed' => ($standing['authed'] ?? false) === true, 'can' => is_callable($can) ? Closure::fromCallable($can) : null,
+			'nonce' => is_callable($nonce) ? Closure::fromCallable($nonce) : null];
+	}
+	
+	/**
+	 * This request as the caller it stands as (the constructor's $standing):
+	 * known, signed in as that caller is, the host's answers theirs — what a
+	 * rule whose code runs outside a handler is judged as (Kernel::callerOf()).
+	 * Every read goes through this request, as for withPlatforms(), and the
+	 * budgets are this request's. This request itself where the host told one
+	 * caller
+	 */
+	public function stood(): self
+	{
+		if($this->standing === null)
+		{
+			return $this;
+		}
+		
+		return $this->kept('stood', function(): self
+		{
+			$standing = (array)$this->standing;
+			$copy = new self($this->method, $this->uri, $this->ua, $this->ip, $standing['authed'], fn(): array => [$this->body(), $this->bodyWasCapped()], $this->user,
+				$this->query, $this->form, $this->cookies, $this->headers, $this->files, $this->jsonThrough(...), $standing['can'], $standing['nonce'], true,
+				fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
+				$this->platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri);
+			$copy->outer = $this->outer;
+			$copy->jsonFor = $this->jsonFor;
+			$copy->root = $this->root ?? $this;
+			
+			return $copy;
+		});
+	}
+	
+	/**
+	 * This request as the caller known for it: the one the host tells where
+	 * it can tell one, else the one the request stands as (stood()) — whom
+	 * the threat section, a match rule's report and a rate rule's are told by
+	 */
+	public function known(): self
+	{
+		return $this->callerKnown ? $this : $this->stood();
 	}
 	
 	/**
@@ -686,7 +771,8 @@ final class Facts
 	): self
 	{
 		$sub = new self($method, $uri, $this->ua, $this->ip, $this->authed, null, $this->user, $query, $form, [], $headers, [], static fn(): mixed => $json,
-			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $options + $this->options, sentUri: $sentUri);
+			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $options + $this->options, sentUri: $sentUri,
+			standing: $this->standing);
 		$sub->outer = $this;
 		// a batch's thousand sub-requests spend their request's one budget
 		$sub->root = $this->root ?? $this;
@@ -720,7 +806,7 @@ final class Facts
 				fn(string $capability): ?bool => $this->can($capability), fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
 				$this->callerKnown, fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
 				$platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri);
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
 			$copy->root = $this->root ?? $this;
@@ -917,6 +1003,8 @@ final class Facts
 	 * @param list<Platform> $platforms the platform modules the kernel was given (Kernel::platforms())
 	 * @param array<string, scalar> $options what a platform module reads of the host (Facts::$options)
 	 * @param ?array<string, mixed> $request the host's request bag ($_REQUEST), read by a request: target beside the query and the form
+	 * @param ?array{authed: bool, can?: ?callable(string): ?bool, nonce?: ?callable(string, string): ?bool} $standing the caller the
+	 *     request stands as until its handler signs one in (the constructor's); null where the host tells one caller
 	 */
 	public static function fromServer(
 		array $server,
@@ -936,6 +1024,7 @@ final class Facts
 		array $platforms = [],
 		array $options = [],
 		?array $request = null,
+		?array $standing = null,
 	): self
 	{
 		$uri = is_string($server['REQUEST_URI'] ?? null) ? $server['REQUEST_URI'] : '/';
@@ -983,6 +1072,7 @@ final class Facts
 			},
 			self::serverScriptOf($server),
 			$uri,
+			$standing,
 		);
 		$facts->jsonFor = static fn(array $platforms): ?Closure => self::jsonReader($contentType, $input, platforms: $platforms);
 		
@@ -6343,7 +6433,7 @@ final class Kernel
 			if($threat !== null)
 			{
 				$blocks = Ruleset::blocks($threat['mode']) && $consent->blocks();
-				if($blocks && $facts->callerKnown)
+				if($blocks && $facts->known()->callerKnown)
 				{
 					return new Verdict(Verdict::BLOCK, $threat, $facts->ip);
 				}
@@ -6505,7 +6595,8 @@ final class Kernel
 		if($hit === null && self::reaches($rule, $facts, $unread))
 		{
 			$overflow = self::overflows($facts, $unread, $failed);
-			$who = $overflow ? self::patched(['who' => $rule['who'] ?? '', 'conditions' => []], $facts) : null;
+			// whom the rule is for, as the caller the rule itself is judged as
+			$who = $overflow ? self::patchedNow(['who' => $rule['who'] ?? '', 'conditions' => []], self::callerOf($rule, $facts)) : null;
 			$hit = ['matched' => '', 'resolved' => $who !== null && $who['resolved'], 'unread' => $overflow];
 		}
 		if($hit === null)
@@ -6606,7 +6697,8 @@ final class Kernel
 	/**
 	 * The threat section's word on this request: the pseudo-rule it is judged
 	 * by (id THREAT_RULE, the section's mode) when the address is listed, the
-	 * request is not signed in, and it is on no way to sign in (signsIn());
+	 * request is not signed in — as the caller the host tells, else the one it
+	 * stands as (Facts::known()) — and it is on no way to sign in (signsIn());
 	 * null otherwise
 	 *
 	 * @return ?array{id: int, kind: string, mode: string}
@@ -6617,8 +6709,9 @@ final class Kernel
 	): ?array
 	{
 		$threats = $ruleset->threats;
-		// a caller the host cannot tell is not known to be signed in
-		if($threats === null || ($facts->authed && $facts->callerKnown) || isset($threats['addresses'][Ruleset::canonical($facts->ip)]) === false)
+		// a caller the host cannot tell, with none it stands as, is not known to be signed in
+		$caller = $facts->known();
+		if($threats === null || ($caller->authed && $caller->callerKnown) || isset($threats['addresses'][Ruleset::canonical($facts->ip)]) === false)
 		{
 			return null;
 		}
@@ -6930,7 +7023,8 @@ final class Kernel
 	 * verdict: rule id => entry (every selecting entry held, Ruleset::selects();
 	 * never for a rule with none), match (the rule held, who included,
 	 * answered or not) and authed (a match by a caller signed in or one the
-	 * host cannot tell, who may be) — for the rules it reached or matched. A
+	 * host cannot tell, who may be: the caller the rule was judged as,
+	 * callerOf()) — for the rules it reached or matched. A
 	 * request counts once with its sub-requests (a batch's); sub-requests the
 	 * kernel could not read match what they may have reached (reaches()),
 	 * never as an entry
@@ -6973,12 +7067,13 @@ final class Kernel
 					continue;
 				}
 				$entry = $entry || $selecting !== [];
-				$matched ??= $hit === null ? null : $request;
+				// the caller the rule was judged as says whether it was signed in
+				$matched ??= $hit === null ? null : self::callerOf($rule, $request);
 			}
 			// held as judge() holds it: whose request it is says whether it was signed in
 			if($matched === null && self::reaches($rule, $facts, $unread))
 			{
-				$matched = $facts;
+				$matched = self::callerOf($rule, $facts);
 			}
 			if($entry || $matched !== null)
 			{
@@ -7202,7 +7297,7 @@ final class Kernel
 				'mode' => (string)$rule['mode'],
 				'matched' => $unread ? '' : self::shown($rule, $verdict->matched, $facts),
 				'reason' => $verdict->reason,
-				'authed' => $facts->authed,
+				'authed' => self::reportedCaller($rule, $facts)->authed,
 				'body_capped' => $facts->bodyWasCapped(),
 			] + ($tags === [] ? [] : ['tags' => $tags]) + $stale + (Ruleset::isVpatch($rule) ? ['who' => (string)($rule['who'] ?? '')] : []));
 		}
@@ -7210,6 +7305,19 @@ final class Kernel
 		{
 			$this->log('report failed: ' . $e->getMessage());
 		}
+	}
+	
+	/**
+	 * The caller a report says matched: whom a vpatch was judged as
+	 * (callerOf()), for any other rule — and a vpatch only a sub-request
+	 * matched — the caller known for the request (Facts::known())
+	 */
+	protected static function reportedCaller(
+		array $rule,
+		Facts $facts,
+	): Facts
+	{
+		return Ruleset::isVpatch($rule) && self::patched($rule, $facts) !== null ? self::callerOf($rule, $facts) : $facts->known();
 	}
 	
 	/**
@@ -7248,7 +7356,7 @@ final class Kernel
 			'limit' => (int)$rate['limit'],
 			'window' => $window,
 			'count' => $verdict->count,
-			'authed' => $facts->authed,
+			'authed' => $facts->known()->authed,
 		] + ($stale === [] ? [] : ['tags' => [Verdict::TAG_STALE]] + $stale));
 	}
 	
@@ -7665,8 +7773,9 @@ final class Kernel
 	 * still xmlrpc.php's: the app reads it whole, and padding must not turn
 	 * a block into an observe; `unread` says the answer rests on that. An
 	 * entry that throws is unread and pins nothing, so a module's fault costs
-	 * the rule judged, never the request. A rule's answer is kept for the
-	 * request: tally() reads what judge() read
+	 * the rule judged, never the request. It is judged as the caller its code
+	 * runs as (callerOf()). A rule's answer is kept for the request: tally()
+	 * reads what judge() read
 	 *
 	 * @return ?array{matched: string, resolved: bool, unread: bool}
 	 */
@@ -7675,15 +7784,139 @@ final class Kernel
 		Facts $facts,
 	): ?array
 	{
-		$id = $rule['id'] ?? null;
-		if(is_int($id) === false)
+		$key = self::keyOf($rule);
+		if($key === null)
 		{
-			return self::patchedNow($rule, $facts);
+			return self::patchedNow($rule, self::callerOf($rule, $facts));
 		}
-		// by id and by what the rule reads: a rule served again with other conditions is another rule
-		$key = 'patched:' . $id . ':' . hash('xxh3', (string)json_encode([$rule['who'] ?? '', $rule['conditions'] ?? []]));
 		
-		return $facts->kept($key, static fn(): ?array => self::patchedNow($rule, $facts));
+		return $facts->kept('patched:' . $key, static fn(): ?array => self::patchedNow($rule, self::callerOf($rule, $facts)));
+	}
+	
+	/** a vpatch's key in what a request keeps: its id and what it reads, as a rule served again with other conditions is another rule; null without an id */
+	protected static function keyOf(
+		array $rule,
+	): ?string
+	{
+		$id = $rule['id'] ?? null;
+		
+		return is_int($id) ? $id . ':' . hash('xxh3', (string)json_encode([$rule['who'] ?? '', $rule['conditions'] ?? []])) : null;
+	}
+	
+	/**
+	 * The request as the caller a vpatch is judged as. The caller the host
+	 * tells (Facts' authed, can, nonce) where the request stands as no other
+	 * (Facts::stood()) or the rule's code waits for the app to sign its
+	 * caller in (behindSignIn()). Else the caller the request stands as where
+	 * the host cannot tell one; else whichever of the two the rule is for,
+	 * the told one first and an answer before none: the rule holds when it
+	 * holds for either, since code outside a handler runs as the standing
+	 * caller and the handler as the told one, and a request the told caller
+	 * matched keeps that answer. Kept for the request, as patched() is: its
+	 * tally and its report ask again
+	 */
+	public static function callerOf(
+		array $rule,
+		Facts $facts,
+	): Facts
+	{
+		$stood = $facts->stood();
+		if($stood === $facts)
+		{
+			return $facts;
+		}
+		$key = self::keyOf($rule);
+		
+		return $key === null ? self::callerNow($rule, $facts, $stood) : $facts->kept('caller:' . $key, static fn(): Facts => self::callerNow($rule, $facts, $stood));
+	}
+	
+	/** callerOf(), computed for a request that stands as another caller ($stood) */
+	protected static function callerNow(
+		array $rule,
+		Facts $facts,
+		Facts $stood,
+	): Facts
+	{
+		$who = (string)($rule['who'] ?? '');
+		$told = $facts->callerKnown ? self::whoAnswer($who, $facts) : null;
+		$standing = self::whoAnswer($who, $stood);
+		// two known callers the rule answers alike leave the told one, whatever the rule's code: no group is read for it
+		if(($facts->callerKnown && $told === $standing) || self::behindSignIn($rule, $facts))
+		{
+			return $facts;
+		}
+		if($facts->callerKnown === false)
+		{
+			return $stood;
+		}
+		
+		return match(true)
+		{
+			$told === true => $facts,
+			$standing === true => $stood,
+			$standing === false && $told === null => $stood,
+			default => $facts,
+		};
+	}
+	
+	/**
+	 * Whether a vpatch's code waits for the app to sign its caller in: a
+	 * handler the app runs as the caller it settles, which a module names
+	 * (Platform's optional behindSignIn(): WordPress's REST and XML-RPC
+	 * handlers). No module saying so is a no; one that throws answering is a
+	 * yes: the caller the host tells, who waits where it cannot tell one
+	 */
+	public static function behindSignIn(
+		array $rule,
+		Facts $facts,
+	): bool
+	{
+		foreach($facts->platforms as $platform)
+		{
+			try
+			{
+				if(method_exists($platform, 'behindSignIn') && $platform->behindSignIn($rule, $facts) === true)
+				{
+					return true;
+				}
+			}
+			catch(Throwable)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * What a vpatch's `who` answers for this caller: true for one it is for,
+	 * false where the host cannot say (a caller it cannot tell, a capability
+	 * it cannot answer), null for one it is not for
+	 */
+	protected static function whoAnswer(
+		string $who,
+		Facts $facts,
+	): ?bool
+	{
+		// whom the patch is for waits on the host: the match holds unanswered
+		if($facts->callerKnown === false)
+		{
+			return $who === Ruleset::WHO_ANYONE;
+		}
+		if($who === Ruleset::WHO_ANONYMOUS && $facts->authed)
+		{
+			return null;
+		}
+		if(str_starts_with($who, Ruleset::WHO_LACKS) && $facts->authed)
+		{
+			$can = $facts->can(substr($who, strlen(Ruleset::WHO_LACKS)));
+			
+			// the user has the capability: the patch is not for them; null: the host cannot say, so the match stays unanswered
+			return $can === true ? null : $can === false;
+		}
+		
+		return true;
 	}
 	
 	/**
@@ -7735,27 +7968,10 @@ final class Kernel
 	{
 		// whether the rule names a handler whose method the app decides, which says what its method condition reads (values())
 		$handled = self::namesHandler($rule, $facts);
-		$resolved = true;
-		$who = (string)($rule['who'] ?? '');
-		if($facts->callerKnown === false)
-		{
-			// whom the patch is for waits on the host: the match holds unanswered
-			$resolved = $who === Ruleset::WHO_ANYONE;
-		}
-		else if($who === Ruleset::WHO_ANONYMOUS && $facts->authed)
+		$resolved = self::whoAnswer((string)($rule['who'] ?? ''), $facts);
+		if($resolved === null)
 		{
 			return null;
-		}
-		else if(str_starts_with($who, Ruleset::WHO_LACKS) && $facts->authed)
-		{
-			$can = $facts->can(substr($who, strlen(Ruleset::WHO_LACKS)));
-			// the user has the capability: the patch is not for them
-			if($can === true)
-			{
-				return null;
-			}
-			// null: the host cannot say, so the match stays unanswered
-			$resolved = $can === false;
 		}
 		$matched = '';
 		$framed = '';

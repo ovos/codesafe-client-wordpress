@@ -420,12 +420,42 @@ class Prepend extends Test
 	}
 	
 	/**
+	 * RULE: this layer hands a standing caller only to a kernel and module
+	 * that read one — Facts::stood() and the module's behindSignIn() — so a
+	 * copy older than this file, mid-upgrade, judges as it reads. Falsify:
+	 * hand any kernel the argument — an older fromServer() throws, and the
+	 * request goes unjudged before WordPress.
+	 */
+	public function aStandingCallerIsHandedOnlyToAKernelThatReadsIt(): bool
+	{
+		$older = new class
+		{
+			public static function fromServer(): void
+			{
+			}
+		};
+		$module = new class
+		{
+			public function behindSignIn(): bool
+			{
+				return false;
+			}
+		};
+		
+		return BasePrepend::stands() && BasePrepend::stands($older::class, $module::class) === false && BasePrepend::stands(Facts::class, $older::class) === false
+			&& BasePrepend::stands(Facts::class, $module::class);
+	}
+	
+	/**
 	 * RULE: where WordPress loads, a caller it tells only later — a REST
-	 * request with a token (Bearer), an XML-RPC call — is unknown here: a
-	 * rule for anonymous callers waits for the adapter, unjudged, while a rule
-	 * for anyone still blocks before WordPress. Falsify: judge the token
-	 * request as anonymous — a JWT integration is refused before its plugin
-	 * signs it in.
+	 * request with a token (Bearer) — is unknown here: a rule for anonymous
+	 * callers on its REST handler waits for the adapter, unjudged, while a
+	 * rule for anyone still blocks before WordPress. An XML-RPC call is no one
+	 * until a method signs its caller in: a rule for anonymous callers that
+	 * names no method refuses it here, before any plugin's code. Falsify:
+	 * judge the token request as anonymous — a JWT integration is refused
+	 * before its plugin signs it in; or leave the XML-RPC call unknown — its
+	 * init hooks run before anything refuses it.
 	 */
 	public function aTokenOrAnXmlRpcCallerIsLeftToTheAdapter(): bool
 	{
@@ -452,14 +482,15 @@ class Prepend extends Test
 		$ran = null;
 		$leftToken = BasePrepend::judge($this->dir, $token, [], [], null, null, $ran);
 		$tokenRan = $ran;
-		$leftXmlrpc = BasePrepend::judge($this->dir, $xmlrpc, [], [], null, null, $ran);
+		$refusedXmlrpc = BasePrepend::judge($this->dir, $xmlrpc, [], [], null, null, $ran);
 		$xmlrpcRan = $ran;
 		// the same request with no token is the anonymous caller it is
 		$anonymous = BasePrepend::judge($this->dir, $this->server('Mozilla/5.0', '/wp-json/fx/v1/save', $root . '/index.php'));
 		$write($rule(33, 'anyone', ['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save']));
 		$anyone = BasePrepend::judge($this->dir, $token);
 		
-		return $leftToken === null && $tokenRan === false && $leftXmlrpc === null && $xmlrpcRan === false
+		return $leftToken === null && $tokenRan === false && $xmlrpcRan === true
+			&& ($refusedXmlrpc['verdict'] ?? null)?->isBlock() === true && (int)$refusedXmlrpc['verdict']->rule['id'] === 32
 			&& ($anonymous['verdict'] ?? null)?->isBlock() === true
 			&& ($anyone['verdict'] ?? null)?->isBlock() === true && (int)$anyone['verdict']->rule['id'] === 33;
 	}

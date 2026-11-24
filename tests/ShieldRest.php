@@ -260,11 +260,13 @@ class ShieldRest extends Test
 	 * RULE: a held request waits on the hook where WordPress has settled its
 	 * caller — the last rest_authentication_errors callback for REST, after
 	 * every authentication method and also when one refuses the credentials,
-	 * xmlrpc_call for an XML-RPC call, before any plugin's default priority —
-	 * and on WordPress's shutdown action; a known caller's request waits on
-	 * nothing. Falsify: wait on rest_pre_dispatch — a token plugin that
-	 * refuses a junk token stops the dispatch, and the request is settled
-	 * only at shutdown; or on init — a token is still unread there.
+	 * for an XML-RPC call set_current_user, which a method's login fires, and
+	 * xmlrpc_call, before any plugin's default priority, and xmlrpc_methods
+	 * last to guard a plugin's own methods while a rule waits — and on WordPress's
+	 * shutdown action; a known caller's request waits on nothing. Falsify:
+	 * wait on rest_pre_dispatch — a token plugin that refuses a junk token
+	 * stops the dispatch, and the request is settled only at shutdown; or on
+	 * init — a token is still unread there.
 	 */
 	public function aHeldRequestWaitsOnTheHookWordPressSettlesItsCallerOn(): bool
 	{
@@ -282,7 +284,8 @@ class ShieldRest extends Test
 		$this->adapter($reports)->judgeRequest($call, Adapter::caller($call[0], [], [], false, true), '203.0.113.9', 'wp-json');
 		
 		return $restHooks === [['rest_authentication_errors', [$rest, 'judgeAgain'], PHP_INT_MAX, 1], ['shutdown', [$rest, 'settleHeld'], Adapter::HOOK_PRIORITY, 1]]
-			&& $xmlrpcHooks === [['xmlrpc_call', [$xmlrpc, 'judgeAgain'], Adapter::HOOK_PRIORITY, 1], ['shutdown', [$xmlrpc, 'settleHeld'], Adapter::HOOK_PRIORITY, 1]]
+			&& $xmlrpcHooks === [['set_current_user', [$xmlrpc, 'judgeSignedIn'], Adapter::HOOK_PRIORITY, 1], ['xmlrpc_call', [$xmlrpc, 'judgeAgain'], Adapter::HOOK_PRIORITY, 1],
+				['xmlrpc_methods', [$xmlrpc, 'guardMethods'], PHP_INT_MAX, 1], ['shutdown', [$xmlrpc, 'settleHeld'], Adapter::HOOK_PRIORITY, 1]]
 			&& $GLOBALS['wp']['hooked'] === [];
 	}
 	
