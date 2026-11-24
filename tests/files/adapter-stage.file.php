@@ -51,7 +51,10 @@ declare(strict_types=1);
  *   v8.5.46: whether the adapter and Prepend.php include the module;
  * - `mu-switches` (php-cgi): syncPrepend() with the plugin's own kernel
  *   as the Shield is on, killed, on, detection off, not connected: whether
- *   the must-use file is there after each.
+ *   the must-use file is there after each;
+ * - `mu-line` (php-cgi): the settings line with the must-use file the plugin
+ *   wrote, then with another plugin's file by its name: whether it says
+ *   wp-activate.php is judged by nothing.
  *
  * Prints what reached the Sender, or the kernel's reporter, as JSON.
  *
@@ -109,6 +112,7 @@ use function rmdir;
 use function scandir;
 use function set_error_handler;
 use function spl_autoload_register;
+use function str_contains;
 use function str_ends_with;
 use function str_repeat;
 use function str_replace;
@@ -139,7 +143,7 @@ if($given['mode'] === 'older-prepend')
 }
 // a released kernel loaded first, as another plugin's copy, and its own module where the test took one too
 $released = in_array($given['mode'], ['real-older', 'real-older-sync', 'real-older-cured'], true);
-if($given['mode'] === 'real-older-sync' || $given['mode'] === 'mu-switches')
+if(in_array($given['mode'], ['real-older-sync', 'mu-switches', 'mu-line'], true))
 {
 	$content = $given['site'] . DIRECTORY_SEPARATOR . 'wp-content';
 	define('WP_CONTENT_DIR', $content);
@@ -561,6 +565,17 @@ elseif($given['mode'] === 'mu-switches')
 		$kept[] = is_file($mu);
 	}
 	echo json_encode($kept);
+}
+elseif($given['mode'] === 'mu-line')
+{
+	// the Shield on: the request's sync writes the must-use file WordPress names, and the line is read off the defaults
+	[$config->detects, $config->kills, $config->key] = [true, false, 'stage-key'];
+	Adapter::syncPrepend($config);
+	$written = $adapter->status();
+	// another plugin's file by that name: the sync leaves it, and the must-use stage never runs
+	file_put_contents($given['site'] . '/wp-content/mu-plugins/' . Prepend::MU_PLUGIN, "<?php\n// another plugin's file by this name\n");
+	Adapter::syncPrepend($config);
+	echo json_encode(['written' => str_contains($written, 'wp-activate.php'), 'foreign' => str_contains($adapter->status(), 'wp-activate.php')]);
 }
 elseif($given['mode'] === 'no-platform')
 {

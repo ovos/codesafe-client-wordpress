@@ -8,8 +8,10 @@ namespace Ovos\Codesafe;
 use ErrorException;
 use Throwable;
 
+use function array_chunk;
 use function array_fill_keys;
 use function array_filter;
+use function array_is_list;
 use function array_keys;
 use function array_map;
 use function array_replace;
@@ -34,6 +36,7 @@ use function gmdate;
 use function home_url;
 use function http_response_code;
 use function in_array;
+use function intdiv;
 use function is_array;
 use function is_int;
 use function is_scalar;
@@ -192,9 +195,22 @@ class Sender
 	
 	protected const MAX_QUEUE = 100;
 	
+	/** events in one batch at most: codesafe refuses a bigger batch whole, and a 4xx is never sent again */
 	protected const MAX_BATCH = 50;
 	
+	/** a batch's body at most, bytes: codesafe answers a bigger one 413, so one over it goes in halves */
 	protected const MAX_BODY = 262144;
+	
+	/**
+	 * Batches one flush posts at most. A full queue (MAX_QUEUE) is two, and
+	 * four leave room for batches halved for their size. Each post waits
+	 * 1 s at most (transmit()); once codesafe has not taken one, the rest
+	 * are kept without a post (holdBack())
+	 */
+	protected const MAX_POSTS = 4;
+	
+	/** where the visitor's connection waits for the flush (mod_php, CGI): the two batches of a full queue */
+	protected const MAX_POSTS_WAITING = 2;
 	
 	/**
 	 * How long a batch codesafe did not take waits before its one retry, ms —
@@ -276,6 +292,24 @@ class Sender
 	protected array $queue = [];
 	
 	protected bool $flushing = false;
+	
+	/** whether this request posts no more: codesafe has not taken one of its batches */
+	protected bool $holding = false;
+	
+	/** whether this request took a kept batch along already: one a request */
+	protected bool $carried = false;
+	
+	/** whether the visitor's connection was released, asked once: fastcgi_finish_request() answers false to a second call */
+	protected ?bool $releasedOnce = null;
+	
+	/**
+	 * The security events this request could not send, by kind: counted into
+	 * their kind's window at the end of the flush, as a budget's excess is,
+	 * so codesafe hears how many in one summary event (summariseSecurity())
+	 *
+	 * @var array<string, int>
+	 */
+	protected array $unsent = [];
 	
 	/**
 	 * @var callable|null
@@ -494,10 +528,18 @@ class Sender
 			str_starts_with($kind, 'sensor_') => true,
 			default => $this->config->securityEvents(),
 		};
-		if($gate === false
-			|| in_array($kind, self::SECURITY_KINDS, true) === false
-			|| count($this->queue) >= self::MAX_QUEUE
-			|| $this->allowSecurity($kind) === false)
+		if($gate === false || in_array($kind, self::SECURITY_KINDS, true) === false)
+		{
+			return;
+		}
+		// a full queue counts the event where a budget's excess is counted, never drops it unseen
+		if(count($this->queue) >= self::MAX_QUEUE)
+		{
+			$this->unsent[$kind] = ($this->unsent[$kind] ?? 0) + 1;
+			
+			return;
+		}
+		if($this->allowSecurity($kind) === false)
 		{
 			return;
 		}
@@ -809,8 +851,11 @@ class Sender
 	}
 	
 	/**
-	 * Builds and posts the batch — called once from the shutdown handler
-	 * after the response went out
+	 * Builds and posts the batches — called once from the shutdown handler
+	 * after the response went out. Every queued event goes: in batches of
+	 * MAX_BATCH events and MAX_BODY bytes at most, MAX_POSTS of them posted
+	 * (maxPosts()); the rest wait in the spool for a later request, or are
+	 * counted (holdBack())
 	 */
 	public function flush(): void
 	{
@@ -849,24 +894,24 @@ class Sender
 				$context ??= $this->buildContext(ended: true);
 				
 				$errors[] = $this->decorate($payload, $context);
-				
-				if(count($errors) === self::MAX_BATCH)
-				{
-					break;
-				}
 			}
 			
-			if($errors !== [])
+			$posts = 0;
+			foreach(array_chunk($errors, self::MAX_BATCH) as $batch)
 			{
-				$json = $this->encode($errors);
-				
-				while(strlen($json) > self::MAX_BODY && count($errors) > 1)
+				foreach($this->bodies($batch) as $json)
 				{
-					$errors = array_slice($errors, 0, (int)(count($errors) / 2));
-					$json = $this->encode($errors);
+					// past the bound, or once codesafe has not taken a batch: kept for a later request, never posted now
+					if($this->holding || $posts >= $this->maxPosts())
+					{
+						$this->holdBack($json);
+						
+						continue;
+					}
+					
+					$this->send($json);
+					$posts++;
 				}
-				
-				$this->send($json);
 			}
 		}
 		catch(Throwable)
@@ -876,7 +921,117 @@ class Sender
 		finally
 		{
 			$this->queue = [];
+			$this->countUnsent();
 			$this->flushing = false;
+		}
+	}
+	
+	/**
+	 * One batch's bodies: the batch whole, or halved until each part is
+	 * within MAX_BODY or holds one event — nothing of it is cut
+	 *
+	 * @param list<array> $errors
+	 * @return list<string>
+	 */
+	protected function bodies(
+		array $errors,
+	): array
+	{
+		$json = $this->encode($errors);
+		if(count($errors) < 2 || strlen($json) <= self::MAX_BODY)
+		{
+			return [$json];
+		}
+		$half = intdiv(count($errors), 2);
+		
+		return [...$this->bodies(array_slice($errors, 0, $half)), ...$this->bodies(array_slice($errors, $half))];
+	}
+	
+	/**
+	 * How many batches this flush may post: MAX_POSTS once the visitor has
+	 * the page or from the CLI, MAX_POSTS_WAITING where the visitor's
+	 * connection waits for every post
+	 */
+	protected function maxPosts(): int
+	{
+		return $this->released() || $this->isCli() ? self::MAX_POSTS : self::MAX_POSTS_WAITING;
+	}
+	
+	/** release(), asked once a request */
+	protected function released(): bool
+	{
+		return $this->releasedOnce ??= $this->release();
+	}
+	
+	/**
+	 * A batch this flush does not post: kept in the spool for a later
+	 * request, halved until each part fits it; the security events of what
+	 * the spool cannot keep (no APCu, APCu full, one event over its size)
+	 * are counted (unsent); an error or a 404 is lost there, as the sender
+	 * keeps no count of them
+	 */
+	protected function holdBack(
+		string $json,
+	): void
+	{
+		$spool = $this->spool();
+		if($spool?->keep($json) === true)
+		{
+			return;
+		}
+		$events = json_decode($json, true);
+		if(is_array($events) === false || array_is_list($events) === false)
+		{
+			return;
+		}
+		// the spool refused it for its size: each half may fit
+		if($spool !== null && count($events) > 1 && strlen($json) > Spool::MAX_BATCH_BYTES)
+		{
+			$half = intdiv(count($events), 2);
+			$this->holdBack($this->encode(array_slice($events, 0, $half)));
+			$this->holdBack($this->encode(array_slice($events, $half)));
+			
+			return;
+		}
+		foreach($events as $event)
+		{
+			$kind = $event['events'][0]['className'] ?? null;
+			// a security event names its kind where an error names its class, and no class is a kind
+			if(in_array($kind, self::SECURITY_KINDS, true))
+			{
+				$this->unsent[$kind] = ($this->unsent[$kind] ?? 0) + 1;
+			}
+		}
+	}
+	
+	/**
+	 * The events this request could not send (unsent) into their kind's
+	 * window, once: the next security event after the window closed carries
+	 * them as one summary (summariseSecurity()). Never throws
+	 */
+	protected function countUnsent(): void
+	{
+		if($this->unsent === [])
+		{
+			return;
+		}
+		try
+		{
+			$now = $this->now();
+			$stored = get_transient(self::SECURITY_RATE_KEY);
+			$windows = is_array($stored) ? $stored : [];
+			foreach($this->unsent as $kind => $count)
+			{
+				$window = is_array($windows[$kind] ?? null) ? $windows[$kind] : ['start' => $now, 'count' => 0, 'over' => 0];
+				$window['over'] = (int)($window['over'] ?? 0) + $count;
+				$windows[$kind] = $window;
+			}
+			$this->unsent = [];
+			set_transient(self::SECURITY_RATE_KEY, $windows, DAY_IN_SECONDS);
+		}
+		catch(Throwable)
+		{
+			// a lost count never breaks the host site
 		}
 	}
 	
@@ -1617,7 +1772,7 @@ class Sender
 	{
 		// the response is already sent — release the connection so the
 		// HTTP call is invisible to the end user
-		$released = $this->release();
+		$released = $this->released();
 		
 		// the batches codesafe did not take wait in APCu for a later request
 		// (Spool) — posted once and dropped, a codesafe deploy or outage lost
@@ -1627,7 +1782,7 @@ class Sender
 		// held back after a failure: kept, never a connect timeout per request
 		if($spool?->backingOff() === true)
 		{
-			$spool->keep($json);
+			$this->holdBack($json);
 			
 			return;
 		}
@@ -1645,7 +1800,9 @@ class Sender
 		}
 		if(self::retryable($status, $sent))
 		{
-			$spool?->keep($json);
+			// this request posts nothing more: without APCu each post would wait for the same answer
+			$this->holding = true;
+			$this->holdBack($json);
 			$spool?->backOff();
 			
 			return;
@@ -1653,11 +1810,12 @@ class Sender
 		
 		// codesafe answered: one kept batch rides along — at most one extra
 		// post per request until the spool is empty
-		if($status >= 200 && $status < 300)
+		if($status >= 200 && $status < 300 && $this->carried === false)
 		{
 			$kept = $spool?->take();
 			if($kept !== null)
 			{
+				$this->carried = true;
 				[$status, $sent] = $this->transmit($kept);
 				if(self::retryable($status, $sent))
 				{

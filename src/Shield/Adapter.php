@@ -89,6 +89,7 @@ use function rest_get_url_prefix;
 use function rtrim;
 use function sanitize_text_field;
 use function sprintf;
+use function str_contains;
 use function str_replace;
 use function str_starts_with;
 use function strlen;
@@ -101,6 +102,7 @@ use function sys_get_temp_dir;
 use function time;
 use function trim;
 use function user_can;
+use function var_export;
 use function wp_check_password;
 use function wp_date;
 use function wp_die;
@@ -1128,11 +1130,14 @@ final class Adapter
 	 * a record sealed under this site's key counts; a consent file the early
 	 * layers judge by that the plugin could not rewrite is said with it.
 	 * Beside another plugin's kernel too old for this adapter, that copy
-	 * alone (tooOldLine()). $dir is the store directory, storeDir() by
-	 * default
+	 * alone (tooOldLine()). Where neither layer before the plugins runs, the
+	 * pages WordPress serves without them are said unjudged (earlyLine()).
+	 * $dir is the store directory, storeDir() by default; $muDir WordPress's
+	 * must-use directory, WPMU_PLUGIN_DIR by default
 	 */
 	public function status(
 		?string $dir = null,
+		?string $muDir = null,
 	): string
 	{
 		if($this->config->shieldKill())
@@ -1156,8 +1161,9 @@ final class Adapter
 		$line = $this->storeLine() . self::routeLine(self::routeReady());
 		$dir ??= self::storeDir();
 		$consent = $dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
+		$muDir ??= defined('WPMU_PLUGIN_DIR') ? (string)constant('WPMU_PLUGIN_DIR') : '';
 		
-		return match(self::staleConsent($this->config, $dir))
+		$line = match(self::staleConsent($this->config, $dir))
 		{
 			'seal' => $line . ' ' . sprintf(
 				/* translators: %s: the consent file's path */
@@ -1167,6 +1173,42 @@ final class Adapter
 				__('WARNING: the layers before WordPress (the auto_prepend_file stub, the must-use plugin) judge by switches this page no longer shows: their consent file %s could not be rewritten. Check that the web server can write that file and its directory.', 'ovos-codesafe'), $consent),
 			default => $line,
 		};
+		
+		return $line . self::earlyLine($dir, $muDir, self::prependStatus()['state']);
+	}
+	
+	/**
+	 * What the settings line adds where neither layer before the plugins
+	 * runs: the must-use file is not in place as syncPrepend() writes it for
+	 * the store $dir (it could not be written, or another file holds its
+	 * name) and no auto_prepend_file runs this plugin's stub ($prepend:
+	 * Prepend::status()'s state). WordPress serves wp-activate.php and the
+	 * installer's pages without loading a plugin, so nothing judges them
+	 * then. '' where either layer runs, or where no must-use directory is
+	 * known ($muDir '')
+	 */
+	public static function earlyLine(
+		string $dir,
+		string $muDir,
+		string $prepend,
+	): string
+	{
+		if($muDir === '' || in_array($prepend, ['active', 'legacy'], true))
+		{
+			return '';
+		}
+		$file = rtrim($muDir, '/\\') . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN;
+		$text = is_file($file) ? (string)file_get_contents($file) : '';
+		// what ensureMuPlugin() takes for the current file of this store
+		if(str_contains($text, sprintf('%s v%d', Prepend::MU_MARKER, Prepend::MU_VERSION)) && str_contains($text, Prepend::source())
+			&& str_contains($text, '::run(' . var_export($dir, true) . ')'))
+		{
+			return '';
+		}
+		
+		return ' ' . sprintf(
+			/* translators: %s: the must-use file's path, such as wp-content/mu-plugins/ovos-codesafe-shield.php */
+			__('WARNING: the must-use file %s is not in place and no auto_prepend_file runs the Shield, so requests WordPress serves without loading plugins (wp-activate.php, the installer\'s pages) are not judged. Check that the web server can write that file and its directory.', 'ovos-codesafe'), $file);
 	}
 	
 	/**

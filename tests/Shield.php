@@ -246,6 +246,29 @@ class Shield extends Test
 	}
 	
 	/**
+	 * RULE: a batch item's header reaches the kernel as WordPress hands it to
+	 * the item's handler (WP_REST_Request::set_headers(), get_header()): its
+	 * values joined with `,`, each a scalar as PHP writes it and anything
+	 * else empty, under its name lower-cased with `_` read as `-`, so a later
+	 * name that is the same one takes the earlier one's place. Falsify: read
+	 * the first value alone, join with anything but `,`, keep `_` apart from
+	 * `-`, or let the first of two such names win.
+	 */
+	public function aBatchItemsHeaderIsReadAsWordPressJoinsIt(): bool
+	{
+		$server = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/wp-json/batch/v1', 'CONTENT_TYPE' => 'application/json'];
+		$facts = Adapter::facts($server, [], [], [], [], Adapter::caller($server, [], [], false, true), '203.0.113.9', 'wp-json');
+		$item = Wordpress::subRequest($facts, 'POST', '/fx/v1/save', [], [
+			'X_Foo' => ['a', 'evil', 3, true, null, ['nested']],
+			'Content-Type' => 'application/json',
+			'x-bar' => 'first',
+			'X_BAR' => ['second'],
+		]);
+		
+		return $item?->headers === ['x-foo' => 'a,evil,3,1,,', 'content-type' => 'application/json', 'x-bar' => 'second'];
+	}
+	
+	/**
 	 * RULE: the kernel the adapter builds for itself — the one that pulls —
 	 * reads WordPress's module: its pull names the module to the door, with
 	 * the word for the XML-RPC targets the module reads beyond its first

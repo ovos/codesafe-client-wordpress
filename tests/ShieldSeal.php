@@ -15,17 +15,22 @@ use Ovos\Test\Internal;
 
 use function apcu_enabled;
 use function file_get_contents;
+use function file_put_contents;
 use function function_exists;
 use function is_dir;
+use function is_file;
 use function mkdir;
 use function rmdir;
 use function scandir;
+use function sprintf;
 use function str_contains;
+use function str_replace;
 use function strtoupper;
 use function sys_get_temp_dir;
 use function time;
 use function uniqid;
 use function unlink;
+use function var_export;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
@@ -260,6 +265,61 @@ class ShieldSeal extends Test
 			&& str_contains($rotated, 'cannot read the rules') && str_contains($rotated, $this->dir)
 			&& str_contains($lagging, 'WARNING') && str_contains($lagging, 'cannot read the rules') === false
 			&& str_contains($lagging, $this->dir);
+	}
+	
+	/**
+	 * RULE: where neither layer before the plugins runs — the must-use file
+	 * is not in place as the plugin writes it for this store, and no
+	 * auto_prepend_file runs its stub — the settings page's Shield line says
+	 * that wp-activate.php, which WordPress serves without loading a plugin,
+	 * is judged by nothing, and names the file; with the file in place, or
+	 * the prepend running this plugin's stub or its earlier one, it says
+	 * nothing, nor where no must-use directory is known. Falsify: ask for
+	 * the file alone — the line warns where the prepend judges; take any
+	 * file by that name — another plugin's file, an earlier version of the
+	 * plugin's, one that loads the plugin from another folder or one
+	 * written for another store silences it; leave it out of status() — the
+	 * line never says it.
+	 */
+	public function theShieldLineSaysWhenNoLayerJudgesThePagesWithoutPlugins(): bool
+	{
+		$this->adapter()->kernel()->store()->write($this->ruleset([self::RULE])->toRecord(Kernel::sealKey(self::KEY)));
+		$mu = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-mu-' . uniqid();
+		mkdir($mu, 0700, true);
+		$file = $mu . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN;
+		try
+		{
+			$missing = $this->adapter()->status($this->dir, $mu);
+			$prepended = [Adapter::earlyLine($this->dir, $mu, 'active'), Adapter::earlyLine($this->dir, $mu, 'legacy'), Adapter::earlyLine($this->dir, '', 'inactive')];
+			$another = Adapter::earlyLine($this->dir, $mu, 'other');
+			file_put_contents($file, "<?php\n// another plugin's file by this name\n");
+			$foreign = $this->adapter()->status($this->dir, $mu);
+			unlink($file);
+			Prepend::ensureMuPlugin($this->dir . '-elsewhere', $mu);
+			$elsewhere = $this->adapter()->status($this->dir, $mu);
+			$current = Prepend::muPluginText(Prepend::source(), var_export($this->dir, true));
+			file_put_contents($file, str_replace(sprintf('%s v%d', Prepend::MU_MARKER, Prepend::MU_VERSION), Prepend::MU_MARKER . ' v0', $current));
+			$earlier = Adapter::earlyLine($this->dir, $mu, 'inactive');
+			file_put_contents($file, Prepend::muPluginText('/srv/moved/ovos-codesafe/src/Shield/Prepend.php', var_export($this->dir, true)));
+			$moved = Adapter::earlyLine($this->dir, $mu, 'inactive');
+			unlink($file);
+			Prepend::ensureMuPlugin($this->dir, $mu);
+			$inPlace = $this->adapter()->status($this->dir, $mu);
+		}
+		finally
+		{
+			if(is_file($file))
+			{
+				unlink($file);
+			}
+			rmdir($mu);
+		}
+		$unjudged = static fn(string $line): bool => str_contains($line, 'wp-activate.php') && str_contains($line, $file);
+		
+		return str_contains($missing, '1 rule live') && $unjudged($missing)
+			&& $prepended === ['', '', ''] && $unjudged($another)
+			&& $unjudged($foreign) && $unjudged($elsewhere) && $unjudged($earlier) && $unjudged($moved)
+			&& str_contains($inPlace, '1 rule live') && str_contains($inPlace, 'wp-activate.php') === false;
 	}
 	
 	/**

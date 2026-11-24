@@ -388,10 +388,17 @@ match.
 `union+select`. A virtual patch's `request:` condition reads the query's and
 the form's values, then whatever PHP's `$_REQUEST` holds beside them — the
 cookies, on a host whose `request_order` takes them in. A JSON body is
-decoded up to 1 MiB; a larger one sent to the handler a blocking virtual
-patch pins is taken to carry what the patch looks for and refused — the
-application decodes it whole, and padding must not turn a block into an
-observe — while on any other handler such a rule only observes it.
+decoded up to 1 MiB (1,048,576 bytes), and so is a PUT, PATCH or DELETE
+form, which PHP leaves out of `$_POST` and the kernel parses itself; a POST
+form is read whole, as PHP parsed it, and the uploads' contents within a
+16 MiB budget for the whole request. The kernel cannot see past these caps.
+A larger body sent to the handler a blocking virtual patch pins, where a
+condition of the patch reads that body, is taken to carry what the patch
+looks for and refused, an honest large save included: the application
+reads the body whole, and padding must not turn a block into an observe.
+Its report says `reason: unread` and names no matched fragment, and
+codesafe accuses no one with such a refusal. On any other handler such a
+rule only observes it.
 
 **Where the rules live:** the kernel pulls `GET /api/v1/shield` from codesafe
 every five minutes as a conditional request (a `304` costs nothing), and caches
@@ -453,7 +460,11 @@ with their next report to codesafe, at the latest at the next five-minute pull.
 
 The **Shield status** line on the settings page says what this site holds:
 how many rules are live and how many of them may block, when the ruleset was
-last pulled, and whether blocking is on — or why the Shield is off.
+last pulled, and whether blocking is on — or why the Shield is off. Where the
+must-use file below is not in place (its directory cannot be written, or
+another file holds its name) and no `auto_prepend_file` runs this plugin's
+stub, it says so with the file's path: WordPress serves `wp-activate.php` and
+its installer's pages without loading a plugin, so nothing judges them then.
 
 When another plugin, a must-use plugin or a drop-in loads an older copy of the
 Shield's code first that is too old for this plugin (this plugin's 1.0.0 or

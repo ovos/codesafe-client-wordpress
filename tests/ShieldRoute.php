@@ -800,14 +800,16 @@ class ShieldRoute extends Test
 			&& str_contains($answer['status'], ' is answered 403.' . Adapter::routeLine(false));
 		$nothing = ['block' => null, 'reports' => [], 'warnings' => []];
 		$blocked = ['lacks' => '', 'block' => Verdict::BLOCK, 'reports' => [[Verdict::KIND_BLOCK, 31]], 'warnings' => []];
-		$read = static fn(array $answer): array => array_intersect_key($answer, ['kernel' => 0, 'module' => 0, 'lacks' => 0, 'block' => 0, 'reports' => 0, 'sealed' => 0,
-			'warnings' => 0]);
+		$read = static fn(array $answer): array => self::sorted(array_intersect_key($answer, ['kernel' => 0, 'module' => 0, 'lacks' => 0, 'block' => 0, 'reports' => 0,
+			'sealed' => 0, 'warnings' => 0]));
 		
-		return $read($answers['v1.0.0']) == ['kernel' => 'older', 'module' => 'plugin', 'lacks' => Facts::class, 'sealed' => false] + $nothing && $off($answers['v1.0.0'])
-			&& $read($answers['v1.0.1']) == ['kernel' => 'older', 'module' => 'plugin', 'lacks' => Facts::class, 'sealed' => false] + $nothing && $off($answers['v1.0.1'])
-			&& $read($answers['v1.0.1 own']) == ['kernel' => 'older', 'module' => 'older', 'sealed' => false] + $blocked && $judged($answers['v1.0.1 own'])
-			&& $read($answers['v1.0.2']) == ['kernel' => 'older', 'module' => 'plugin', 'sealed' => true] + $blocked && $judged($answers['v1.0.2'])
-			&& $read($answers['v1.0.3']) == ['kernel' => 'older', 'module' => 'plugin', 'sealed' => true] + $blocked && $judged($answers['v1.0.3']);
+		return $read($answers['v1.0.0']) === self::sorted(['kernel' => 'older', 'module' => 'plugin', 'lacks' => Facts::class, 'sealed' => false] + $nothing)
+			&& $off($answers['v1.0.0'])
+			&& $read($answers['v1.0.1']) === self::sorted(['kernel' => 'older', 'module' => 'plugin', 'lacks' => Facts::class, 'sealed' => false] + $nothing)
+			&& $off($answers['v1.0.1'])
+			&& $read($answers['v1.0.1 own']) === self::sorted(['kernel' => 'older', 'module' => 'older', 'sealed' => false] + $blocked) && $judged($answers['v1.0.1 own'])
+			&& $read($answers['v1.0.2']) === self::sorted(['kernel' => 'older', 'module' => 'plugin', 'sealed' => true] + $blocked) && $judged($answers['v1.0.2'])
+			&& $read($answers['v1.0.3']) === self::sorted(['kernel' => 'older', 'module' => 'plugin', 'sealed' => true] + $blocked) && $judged($answers['v1.0.3']);
 	}
 	
 	/**
@@ -838,8 +840,9 @@ class ShieldRoute extends Test
 		}
 		
 		return ($written['lacks'] ?? null) === Facts::class && is_array($next)
-			&& array_intersect_key($next, ['kernel' => 0, 'module' => 0, 'lacks' => 0, 'block' => 0, 'reports' => 0, 'warnings' => 0])
-				== ['kernel' => 'plugin', 'module' => 'plugin', 'lacks' => '', 'block' => Verdict::BLOCK, 'reports' => [[Verdict::KIND_BLOCK, 31]], 'warnings' => []];
+			&& self::sorted(array_intersect_key($next, ['kernel' => 0, 'module' => 0, 'lacks' => 0, 'block' => 0, 'reports' => 0, 'warnings' => 0]))
+				=== self::sorted(['kernel' => 'plugin', 'module' => 'plugin', 'lacks' => '', 'block' => Verdict::BLOCK, 'reports' => [[Verdict::KIND_BLOCK, 31]],
+					'warnings' => []]);
 	}
 	
 	/**
@@ -852,6 +855,19 @@ class ShieldRoute extends Test
 	public function theMustUseFileIsKeptWhileTheShieldJudges(): bool
 	{
 		return $this->stage('mu-switches', $this->cgiBinary()) === [true, false, true, false, false];
+	}
+	
+	/**
+	 * RULE: the settings line reads the must-use directory WordPress names
+	 * (WPMU_PLUGIN_DIR): with the file the plugin wrote there it says
+	 * nothing of wp-activate.php; with another plugin's file by that name,
+	 * which the plugin never writes over, and no auto_prepend_file, it says
+	 * nothing judges it. Falsify: read no directory by default — the line
+	 * never says it on a site.
+	 */
+	public function theSettingsLineReadsWordPresssMustUseDirectory(): bool
+	{
+		return $this->stage('mu-line', $this->cgiBinary()) === ['written' => false, 'foreign' => true];
 	}
 	
 	/**
@@ -1380,6 +1396,16 @@ class ShieldRoute extends Test
 	): bool
 	{
 		return $response instanceof WP_Error && $response->code === Adapter::ROUTE_ERROR && ($response->data['status'] ?? null) === 403;
+	}
+	
+	/** a stage's answer with its keys in one order, so a strict comparison weighs its values alone */
+	protected static function sorted(
+		array $answer,
+	): array
+	{
+		ksort($answer);
+		
+		return $answer;
 	}
 	
 	/** the request's server parameters as plugins_loaded reads them */

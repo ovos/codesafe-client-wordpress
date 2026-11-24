@@ -71,6 +71,13 @@ require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wo
  */
 class Scan extends Test
 {
+	/**
+	 * The budget of a chunk that walks a whole pass, ms: its deadline guards a
+	 * hung walk alone, and a loaded machine must not cut a pass the test reads
+	 * whole (aChunkStopsBetweenFilesAtItsDeadline pins the cut)
+	 */
+	protected const int PASS_MS = 60_000;
+	
 	protected string $root;
 	
 	/** @var array<string, string> */
@@ -209,7 +216,7 @@ class Scan extends Test
 		$state['phases'] = array_values(array_filter($state['phases'], static fn(array $phase): bool => in_array($phase[0], $areas, true)));
 		$state['checksums']['core'] = 'unavailable';
 		
-		return $scan->advance($state, 10_000);
+		return $scan->advance($state, self::PASS_MS);
 	}
 	
 	/** a store nowhere in the tree, for the walks that do not look at it */
@@ -1115,7 +1122,7 @@ class Scan extends Test
 		$state = $scan->start('manual');
 		$state['phases'] = array_values(array_filter($state['phases'], static fn(array $phase): bool => in_array($phase[0], ['uploads', 'content'], true)));
 		$state['checksums']['core'] = 'unavailable';
-		$walked = $scan->advance($state, 10_000);
+		$walked = $scan->advance($state, self::PASS_MS);
 		// a store that cannot be named vouches for no stub: a bare name at the top is no stub of this plugin's
 		$this->write($this->roots['uploads'] . '/top/.user.ini', 'auto_prepend_file = "/' . Prepend::STUB . "\"\n");
 		$unnamed = $this->walk(['store' => '', 'stub' => '', 'legacy' => ''], ['uploads']);
@@ -1292,7 +1299,7 @@ class Scan extends Test
 		$scan = $this->scanner($this->noStore());
 		$state = $scan->start('manual');
 		$state['phases'] = [$state['phases'][0]];
-		$listed = $scan->advance($state, 10_000);
+		$listed = $scan->advance($state, self::PASS_MS);
 		
 		return $listed['checksums']['core'] === 'verified'
 			&& $listed['areas']['root']['missing'] === 2
@@ -1736,7 +1743,7 @@ class Scan extends Test
 		
 		try
 		{
-			$scan->advance($begun, 10_000);
+			$scan->advance($begun, self::PASS_MS);
 			
 			return false;
 		}
@@ -1752,9 +1759,9 @@ class Scan extends Test
 			return false;
 		}
 		
-		$walked = $scan->advance($begun + ['judging' => $named], 10_000);
+		$walked = $scan->advance($begun + ['judging' => $named], self::PASS_MS);
 		// the name is the stored option's, read as data: an area the pass has not is the root's
-		$stray = $scan->advance(['phases' => []] + $begun + ['judging' => ['area' => 'nowhere', 'path' => '/x.php']], 10_000);
+		$stray = $scan->advance(['phases' => []] + $begun + ['judging' => ['area' => 'nowhere', 'path' => '/x.php']], self::PASS_MS);
 		
 		if(($walked['done'] === true
 			&& $this->verdicts($stray, '/x.php') === ['scan_crash high']
@@ -1773,7 +1780,7 @@ class Scan extends Test
 
 		try
 		{
-			$scan->advance($begun, 10_000);
+			$scan->advance($begun, self::PASS_MS);
 
 			return false;
 		}
@@ -1788,7 +1795,7 @@ class Scan extends Test
 		}
 
 		$scan->dies = '';
-		$walked = $scan->advance($begun, 10_000);
+		$walked = $scan->advance($begun, self::PASS_MS);
 
 		return $walked['done'] === true
 			&& $this->verdicts($walked, 'agency/inc/boom.php') === []
@@ -1821,7 +1828,7 @@ class Scan extends Test
 		
 		try
 		{
-			$scan->advance($begun, 10_000);
+			$scan->advance($begun, self::PASS_MS);
 			
 			return false;
 		}
@@ -1836,7 +1843,7 @@ class Scan extends Test
 		}
 		
 		$scan->dies = '';
-		$walked = $scan->advance($begun + ['judging' => end($marks)], 10_000);
+		$walked = $scan->advance($begun + ['judging' => end($marks)], self::PASS_MS);
 		
 		if(($walked['done'] === true && $scan->runs === 1 && $this->verdicts($walked, 'checks') === ['scan_crash high']) === false)
 		{
@@ -1851,7 +1858,7 @@ class Scan extends Test
 		
 		try
 		{
-			$scan->advance($begun, 10_000);
+			$scan->advance($begun, self::PASS_MS);
 			
 			return false;
 		}
@@ -1861,7 +1868,7 @@ class Scan extends Test
 		}
 		
 		$scan->dies = '';
-		$walked = $scan->advance($begun + (is_array(end($marks)) ? ['judging' => end($marks)] : []), 10_000);
+		$walked = $scan->advance($begun + (is_array(end($marks)) ? ['judging' => end($marks)] : []), self::PASS_MS);
 		
 		return end($marks) === null
 			&& $walked['done'] === true
@@ -1986,7 +1993,7 @@ class Scan extends Test
 			unset($state[$key]);
 		}
 		
-		$walked = $scan->advance($state, 10_000);
+		$walked = $scan->advance($state, self::PASS_MS);
 		$report = $scan->report($walked, 'wordpress/test');
 		
 		return $walked['done'] === true
