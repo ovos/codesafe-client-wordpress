@@ -1,0 +1,209 @@
+<?php
+declare(strict_types=1);
+
+namespace Tests\Files;
+
+use function fclose;
+use function feof;
+use function fflush;
+use function file_exists;
+use function file_get_contents;
+use function flock;
+use function fopen;
+use function fread;
+use function fseek;
+use function fstat;
+use function ftell;
+use function ftruncate;
+use function fwrite;
+use function intdiv;
+use function min;
+use function rename;
+use function stat;
+use function str_contains;
+use function strlen;
+use function substr;
+use function unlink;
+
+use const DIRECTORY_SEPARATOR;
+
+/**
+ * A store directory reached through `ovos-probe://<path>`, for Tests\Prepend:
+ * every file operation goes to the real path, but where $locks is false
+ * every flock() fails with no one holding the lock, as on a network file
+ * system that cannot lock, and the next $torn reads of a file find only its
+ * first half, as a reader meets a file a writer is in the middle of.
+ *
+ * Under tests/files/, so the runner never takes it for a test.
+ */
+class StoreProbe
+{
+	public const SCHEME = 'ovos-probe';
+	
+	/** whether flock() can lock here */
+	public static bool $locks = true;
+	
+	/** how many of the next reads find a file cut in half */
+	public static int $torn = 0;
+	
+	/** @var resource|null set by PHP */
+	public $context;
+	
+	/** @var resource|null */
+	protected $handle = null;
+	
+	/** a torn read's bytes, served instead of the file's */
+	protected ?string $data = null;
+	
+	protected int $at = 0;
+	
+	protected string $real = '';
+	
+	/** the real path behind a probe URL */
+	public static function real(
+		string $path,
+	): string
+	{
+		return substr($path, strlen(self::SCHEME . '://'));
+	}
+	
+	public function stream_open(
+		string $path,
+		string $mode,
+		int $options,
+		?string &$opened,
+	): bool
+	{
+		$this->real = self::real($path);
+		$reads = str_contains($mode, 'r') && str_contains($mode, '+') === false;
+		if($reads && self::$torn > 0 && file_exists($this->real))
+		{
+			self::$torn--;
+			$whole = (string)file_get_contents($this->real);
+			$this->data = substr($whole, 0, intdiv(strlen($whole), 2));
+			
+			return true;
+		}
+		$handle = @fopen($this->real, $mode);
+		if($handle === false)
+		{
+			return false;
+		}
+		$this->handle = $handle;
+		
+		return true;
+	}
+	
+	public function stream_read(
+		int $count,
+	): string|false
+	{
+		if($this->data !== null)
+		{
+			$part = substr($this->data, $this->at, min($count, strlen($this->data) - $this->at));
+			$this->at+= strlen($part);
+			
+			return $part;
+		}
+		
+		return fread($this->handle, $count);
+	}
+	
+	public function stream_write(
+		string $data,
+	): int
+	{
+		return (int)fwrite($this->handle, $data);
+	}
+	
+	public function stream_eof(): bool
+	{
+		return $this->data !== null ? $this->at >= strlen($this->data) : feof($this->handle);
+	}
+	
+	public function stream_close(): void
+	{
+		if($this->handle !== null)
+		{
+			fclose($this->handle);
+		}
+	}
+	
+	public function stream_flush(): bool
+	{
+		return $this->handle === null || fflush($this->handle);
+	}
+	
+	public function stream_stat(): array|false
+	{
+		return $this->data !== null ? ['size' => strlen($this->data)] : fstat($this->handle);
+	}
+	
+	public function stream_seek(
+		int $offset,
+		int $whence,
+	): bool
+	{
+		return $this->handle !== null && fseek($this->handle, $offset, $whence) === 0;
+	}
+	
+	public function stream_tell(): int
+	{
+		return $this->handle !== null ? (int)ftell($this->handle) : $this->at;
+	}
+	
+	public function stream_truncate(
+		int $size,
+	): bool
+	{
+		return $this->handle !== null && ftruncate($this->handle, $size);
+	}
+	
+	public function stream_set_option(
+		int $option,
+		int $first,
+		?int $second,
+	): bool
+	{
+		return false;
+	}
+	
+	public function stream_lock(
+		int $operation,
+	): bool
+	{
+		if(self::$locks)
+		{
+			return $this->handle !== null && flock($this->handle, $operation);
+		}
+		// fails as a file system without locks fails it: a missing file's error, never "held by another" (EWOULDBLOCK)
+		@fopen($this->real . '.absent' . DIRECTORY_SEPARATOR . 'none', 'r');
+		
+		return false;
+	}
+	
+	public function url_stat(
+		string $path,
+		int $flags,
+	): array|false
+	{
+		$real = self::real($path);
+		
+		return file_exists($real) ? stat($real) : false;
+	}
+	
+	public function unlink(
+		string $path,
+	): bool
+	{
+		return @unlink(self::real($path));
+	}
+	
+	public function rename(
+		string $from,
+		string $to,
+	): bool
+	{
+		return @rename(self::real($from), self::real($to));
+	}
+}

@@ -12,6 +12,8 @@ use Ovos\Test\Internal;
 use function apcu_enabled;
 use function apcu_exists;
 use function apcu_fetch;
+use function apcu_inc;
+use function apcu_store;
 use function array_shift;
 use function dirname;
 use function file_get_contents;
@@ -19,6 +21,7 @@ use function function_exists;
 use function is_int;
 use function str_contains;
 use function str_repeat;
+use function time;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
@@ -132,6 +135,46 @@ class Spool extends Test
 		}
 		
 		return $gone === ['batch 1', 'batch 2'] && $spool->take() === 'batch 3';
+	}
+	
+	/**
+	 * RULE: a batch kept longer than TTL is no longer handed out to be posted:
+	 * take() passes it over and names it, so the sender counts it, and APCu
+	 * holds it past TTL for that; a batch an older copy kept bare, with no
+	 * time, is still taken. Falsify: hand out an old batch, or leave it to
+	 * APCu's TTL — an outage longer than an hour loses its refusals without a
+	 * word; read only the new shape — an update loses what the older copy
+	 * kept.
+	 */
+	public function aBatchPastItsHourIsHandedBackAsExpired(): bool
+	{
+		$spool = new class(self::PREFIX) extends CodesafeSpool
+		{
+			public int $ahead = 0;
+			
+			/** a batch kept as an older copy of this class keeps one: alone in its slot */
+			public function keepBare(
+				string $json,
+			): void
+			{
+				apcu_store($this->key('slot:' . apcu_inc($this->key('tail'))), $json, self::TTL);
+			}
+			
+			protected function now(): int
+			{
+				return time() + $this->ahead;
+			}
+		};
+		$spool->clear();
+		$spool->keep('old');
+		$spool->keepBare('bare');
+		$spool->ahead = CodesafeSpool::TTL + 1;
+		$spool->keep('new');
+		$expired = [];
+		$first = $spool->take($expired);
+		$second = $spool->take();
+		
+		return $first === 'bare' && $expired === ['old'] && $second === 'new' && CodesafeSpool::HOLD > CodesafeSpool::TTL;
 	}
 	
 	/**

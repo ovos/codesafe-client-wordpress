@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests;
 
 use Closure;
+use ErrorException;
 use Ovos\Codesafe\Redactor;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
@@ -16,6 +17,8 @@ use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 use ReflectionClass;
+use Tests\Files\StoreProbe;
+use Throwable;
 
 use function apcu_enabled;
 use function array_diff_key;
@@ -27,6 +30,7 @@ use function array_values;
 use function base64_encode;
 use function basename;
 use function chmod;
+use function clearstatcache;
 use function count;
 use function dirname;
 use function escapeshellarg;
@@ -35,6 +39,7 @@ use function explode;
 use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function fileinode;
 use function filemtime;
 use function flock;
 use function fopen;
@@ -52,6 +57,7 @@ use function is_resource;
 use function json_decode;
 use function json_encode;
 use function microtime;
+use function min;
 use function mkdir;
 use function preg_match;
 use function proc_close;
@@ -59,8 +65,10 @@ use function proc_open;
 use function range;
 use function rawurldecode;
 use function realpath;
+use function restore_error_handler;
 use function rmdir;
 use function scandir;
+use function set_error_handler;
 use function sleep;
 use function sprintf;
 use function str_contains;
@@ -69,6 +77,8 @@ use function str_repeat;
 use function str_replace;
 use function str_starts_with;
 use function stream_get_contents;
+use function stream_wrapper_register;
+use function stream_wrapper_unregister;
 use function strlen;
 use function strtoupper;
 use function substr;
@@ -90,6 +100,7 @@ use const PHP_OS_FAMILY;
 // class-per-file autoloader finds them: the layer's own require brings it
 require_once __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Adapter.php';
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-probe.file.php';
 
 /**
  * The auto_prepend_file layer, without WordPress: a temp store directory holds
@@ -930,20 +941,30 @@ class Prepend extends Test
 	 * RULE: a lock another process holds past QUEUE_WAIT_MS never holds the
 	 * request longer: queue() gives up its one report, and drain() asks once
 	 * and hands on nothing this time, the queue as it was, so a page never
-	 * waits for a refusal's report. Falsify: wait for the lock — a stuck
-	 * process keeps every refused visitor waiting.
+	 * waits for a refusal's report. Each bound is read off the fastest of
+	 * three tries, so a busy machine's pause in one try fails nothing.
+	 * Falsify: wait for the lock — a stuck process keeps every refused
+	 * visitor waiting; let drain() wait too — every page waits.
 	 */
 	public function aLockHeldTooLongIsWaitedForNoLonger(): bool
 	{
 		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'kept', ['rule' => 7]]);
 		$lock = fopen($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_LOCK, 'c');
 		flock($lock, LOCK_EX);
+		$queued = [];
+		$drains = [];
+		$drained = [];
 		try
 		{
-			$started = microtime(true);
-			BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'given up', ['rule' => 7]]);
-			$drained = BasePrepend::drain($this->dir, static fn(): null => null);
-			$took = microtime(true) - $started;
+			for($try = 0; $try < 3; $try++)
+			{
+				$started = microtime(true);
+				BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'given up', ['rule' => 7]]);
+				$queued[] = microtime(true) - $started;
+				$started = microtime(true);
+				$drained[] = BasePrepend::drain($this->dir, static fn(): null => null);
+				$drains[] = microtime(true) - $started;
+			}
 		}
 		finally
 		{
@@ -951,7 +972,143 @@ class Prepend extends Test
 			fclose($lock);
 		}
 		
-		return $drained === 0 && $took < BasePrepend::QUEUE_WAIT_MS / 1000 + 0.3 && $this->drained() === ['kept'];
+		return $drained === [0, 0, 0] && min($queued) < BasePrepend::QUEUE_WAIT_MS / 1000 + 0.3 && min($drains) < 0.3
+			&& $this->drained() === ['kept'];
+	}
+	
+	/**
+	 * RULE: on a store that cannot lock at all — flock() fails with no one
+	 * holding the lock, as on some network file systems — a report is queued
+	 * without the lock and without a wait, read off the fastest of three.
+	 * Falsify: take every failed flock() for a lock another process holds —
+	 * each refusal waits QUEUE_WAIT_MS and its report is given up.
+	 */
+	public function aStoreThatCannotLockQueuesWithoutWaiting(): bool
+	{
+		stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		StoreProbe::$locks = false;
+		$took = [];
+		try
+		{
+			for($index = 0; $index < 3; $index++)
+			{
+				$started = microtime(true);
+				BasePrepend::queue(StoreProbe::SCHEME . '://' . $this->dir, [Verdict::KIND_BLOCK, 'kept ' . $index, ['rule' => 7]]);
+				$took[] = microtime(true) - $started;
+			}
+		}
+		finally
+		{
+			StoreProbe::$locks = true;
+			stream_wrapper_unregister(StoreProbe::SCHEME);
+		}
+		
+		return $this->drained() === ['kept 0', 'kept 1', 'kept 2'] && min($took) < BasePrepend::QUEUE_WAIT_MS / 1000;
+	}
+	
+	/**
+	 * RULE: a refusal never waits on its report: where queueing it throws (a
+	 * host that disabled usleep(), met here at a queue file a writer is in
+	 * the middle of), the guard's refusal and a rule's still answer 403 and
+	 * the script never runs; the reports alone are given up. Through
+	 * php-cgi. Falsify: let queue()'s throw reach run()'s catch-all — the
+	 * request that was to be refused is served.
+	 */
+	public function aReportThatCannotBeQueuedNeverServesTheRefusedRequest(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$root = $this->site();
+		$staged = $this->stage($root, self::STAGED, "<?php\necho 'staged ran';\n");
+		$plugin = $this->stage($root, 'wp-content/plugins/some-plugin/run.php', "<?php\necho 'plugin ran';\n");
+		$stub = BasePrepend::ensureStub($this->dir);
+		BasePrepend::writeConsent($this->dir, ['content' => $root . '/wp-content'] + self::ENFORCE);
+		// read() reads a file that does not decode again after a usleep(), which this PHP does not have
+		file_put_contents($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE, BasePrepend::GUARD . '[{"kind":');
+		$guarded = $this->runCgi($cgi, $stub, $staged, '/' . self::STAGED, ['disable_functions=usleep']);
+		$ruled = $this->runCgi($cgi, $stub, $plugin, '/wp-content/plugins/some-plugin/run.php', ['disable_functions=usleep'], self::BOT);
+		
+		return str_contains($guarded, 'Status: 403') && str_contains($guarded, 'X-Shield-Guard: upgrade_dir') && str_contains($guarded, 'staged ran') === false
+			&& str_contains($ruled, 'Status: 403') && str_contains($ruled, 'X-Shield-Rule: 7') && str_contains($ruled, 'plugin ran') === false;
+	}
+	
+	/**
+	 * RULE: a refusal's reports are queued with the refused request's facts,
+	 * or not at all: where reading those facts throws (here a host error
+	 * handler that throws on a warning), the reports are given up and the
+	 * caller still refuses. Falsify: let contextOf()'s throw out — the
+	 * request that was to be refused is served.
+	 */
+	public function aRefusalWhoseFactsCannotBeReadQueuesNothing(): bool
+	{
+		set_error_handler(static function(int $severity, string $message): bool
+		{
+			throw new ErrorException($message, 0, $severity);
+		});
+		try
+		{
+			BasePrepend::queueRefused($this->dir, [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET /', ['rule' => 7]]],
+				['REQUEST_URI' => ['not', 'a', 'string']] + $this->server(self::BOT), 403, '203.0.113.9');
+			$survived = true;
+		}
+		catch(Throwable)
+		{
+			$survived = false;
+		}
+		finally
+		{
+			restore_error_handler();
+		}
+		BasePrepend::queueRefused($this->dir, [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET /x', ['rule' => 7]]], $this->server(self::BOT), 403, '203.0.113.9');
+		
+		return $survived && $this->drained() === ['shield rule 7 refused GET /x'];
+	}
+	
+	/**
+	 * RULE: write() puts a store file in place whole, a new file renamed over
+	 * the old, so a reader without a lock — every layer reading the consent —
+	 * finds the old file or the new one, never a part; no temp file is left.
+	 * Falsify: write it in place — the file keeps its inode, and a reader
+	 * can meet it empty or half-written.
+	 */
+	public function aStoreFileIsReplacedNeverRewrittenInPlace(): bool
+	{
+		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		BasePrepend::write($path, ['n' => 1]);
+		clearstatcache();
+		$before = fileinode($path);
+		$written = BasePrepend::write($path, ['n' => 2]);
+		clearstatcache();
+		
+		return $written && fileinode($path) !== $before && BasePrepend::read($path) === ['n' => 2]
+			&& glob($this->dir . DIRECTORY_SEPARATOR . '*.tmp.php') === [];
+	}
+	
+	/**
+	 * RULE: a store file that is there but does not decode is read again a
+	 * few ms later — a writer that writes in place (write()'s fallback, an
+	 * older copy of this file) may be in the middle of it — and one that
+	 * never decodes reads as none. Falsify: read it once — a consent caught
+	 * mid-write reads as none and the request goes unjudged.
+	 */
+	public function aStoreFileCaughtMidWriteIsReadAgain(): bool
+	{
+		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		BasePrepend::write($path, ['n' => 1, 'pad' => str_repeat('x', 64)]);
+		stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		try
+		{
+			StoreProbe::$torn = 1;
+			$again = BasePrepend::read(StoreProbe::SCHEME . '://' . $path);
+			StoreProbe::$torn = 100;
+			$never = BasePrepend::read(StoreProbe::SCHEME . '://' . $path);
+		}
+		finally
+		{
+			StoreProbe::$torn = 0;
+			stream_wrapper_unregister(StoreProbe::SCHEME);
+		}
+		
+		return $again === ['n' => 1, 'pad' => str_repeat('x', 64)] && $never === null;
 	}
 	
 	/**
@@ -2682,25 +2839,35 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * One request through php-cgi with the stub as auto_prepend_file and no
-	 * php.ini: what it printed, headers and body
+	 * One request through php-cgi with the stub as auto_prepend_file, no
+	 * php.ini but the $ini settings given, and $agent as its user agent:
+	 * what it printed, headers and body
+	 *
+	 * @param list<string> $ini
 	 */
 	protected function runCgi(
 		string $cgi,
 		string $stub,
 		string $script,
 		string $uri,
+		array $ini = [],
+		string $agent = 'Mozilla/5.0',
 	): string
 	{
 		$environment = ['GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $script, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => $uri,
-			'REMOTE_ADDR' => '203.0.113.9', 'HTTP_USER_AGENT' => 'Mozilla/5.0'];
+			'REMOTE_ADDR' => '203.0.113.9', 'HTTP_USER_AGENT' => $agent];
 		// Windows' own libraries need it in any process
 		if(getenv('SYSTEMROOT') !== false)
 		{
 			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
 		}
-		$process = proc_open([$cgi, '-n', '-d', 'cgi.force_redirect=0', '-d', 'auto_prepend_file=' . $stub], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-			$pipes, $this->dir, $environment);
+		$command = [$cgi, '-n', '-d', 'cgi.force_redirect=0', '-d', 'auto_prepend_file=' . $stub];
+		foreach($ini as $setting)
+		{
+			$command[] = '-d';
+			$command[] = $setting;
+		}
+		$process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $this->dir, $environment);
 		if(is_resource($process) === false)
 		{
 			return '';

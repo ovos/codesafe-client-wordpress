@@ -100,6 +100,7 @@ use function unlink;
 use function usleep;
 use function var_export;
 use function wp_doing_ajax;
+use function wp_installing;
 
 use const DIRECTORY_SEPARATOR;
 use const LOCK_EX;
@@ -492,7 +493,7 @@ final class Prepend
 			{
 				if($guard['block'])
 				{
-					self::queue($dir, $guard['report'], self::contextOf($_SERVER, 403, $ip));
+					self::queueRefused($dir, [$guard['report']], $_SERVER, 403, $ip);
 					self::refuse(0, 403, 0, $guard['guard']);
 				}
 				// observed: queued with the status the request ends with, and the rules still judge it
@@ -551,9 +552,12 @@ final class Prepend
 	{
 		// the mu-plugin stage runs inside WordPress, which defined ABSPATH; the prepend layer runs before it
 		$wordpress = defined('ABSPATH');
+		// inside WordPress the plugins load after the must-use ones, but not while it installs (wp-activate.php, the
+		// installer, the upgrader): no adapter judges those requests, so this stage judges them as no one
+		$loads = $wordpress ? self::installing() === false : null;
 		$ran = false;
 		$left = false;
-		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $wordpress ? true : null, $_REQUEST, $signedIn, $left);
+		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $loads, $_REQUEST, $signedIn, $left);
 		if($judged === null)
 		{
 			if($ran && defined(self::JUDGED) === false)
@@ -577,10 +581,7 @@ final class Prepend
 		if($verdict->isBlock() && $verdict->rule !== null)
 		{
 			// a refusal is the request's one report, none where a rate rule reported its window already
-			foreach($judged['reports'] as $report)
-			{
-				self::queue($dir, $report, self::contextOf($_SERVER, $verdict->status(), $ip));
-			}
+			self::queueRefused($dir, $judged['reports'], $_SERVER, $verdict->status(), $ip);
 			self::refuse((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
 		}
 		// an observe verdict: the adapter claims it at plugins_loaded — unless
@@ -605,8 +606,9 @@ final class Prepend
 	 * @param ?bool $judged set: whether the kernel judged the request (false when the layer left it alone)
 	 * @param ?array<string, mixed> $get the parsed query; null = the raw URI's
 	 * @param array<string, mixed> $files the uploads — a virtual patch reads their names
-	 * @param ?bool $wordpress whether WordPress loads for this request: true from the mu-plugin stage, which
-	 *     runs inside it; null tells it by the script (loadsWordPress())
+	 * @param ?bool $wordpress whether WordPress loads its plugins for this request: true from the mu-plugin stage,
+	 *     which runs inside it, false there while WordPress installs (installing()); null tells it by the script
+	 *     (loadsWordPress())
 	 * @param ?array<string, mixed> $request PHP's $_REQUEST, which a request: rule reads beside the query and the form
 	 * @param ?bool $signedIn the login cookie's check made already (loginCookieSignsIn()): false, it signs no one in and the
 	 *     request is judged whole; true leaves a request carrying one to the adapter; null makes the check here where
@@ -2392,8 +2394,9 @@ final class Prepend
 	 * the blocks, a request may queue several observes, and the hits keep the
 	 * count of every one. Read, added to and written under the queue's lock
 	 * (lockedQueue()), so requests refused at once lose none of each other's;
-	 * where the lock cannot be had in QUEUE_WAIT_MS this one report is given
-	 * up, never the request
+	 * where the lock cannot be had in QUEUE_WAIT_MS, or anything in here
+	 * throws (a host that disabled usleep(), a store that fails), this one
+	 * report is given up, never the request. Never throws
 	 *
 	 * @param array{0: string, 1: string, 2: array} $report
 	 * @param array<string, int|string> $context the request's facts (contextOf())
@@ -2404,8 +2407,46 @@ final class Prepend
 		array $context = [],
 	): void
 	{
-		$entry = ['kind' => $report[0], 'message' => $report[1], 'extra' => $report[2], 'context' => $context, 'at' => time()];
-		self::lockedQueue($dir, static fn(): bool => self::writeQueue($dir, [...self::queued($dir . DIRECTORY_SEPARATOR . self::QUEUE), $entry]), self::QUEUE_WAIT_MS);
+		try
+		{
+			$entry = ['kind' => $report[0], 'message' => $report[1], 'extra' => $report[2], 'context' => $context, 'at' => time()];
+			self::lockedQueue($dir, static fn(): bool => self::writeQueue($dir, [...self::queued($dir . DIRECTORY_SEPARATOR . self::QUEUE), $entry]), self::QUEUE_WAIT_MS);
+		}
+		catch(Throwable)
+		{
+			// the report is lost, never the request
+		}
+	}
+	
+	/**
+	 * A refusal's reports queued, each with the refused request's facts
+	 * (contextOf()), before refuse() sends it: whatever fails here costs the
+	 * reports, never the refusal. Never throws
+	 *
+	 * @param list<array{0: string, 1: string, 2: array}> $reports
+	 * @param array<string, mixed> $server
+	 */
+	public static function queueRefused(
+		string $dir,
+		array $reports,
+		array $server,
+		int $status,
+		string $ip,
+	): void
+	{
+		try
+		{
+			$context = self::contextOf($server, $status, $ip);
+		}
+		catch(Throwable)
+		{
+			// without its own facts a report would wear the draining request's: none is queued
+			return;
+		}
+		foreach($reports as $report)
+		{
+			self::queue($dir, $report, $context);
+		}
 	}
 	
 	/**
@@ -2439,9 +2480,12 @@ final class Prepend
 	
 	/**
 	 * $work run under the exclusive lock on the queue's QUEUE_LOCK file, its
-	 * answer; null when the lock could not be had within $waitMs (0: asked
-	 * once), or the file opened: the caller goes on without. Every queue()
-	 * and drain() of this version reads and writes the queue only in here
+	 * answer; null when another process held the lock past $waitMs (0: asked
+	 * once), or the file opened: the caller goes on without. Where the store
+	 * cannot lock at all (flock() fails with no one holding it, as on some
+	 * network file systems) $work runs without the lock, at once. Every
+	 * queue() and drain() of this version reads and writes the queue only in
+	 * here
 	 *
 	 * @template T
 	 * @param callable(): T $work
@@ -2464,9 +2508,17 @@ final class Prepend
 		try
 		{
 			$deadline = microtime(true) + $waitMs / 1000;
+			$locked = true;
 			// asked without blocking, so the wait has its bound
-			while(flock($handle, LOCK_EX | LOCK_NB) === false)
+			while(flock($handle, LOCK_EX | LOCK_NB, $held) === false)
 			{
+				// a lock that fails with no one holding it never comes: waiting would cost every refusal $waitMs and its report
+				if($held !== 1)
+				{
+					$locked = false;
+					
+					break;
+				}
 				if(microtime(true) >= $deadline)
 				{
 					return null;
@@ -2479,7 +2531,10 @@ final class Prepend
 			}
 			finally
 			{
-				flock($handle, LOCK_UN);
+				if($locked)
+				{
+					flock($handle, LOCK_UN);
+				}
 			}
 		}
 		finally
@@ -2891,6 +2946,21 @@ final class Prepend
 			'ini' => 'auto_prepend_file = "' . $stub . '"',
 			'htaccess' => 'php_value auto_prepend_file "' . $stub . '"',
 		];
+	}
+	
+	/**
+	 * Inside WordPress: whether it installs, as wp-activate.php, the
+	 * installer and the upgrader say by WP_INSTALLING. WordPress then loads
+	 * the must-use plugins and none of the others (wp_get_active_and_valid_plugins())
+	 */
+	protected static function installing(): bool
+	{
+		if(function_exists('wp_installing'))
+		{
+			return wp_installing();
+		}
+		
+		return defined('WP_INSTALLING') && (bool)constant('WP_INSTALLING');
 	}
 	
 	/**

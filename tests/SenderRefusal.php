@@ -108,6 +108,9 @@ class SenderRefusal extends Test
 			/** the stand-in rollup, once asked */
 			public ?Rollup $rollup = null;
 			
+			/** whether the visitor has the page, as fastcgi_finish_request() answers; a waiting visitor pays for one post a request */
+			public bool $released = false;
+			
 			public function __construct(
 				Config $config,
 				protected ?string $routeName,
@@ -142,6 +145,11 @@ class SenderRefusal extends Test
 			protected function isCli(): bool
 			{
 				return false;
+			}
+			
+			protected function release(): bool
+			{
+				return $this->released;
 			}
 			
 			protected function buildContext(
@@ -330,13 +338,15 @@ class SenderRefusal extends Test
 	/**
 	 * The shutdown flush builds the one context that names the route, and its
 	 * batch carries it; a naming that throws leaves the batch without a
-	 * route, never unsent. Falsify: let flush() build its context without
-	 * `ended` — the batch names no route; drop the try around the naming —
-	 * the throw ends the flush and nothing is sent.
+	 * route, never unsent. The visitor has the page, so both flushes post.
+	 * Falsify: let flush() build its context without `ended` — the batch
+	 * names no route; drop the try around the naming — the throw ends the
+	 * flush and nothing is sent.
 	 */
 	public function onlyTheFlushAtTheEndOfARequestCarriesTheRoute(): bool
 	{
 		$sender = $this->webSender('/singular/page');
+		$sender->released = true;
 		$sender->report('bad nonce');
 		$sender->flush();
 		$sender->broken = true;

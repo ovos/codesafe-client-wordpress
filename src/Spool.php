@@ -11,6 +11,7 @@ use function apcu_sma_info;
 use function apcu_store;
 use function function_exists;
 use function get_option;
+use function is_array;
 use function is_int;
 use function is_string;
 use function max;
@@ -18,6 +19,7 @@ use function md5;
 use function min;
 use function strlen;
 use function substr;
+use function time;
 
 /**
  * The batches codesafe did not take, kept for a later request — the same
@@ -32,11 +34,12 @@ use function substr;
  * the head are counters (apcu_inc is atomic), so two workers keeping or
  * taking at once never rewrite one array over the other. At most
  * MAX_BATCHES — past it the oldest are deleted — each at most
- * MAX_BATCH_BYTES, for TTL seconds, and none while APCu has less than
- * MIN_FREE_SHARE of its memory free: the site's own object cache comes
- * first. After a retryable failure a backoff key holds the next posts back
- * for BACKOFF seconds, so a dead codesafe costs a request an APCu write, not
- * a connect timeout. NO APCu, NO SPOOL — one post, as before.
+ * MAX_BATCH_BYTES, posted for TTL seconds and then handed back as expired
+ * (take()), and none while APCu has less than MIN_FREE_SHARE of its memory
+ * free: the site's own object cache comes first. After a retryable failure
+ * a backoff key holds the next posts back for BACKOFF seconds, so a dead
+ * codesafe costs a request an APCu write, not a connect timeout. NO APCu,
+ * NO SPOOL — one post, as before.
  *
  * @author Marcin Gil <mg@ovos.at>
  */
@@ -51,8 +54,15 @@ class Spool
 	/** the share of APCu's memory that must stay free for a batch to be kept */
 	public const MIN_FREE_SHARE = 0.25;
 	
-	/** how long a kept batch waits at most, seconds */
+	/** how long a kept batch waits to be posted at most, seconds */
 	public const TTL = 3600;
+	
+	/**
+	 * How long APCu holds a kept batch, seconds: past TTL it is no longer
+	 * posted, and held this long it is still there for the Sender to count
+	 * what it gave up
+	 */
+	public const HOLD = 86400;
 	
 	/** how long the posts wait after a retryable failure, seconds (codesafe's own Retry-After is 30) */
 	public const BACKOFF = 30;
@@ -100,11 +110,12 @@ class Spool
 		{
 			return false;
 		}
-		apcu_store($this->key('slot:' . $tail), $json, self::TTL);
+		// the time it was kept rides with it: past TTL it is handed back as expired, its content still there to count
+		apcu_store($this->key('slot:' . $tail), [$this->now(), $json], self::HOLD);
 		
 		// past the bound the head moves over the oldest, and their slots go
-		// at once — left to the TTL, an outage's every batch would sit in
-		// APCu for the hour
+		// at once — left to HOLD, an outage's every batch would sit in APCu
+		// for the day
 		$head = $this->head();
 		$over = $tail - $head - self::MAX_BATCHES;
 		if($over > 0)
@@ -113,8 +124,8 @@ class Spool
 			for($slot = $head + 1; $slot <= $head + $over; $slot++)
 			{
 				$key = $this->key('slot:' . $slot);
-				$gone = apcu_fetch($key);
-				if(apcu_delete($key) && is_string($gone))
+				$gone = self::batchOf(apcu_fetch($key));
+				if(apcu_delete($key) && $gone !== null)
 				{
 					$evicted[] = $gone;
 				}
@@ -124,10 +135,19 @@ class Spool
 		return true;
 	}
 	
-	/** the oldest kept batch, taken — null when none is left */
-	public function take(): ?string
+	/**
+	 * The oldest kept batch, taken — null when none is left. $expired is
+	 * given the batches kept longer than TTL that it took on the way, oldest
+	 * first: they are no longer posted, and the caller counts them
+	 *
+	 * @param ?list<string> $expired
+	 */
+	public function take(
+		?array &$expired = null,
+	): ?string
 	{
-		// a few slots at most: one that expired or was passed over is skipped
+		$expired = [];
+		// a few slots at most: one that is gone or was passed over is skipped
 		for($tries = 0; $tries < self::MAX_BATCHES; $tries++)
 		{
 			$tail = apcu_fetch($this->key('tail'));
@@ -141,12 +161,22 @@ class Spool
 			{
 				return null;
 			}
-			$json = apcu_fetch($this->key('slot:' . $slot));
+			$held = apcu_fetch($this->key('slot:' . $slot));
 			apcu_delete($this->key('slot:' . $slot));
-			if(is_string($json))
+			$json = self::batchOf($held);
+			if($json === null)
 			{
-				return $json;
+				continue;
 			}
+			// a bare batch, kept by an older copy of this class, carries no time and still has its own APCu TTL
+			if(is_array($held) && $held[0] + self::TTL < $this->now())
+			{
+				$expired[] = $json;
+				
+				continue;
+			}
+			
+			return $json;
 		}
 		
 		return null;
@@ -190,6 +220,25 @@ class Spool
 		$total = (int)($info['num_seg'] ?? 0) * (int)($info['seg_size'] ?? 0);
 		
 		return $total > 0 && (int)($info['avail_mem'] ?? 0) >= $total * self::MIN_FREE_SHARE;
+	}
+	
+	/** the batch a slot holds: `[kept at, batch]`, or the batch alone as an older copy of this class kept it; null for anything else */
+	protected static function batchOf(
+		mixed $held,
+	): ?string
+	{
+		if(is_string($held))
+		{
+			return $held;
+		}
+		
+		return is_array($held) && is_int($held[0] ?? null) && is_string($held[1] ?? null) ? $held[1] : null;
+	}
+	
+	/** the clock a batch's age is read by; the seam a test moves */
+	protected function now(): int
+	{
+		return time();
 	}
 	
 	protected function head(): int

@@ -212,8 +212,10 @@ class Sender
 	
 	/**
 	 * Where the visitor's connection waits for the flush (mod_php, CGI): one
-	 * post, the oldest batch (oldestFirst()), the rest kept for a later
-	 * request; no kept batch rides along
+	 * post, the oldest kept batch's events first in it (kept()), the rest
+	 * kept for a later request; no kept batch rides along after it. One a
+	 * request where the spool keeps what a later flush holds back, else one
+	 * a flush
 	 */
 	protected const MAX_POSTS_WAITING = 1;
 	
@@ -303,6 +305,9 @@ class Sender
 	
 	/** whether this request took a kept batch along already: one a request */
 	protected bool $carried = false;
+	
+	/** whether the visitor waited for a post of this request already: one a request where the spool keeps the rest, whichever flush made it */
+	protected bool $waited = false;
 	
 	/** whether the visitor's connection was released, asked once: fastcgi_finish_request() answers false to a second call */
 	protected ?bool $releasedOnce = null;
@@ -859,8 +864,10 @@ class Sender
 	 * Builds and posts the batches — called once from the shutdown handler
 	 * after the response went out. Every queued event goes: in batches of
 	 * MAX_BATCH events and MAX_BODY bytes at most, MAX_POSTS of them posted
-	 * (maxPosts()); the rest wait in the spool for a later request, or are
-	 * counted (holdBack())
+	 * (maxPosts()), one where the visitor waits (MAX_POSTS_WAITING); the
+	 * rest wait in the spool for a later request, or are counted
+	 * (holdBack()). The oldest kept batch goes first where the visitor waits
+	 * and on a request with nothing of its own (kept())
 	 */
 	public function flush(): void
 	{
@@ -901,24 +908,27 @@ class Sender
 				$errors[] = $this->decorate($payload, $context);
 			}
 			
+			// a batch kept earlier goes first: in the one post a waiting visitor pays for, and on a request with nothing of its own
+			if($enabled && ($errors === [] || $this->waits()))
+			{
+				$errors = [...$this->kept(), ...$errors];
+			}
+			
 			$posts = 0;
 			foreach(array_chunk($errors, self::MAX_BATCH) as $batch)
 			{
 				foreach($this->bodies($batch) as $json)
 				{
-					// past the bound, or once codesafe has not taken a batch: kept for a later request, never posted now
-					if($this->holding || $posts >= $this->maxPosts())
+					// past the bound, or once codesafe has not taken a batch: kept for a later request. Once a waiting visitor had
+					// its post only where the spool can keep the batch: without one it would be lost, so each flush posts one
+					if($this->holding || $posts >= $this->maxPosts() || ($this->waited && $this->spool() !== null))
 					{
 						$this->holdBack($json);
 						
 						continue;
 					}
-					// the visitor waits for this one post: a batch kept earlier goes first
-					$json = $this->waits() ? $this->oldestFirst($json) : $json;
-					if($json !== null)
-					{
-						$this->send($json);
-					}
+					$this->send($json);
+					$this->waited = $this->waits();
 					$posts++;
 				}
 			}
@@ -973,23 +983,49 @@ class Sender
 	}
 	
 	/**
-	 * The batch the one post a waiting visitor pays for carries: while the
-	 * spool holds batches, the oldest of them, $json kept behind it, so the
-	 * spool drains where nothing ever releases the visitor; else $json. Null
-	 * where another request took the spool's batches, $json among them,
-	 * meanwhile: nothing is left to post
+	 * The events of the oldest batch the spool keeps, taken for this flush's
+	 * first post: where the visitor waits that post carries them ahead of the
+	 * request's own, so the spool drains where nothing ever releases the
+	 * visitor, and a request with nothing of its own drains one. [] while the
+	 * posts are held back, once this request took one or the visitor had its
+	 * post, or where nothing is kept
+	 *
+	 * @return list<mixed>
 	 */
-	protected function oldestFirst(
-		string $json,
+	protected function kept(): array
+	{
+		if($this->carried || $this->holding || $this->waited)
+		{
+			return [];
+		}
+		$spool = $this->spool();
+		if($spool === null || $spool->size() === 0 || $spool->backingOff())
+		{
+			return [];
+		}
+		$this->carried = true;
+		$events = json_decode((string)$this->take($spool), true);
+		
+		return is_array($events) && array_is_list($events) ? $events : [];
+	}
+	
+	/**
+	 * The spool's oldest batch, taken; the security events of the batches it
+	 * passed over for their age (Spool::TTL) are counted, as an evicted
+	 * batch's are
+	 */
+	protected function take(
+		Spool $spool,
 	): ?string
 	{
-		$spool = $this->spool();
-		if($spool === null || $spool->size() === 0 || $spool->backingOff() || $this->keep($spool, $json) === false)
+		$expired = [];
+		$json = $spool->take($expired);
+		foreach($expired as $gone)
 		{
-			return $json;
+			$this->countUnsentIn($gone);
 		}
 		
-		return $spool->take();
+		return $json;
 	}
 	
 	/**
@@ -1055,11 +1091,19 @@ class Sender
 		$kept = $spool->keep($json, $evicted);
 		foreach($evicted as $gone)
 		{
-			$events = json_decode($gone, true);
-			$this->countUnsentOf(is_array($events) && array_is_list($events) ? $events : []);
+			$this->countUnsentIn($gone);
 		}
 		
 		return $kept;
+	}
+	
+	/** the security events of a batch the spool gave up, as JSON, counted into unsent (countUnsentOf()) */
+	protected function countUnsentIn(
+		string $json,
+	): void
+	{
+		$events = json_decode($json, true);
+		$this->countUnsentOf(is_array($events) && array_is_list($events) ? $events : []);
 	}
 	
 	/**
@@ -1889,10 +1933,10 @@ class Sender
 		
 		// codesafe answered: one kept batch rides along — at most one extra
 		// post per request until the spool is empty, and only once the visitor
-		// has the page: a visitor who waits pays for one post (oldestFirst())
+		// has the page: a visitor who waits pays for one post (kept())
 		if($status >= 200 && $status < 300 && $this->carried === false && ($released || $this->isCli()))
 		{
-			$kept = $spool?->take();
+			$kept = $spool === null ? null : $this->take($spool);
 			if($kept !== null)
 			{
 				$this->carried = true;

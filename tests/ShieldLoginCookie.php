@@ -46,6 +46,7 @@ use function scandir;
 use function str_contains;
 use function str_replace;
 use function stream_get_contents;
+use function strlen;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
@@ -641,6 +642,56 @@ class ShieldLoginCookie extends Test
 			&& str_contains($quiet[0], $untouched) && str_contains($quiet[1], $untouched) && str_contains($quiet[2], $untouched) && str_contains($quiet[3], $untouched);
 	}
 	
+	/**
+	 * RULE: through php-cgi, the must-use stage alone: a token on a script
+	 * WordPress runs while it installs (wp-activate.php, the installer, the
+	 * upgrader define WP_INSTALLING, and no plugin loads after the must-use
+	 * ones) is no one there — rule 41 for anonymous callers refuses it, its
+	 * block queued; WordPress's own wp_installing() is asked where it is
+	 * there. The same token on index.php, where the plugins load, is left to
+	 * the adapter, which reads the caller WordPress holds at plugins_loaded.
+	 * Falsify: take WordPress for loading its plugins on every script it
+	 * runs — the token on wp-activate.php waits for an adapter that never
+	 * runs, and no rule that asks who calls judges it; ignore wp_installing()
+	 * — WordPress's own answer goes unheard.
+	 */
+	public function aTokenWhereWordPressInstallsIsJudgedAsNoOne(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$mu = Prepend::ensureMuPlugin($this->dir, $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins');
+		$fixture = "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'mu-stage.file.php', true) . ";\n";
+		$activate = $this->root . '/wp-activate.php';
+		$index = $this->root . '/index.php';
+		$asked = $this->root . '/wp-admin/upgrade.php';
+		mkdir(dirname($asked));
+		file_put_contents($activate, $fixture);
+		file_put_contents($index, $fixture);
+		// WordPress's own answer, with no constant beside it to read instead
+		file_put_contents($asked, "<?php\nfunction wp_installing(): bool\n{\n\treturn true;\n}\n" . substr($fixture, strlen("<?php\n")));
+		$state = function(bool $installing) use ($mu): string
+		{
+			$path = $this->dir . DIRECTORY_SEPARATOR . ($installing ? 'installing' : 'running') . '.json';
+			file_put_contents($path, json_encode(['options' => ['siteurl' => self::SITE], 'user_meta' => [], 'users' => self::USERS,
+				'constants' => self::CONSTANTS + ($installing ? ['WP_INSTALLING' => true] : []), 'root' => $this->root, 'mu_plugin' => $mu]));
+			
+			return $path;
+		};
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer x'];
+		$activated = $this->runCgi($cgi, '', $activate, 'action=fx_save', '', $state(true), $token);
+		$queued = [];
+		Prepend::drain($this->dir, static function(string $kind, string $message, array $extra) use (&$queued): void
+		{
+			$queued[] = [$kind, $extra];
+		});
+		$left = $this->runCgi($cgi, '', $index, 'action=fx_save', '', $state(false), $token);
+		$upgraded = $this->runCgi($cgi, '', $asked, 'action=fx_save', '', $state(false), $token);
+		
+		return str_contains($activated, 'Status: 403') && str_contains($activated, 'X-Shield-Rule: 41') && str_contains($activated, '"plugins"') === false
+			&& count($queued) === 1 && $queued[0][0] === Verdict::KIND_BLOCK && ($queued[0][1]['rule'] ?? 0) === 41
+			&& str_contains($left, 'Status: 403') === false && str_contains($left, '{"plugins":true,"judged":false,"mark":false,"stash":null')
+			&& str_contains($upgraded, 'Status: 403') && str_contains($upgraded, 'X-Shield-Rule: 41');
+	}
+	
 	// ---- helpers --------------------------------------------------------------
 	
 	/** the site's login cookie name, as WordPress defines it from the site URL */
@@ -818,8 +869,11 @@ class ShieldLoginCookie extends Test
 	
 	/**
 	 * One GET through php-cgi with no php.ini, the stub as auto_prepend_file
-	 * unless $stub is '', the cookie and the query given, and the fake
-	 * WordPress's state: what it printed, headers and body
+	 * unless $stub is '', the cookie, the query and the request headers given
+	 * (as CGI names them, HTTP_*), and the fake WordPress's state: what it
+	 * printed, headers and body
+	 *
+	 * @param array<string, string> $headers
 	 */
 	protected function runCgi(
 		string $cgi,
@@ -828,11 +882,12 @@ class ShieldLoginCookie extends Test
 		string $query,
 		string $cookie,
 		string $state,
+		array $headers = [],
 	): string
 	{
 		$environment = ['GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $script, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?' . $query,
 			'QUERY_STRING' => $query, 'HTTP_COOKIE' => $cookie, 'REMOTE_ADDR' => '203.0.113.9', 'HTTP_USER_AGENT' => 'Mozilla/5.0',
-			'CODESAFE_MU_STATE' => $state];
+			'CODESAFE_MU_STATE' => $state] + $headers;
 		// Windows' own libraries need it in any process
 		if(getenv('SYSTEMROOT') !== false)
 		{

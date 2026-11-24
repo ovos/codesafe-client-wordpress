@@ -632,7 +632,10 @@ and a rule on a method is left to the adapter. The evidence of a request they
 passed is counted once WordPress has the user.
 The must-use plugin, which runs inside WordPress, treats every request
 whose login cookie may sign its caller in as this layer treats one to a file
-WordPress runs through, whatever the script. A request to the REST API's `/batch/v1` has each
+WordPress runs through, whatever the script — except while WordPress
+installs (`wp-activate.php`, `wp-admin/install.php`, `upgrade.php`), when it
+loads no plugin after the must-use ones: there it judges the request whole,
+a cookie or a token as no one. A request to the REST API's `/batch/v1` has each
 request its body lists judged as a request of its own. Where the user cannot
 be told, a rule that asks only observes.
 
@@ -671,8 +674,10 @@ this layer judges the request whole, like any other. Requests refused at
 once queue their reports under one lock, so none is lost, and pages draining
 the queue at once take it by rename under the same lock, so none is sent
 twice; a report waits half a second at most for the lock and is given up
-past it, never the request, and a page finding the lock held drains nothing
-and waits for nothing. Where PHP cannot release the visitor before the
+past it, or wherever queueing it fails, and the refusal goes out all the
+same. A store that cannot lock at all (some network file systems) has its
+reports queued without the lock and without a wait, and a page finding the
+lock held drains nothing and waits for nothing. Where PHP cannot release the visitor before the
 reports are posted (mod_php, CGI), a page drains one batch of 50 reports and
 leaves the rest to the next page. The queued reports'
 URLs are scrubbed before they are written, and what a queued report carries
@@ -1194,11 +1199,15 @@ was planted, never opened, and closes at once (see *Times the plugin keeps*).
 
 Reports leave at the end of the request in batches of at most 50 events and
 256 KB: four posts at most once the visitor has the page (php-fpm, and
-LiteSpeed's PHP), one while the visitor's connection still waits for them
-(mod_php, CGI), and that one carries the oldest batch the site keeps. What a
-request does not post, and a batch codesafe does not take, waits in APCu for
-a later request: ten batches for an hour at most, the newest kept. The
-security events of a batch it cannot keep, or gives up to keep a newer one,
+LiteSpeed's PHP), one a request while the visitor's connection still waits
+for them (mod_php, CGI; without APCu, one each time the request sends).
+What a request does not post, and a batch codesafe
+does not take, waits in APCu for a later request: ten batches, the newest
+kept, each posted within the hour. The oldest of them goes first in a
+waiting visitor's post, ahead of that request's own reports, and a request
+with nothing of its own posts one, so what an outage kept leaves with the
+next requests, plain page views included. The security events of a batch
+the site cannot keep, gives up to keep a newer one, or kept past the hour,
 are counted into their kind's summary, as a budget's excess is.
 
 It is on by default; untick Settings → ovos codesafe → *Security events*, or
