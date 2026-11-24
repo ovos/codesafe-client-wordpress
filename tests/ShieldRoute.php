@@ -17,6 +17,7 @@ use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 use RuntimeException;
+use Throwable;
 use WP_Error;
 use WP_REST_Request;
 use WP_REST_Response;
@@ -1556,9 +1557,9 @@ class ShieldRoute extends Test
 	}
 	
 	/**
-	 * RULE: WordPress's application of a standing caller to a kernel that
-	 * cannot read one: none is handed over, so a rule that asks who calls
-	 * waits for WordPress as before, and the settings line says so; beside
+	 * RULE: a standing caller is handed only to a kernel that reads one: to
+	 * any other none is handed over, so a rule that asks who calls waits for
+	 * WordPress to settle the caller, and the settings line says so; beside
 	 * the kernel and module that read it the line says nothing. Falsify: hand
 	 * an older kernel the argument — fromServer() throws, and the request
 	 * goes unjudged.
@@ -1675,6 +1676,74 @@ class ShieldRoute extends Test
 		
 		// held at plugins_loaded: the hooks it waits on were placed before xmlrpc_call settled it
 		return in_array('xmlrpc_call', $held['hooks'] ?? [], true) && ($refused['died'] ?? null) === 403 && ($refused['hooks'] ?? null) === [];
+	}
+	
+	/**
+	 * RULE: beside a released kernel that reads no standing caller, a listed
+	 * address on XML-RPC is held, as that kernel holds a caller it cannot
+	 * tell, and judged again when the call settles: refused once it settles
+	 * as no one. Falsify: judge again only a verdict a rule decided — the
+	 * held address stands as the observe it was, and the call is served.
+	 */
+	public function aHeldListedAddressIsJudgedAgainBesideAnOlderKernel(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-caller-threat-' . uniqid();
+		mkdir($dir, 0700, true);
+		try
+		{
+			$kernel = $this->released('v1.0.3', 'src/Shield/Kernel.php', $dir);
+			$hello = '<?xml version="1.0"?><methodCall><methodName>demo.sayHello</methodName><params></params></methodCall>';
+			$answer = $this->callerStage(['mode' => 'door', 'rules' => [], 'kernel' => $kernel,
+				'threats' => ['mode' => 'block', 'pass' => ['/wp-login.php'], 'addresses' => [self::IP]]], $hello);
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		
+		return ($answer['died'] ?? null) === 403 && in_array('xmlrpc_call', $answer['hooks'] ?? [], true);
+	}
+	
+	/**
+	 * RULE: a request an earlier layer judged is tallied, once WordPress has
+	 * settled its caller, as the caller each rule's code runs as: a rule for
+	 * anonymous callers that names no handler counts its match for an
+	 * XML-RPC call whose method then signs an editor in, as init ran as no
+	 * one. Falsify: hold the tally without the standing caller — the rule is
+	 * judged as the editor and its match never counted.
+	 */
+	public function aTallyHeldForItsCallerKeepsTheStandingOne(): bool
+	{
+		$reports = [];
+		$store = $this->store([$this->vpatch(82, 'observe', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']], 'anonymous')]);
+		$xmlrpc = [$this->server('POST', '/xmlrpc.php?fx_hook=evil'), ['fx_hook' => 'evil'], [], [], [], ['fx_hook' => 'evil']];
+		$adapter = $this->adapter($reports, $store);
+		$this->taken($store);
+		$adapter->tallyRequest($xmlrpc, Adapter::caller($xmlrpc[0], [], [], false, false, true), self::IP, 'wp-json', true, Adapter::standing(false));
+		// the method's login signs an editor in
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 7;
+		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
+		$adapter->judgeSignedIn();
+		$counted = $this->taken($store);
+		
+		return ($counted[82] ?? null) === $this->counts(entry: 1, match: 1) && $reports === [];
+	}
+	
+	/**
+	 * RULE: a rule that only observes a plugin's own XML-RPC method still
+	 * places the guard around it: the held call is judged as no one when the
+	 * method is called, before a login inside it. Falsify: guard only for a
+	 * verdict left unanswered — the observing rule's call is settled after
+	 * the method, as whoever it signed in.
+	 */
+	public function anObservingRuleOnAPluginsMethodIsGuardedToo(): bool
+	{
+		$rules = [$this->vpatch(85, 'observe', [['target' => 'xmlrpc', 'test' => 'equals', 'value' => 'cw.nologin']], 'anonymous')];
+		$call = '<?xml version="1.0"?><methodCall><methodName>cw.nologin</methodName><params></params></methodCall>';
+		$answer = $this->callerStage(['mode' => 'door', 'rules' => $rules], $call);
+		
+		return in_array('xmlrpc_methods', $answer['hooks'] ?? [], true);
 	}
 	
 	/** a value a test's vpatch reads as the exploit */
@@ -1994,7 +2063,15 @@ class ShieldRoute extends Test
 	): string
 	{
 		$path = $dir . DIRECTORY_SEPARATOR . str_replace('.', '-', $tag) . '-' . basename($file);
-		$process = proc_open(['git', '-C', dirname(__DIR__), 'show', $tag . ':' . $file], [1 => ['file', $path, 'w'], 2 => ['pipe', 'w']], $pipes);
+		try
+		{
+			$process = proc_open(['git', '-C', dirname(__DIR__), 'show', $tag . ':' . $file], [1 => ['file', $path, 'w'], 2 => ['pipe', 'w']], $pipes);
+		}
+		catch(Throwable)
+		{
+			// no git on this box: PHP throws where it cannot start the command
+			throw new SkipException('No git to read ' . $tag . ':' . $file . ' with.');
+		}
 		$status = 1;
 		if(is_resource($process))
 		{

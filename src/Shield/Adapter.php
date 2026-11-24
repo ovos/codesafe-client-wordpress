@@ -117,6 +117,7 @@ use function wp_is_application_passwords_available_for_user;
 use function wp_is_serving_rest_request;
 use function wp_kses_normalize_entities;
 use function wp_kses_post;
+use function wp_load_alloptions;
 use function wp_remote_get;
 use function wp_remote_retrieve_body;
 use function wp_remote_retrieve_headers;
@@ -396,7 +397,9 @@ final class Adapter
 			$dir = self::storeDir();
 			if($dir !== '')
 			{
-				Prepend::drain($dir, fn(string $kind, string $message, array $extra, array $context) => $this->sender->reportRefusal($kind, $message, $extra, self::drained($context)));
+				Prepend::drain($dir, fn(string $kind, string $message, array $extra, array $context) => $this->sender->reportRefusal($kind, $message, $extra, self::drained($context)),
+					// a Sender.php older than this file, met while an upgrade copies the files, drains all as it did
+					self::drainLimit(method_exists(Sender::class, 'releasable') === false || Sender::releasable()));
 			}
 			// another plugin's older kernel, loaded first, lacks what the rest reads: the request goes unjudged without a throw
 			if(self::tooOld() !== '')
@@ -442,6 +445,19 @@ final class Adapter
 		{
 			// fail open: served as if the shield were not there
 		}
+	}
+	
+	/**
+	 * How many queued reports a page drains (Prepend::drain()): all of them
+	 * where PHP releases the visitor before the Sender posts ($releasable,
+	 * Sender::releasable()), else one batch (Sender::MAX_BATCH), so the
+	 * visitor waits for one post and the next page drains the rest
+	 */
+	public static function drainLimit(
+		bool $releasable,
+	): int
+	{
+		return $releasable ? 0 : Sender::MAX_BATCH;
 	}
 	
 	/**
@@ -1377,13 +1393,16 @@ final class Adapter
 	/**
 	 * What the settings line adds where rules are not judged as the caller
 	 * their code runs as ($ready: standsReady()) — another plugin's older
-	 * Shield kernel or module loaded first; '' where they are
+	 * Shield kernel or module loaded first; '' where they are. What asks who
+	 * calls then waits: for XML-RPC until a method's login, xmlrpc_call or,
+	 * for a plugin's own method, the guard as WordPress calls it (hold()),
+	 * all after init; for REST until rest_authentication_errors
 	 */
 	public static function standLine(
 		bool $ready,
 	): string
 	{
-		return $ready ? '' : ' ' . __('For XML-RPC calls and REST requests whose credentials WordPress checks later, rules that ask who calls are judged only once WordPress has signed the caller in, after the init code of other plugins has run: another plugin, a must-use plugin or a drop-in loaded an older copy of the Shield kernel or its WordPress module first.', 'ovos-codesafe');
+		return $ready ? '' : ' ' . __('For XML-RPC calls and REST requests whose credentials WordPress checks later, rules that ask who calls are judged only after the init code of other plugins has run: another plugin, a must-use plugin or a drop-in loaded an older copy of the Shield kernel or its WordPress module first.', 'ovos-codesafe');
 	}
 	
 	/**
@@ -2218,12 +2237,25 @@ final class Adapter
 		return array_filter($clean, static fn(mixed $value): bool => $value !== '');
 	}
 	
-	/** this install's APCu key prefix, off the site's home URL — the same for the adapter and the prepend layer */
-	public static function prefixOf(): string
+	/**
+	 * This install's APCu key prefix — the same for the adapter and the
+	 * prepend layer, which reads it from the consent — off the site's home URL
+	 * as stored and the install's directory. Not the home URL as get_option()
+	 * filters it: a wp-config that builds WP_HOME from the request's host would
+	 * give each host name its own prefix, and every request under the other
+	 * one would rewrite the consent. The directory keeps two installs apart in
+	 * one APCu pool where one is a copy of the other's database. $root stands
+	 * in for ABSPATH
+	 */
+	public static function prefixOf(
+		?string $root = null,
+	): string
 	{
-		$site = function_exists('get_option') ? (string)get_option('home') : '';
+		$stored = function_exists('wp_load_alloptions') ? (wp_load_alloptions()['home'] ?? null) : null;
+		$site = is_string($stored) && $stored !== '' ? $stored : (function_exists('get_option') ? (string)get_option('home') : '');
+		$root ??= defined('ABSPATH') ? (string)constant('ABSPATH') : '';
 		
-		return 'ovos:codesafe:shield:' . substr(md5($site), 0, 8) . ':';
+		return 'ovos:codesafe:shield:' . substr(md5($site . '|' . $root), 0, 8) . ':';
 	}
 	
 	/**

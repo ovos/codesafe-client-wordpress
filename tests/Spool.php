@@ -19,6 +19,7 @@ use function function_exists;
 use function is_int;
 use function str_contains;
 use function str_repeat;
+use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
 
@@ -96,7 +97,7 @@ class Spool extends Test
 		return str_contains($source, "\$status > 0 || (int)curl_getinfo(\$handle, CURLINFO_SIZE_UPLOAD_T) >= strlen(\$json),")
 			&& str_contains($source, "if(is_wp_error(\$response))\n\t\t{\n\t\t\treturn [0, true];")
 			&& str_contains($source, "\$status = (int)wp_remote_retrieve_response_code(\$response);\n\t\t\$this->heard(\$status, (string)wp_remote_retrieve_body(\$response));\n\t\t\n\t\treturn [\$status, true];")
-			&& str_contains($source, "&& @fastcgi_finish_request() === true;");
+			&& str_contains($source, "(function_exists('fastcgi_finish_request') && @fastcgi_finish_request() === true)");
 	}
 	
 	/** RULE: first kept, first taken; an empty take moves nothing */
@@ -111,6 +112,26 @@ class Spool extends Test
 		
 		return $order === ['a', 'b', null, 0]
 			&& $spool->take() === 'c';
+	}
+	
+	/**
+	 * RULE: keep() hands back each batch it deleted past MAX_BATCHES, the
+	 * oldest first, so the sender can count what an outage gave up. Falsify:
+	 * delete them unsaid — the sender cannot count them.
+	 */
+	public function theSpoolSaysWhatItGaveUp(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		$spool->clear();
+		$gone = [];
+		for($i = 1; $i <= CodesafeSpool::MAX_BATCHES + 2; $i++)
+		{
+			$evicted = [];
+			$spool->keep('batch ' . $i, $evicted);
+			$gone = [...$gone, ...$evicted];
+		}
+		
+		return $gone === ['batch 1', 'batch 2'] && $spool->take() === 'batch 3';
 	}
 	
 	/**

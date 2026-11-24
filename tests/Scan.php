@@ -18,6 +18,7 @@ use function array_keys;
 use function array_map;
 use function array_sum;
 use function array_values;
+use function basename;
 use function count;
 use function dirname;
 use function end;
@@ -281,7 +282,9 @@ class Scan extends Test
 	 * directory's stub, the stubs naming a moved data directory, the data
 	 * files and the mu-plugin are silent and counted verified. One byte appended to the stub or the mu-plugin is
 	 * URGENT (both run on every request), a data file without its guard is
-	 * HIGH, a stranger in the store stays content_php HIGH. Falsify: know the
+	 * HIGH, a stranger in the store stays content_php HIGH; a write's temp
+	 * file and a drainer's claim are data files, a temp file named after
+	 * anything else a stranger. Falsify: know the
 	 * stub by one name only (the other reads as a stranger); judge the
 	 * stub by its marker as ensureStub() keeps it (the appended byte passes);
 	 * expect `__DIR__` wherever a stub stands (the moved store's stub reads
@@ -316,6 +319,11 @@ class Scan extends Test
 		unlink($this->roots['mu'] . '/' . Prepend::MU_PLUGIN);
 		Prepend::ensureMuPlugin($moved['store'], $this->roots['mu']);
 		
+		// a write caught between its temp file and the rename, and a drainer's claim: the plugin's own data
+		$temp = $moved['store'] . '/' . Prepend::CONSENT . '.0123456789abcdef.tmp.php';
+		$this->write($temp, (string)file_get_contents($moved['store'] . '/' . Prepend::CONSENT));
+		$this->write($moved['store'] . '/' . Prepend::QUEUE_CLAIM, Prepend::GUARD . '[]');
+		
 		$relocated = $this->walk($moved);
 		
 		file_put_contents($own['stub'] . '/' . Prepend::STUB, "\nsystem(\$_GET['c']);\n", FILE_APPEND);
@@ -323,6 +331,8 @@ class Scan extends Test
 		file_put_contents($this->roots['mu'] . '/' . Prepend::MU_PLUGIN, "\n// x\n", FILE_APPEND);
 		$this->write($moved['store'] . '/' . Prepend::CONSENT, (string)file_get_contents($moved['store'] . '/' . Prepend::CONSENT, offset: 15));
 		$this->write($moved['store'] . '/x.php', "<?php system(\$_GET['c']);");
+		$this->write($temp, "<?php system(\$_GET['c']);");
+		$this->write($moved['store'] . '/x.php.0123456789abcdef.tmp.php', Prepend::GUARD . '[]');
 		
 		$tampered = $this->walk($moved);
 		
@@ -338,11 +348,15 @@ class Scan extends Test
 			&& $this->verdict($relocated, 'ovos-codesafe/prepend.php') === ''
 			&& $this->verdict($relocated, 'private/store/' . Prepend::CONSENT) === ''
 			&& $this->verdict($relocated, 'mu-plugins/' . Prepend::MU_PLUGIN) === ''
+			&& $this->verdict($relocated, 'private/store/' . basename($temp)) === ''
+			&& $this->verdict($relocated, 'private/store/' . Prepend::QUEUE_CLAIM) === ''
 			&& $this->verdict($tampered, 'ovos-codesafe/codesafe-shield.php') === 'store_modified urgent'
 			&& $this->verdict($tampered, 'ovos-codesafe/prepend.php') === 'store_modified urgent'
 			&& $this->verdict($tampered, 'mu-plugins/' . Prepend::MU_PLUGIN) === 'store_modified urgent'
 			&& $this->verdict($tampered, 'private/store/' . Prepend::CONSENT) === 'store_modified high'
-			&& $this->verdict($tampered, 'private/store/x.php') === 'content_php high';
+			&& $this->verdict($tampered, 'private/store/x.php') === 'content_php high'
+			&& $this->verdict($tampered, 'private/store/' . basename($temp)) === 'store_modified high'
+			&& $this->verdict($tampered, 'private/store/x.php.0123456789abcdef.tmp.php') === 'content_php high';
 	}
 	
 	/**
@@ -1777,26 +1791,26 @@ class Scan extends Test
 		$marks = [];
 		$scan->dies = '/later/last.php';
 		$begun = $this->begun($scan, ['themes']);
-
+		
 		try
 		{
 			$scan->advance($begun, self::PASS_MS);
-
+			
 			return false;
 		}
 		catch(RuntimeException)
 		{
 			// the chunk died on later/last.php, past boom.php
 		}
-
+		
 		if(end($marks) !== null || count($marks) !== 2)
 		{
 			return false;
 		}
-
+		
 		$scan->dies = '';
 		$walked = $scan->advance($begun, self::PASS_MS);
-
+		
 		return $walked['done'] === true
 			&& $this->verdicts($walked, 'agency/inc/boom.php') === []
 			&& $this->verdicts($walked, 'agency/inc/a.php') === ['eval_chain high']
@@ -1905,7 +1919,7 @@ class Scan extends Test
 		// counted in the order they were judged, which is the file system's
 		$judged = array_count_values(array_map('basename', $scan->judged));
 		ksort($judged, SORT_STRING);
-
+		
 		return $state['done'] === true
 			&& $chunks >= 3
 			&& $judged === ['f1.php' => 1, 'f2.php' => 1, 'f3.php' => 1, 'f4.php' => 1, 'f5.php' => 1];

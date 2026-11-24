@@ -33,8 +33,12 @@ use function define;
 use function defined;
 use function dirname;
 use function explode;
+use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function filemtime;
+use function flock;
+use function fopen;
 use function function_exists;
 use function get_site_option;
 use function glob;
@@ -62,6 +66,7 @@ use function max;
 use function md5;
 use function md5_file;
 use function method_exists;
+use function microtime;
 use function mkdir;
 use function parse_str;
 use function preg_match;
@@ -92,11 +97,14 @@ use function substr;
 use function time;
 use function trim;
 use function unlink;
+use function usleep;
 use function var_export;
 use function wp_doing_ajax;
 
 use const DIRECTORY_SEPARATOR;
 use const LOCK_EX;
+use const LOCK_NB;
+use const LOCK_UN;
 use const PHP_SAPI;
 use const SORT_STRING;
 
@@ -251,6 +259,39 @@ final class Prepend
 	
 	/** at most this many queued reports — a flood is counted by the hits, not narrated */
 	public const QUEUE_MAX = 100;
+	
+	/** the file queue() and drain() hold an exclusive lock on around their read and write of the queue; empty */
+	public const QUEUE_LOCK = 'shield-reports.lock';
+	
+	/** the queue a drainer took by rename, read and removed while it holds the lock */
+	public const QUEUE_CLAIM = 'shield-reports-claimed.php';
+	
+	/**
+	 * How long queue() waits for the lock, ms: past it the request goes on
+	 * and its report is given up (lockedQueue()). drain() asks once and
+	 * waits not at all: every page of the site may drain, and the next one
+	 * drains what this one could not
+	 */
+	public const QUEUE_WAIT_MS = 500;
+	
+	/**
+	 * A file write() renames over its target: the target's name, 16 hex and
+	 * `.tmp.php`, behind the GUARD as the target is; the target's name is
+	 * the first group
+	 */
+	public const TEMP_PATTERN = '~^(.+)\.[0-9a-f]{16}\.tmp\.php$~';
+	
+	/** a temp file older than this, seconds, is no writer at work: the next rewrite of the consent removes it */
+	public const TEMP_AGE = 60;
+	
+	/** renames tried before write() writes in place: Windows refuses one over a file another process holds open */
+	public const RENAME_TRIES = 5;
+	
+	/** reads of a store file that is there but does not decode, a few ms apart, before it reads as none */
+	public const READ_TRIES = 4;
+	
+	/** the login cookie names the consent keeps, newest first: one for each host name a site URL built per request gives */
+	public const LOGIN_COOKIES_MAX = 8;
 	
 	/** defined by run() so the plugins_loaded adapter knows the request was judged */
 	public const MARK = 'CODESAFE_SHIELD_PREPENDED';
@@ -636,10 +677,11 @@ final class Prepend
 		$cookie = $cookie && $signedIn !== false;
 		$deferred = $loads && ($cookie || (self::carriesBasicAuth($server) && self::isRest($server, $query, $post, $restPrefix)));
 		// who WordPress will run it as is told only later for a deferred request, an XML-RPC call (inside each
-		// method) and a REST request with a token another plugin reads; the adapter cannot name that caller
-		// either, so the rules for anyone are judged here and what depends on who waits for the adapter, but
-		// for the code an XML-RPC call runs before its method, which runs as no one
-		$known = ($deferred || ($loads && (self::isXmlRpc($server) || (self::carriesToken($server) && self::isRest($server, $query, $post, $restPrefix))))) === false;
+		// method) and a request with a token: another plugin may sign it in at determine_current_user on any
+		// URL, before init. So the rules for anyone are judged here and what depends on who waits for the
+		// adapter, which reads the caller WordPress holds at plugins_loaded; but for the code an XML-RPC call
+		// runs before its method, which runs as no one
+		$known = ($deferred || ($loads && (self::isXmlRpc($server) || self::carriesToken($server)))) === false;
 		// an XML-RPC call is no one until a method signs its caller in, a cookie or Basic credentials included: what runs
 		// before the method — every plugin's init hook — runs as no one, and a rule naming no XML-RPC method is judged so here
 		$standing = $loads && self::isXmlRpc($server) && self::stands() ? ['standing' => ['authed' => false, 'can' => static fn(string $capability): bool => false]] : [];
@@ -692,9 +734,12 @@ final class Prepend
 	 * `uploads_guard` whether that guard runs (on unless switched off),
 	 * `seal` the key the ruleset is sealed under (sealOf(), '' when none:
 	 * the kernel then reads no ruleset), `login_cookie` the site's login
-	 * cookie name while WordPress's own check of it runs (loginCookieSignsIn(),
-	 * '' when it does not or is not known yet: a login cookie then defers as
-	 * it always did)
+	 * cookie names while WordPress's own check of them runs, newest first and
+	 * one space apart: a site URL built from the request's host names a
+	 * cookie for each host (loginCookieSignsIn(), loginCookiesOf(); '' when
+	 * the check does not run or is not known yet: a login cookie then defers
+	 * as it always did). A file that is there but does not decode is read
+	 * again (read()): a writer of another version may be in the middle of it
 	 *
 	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string}
 	 */
@@ -729,19 +774,22 @@ final class Prepend
 			'proxies' => is_array($decoded['proxies'] ?? null) ? array_values(array_filter($decoded['proxies'], 'is_string')) : [],
 			'rest_prefix' => self::restPrefixOf($decoded['rest_prefix'] ?? null),
 			'seal' => self::sealOf($decoded['seal'] ?? null),
-			'login_cookie' => self::loginCookieOf($decoded['login_cookie'] ?? null),
+			'login_cookie' => self::loginCookiesOf($decoded['login_cookie'] ?? null),
 		];
 	}
 	
 	/**
 	 * The plugin's half: the consent written when it differs from what is
 	 * there (one small read per request, one write per change). The ruleset's
-	 * name is drawn once and kept: the one there, else the one given, else a
-	 * new one. The REST prefix, the login cookie's name and the uploads
-	 * directories are kept unless given: the writer before plugins_loaded
-	 * cannot know them (writeRestPrefix(), writeLoginCookie(),
+	 * name is drawn once and kept: the one there, else the one given, else
+	 * the ruleset the store holds (a consent that cannot be read names none,
+	 * and a new name would leave every layer without rules until the next
+	 * pull), else a new one. The REST prefix, the login cookies' names and
+	 * the uploads directories are kept unless given: the writer before
+	 * plugins_loaded cannot know them (writeRestPrefix(), writeLoginCookie(),
 	 * writeUploads()). The seal key is the given one, '' when none: a writer
-	 * without the API key leaves the layer no ruleset to read
+	 * without the API key leaves the layer no ruleset to read. A rewrite
+	 * leaves the store the one ruleset it names (prune())
 	 *
 	 * @param array{detect: bool, enforce: bool, kill: bool, prefix: string, root?: string, content?: string, plugins?: string, uploads?: list<string>, uploads_guard?: bool, entries?: bool, rules?: string, proxy_header?: string, proxies?: list<string>, rest_prefix?: string, seal?: string, login_cookie?: string} $consent
 	 * @return bool whether the file was (re)written
@@ -752,10 +800,12 @@ final class Prepend
 	): bool
 	{
 		$current = self::consent($dir);
+		$held = '';
 		$rules = match(true)
 		{
 			($current['rules'] ?? '') !== '' => $current['rules'],
 			is_string($consent['rules'] ?? null) && preg_match(self::RULES_PATTERN, $consent['rules']) === 1 => $consent['rules'],
+			($held = self::rulesetIn($dir)) !== '' => $held,
 			default => 'shield-' . bin2hex(random_bytes(12)) . '.json',
 		};
 		$wanted = [
@@ -775,14 +825,81 @@ final class Prepend
 			'proxies' => array_values(array_filter((array)($consent['proxies'] ?? []), 'is_string')),
 			'rest_prefix' => self::restPrefixOf($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
 			'seal' => self::sealOf($consent['seal'] ?? null),
-			'login_cookie' => self::loginCookieOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
+			'login_cookie' => self::loginCookiesOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
 		];
 		if($current === $wanted)
 		{
 			return false;
 		}
+		if(self::write($dir . DIRECTORY_SEPARATOR . self::CONSENT, $wanted + ['written_at' => time()]) === false)
+		{
+			return false;
+		}
+		self::prune($dir, $rules);
 		
-		return self::write($dir . DIRECTORY_SEPARATOR . self::CONSENT, $wanted + ['written_at' => time()]);
+		return true;
+	}
+	
+	/**
+	 * The store's ruleset by name, the newest where there are several: what a
+	 * consent that cannot be read stood for. '' for none
+	 */
+	public static function rulesetIn(
+		string $dir,
+	): string
+	{
+		$newest = '';
+		$at = -1;
+		foreach(glob($dir . DIRECTORY_SEPARATOR . 'shield-*.json') ?: [] as $path)
+		{
+			$name = basename($path);
+			$time = (int)@filemtime($path);
+			if(preg_match(self::RULES_PATTERN, $name) === 1 && $time > $at)
+			{
+				$newest = $name;
+				$at = $time;
+			}
+		}
+		
+		return $newest;
+	}
+	
+	/**
+	 * After a rewrite of the consent: every ruleset file but the one it names,
+	 * once that one is there (until then another may be all a layer has), and
+	 * every temp file a writer left more than TEMP_AGE ago, removed. Never
+	 * throws
+	 */
+	protected static function prune(
+		string $dir,
+		string $rules,
+	): void
+	{
+		try
+		{
+			if(is_file($dir . DIRECTORY_SEPARATOR . $rules))
+			{
+				foreach(glob($dir . DIRECTORY_SEPARATOR . 'shield-*.json') ?: [] as $path)
+				{
+					$name = basename($path);
+					if($name !== $rules && preg_match(self::RULES_PATTERN, $name) === 1)
+					{
+						@unlink($path);
+					}
+				}
+			}
+			foreach(glob($dir . DIRECTORY_SEPARATOR . '*.tmp.php') ?: [] as $path)
+			{
+				if(preg_match(self::TEMP_PATTERN, basename($path)) === 1 && (int)@filemtime($path) < time() - self::TEMP_AGE)
+				{
+					@unlink($path);
+				}
+			}
+		}
+		catch(Throwable)
+		{
+			// the store keeps a stale file: no request depends on it
+		}
 	}
 	
 	/**
@@ -807,8 +924,11 @@ final class Prepend
 	/**
 	 * The plugin's half at init: the site's login cookie name while
 	 * WordPress's own check of it runs, '' while it does not, into the
-	 * consent — rewritten only when it changed. False when it did not, or
-	 * there is no consent to carry it
+	 * consent. A name joins the ones kept, at the front, past
+	 * LOGIN_COOKIES_MAX the oldest going; one kept already changes nothing,
+	 * so the requests of two host names never rewrite the file for each
+	 * other; '' clears them all. False when nothing changed, or there is no
+	 * consent to carry it
 	 */
 	public static function writeLoginCookie(
 		string $dir,
@@ -816,12 +936,24 @@ final class Prepend
 	): bool
 	{
 		$current = self::consent($dir);
-		if($current === null || $current['login_cookie'] === self::loginCookieOf($name))
+		if($current === null)
+		{
+			return false;
+		}
+		$kept = self::loginCookieNames($current['login_cookie']);
+		$name = self::loginCookieOf($name);
+		$wanted = match(true)
+		{
+			$name === '' => [],
+			in_array($name, $kept, true) => $kept,
+			default => array_slice([$name, ...$kept], 0, self::LOGIN_COOKIES_MAX),
+		};
+		if($wanted === $kept)
 		{
 			return false;
 		}
 		
-		return self::writeConsent($dir, ['login_cookie' => $name] + $current);
+		return self::writeConsent($dir, ['login_cookie' => implode(' ', $wanted)] + $current);
 	}
 	
 	/**
@@ -961,6 +1093,46 @@ final class Prepend
 	): string
 	{
 		return is_string($name) && preg_match('~^[\x21-\x7E]{1,255}\z~', $name) === 1 ? $name : '';
+	}
+	
+	/**
+	 * The consent's login cookie names, one space apart, as it keeps them:
+	 * each a name loginCookieOf() keeps, none twice, at most
+	 * LOGIN_COOKIES_MAX; '' for anything else, which checks no cookie. An
+	 * older copy of this file reads the space as no name at all, and defers
+	 */
+	protected static function loginCookiesOf(
+		mixed $names,
+	): string
+	{
+		if(is_string($names) === false || $names === '')
+		{
+			return '';
+		}
+		$listed = explode(' ', $names);
+		foreach($listed as $name)
+		{
+			if(self::loginCookieOf($name) === '')
+			{
+				return '';
+			}
+		}
+		
+		return count($listed) <= self::LOGIN_COOKIES_MAX && count(array_unique($listed)) === count($listed) ? $names : '';
+	}
+	
+	/**
+	 * The names a consent's `login_cookie` keeps, newest first
+	 *
+	 * @return list<string>
+	 */
+	protected static function loginCookieNames(
+		mixed $names,
+	): array
+	{
+		$names = self::loginCookiesOf($names);
+		
+		return $names === '' ? [] : explode(' ', $names);
 	}
 	
 	/**
@@ -1146,10 +1318,10 @@ final class Prepend
 	{
 		try
 		{
-			$name = self::loginCookieOf($consent['login_cookie'] ?? null);
+			$names = self::loginCookieNames($consent['login_cookie'] ?? null);
 			$wpdb = $GLOBALS['wpdb'] ?? null;
 			// all of it core code WordPress loads before the must-use plugins: missing, this is no WordPress to check against
-			if($name === '' || is_object($wpdb) === false || function_exists('get_site_option') === false || function_exists('has_filter') === false
+			if($names === [] || is_object($wpdb) === false || function_exists('get_site_option') === false || function_exists('has_filter') === false
 				|| class_exists(WP_Session_Tokens::class, false) === false)
 			{
 				return null;
@@ -1160,8 +1332,9 @@ final class Prepend
 				return null;
 			}
 			$constants ??= self::configConstants();
-			// another name than the adapter's: wp-config or the site URL changed after it wrote the consent
-			if(self::loginCookieName($constants) !== $name)
+			$name = self::loginCookieName($constants);
+			// a name the adapter did not write: wp-config or the site URL changed after it wrote the consent
+			if(in_array($name, $names, true) === false)
 			{
 				return null;
 			}
@@ -1473,7 +1646,8 @@ final class Prepend
 	): string
 	{
 		$consent ??= self::consent($dir);
-		$name = (string)($consent['rules'] ?? '');
+		// a consent that cannot be read names none: the ruleset the store holds all the same, or the request is judged by nothing
+		$name = $consent === null ? self::rulesetIn($dir) : (string)($consent['rules'] ?? '');
 		
 		return $name === '' ? '' : $dir . DIRECTORY_SEPARATOR . $name;
 	}
@@ -1481,34 +1655,74 @@ final class Prepend
 	/**
 	 * One of the store's files, read: the JSON after the GUARD (or a whole
 	 * plain-JSON file, as a test or an older plugin writes it), null when the
-	 * file is not there or does not parse
+	 * file is not there or does not parse. A file that is there and does not
+	 * parse is read again, READ_TRIES times a few ms apart: a writer that
+	 * writes in place (write()'s fallback, an older copy of this file) may be
+	 * in the middle of it
 	 */
 	public static function read(
 		string $path,
 	): mixed
 	{
-		if(is_file($path) === false)
+		for($try = 1; $try <= self::READ_TRIES; $try++)
 		{
-			return null;
-		}
-		$raw = (string)file_get_contents($path);
-		if(str_starts_with($raw, self::GUARD))
-		{
-			$raw = substr($raw, strlen(self::GUARD));
+			if(is_file($path) === false)
+			{
+				return null;
+			}
+			// Windows refuses the read while a writer holds its lock: an empty read, tried again
+			$raw = (string)@file_get_contents($path);
+			if(str_starts_with($raw, self::GUARD))
+			{
+				$raw = substr($raw, strlen(self::GUARD));
+			}
+			$decoded = json_decode($raw, true);
+			if($decoded !== null || $try === self::READ_TRIES)
+			{
+				return $decoded;
+			}
+			usleep($try * 2000);
 		}
 		
-		return json_decode($raw, true);
+		return null;
 	}
 	
-	/** one of the store's files, written behind the GUARD; false when it could not be */
+	/**
+	 * One of the store's files, written behind the GUARD; false when it could
+	 * not be. Written whole to a temp file beside it (TEMP_PATTERN) and renamed
+	 * over it, so a reader without a lock — every layer reading the consent —
+	 * reads the old file or the new one, never a part. Where the rename keeps
+	 * failing (Windows, while another process holds the file open) the file is
+	 * written in place under LOCK_EX and the temp file removed: read() then
+	 * reads a file caught mid-write again
+	 */
 	public static function write(
 		string $path,
 		mixed $data,
 	): bool
 	{
 		$json = json_encode($data);
+		if(is_string($json) === false)
+		{
+			return false;
+		}
+		$body = self::GUARD . $json;
+		$temp = $path . '.' . bin2hex(random_bytes(8)) . '.tmp.php';
+		if(@file_put_contents($temp, $body) !== false)
+		{
+			for($try = 1; $try <= self::RENAME_TRIES; $try++)
+			{
+				if(@rename($temp, $path))
+				{
+					return true;
+				}
+				usleep($try * 1000);
+			}
+		}
+		$written = @file_put_contents($path, $body, LOCK_EX) !== false;
+		@unlink($temp);
 		
-		return is_string($json) && @file_put_contents($path, self::GUARD . $json, LOCK_EX) !== false;
+		return $written;
 	}
 	
 	/**
@@ -2176,7 +2390,10 @@ final class Prepend
 	 * Sender. Capped: past QUEUE_MAX the oldest report that is no block goes,
 	 * a block only when the queue holds nothing else — codesafe's alarm reads
 	 * the blocks, a request may queue several observes, and the hits keep the
-	 * count of every one
+	 * count of every one. Read, added to and written under the queue's lock
+	 * (lockedQueue()), so requests refused at once lose none of each other's;
+	 * where the lock cannot be had in QUEUE_WAIT_MS this one report is given
+	 * up, never the request
 	 *
 	 * @param array{0: string, 1: string, 2: array} $report
 	 * @param array<string, int|string> $context the request's facts (contextOf())
@@ -2187,15 +2404,88 @@ final class Prepend
 		array $context = [],
 	): void
 	{
-		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
+		$entry = ['kind' => $report[0], 'message' => $report[1], 'extra' => $report[2], 'context' => $context, 'at' => time()];
+		self::lockedQueue($dir, static fn(): bool => self::writeQueue($dir, [...self::queued($dir . DIRECTORY_SEPARATOR . self::QUEUE), $entry]), self::QUEUE_WAIT_MS);
+	}
+	
+	/**
+	 * The queue's entries as a file holds them, each an array; [] for none
+	 *
+	 * @return list<array<string, mixed>>
+	 */
+	protected static function queued(
+		string $path,
+	): array
+	{
 		$queued = self::read($path);
-		$queued = is_array($queued) ? array_values(array_filter($queued, 'is_array')) : [];
-		$queued[] = ['kind' => $report[0], 'message' => $report[1], 'extra' => $report[2], 'context' => $context, 'at' => time()];
+		
+		return is_array($queued) ? array_values(array_filter($queued, 'is_array')) : [];
+	}
+	
+	/** the queue written, capped at QUEUE_MAX as queue() caps it (evicted()); with no entry left the file goes */
+	protected static function writeQueue(
+		string $dir,
+		array $queued,
+	): bool
+	{
+		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
 		while(count($queued) > self::QUEUE_MAX)
 		{
 			array_splice($queued, self::evicted($queued), 1);
 		}
-		self::write($path, $queued);
+		
+		return $queued === [] ? @unlink($path) || is_file($path) === false : self::write($path, $queued);
+	}
+	
+	/**
+	 * $work run under the exclusive lock on the queue's QUEUE_LOCK file, its
+	 * answer; null when the lock could not be had within $waitMs (0: asked
+	 * once), or the file opened: the caller goes on without. Every queue()
+	 * and drain() of this version reads and writes the queue only in here
+	 *
+	 * @template T
+	 * @param callable(): T $work
+	 * @return ?T
+	 */
+	protected static function lockedQueue(
+		string $dir,
+		callable $work,
+		int $waitMs,
+	): mixed
+	{
+		$lock = $dir . DIRECTORY_SEPARATOR . self::QUEUE_LOCK;
+		// a lock file another user made (PHP under a second account, a CLI run) still locks read-only
+		$handle = @fopen($lock, 'c');
+		$handle = $handle === false ? @fopen($lock, 'r') : $handle;
+		if($handle === false)
+		{
+			return null;
+		}
+		try
+		{
+			$deadline = microtime(true) + $waitMs / 1000;
+			// asked without blocking, so the wait has its bound
+			while(flock($handle, LOCK_EX | LOCK_NB) === false)
+			{
+				if(microtime(true) >= $deadline)
+				{
+					return null;
+				}
+				usleep(2000);
+			}
+			try
+			{
+				return $work();
+			}
+			finally
+			{
+				flock($handle, LOCK_UN);
+			}
+		}
+		finally
+		{
+			fclose($handle);
+		}
 	}
 	
 	/**
@@ -2423,31 +2713,62 @@ final class Prepend
 	}
 	
 	/**
-	 * The plugin's half: every queued report through the Sender, then an
-	 * empty queue. Returns how many were handed on. The fourth argument is
-	 * the refused request's own facts (contextOf()) — the Sender's row for
-	 * a report it sends from a later request must not wear that request's
+	 * The plugin's half: the queued reports through the Sender, the oldest
+	 * first — all of them, or $limit where it is above 0, the rest left
+	 * queued in their order for the next drain. Returns how many were handed
+	 * on. The fourth argument is the refused request's own facts
+	 * (contextOf()) — the Sender's row for a report it sends from a later
+	 * request must not wear that request's. Under the queue's lock the queue
+	 * is taken by rename (QUEUE_CLAIM), read and removed, so pages draining
+	 * at once never hand a report on twice; where another request holds the
+	 * lock nothing is drained this time, nothing lost, and the page waits for
+	 * nothing
 	 *
 	 * @param callable(string $kind, string $message, array $extra, array $context): mixed $report
 	 */
 	public static function drain(
 		string $dir,
 		callable $report,
+		int $limit = 0,
 	): int
 	{
 		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
+		// the request with nothing to drain pays a stat, never the lock
 		if(is_file($path) === false)
 		{
 			return 0;
 		}
-		$queued = self::read($path);
-		if($queued === [])
+		$taken = self::lockedQueue($dir, static function() use ($dir, $path, $limit): array
 		{
-			return 0;
-		}
-		self::write($path, []);
+			$claim = $dir . DIRECTORY_SEPARATOR . self::QUEUE_CLAIM;
+			// a claim a drainer left behind, dying between its rename and its read: the oldest reports
+			$queued = self::queued($claim);
+			@unlink($claim);
+			if(is_file($path))
+			{
+				if(@rename($path, $claim))
+				{
+					$queued = [...$queued, ...self::queued($claim)];
+					@unlink($claim);
+				}
+				else
+				{
+					// Windows refuses the rename while another process holds the file open: read and emptied in place, under the same lock
+					$queued = [...$queued, ...self::queued($path)];
+					self::write($path, []);
+				}
+			}
+			if($limit > 0 && count($queued) > $limit)
+			{
+				// behind what an older copy of this file, which takes no lock, may have queued meanwhile
+				self::writeQueue($dir, [...array_slice($queued, $limit), ...self::queued($path)]);
+				$queued = array_slice($queued, 0, $limit);
+			}
+			
+			return $queued;
+		}, 0);
 		$handed = 0;
-		foreach(is_array($queued) ? $queued : [] as $entry)
+		foreach($taken ?? [] as $entry)
 		{
 			if(is_array($entry) && is_string($entry['kind'] ?? null) && is_string($entry['message'] ?? null))
 			{

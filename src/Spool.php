@@ -78,12 +78,18 @@ class Spool
 	/**
 	 * One batch kept at the tail, the oldest deleted past MAX_BATCHES. Never
 	 * a batch over MAX_BATCH_BYTES, never into the last MIN_FREE_SHARE of
-	 * APCu's memory. False when it was not kept
+	 * APCu's memory. False when it was not kept. $evicted is given the
+	 * batches deleted past the bound, oldest first — each by the one keeper
+	 * whose delete took it, so two workers at once never name one twice
+	 *
+	 * @param ?list<string> $evicted
 	 */
 	public function keep(
 		string $json,
+		?array &$evicted = null,
 	): bool
 	{
+		$evicted = [];
 		if(strlen($json) > self::MAX_BATCH_BYTES || $this->roomy() === false)
 		{
 			return false;
@@ -106,7 +112,12 @@ class Spool
 			apcu_inc($this->key('head'), $over);
 			for($slot = $head + 1; $slot <= $head + $over; $slot++)
 			{
-				apcu_delete($this->key('slot:' . $slot));
+				$key = $this->key('slot:' . $slot);
+				$gone = apcu_fetch($key);
+				if(apcu_delete($key) && is_string($gone))
+				{
+					$evicted[] = $gone;
+				}
 			}
 		}
 		

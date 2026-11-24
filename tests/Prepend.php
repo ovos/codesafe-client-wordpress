@@ -22,8 +22,11 @@ use function array_diff_key;
 use function array_keys;
 use function array_map;
 use function array_slice;
+use function array_unique;
+use function array_values;
 use function base64_encode;
 use function basename;
+use function chmod;
 use function count;
 use function dirname;
 use function escapeshellarg;
@@ -33,11 +36,14 @@ use function fclose;
 use function file_get_contents;
 use function file_put_contents;
 use function filemtime;
+use function flock;
+use function fopen;
 use function function_exists;
 use function getenv;
 use function glob;
 use function implode;
 use function in_array;
+use function intdiv;
 use function is_array;
 use function is_dir;
 use function is_file;
@@ -45,6 +51,7 @@ use function is_int;
 use function is_resource;
 use function json_decode;
 use function json_encode;
+use function microtime;
 use function mkdir;
 use function preg_match;
 use function proc_close;
@@ -68,11 +75,14 @@ use function substr;
 use function symlink;
 use function sys_get_temp_dir;
 use function time;
+use function touch;
 use function uniqid;
 use function unlink;
 use function var_export;
 
 use const DIRECTORY_SEPARATOR;
+use const LOCK_EX;
+use const LOCK_UN;
 use const PHP_BINARY;
 use const PHP_OS_FAMILY;
 
@@ -496,6 +506,87 @@ class Prepend extends Test
 	}
 	
 	/**
+	 * RULE: a token another plugin may sign in at determine_current_user
+	 * makes the caller unknown wherever WordPress loads, on the front page
+	 * and admin-ajax as on REST: a rule for anonymous callers waits for the
+	 * adapter, which reads the caller WordPress holds at plugins_loaded,
+	 * before any init code; a rule for anyone still refuses here, and a
+	 * direct hit on a plugin's file, where no WordPress signs anyone in, is
+	 * judged whole. Falsify: judge the token as no one off REST — a caller
+	 * the plugin signs in is refused before WordPress could name them.
+	 */
+	public function aTokenIsLeftToTheAdapterWhereverWordPressLoads(): bool
+	{
+		$rule = static fn(int $id, string $who): array => ['id' => $id, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '',
+			'mode' => 'proven', 'expires_at' => null, 'who' => $who, 'conditions' => [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']]];
+		$write = function(array $rule): void
+		{
+			(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+				'contract' => 1,
+				'dialect' => 're2-2026',
+				'project' => 'harness',
+				'rules' => [$rule],
+			], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		};
+		$root = $this->site();
+		BasePrepend::writeConsent($this->dir, ['root' => $root] + self::ENFORCE);
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer eyJhbGciOiJIUzI1NiJ9.e30.x'];
+		$query = ['fx_hook' => 'evil'];
+		$ran = null;
+		$judged = function(array $server) use (&$ran, $query): ?array
+		{
+			return BasePrepend::judge($this->dir, $server, [], [], null, null, $ran, $query, [], null, $query);
+		};
+		$front = $token + $this->server('Mozilla/5.0', '/?fx_hook=evil', $root . '/index.php');
+		$ajax = $token + $this->server('Mozilla/5.0', '/wp-admin/admin-ajax.php?fx_hook=evil', $root . '/wp-admin/admin-ajax.php');
+		$file = $token + $this->server('Mozilla/5.0', '/wp-content/plugins/some-plugin/file.php?fx_hook=evil', $root . '/wp-content/plugins/some-plugin/file.php');
+		
+		$write($rule(34, 'anonymous'));
+		$leftFront = $judged($front);
+		$frontRan = $ran;
+		$leftAjax = $judged($ajax);
+		$ajaxRan = $ran;
+		$direct = $judged($file);
+		// the same page with no token is the anonymous caller it is
+		$anonymous = $judged($this->server('Mozilla/5.0', '/?fx_hook=evil', $root . '/index.php'));
+		$write($rule(35, 'anyone'));
+		$anyone = $judged($front);
+		
+		return $leftFront === null && $frontRan === false && $leftAjax === null && $ajaxRan === false
+			&& ($direct['verdict'] ?? null)?->isBlock() === true && (int)$direct['verdict']->rule['id'] === 34
+			&& ($anonymous['verdict'] ?? null)?->isBlock() === true
+			&& ($anyone['verdict'] ?? null)?->isBlock() === true && (int)$anyone['verdict']->rule['id'] === 35;
+	}
+	
+	/**
+	 * RULE: a listed address sending a token, on a page WordPress loads, is
+	 * left to the adapter, which refuses it unless WordPress has signed the
+	 * token's user in by plugins_loaded; without a token, or on a file
+	 * WordPress never loads, the address is refused here. Falsify: judge the
+	 * token as no one here — a listed address's signed-in integration is
+	 * refused before WordPress could name its user.
+	 */
+	public function aListedAddressWithATokenIsLeftToTheAdapter(): bool
+	{
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+			'contract' => 1,
+			'dialect' => 're2-2026',
+			'project' => 'harness',
+			'rules' => [],
+			'threats' => ['mode' => 'block', 'pass' => ['/wp-login.php'], 'addresses' => ['203.0.113.9']],
+		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		$root = $this->site();
+		BasePrepend::writeConsent($this->dir, ['root' => $root] + self::ENFORCE);
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer eyJhbGciOiJIUzI1NiJ9.e30.x'];
+		$front = BasePrepend::judge($this->dir, $token + $this->server('Mozilla/5.0', '/', $root . '/index.php'));
+		$file = BasePrepend::judge($this->dir, $token + $this->server('Mozilla/5.0', '/wp-content/plugins/some-plugin/file.php', $root . '/wp-content/plugins/some-plugin/file.php'));
+		$plain = BasePrepend::judge($this->dir, $this->server('Mozilla/5.0', '/', $root . '/index.php'));
+		
+		return $front === null && ($file['verdict'] ?? null)?->isBlock() === true && (int)$file['verdict']->rule['id'] === 0
+			&& ($plain['verdict'] ?? null)?->isBlock() === true && (int)$plain['verdict']->rule['id'] === 0;
+	}
+	
+	/**
 	 * RULE: the mu-plugin stage runs inside WordPress, so what a signed-in
 	 * request's verdict waits on is the adapter's there whatever the script —
 	 * a file outside the stored root, as on a WordPress-in-a-subdirectory
@@ -727,6 +818,140 @@ class Prepend extends Test
 		}
 		
 		return BasePrepend::drain($this->dir, static fn(): null => null) === BasePrepend::QUEUE_MAX;
+	}
+	
+	/**
+	 * RULE: requests refused at once, in processes of their own, each queue
+	 * their report and none is lost: every queue() reads, adds and writes the
+	 * queue under one lock. Falsify: read and write without it — two
+	 * requests read the same queue and the second write drops the first's
+	 * report.
+	 */
+	public function reportsQueuedAtOnceAreAllKept(): bool
+	{
+		$this->race(['queuer', 'queuer', 'queuer', 'queuer'], 25);
+		$messages = $this->drained();
+		
+		return count($messages) === 100 && count(array_unique($messages)) === 100;
+	}
+	
+	/**
+	 * RULE: pages draining the queue at once while requests keep queuing hand
+	 * every report on once: a drainer takes the queue by rename under the
+	 * lock, so a second finds nothing of it, and a report queued meanwhile
+	 * waits for the next drain. Falsify: drain by read and empty without the
+	 * lock — two drainers read the same queue and every report is sent twice.
+	 */
+	public function drainersAtOnceHandEveryReportOnce(): bool
+	{
+		for($i = 0; $i < 60; $i++)
+		{
+			BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'early ' . $i, ['rule' => 7]]);
+		}
+		$seen = $this->race(['drainer', 'drainer', 'drainer', 'queuer'], 20);
+		$handed = [];
+		foreach($seen as $one)
+		{
+			$handed = [...$handed, ...($one['handed'] ?? [])];
+		}
+		$handed = [...$handed, ...$this->drained()];
+		
+		return count($handed) === 80 && count(array_unique($handed)) === 80;
+	}
+	
+	/**
+	 * RULE: a drain given a limit hands on that many, the oldest first, and
+	 * leaves the rest queued in their order for the next drain; reports
+	 * queued after the first drain join behind them. Falsify: hand on the
+	 * whole queue — a page whose visitor waits for the post carries every
+	 * queued report.
+	 */
+	public function aDrainWithALimitLeavesTheRestQueued(): bool
+	{
+		for($i = 0; $i < 70; $i++)
+		{
+			BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'report ' . $i, ['rule' => 7]]);
+		}
+		$first = [];
+		$handed = BasePrepend::drain($this->dir, static function(string $kind, string $message) use (&$first): void
+		{
+			$first[] = $message;
+		}, 50);
+		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'report 70', ['rule' => 7]]);
+		$rest = $this->drained();
+		$names = static fn(int $from, int $to): array => array_map(static fn(int $i): string => 'report ' . $i, range($from, $to));
+		
+		return $handed === 50 && $first === $names(0, 49) && $rest === $names(50, 70);
+	}
+	
+	/**
+	 * RULE: a queue a drainer took by rename and never read — it died between
+	 * the two — is handed on first by the next drain, before what was queued
+	 * after it, and then removed. Falsify: leave the claim — its reports are
+	 * never sent.
+	 */
+	public function aClaimLeftBehindIsDrainedFirst(): bool
+	{
+		BasePrepend::write($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_CLAIM, [
+			['kind' => Verdict::KIND_BLOCK, 'message' => 'claimed 1', 'extra' => ['rule' => 7], 'context' => [], 'at' => time()],
+			['kind' => Verdict::KIND_BLOCK, 'message' => 'claimed 2', 'extra' => ['rule' => 7], 'context' => [], 'at' => time()],
+		]);
+		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'queued', ['rule' => 7]]);
+		
+		return $this->drained() === ['claimed 1', 'claimed 2', 'queued'] && is_file($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_CLAIM) === false
+			&& $this->drained() === [];
+	}
+	
+	/**
+	 * RULE: a lock file this process may only read — another account's PHP,
+	 * or a CLI run, made it — still locks the queue: the report is queued.
+	 * Falsify: open it for writing alone — every report of such a site is
+	 * given up.
+	 */
+	public function aLockFileOfAnotherAccountStillLocks(): bool
+	{
+		$lock = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_LOCK;
+		file_put_contents($lock, '');
+		chmod($lock, 0444);
+		try
+		{
+			BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'kept', ['rule' => 7]]);
+			$drained = $this->drained();
+		}
+		finally
+		{
+			chmod($lock, 0644);
+		}
+		
+		return $drained === ['kept'];
+	}
+	
+	/**
+	 * RULE: a lock another process holds past QUEUE_WAIT_MS never holds the
+	 * request longer: queue() gives up its one report, and drain() asks once
+	 * and hands on nothing this time, the queue as it was, so a page never
+	 * waits for a refusal's report. Falsify: wait for the lock — a stuck
+	 * process keeps every refused visitor waiting.
+	 */
+	public function aLockHeldTooLongIsWaitedForNoLonger(): bool
+	{
+		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'kept', ['rule' => 7]]);
+		$lock = fopen($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_LOCK, 'c');
+		flock($lock, LOCK_EX);
+		try
+		{
+			$started = microtime(true);
+			BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'given up', ['rule' => 7]]);
+			$drained = BasePrepend::drain($this->dir, static fn(): null => null);
+			$took = microtime(true) - $started;
+		}
+		finally
+		{
+			flock($lock, LOCK_UN);
+			fclose($lock);
+		}
+		
+		return $drained === 0 && $took < BasePrepend::QUEUE_WAIT_MS / 1000 + 0.3 && $this->drained() === ['kept'];
 	}
 	
 	/**
@@ -1122,6 +1347,92 @@ class Prepend extends Test
 			&& $drawn !== BasePrepend::RULES
 			&& $kept === $drawn
 			&& BasePrepend::rules($this->dir) === $this->dir . DIRECTORY_SEPARATOR . $drawn;
+	}
+	
+	/**
+	 * RULE: a consent caught half-written, or empty, still has its ruleset:
+	 * the path the adapter judges by is the store's ruleset file, and the
+	 * next rewrite keeps that file's name instead of drawing a new one,
+	 * which would leave every layer without rules until the next pull.
+	 * Falsify: read an unreadable consent as no ruleset — the request is
+	 * judged by nothing; or draw a name for it — the store grows a ruleset
+	 * file a rewrite.
+	 */
+	public function aConsentCaughtMidWriteKeepsItsRuleset(): bool
+	{
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		// an older ruleset beside the store's: the newest is the one a consent that cannot be read stood for
+		$older = $this->dir . DIRECTORY_SEPARATOR . 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json';
+		file_put_contents($older, (string)file_get_contents($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME));
+		touch($older, time() - 120);
+		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		$whole = (string)file_get_contents($path);
+		file_put_contents($path, substr($whole, 0, intdiv(strlen($whole), 2)));
+		$judgedBy = BasePrepend::rules($this->dir);
+		$consent = self::ENFORCE;
+		unset($consent['rules']);
+		$rewritten = BasePrepend::writeConsent($this->dir, ['enforce' => false] + $consent);
+		$kept = BasePrepend::consent($this->dir)['rules'] ?? '';
+		file_put_contents($path, '');
+		BasePrepend::writeConsent($this->dir, $consent);
+		$keptEmpty = BasePrepend::consent($this->dir)['rules'] ?? '';
+		
+		return $judgedBy === $this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME && $rewritten === true
+			&& $kept === self::RULES_NAME && $keptEmpty === self::RULES_NAME
+			&& count(glob($this->dir . DIRECTORY_SEPARATOR . 'shield-*.json') ?: []) === 1;
+	}
+	
+	/**
+	 * RULE: a rewrite of the consent leaves the store one ruleset, the one it
+	 * names, and no temp file a writer left behind a minute ago; a temp file
+	 * younger than that is a writer still at work and stays. Falsify: keep
+	 * every ruleset file — the store of a site that once drew names keeps
+	 * them all.
+	 */
+	public function aRewriteLeavesTheStoreOneRuleset(): bool
+	{
+		$rules = (string)file_get_contents($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME);
+		for($drawn = 0; $drawn < 10; $drawn++)
+		{
+			file_put_contents($this->dir . DIRECTORY_SEPARATOR . sprintf('shield-%024x.json', $drawn + 1), $rules);
+		}
+		$stale = $this->dir . DIRECTORY_SEPARATOR . 'shield-consent.php.0123456789abcdef.tmp.php';
+		$fresh = $this->dir . DIRECTORY_SEPARATOR . 'shield-consent.php.fedcba9876543210.tmp.php';
+		file_put_contents($stale, BasePrepend::GUARD . '{}');
+		touch($stale, time() - 120);
+		file_put_contents($fresh, BasePrepend::GUARD . '{}');
+		$written = BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$left = array_map('basename', glob($this->dir . DIRECTORY_SEPARATOR . 'shield-*.json') ?: []);
+		
+		return $written === true && $left === [self::RULES_NAME] && is_file($stale) === false && is_file($fresh)
+			&& BasePrepend::consent($this->dir)['rules'] === self::RULES_NAME;
+	}
+	
+	/**
+	 * RULE: writers rewriting the consent while readers read it, in
+	 * processes of their own at once, as requests under two host names do:
+	 * no reader finds it unreadable, every reader and writer keeps the one
+	 * ruleset name, and the adapter's path to it never changes. Falsify:
+	 * write the file in place — a reader between the truncation and the
+	 * write reads nothing, and a writer that does draws a new name.
+	 */
+	public function aConsentRewrittenUnderReadersIsAlwaysWhole(): bool
+	{
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$seen = $this->race(['writer', 'writer', 'writer', 'reader', 'reader', 'reader'], 150);
+		$unreadable = 0;
+		$names = [];
+		$paths = [];
+		foreach($seen as $one)
+		{
+			$unreadable+= (int)($one['unreadable'] ?? 1);
+			$names = [...$names, ...($one['rules'] ?? [])];
+			$paths = [...$paths, ...($one['paths'] ?? [])];
+		}
+		
+		return count($seen) === 6 && $unreadable === 0 && array_values(array_unique($names)) === [self::RULES_NAME]
+			&& array_values(array_unique($paths)) === [$this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME]
+			&& BasePrepend::consent($this->dir)['rules'] === self::RULES_NAME;
 	}
 	
 	/**
@@ -2293,6 +2604,53 @@ class Prepend extends Test
 		proc_close($process);
 		
 		return $cgi ? (explode("\r\n\r\n", $output, 2)[1] ?? '') : $output;
+	}
+	
+	/**
+	 * tests/files/store-race.file.php, one CLI process a role, all started
+	 * before any is waited for and running their rounds from the same moment:
+	 * what each saw, in the order of $roles
+	 *
+	 * @param list<string> $roles
+	 * @return list<array<string, mixed>>
+	 */
+	protected function race(
+		array $roles,
+		int $rounds,
+		int $limit = 0,
+	): array
+	{
+		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-race.file.php';
+		// late enough for the last process to have started on a slow box
+		$start = microtime(true) + 1.5;
+		$running = [];
+		foreach($roles as $role)
+		{
+			$environment = ['OVOS_STORE_RACE' => (string)json_encode(['dir' => $this->dir, 'role' => $role, 'rounds' => $rounds, 'limit' => $limit, 'start' => $start])];
+			// Windows' own libraries need it in any process
+			if(getenv('SYSTEMROOT') !== false)
+			{
+				$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
+			}
+			// what a process prints goes to a file: a pipe nobody reads yet fills (on Windows at 4 KB) and stalls it
+			$out = $this->dir . DIRECTORY_SEPARATOR . 'race-' . count($running) . '.out';
+			$process = proc_open([PHP_BINARY, '-d', 'opcache.enable_cli=0', $file], [1 => ['file', $out, 'w'], 2 => ['file', $out . '.err', 'w']], $pipes,
+				$this->dir, $environment);
+			if(is_resource($process))
+			{
+				$running[] = [$process, $out];
+			}
+		}
+		$seen = [];
+		foreach($running as [$process, $out])
+		{
+			proc_close($process);
+			$output = (string)file_get_contents($out);
+			$decoded = json_decode($output, true);
+			$seen[] = is_array($decoded) ? $decoded : ['error' => $output . (string)file_get_contents($out . '.err')];
+		}
+		
+		return $seen;
 	}
 	
 	/** a link made by makeLink() taken away, never what it points at: a junction goes with rmdir(), a symlink with unlink() */

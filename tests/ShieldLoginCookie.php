@@ -22,12 +22,14 @@ use function count;
 use function dirname;
 use function escapeshellarg;
 use function exec;
+use function explode;
 use function fclose;
 use function file_put_contents;
 use function getenv;
 use function hash;
 use function hash_hmac;
 use function implode;
+use function in_array;
 use function is_dir;
 use function is_file;
 use function is_resource;
@@ -396,6 +398,41 @@ class ShieldLoginCookie extends Test
 		$unhashed = $this->check(['wordpress_logged_in_' => $value], consent: ['login_cookie' => 'wordpress_logged_in_'] + $consent);
 		
 		return $named === true && $hashed === true && $unhashed === true;
+	}
+	
+	/**
+	 * RULE: a site served under two host names, whose wp-config builds the
+	 * site URL from the request, names its login cookie after each: the
+	 * consent keeps every name the adapter vouched for, written once each,
+	 * so the requests of one host never rewrite it for the other's and the
+	 * cookie is checked on both; a name never vouched still waits, '' clears
+	 * them all, and at most LOGIN_COOKIES_MAX are kept, the oldest going
+	 * first. Falsify: keep the last name alone — the consent is rewritten
+	 * whenever the host changes, and the other host's cookies wait.
+	 */
+	public function everyHostNamesCookieIsKept(): bool
+	{
+		$valid = $this->editor(time() + 3600);
+		$other = 'wordpress_logged_in_' . md5('https://www.shop.example');
+		$writes = [Prepend::writeLoginCookie($this->dir, $other), Prepend::writeLoginCookie($this->dir, self::name()), Prepend::writeLoginCookie($this->dir, $other)];
+		$here = $this->check([self::name() => $valid]);
+		$GLOBALS['wp']['options']['siteurl'] = 'https://www.shop.example';
+		$there = $this->check([$other => $valid]);
+		$GLOBALS['wp']['options']['siteurl'] = 'https://elsewhere.example';
+		$elsewhere = $this->check(['wordpress_logged_in_' . md5('https://elsewhere.example') => $valid]);
+		$GLOBALS['wp']['options']['siteurl'] = self::SITE;
+		$cleared = Prepend::writeLoginCookie($this->dir, '');
+		$afterClear = $this->check([self::name() => $valid]);
+		for($host = 0; $host <= Prepend::LOGIN_COOKIES_MAX; $host++)
+		{
+			Prepend::writeLoginCookie($this->dir, 'wordpress_logged_in_' . $host);
+		}
+		$kept = explode(' ', (string)(Prepend::consent($this->dir)['login_cookie'] ?? ''));
+		
+		return $writes === [true, false, false] && $here === true && $there === true && $elsewhere === null
+			&& $cleared === true && $afterClear === null
+			&& count($kept) === Prepend::LOGIN_COOKIES_MAX && $kept[0] === 'wordpress_logged_in_' . Prepend::LOGIN_COOKIES_MAX
+			&& in_array('wordpress_logged_in_0', $kept, true) === false;
 	}
 	
 	/**

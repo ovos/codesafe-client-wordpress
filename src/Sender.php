@@ -44,6 +44,7 @@ use function is_string;
 use function is_wp_error;
 use function json_decode;
 use function json_encode;
+use function litespeed_finish_request;
 use function max;
 use function mb_substr;
 use function min;
@@ -196,21 +197,25 @@ class Sender
 	protected const MAX_QUEUE = 100;
 	
 	/** events in one batch at most: codesafe refuses a bigger batch whole, and a 4xx is never sent again */
-	protected const MAX_BATCH = 50;
+	public const MAX_BATCH = 50;
 	
 	/** a batch's body at most, bytes: codesafe answers a bigger one 413, so one over it goes in halves */
 	protected const MAX_BODY = 262144;
 	
 	/**
-	 * Batches one flush posts at most. A full queue (MAX_QUEUE) is two, and
-	 * four leave room for batches halved for their size. Each post waits
-	 * 1 s at most (transmit()); once codesafe has not taken one, the rest
-	 * are kept without a post (holdBack())
+	 * Batches one flush posts at most once the visitor has the page. A full
+	 * queue (MAX_QUEUE) is two, and four leave room for batches halved for
+	 * their size. Each post waits 1 s at most (transmit()); once codesafe
+	 * has not taken one, the rest are kept without a post (holdBack())
 	 */
 	protected const MAX_POSTS = 4;
 	
-	/** where the visitor's connection waits for the flush (mod_php, CGI): the two batches of a full queue */
-	protected const MAX_POSTS_WAITING = 2;
+	/**
+	 * Where the visitor's connection waits for the flush (mod_php, CGI): one
+	 * post, the oldest batch (oldestFirst()), the rest kept for a later
+	 * request; no kept batch rides along
+	 */
+	protected const MAX_POSTS_WAITING = 1;
 	
 	/**
 	 * How long a batch codesafe did not take waits before its one retry, ms —
@@ -908,8 +913,12 @@ class Sender
 						
 						continue;
 					}
-					
-					$this->send($json);
+					// the visitor waits for this one post: a batch kept earlier goes first
+					$json = $this->waits() ? $this->oldestFirst($json) : $json;
+					if($json !== null)
+					{
+						$this->send($json);
+					}
 					$posts++;
 				}
 			}
@@ -954,7 +963,43 @@ class Sender
 	 */
 	protected function maxPosts(): int
 	{
-		return $this->released() || $this->isCli() ? self::MAX_POSTS : self::MAX_POSTS_WAITING;
+		return $this->waits() ? self::MAX_POSTS_WAITING : self::MAX_POSTS;
+	}
+	
+	/** whether the visitor's connection waits for this flush's posts: not released, and no CLI */
+	protected function waits(): bool
+	{
+		return $this->released() === false && $this->isCli() === false;
+	}
+	
+	/**
+	 * The batch the one post a waiting visitor pays for carries: while the
+	 * spool holds batches, the oldest of them, $json kept behind it, so the
+	 * spool drains where nothing ever releases the visitor; else $json. Null
+	 * where another request took the spool's batches, $json among them,
+	 * meanwhile: nothing is left to post
+	 */
+	protected function oldestFirst(
+		string $json,
+	): ?string
+	{
+		$spool = $this->spool();
+		if($spool === null || $spool->size() === 0 || $spool->backingOff() || $this->keep($spool, $json) === false)
+		{
+			return $json;
+		}
+		
+		return $spool->take();
+	}
+	
+	/**
+	 * Whether PHP can release this request's visitor before the flush posts:
+	 * php-fpm's fastcgi_finish_request(), LiteSpeed's
+	 * litespeed_finish_request(); not on the CLI
+	 */
+	public static function releasable(): bool
+	{
+		return PHP_SAPI !== 'cli' && (function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request'));
 	}
 	
 	/** release(), asked once a request */
@@ -975,7 +1020,7 @@ class Sender
 	): void
 	{
 		$spool = $this->spool();
-		if($spool?->keep($json) === true)
+		if($spool !== null && $this->keep($spool, $json))
 		{
 			return;
 		}
@@ -993,9 +1038,43 @@ class Sender
 			
 			return;
 		}
+		$this->countUnsentOf($events);
+	}
+	
+	/**
+	 * A batch into the spool; false when it was not kept. The security events
+	 * of the batches the spool deleted to keep it (past Spool::MAX_BATCHES)
+	 * are counted as unsent, as a batch the spool cannot keep is
+	 */
+	protected function keep(
+		Spool $spool,
+		string $json,
+	): bool
+	{
+		$evicted = [];
+		$kept = $spool->keep($json, $evicted);
+		foreach($evicted as $gone)
+		{
+			$events = json_decode($gone, true);
+			$this->countUnsentOf(is_array($events) && array_is_list($events) ? $events : []);
+		}
+		
+		return $kept;
+	}
+	
+	/**
+	 * The security events of a batch that leaves no other way, counted into
+	 * unsent by their kind; errors and 404s are not counted
+	 *
+	 * @param list<mixed> $events
+	 */
+	protected function countUnsentOf(
+		array $events,
+	): void
+	{
 		foreach($events as $event)
 		{
-			$kind = $event['events'][0]['className'] ?? null;
+			$kind = is_array($event) ? ($event['events'][0]['className'] ?? null) : null;
 			// a security event names its kind where an error names its class, and no class is a kind
 			if(in_array($kind, self::SECURITY_KINDS, true))
 			{
@@ -1809,8 +1888,9 @@ class Sender
 		}
 		
 		// codesafe answered: one kept batch rides along — at most one extra
-		// post per request until the spool is empty
-		if($status >= 200 && $status < 300 && $this->carried === false)
+		// post per request until the spool is empty, and only once the visitor
+		// has the page: a visitor who waits pays for one post (oldestFirst())
+		if($status >= 200 && $status < 300 && $this->carried === false && ($released || $this->isCli()))
 		{
 			$kept = $spool?->take();
 			if($kept !== null)
@@ -1819,7 +1899,7 @@ class Sender
 				[$status, $sent] = $this->transmit($kept);
 				if(self::retryable($status, $sent))
 				{
-					$spool->keep($kept);
+					$this->keep($spool, $kept);
 					$spool->backOff();
 				}
 			}
@@ -1844,13 +1924,19 @@ class Sender
 	
 	/**
 	 * Releases the visitor's connection — true when fastcgi_finish_request()
-	 * did, and only then may the sender take its time (the retry); under
+	 * did, or LiteSpeed's litespeed_finish_request() where PHP runs as
+	 * lsphp, and only then may the sender take its time (the retry); under
 	 * mod_php or a CLI nothing is released and nothing waits
 	 */
 	protected function release(): bool
 	{
-		return function_exists('fastcgi_finish_request') && PHP_SAPI !== 'cli'
-			&& @fastcgi_finish_request() === true;
+		if(PHP_SAPI === 'cli')
+		{
+			return false;
+		}
+		
+		return (function_exists('fastcgi_finish_request') && @fastcgi_finish_request() === true)
+			|| (function_exists('litespeed_finish_request') && @litespeed_finish_request() === true);
 	}
 	
 	/** the moment before the retry — RETRY_DELAY_MS; the seam a test skips */

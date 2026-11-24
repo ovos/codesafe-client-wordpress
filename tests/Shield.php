@@ -37,6 +37,7 @@ use function fclose;
 use function file_get_contents;
 use function file_put_contents;
 use function function_exists;
+use function get_option;
 use function getenv;
 use function implode;
 use function is_dir;
@@ -46,6 +47,7 @@ use function is_string;
 use function is_writable;
 use function json_decode;
 use function json_encode;
+use function md5;
 use function mkdir;
 use function preg_quote;
 use function proc_close;
@@ -342,6 +344,60 @@ class Shield extends Test
 		return $pulled === Kernel::PULL_FRESH && $named === 'core,wordpress,wordpress-xmlrpc' && $kept === 2
 			&& $routed?->isBlock() === true && $routed->rule['id'] === 31
 			&& $coded?->isBlock() === true && $coded->rule['id'] === 32;
+	}
+	
+	/**
+	 * RULE: the install's APCu prefix, which the early layers read from the
+	 * consent, is the site's home URL as stored with the install's directory:
+	 * a site whose wp-config builds WP_HOME from the request's host answers
+	 * one prefix on every host name it serves, so no request rewrites the
+	 * consent for its host; two sites keep two prefixes, and so do two
+	 * installs whose databases store one home URL (a copy). Falsify: read the
+	 * home URL as get_option() filters it — every host name draws its own
+	 * prefix and the consent is rewritten whenever the next request comes in
+	 * under the other one; or leave the directory out — a copy of a site
+	 * beside it on one APCu pool shares its counters and cached ruleset.
+	 */
+	public function thePrefixIsTheStoredHomeWhateverTheHost(): bool
+	{
+		wp_shim_reset();
+		$GLOBALS['wp']['options']['home'] = 'http://localhost:18701';
+		$host = 'localhost:18701';
+		// WP_HOME built from HTTP_HOST, as _config_wp_home() hands it over
+		$GLOBALS['wp']['filters']['option_home'][] = static function(mixed $value) use (&$host): string
+		{
+			return 'http://' . $host;
+		};
+		try
+		{
+			$first = Adapter::prefixOf('/srv/site/');
+			$host = 'localhost:18702';
+			$second = Adapter::prefixOf('/srv/site/');
+			$served = get_option('home');
+			$copy = Adapter::prefixOf('/srv/copy/');
+			$GLOBALS['wp']['options']['home'] = 'http://other.test';
+			$other = Adapter::prefixOf('/srv/site/');
+		}
+		finally
+		{
+			wp_shim_reset();
+		}
+		
+		return $served === 'http://localhost:18702' && $first === $second && $first !== $other && $first !== $copy
+			&& $first === 'ovos:codesafe:shield:' . substr(md5('http://localhost:18701|/srv/site/'), 0, 8) . ':';
+	}
+	
+	/**
+	 * RULE: a page drains the reports queued before WordPress all at once
+	 * where PHP can release the visitor before the posts (php-fpm, LiteSpeed),
+	 * and one batch's worth where the visitor waits for them (mod_php, CGI),
+	 * the rest left for the next page. Falsify: drain everything where the
+	 * visitor waits — the page that drains a hundred reports waits for the
+	 * posts of all of them.
+	 */
+	public function aPageDrainsWhatItsPostsCanCarry(): bool
+	{
+		return Adapter::drainLimit(true) === 0 && Adapter::drainLimit(false) === Sender::MAX_BATCH;
 	}
 	
 	/**

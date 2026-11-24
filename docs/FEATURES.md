@@ -419,7 +419,20 @@ that code can read the consent file, which holds the seal key, and the API key
 in the site's options too. The request that finds such a record is not judged
 by it and pulls the ruleset whole; the settings page says so meanwhile. The
 layers before WordPress judge by the consent file the plugin rewrites when a
-setting or the API key changes; where it cannot be rewritten (its owner or
+setting or the API key changes. It is written whole to a temp file beside it
+and renamed into place, so a request never reads it half-written (where the
+rename fails, on Windows while another process has the file open, it is
+written in place and a reader that catches it so reads it again); a consent
+that still cannot be read leaves the layers the ruleset the store holds, and
+a rewrite keeps that ruleset's name and leaves the store no other ruleset.
+Nothing in it depends on the host name a request came in under: the APCu
+prefix comes from the home URL as the database stores it, not as a
+`WP_HOME` built from the request gives it, and from the install's directory,
+which keeps a copy of a site apart from it on one server (the prefix changes
+once with this version: the rules are read again from the file, the rate
+counters start over); the consent keeps up to eight
+login cookie names, one for each host such a site URL is built for. Where it
+cannot be rewritten (its owner or
 permissions changed, a read-only filesystem) the settings page's Shield status
 says so, and a layer that cannot read the rules leaves every request to
 `plugins_loaded`. A codesafe that goes
@@ -611,8 +624,9 @@ alarm weigh signed-in matches and refusals. A plugin that signs its users in
 later than that — inside a route's `permission_callback` or on
 `rest_pre_dispatch` — is read as anonymous: a rule for anonymous callers
 refuses it, as it must refuse before the route's own code runs. The early layers judge a
-request with a token by the rules for anyone and leave the rest to the adapter
-the same way; an XML-RPC call they judge as no one, so a rule that names no
+request with a token, on any URL WordPress loads for, by the rules for anyone
+and leave the rest to the adapter the same way: a plugin that signs the token
+in as WordPress determines the user has done so by `plugins_loaded`; an XML-RPC call they judge as no one, so a rule that names no
 XML-RPC method and a listed address refuse it there, before any plugin's code,
 and a rule on a method is left to the adapter. The evidence of a request they
 passed is counted once WordPress has the user.
@@ -653,7 +667,14 @@ is read alone, and the settings line says so. Anywhere else — a direct hit on 
 plugin's PHP file, or WordPress's installer pages (`wp-admin/install.php`,
 `upgrade.php`, `setup-config.php`, `wp-activate.php`), which load no
 plugins — no adapter will ever run and the cookie's name proves nothing, so
-this layer judges the request whole, like any other. The queued reports'
+this layer judges the request whole, like any other. Requests refused at
+once queue their reports under one lock, so none is lost, and pages draining
+the queue at once take it by rename under the same lock, so none is sent
+twice; a report waits half a second at most for the lock and is given up
+past it, never the request, and a page finding the lock held drains nothing
+and waits for nothing. Where PHP cannot release the visitor before the
+reports are posted (mod_php, CGI), a page drains one batch of 50 reports and
+leaves the rest to the next page. The queued reports'
 URLs are scrubbed before they are written, and what a queued report carries
 of its request is capped — the URL at 2 KB, the user agent, referer and host
 at 512 bytes each — since every refused request rewrites the queue. Behind a proxy or CDN the
@@ -1170,6 +1191,15 @@ changes (`privileged_action`) and executed files are never held back; what goes
 over a budget is counted and sent as one summary event of its kind (`summary`,
 `suppressed`) when the minute closes. A window that starts ahead of the clock
 was planted, never opened, and closes at once (see *Times the plugin keeps*).
+
+Reports leave at the end of the request in batches of at most 50 events and
+256 KB: four posts at most once the visitor has the page (php-fpm, and
+LiteSpeed's PHP), one while the visitor's connection still waits for them
+(mod_php, CGI), and that one carries the oldest batch the site keeps. What a
+request does not post, and a batch codesafe does not take, waits in APCu for
+a later request: ten batches for an hour at most, the newest kept. The
+security events of a batch it cannot keep, or gives up to keep a newer one,
+are counted into their kind's summary, as a budget's excess is.
 
 It is on by default; untick Settings → ovos codesafe → *Security events*, or
 lock it off in `wp-config.php`:

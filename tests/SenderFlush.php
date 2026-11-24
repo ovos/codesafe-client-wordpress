@@ -12,6 +12,7 @@ use Ovos\Test\Exception\SkipException;
 
 use function apcu_enabled;
 use function array_column;
+use function array_fill;
 use function array_map;
 use function array_merge;
 use function array_shift;
@@ -19,6 +20,7 @@ use function count;
 use function function_exists;
 use function is_array;
 use function json_decode;
+use function json_encode;
 use function range;
 use function str_repeat;
 use function strlen;
@@ -99,11 +101,12 @@ class SenderFlush extends Test
 	
 	/**
 	 * RULE: a flush posts four batches at most once the visitor has the page
-	 * (or from the CLI), two while the visitor's connection waits for it;
+	 * (or from the CLI), one while the visitor's connection waits for it;
 	 * a batch past the bound waits in the spool, halved until each part fits
-	 * it, and rides along with a later request's post. Falsify: post past
-	 * the bound — the fifth batch is posted; drop what is past it — the
-	 * spool is empty; keep it whole — the spool refuses it.
+	 * it, and goes with a later request's post. Falsify: post past the
+	 * bound — the fifth batch is posted, or a second while the visitor
+	 * waits; drop what is past it — the spool is empty; keep it whole — the
+	 * spool refuses it.
 	 */
 	public function pastItsBoundABatchWaitsInTheSpool(): bool
 	{
@@ -119,15 +122,15 @@ class SenderFlush extends Test
 		$waiting = $this->sender(released: false, spooled: true);
 		$waiting->queueBlocks(150);
 		$waiting->flush();
-		$held = (string)$spool->take();
+		$held = [(string)$spool->take(), (string)$spool->take()];
 		
 		return $this->sizes($released->posted) === [50, 50, 50, 50]
 			&& $this->sent([$kept[0], $kept[1]]) === self::blocks(200, 249)
 			&& $this->sizes([$kept[0], $kept[1]]) === [25, 25]
 			&& $kept[2] === null
 			&& $this->sizes($cli->posted) === [50, 50, 50, 50]
-			&& $this->sizes($waiting->posted) === [50, 50]
-			&& $this->sent([$held]) === self::blocks(100, 149)
+			&& $this->sizes($waiting->posted) === [50]
+			&& $this->sent($held) === self::blocks(50, 149)
 			&& $spool->size() === 0;
 	}
 	
@@ -226,6 +229,72 @@ class SenderFlush extends Test
 			&& $sender->posted[1] === '["kept one"]'
 			&& $this->sizes([$sender->posted[0], $sender->posted[2]]) === [50, 50]
 			&& $spool->take() === '["kept two"]';
+	}
+	
+	/**
+	 * RULE: while the visitor's connection waits for the flush, a kept batch
+	 * goes before the request's own: the one post is the oldest kept batch,
+	 * and the request's batch waits behind it in the spool, so where nothing
+	 * releases the visitor (mod_php) the spool still drains, one post a
+	 * request; with nothing kept the request's own batch is that post.
+	 * Falsify: take the kept batch along beside the request's own while the
+	 * visitor waits — the page waits for two posts.
+	 */
+	public function whileTheVisitorWaitsTheOldestBatchIsTheOnePost(): bool
+	{
+		$spool = $this->spool();
+		$spool->keep('["kept one"]');
+		$waiting = $this->sender(released: false, spooled: true);
+		$waiting->queueBlocks(10);
+		$waiting->flush();
+		$behind = (string)$spool->take();
+		$alone = $this->sender(released: false, spooled: true);
+		$alone->queueBlocks(10);
+		$alone->flush();
+		
+		return $waiting->posted === ['["kept one"]'] && $this->sent([$behind]) === self::blocks(0, 9)
+			&& $this->sent($alone->posted) === self::blocks(0, 9) && $spool->size() === 0;
+	}
+	
+	/**
+	 * RULE: while the posts are held back, a visitor's flush posts nothing and
+	 * the spool keeps its order: the batch kept earlier goes first when the
+	 * posts resume. Falsify: take the oldest batch while held back — it is
+	 * kept again behind the request's own.
+	 */
+	public function whileHeldBackTheSpoolKeepsItsOrder(): bool
+	{
+		$spool = $this->spool();
+		$spool->keep('["kept one"]');
+		$spool->backOff();
+		$waiting = $this->sender(released: false, spooled: true);
+		$waiting->queueBlocks(5);
+		$waiting->flush();
+		
+		return $waiting->posted === [] && $spool->take() === '["kept one"]' && $this->sent([(string)$spool->take()]) === self::blocks(0, 4);
+	}
+	
+	/**
+	 * RULE: a batch the spool gives up to keep a newer one — past
+	 * MAX_BATCHES — has its security events counted in their kinds' window,
+	 * as a batch the spool cannot keep has. Falsify: let it go uncounted — an
+	 * outage longer than ten batches loses its oldest refusals without a
+	 * word to codesafe.
+	 */
+	public function aBatchTheSpoolEvictsIsCounted(): bool
+	{
+		$spool = $this->spool();
+		$old = (string)json_encode(array_fill(0, 3, ['events' => [['className' => 'shield_block', 'message' => 'old']]]));
+		for($kept = 0; $kept < Spool::MAX_BATCHES; $kept++)
+		{
+			$spool->keep($old);
+		}
+		$spool->backOff();
+		$sender = $this->sender(spooled: true);
+		$sender->queueBlocks(5);
+		$sender->flush();
+		
+		return $sender->posted === [] && $this->over('shield_block') === 3 && $spool->size() === Spool::MAX_BATCHES;
 	}
 	
 	/**

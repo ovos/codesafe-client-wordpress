@@ -2040,7 +2040,8 @@ class Scan
 				return;
 			}
 		}
-		elseif(in_array($name, [Prepend::CONSENT, Prepend::QUEUE, Prepend::ENTRIES, Prepend::SEEN], true))
+		elseif(in_array($name, self::storeDataNames(), true)
+			|| (preg_match(Prepend::TEMP_PATTERN, $name, $temp) === 1 && in_array($temp[1], self::storeDataNames(), true)))
 		{
 			if($content !== null && str_starts_with($content, Prepend::GUARD) && json_validate(substr($content, strlen(Prepend::GUARD))))
 			{
@@ -2060,6 +2061,18 @@ class Scan
 		}
 		
 		$this->finding($state, 'content', $path, 'content_php', self::TIER_HIGH, '', $meta);
+	}
+	
+	/**
+	 * The data files the plugin writes into its store, the queue a drainer
+	 * claimed among them; a write's temp file beside one (Prepend::TEMP_PATTERN)
+	 * is held to the same exit guard and JSON body
+	 *
+	 * @return list<string>
+	 */
+	protected static function storeDataNames(): array
+	{
+		return [Prepend::CONSENT, Prepend::QUEUE, Prepend::QUEUE_CLAIM, Prepend::ENTRIES, Prepend::SEEN];
 	}
 	
 	/**

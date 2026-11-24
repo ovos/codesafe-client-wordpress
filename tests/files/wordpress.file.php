@@ -459,7 +459,21 @@ function get_option(
 	mixed $default = false,
 ): mixed
 {
-	return $GLOBALS['wp']['options'][$name] ?? $default;
+	if(isset($GLOBALS['wp']['options'][$name]) === false)
+	{
+		return $default;
+	}
+	
+	// core's own: a stored value passes option_<name>, where WP_HOME and WP_SITEURL replace it (_config_wp_home())
+	return apply_filters('option_' . $name, $GLOBALS['wp']['options'][$name], $name);
+}
+
+/** core's: the autoloaded options as stored, no option_<name> filter applied */
+function wp_load_alloptions(
+	bool $force = false,
+): array
+{
+	return $GLOBALS['wp']['options'];
 }
 
 function add_option(
