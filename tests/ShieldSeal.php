@@ -268,6 +268,23 @@ class ShieldSeal extends Test
 	}
 	
 	/**
+	 * RULE: the settings page's Shield line says when the early layers judge
+	 * nothing for the store: a consent file that is there and does not read.
+	 * Falsify: say
+	 * nothing of a consent that reads as none — the page says the rules are
+	 * live while the early layers judge nothing.
+	 */
+	public function a9AConsentTheEarlyLayersCannotReadIsSaid(): bool
+	{
+		$store = $this->adapter()->kernel()->store();
+		$store->write($this->ruleset([self::RULE])->toRecord(Kernel::sealKey(self::KEY)));
+		file_put_contents($this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT, Prepend::GUARD . '{"detect":tr');
+		$unreadable = $this->adapter()->status($this->dir);
+		
+		return str_contains($unreadable, 'cannot read their consent file') && str_contains($unreadable, $this->dir);
+	}
+	
+	/**
 	 * RULE: where neither layer before the plugins runs — the must-use file
 	 * is not in place as the plugin writes it for this store, and no
 	 * auto_prepend_file runs its stub — the settings page's Shield line says

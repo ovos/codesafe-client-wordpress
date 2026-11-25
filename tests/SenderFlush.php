@@ -23,9 +23,7 @@ use function json_decode;
 use function json_encode;
 use function range;
 use function str_repeat;
-use function str_starts_with;
 use function strlen;
-use function substr;
 use function time;
 use function wp_shim_reset;
 
@@ -232,102 +230,6 @@ class SenderFlush extends Test
 			&& $sender->posted[1] === '["kept one"]'
 			&& $this->sizes([$sender->posted[0], $sender->posted[2]]) === [50, 50]
 			&& $spool->take() === '["kept two"]';
-	}
-	
-	/**
-	 * RULE: while the visitor's connection waits for the flush, its one post
-	 * carries the oldest kept batch's events ahead of the request's own, and
-	 * as many of the request's as fit the batch; the rest of the request's
-	 * waits in the spool. So where nothing releases the visitor (mod_php) the
-	 * spool drains by a batch a request. A kept batch's events go out as they
-	 * were kept, byte for byte. Falsify: post the kept batch alone and keep
-	 * the request's own behind it — one in, one out, and the backlog never
-	 * shrinks; take a second kept batch along — the page waits for two posts.
-	 */
-	public function whileTheVisitorWaitsAKeptBatchRidesInItsOnePost(): bool
-	{
-		$spool = $this->spool();
-		$spool->keep(self::batch('kept 1', 'kept 2'));
-		$spool->keep(self::batch('kept 3'));
-		$waiting = $this->sender(released: false, spooled: true);
-		$waiting->queueBlocks(10);
-		$waiting->flush();
-		$next = $this->sender(released: false, spooled: true);
-		$next->queueBlocks(60, 40);
-		$next->flush();
-		$behind = (string)$spool->take();
-		// the request's own the spool kept, posted again ahead of a later request's
-		$spool->keep($behind);
-		$later = $this->sender(released: false, spooled: true);
-		$later->queueBlocks(1);
-		$later->flush();
-		
-		return count($waiting->posted) === 1 && $this->sent($waiting->posted) === ['kept 1', 'kept 2', ...self::blocks(0, 9)]
-			&& count($next->posted) === 1 && $this->sent($next->posted) === ['kept 3', ...self::blocks(0, 48)]
-			&& $this->sent([$behind]) === self::blocks(49, 59)
-			&& count($later->posted) === 1 && str_starts_with($later->posted[0], substr($behind, 0, -1) . ',')
-			&& $spool->size() === 0;
-	}
-	
-	/**
-	 * RULE: a request with nothing of its own to report posts the oldest kept
-	 * batch, one a request however often it flushes, whether the visitor
-	 * waits or has the page; nothing while the posts are held back, nothing
-	 * from a plugin switched off. Falsify: post only beside a request's own
-	 * events — after an outage, plain page views move nothing and the backlog
-	 * waits until it expires; take one at each flush — a request posts
-	 * several; post them switched off — a site its owner switched off still
-	 * reports.
-	 */
-	public function aRequestWithNothingOfItsOwnPostsOneKeptBatch(): bool
-	{
-		$spool = $this->spool();
-		$spool->keep(self::batch('kept 1'));
-		$spool->keep(self::batch('kept 2'));
-		$spool->keep(self::batch('kept 3'));
-		$waiting = $this->sender(released: false, spooled: true);
-		$waiting->flush();
-		$released = $this->sender(spooled: true);
-		$released->flush();
-		$released->flush();
-		$off = $this->sender(spooled: true);
-		$GLOBALS['wp']['options'][Config::OPTION]['enabled'] = false;
-		$off->flush();
-		$spool->backOff();
-		$held = $this->sender(released: false, spooled: true);
-		$held->flush();
-		
-		return count($waiting->posted) === 1 && $this->sent($waiting->posted) === ['kept 1']
-			&& count($released->posted) === 1 && $this->sent($released->posted) === ['kept 2']
-			&& $off->posted === [] && $held->posted === [] && $spool->size() === 1;
-	}
-	
-	/**
-	 * RULE: a waiting visitor pays for one post a request, however many times
-	 * the request flushes (the sensor's shutdown, then the executed-file
-	 * watch or the inventory): a later flush keeps its batch for a later
-	 * request. Where nothing can keep it (no APCu) each flush posts its one,
-	 * as nothing would send it later. Falsify: count the posts per flush —
-	 * the second flush posts too and the visitor waits for both; hold the
-	 * later flush back without a spool — its errors are lost.
-	 */
-	public function aWaitingVisitorPaysForOnePostWhateverFlushes(): bool
-	{
-		$spool = $this->spool();
-		$sender = $this->sender(released: false, spooled: true);
-		$sender->queueBlocks(5);
-		$sender->flush();
-		$sender->queueBlocks(5);
-		$sender->flush();
-		$unspooled = $this->sender(released: false);
-		$unspooled->queueBlocks(5);
-		$unspooled->flush();
-		$unspooled->queueBlocks(5);
-		$unspooled->flush();
-		
-		return count($sender->posted) === 1 && $this->sent($sender->posted) === self::blocks(0, 4)
-			&& $this->sent([(string)$spool->take()]) === self::blocks(5, 9)
-			&& count($unspooled->posted) === 2 && $this->sent($unspooled->posted) === self::blocks(0, 9);
 	}
 	
 	/**

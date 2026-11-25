@@ -17,6 +17,7 @@ use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 use ReflectionClass;
+use ReflectionProperty;
 use Tests\Files\StoreProbe;
 use Throwable;
 
@@ -62,6 +63,7 @@ use function mkdir;
 use function preg_match;
 use function proc_close;
 use function proc_open;
+use function property_exists;
 use function range;
 use function rawurldecode;
 use function realpath;
@@ -151,6 +153,14 @@ class Prepend extends Test
 		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
 		
 		unset($GLOBALS[BasePrepend::STASH]);
+		// what the layer keeps for one request starts over with each test, as with each request
+		foreach(['queueWaited' => false, 'seenWaited' => false, 'unusable' => []] as $name => $value)
+		{
+			if(property_exists(BasePrepend::class, $name))
+			{
+				(new ReflectionProperty(BasePrepend::class, $name))->setValue(null, $value);
+			}
+		}
 	}
 	
 	#[Internal]
@@ -939,12 +949,12 @@ class Prepend extends Test
 	
 	/**
 	 * RULE: a lock another process holds past QUEUE_WAIT_MS never holds the
-	 * request longer: queue() gives up its one report, and drain() asks once
-	 * and hands on nothing this time, the queue as it was, so a page never
-	 * waits for a refusal's report. Each bound is read off the fastest of
-	 * three tries, so a busy machine's pause in one try fails nothing.
-	 * Falsify: wait for the lock — a stuck process keeps every refused
-	 * visitor waiting; let drain() wait too — every page waits.
+	 * request longer: a refusal's queue() writes its report without the lock
+	 * past the wait, and drain() asks once and hands on nothing this time,
+	 * so a page never waits for a refusal's report. Each bound is read off
+	 * the fastest of three tries, so a busy machine's pause in one try fails
+	 * nothing. Falsify: wait for the lock — a stuck process keeps every
+	 * refused visitor waiting; let drain() wait too — every page waits.
 	 */
 	public function aLockHeldTooLongIsWaitedForNoLonger(): bool
 	{
@@ -973,7 +983,7 @@ class Prepend extends Test
 		}
 		
 		return $drained === [0, 0, 0] && min($queued) < BasePrepend::QUEUE_WAIT_MS / 1000 + 0.3 && min($drains) < 0.3
-			&& $this->drained() === ['kept'];
+			&& $this->drained() === ['kept', 'given up', 'given up', 'given up'];
 	}
 	
 	/**
@@ -1919,7 +1929,7 @@ class Prepend extends Test
 	
 	/**
 	 * RULE: the consent carries the site's REST prefix — read back without its
-	 * slashes, wp-json from a consent that never had one — and a writer that
+	 * slashes, unknown ('') from a consent that never had one — and a writer that
 	 * does not know it (the plugin before plugins_loaded, the deactivation)
 	 * keeps the one there. Falsify: default it on every write — the early
 	 * layers lose a custom prefix on the next request.
@@ -1936,7 +1946,7 @@ class Prepend extends Test
 		$kept = BasePrepend::writeConsent($this->dir, $consent);
 		$changed = BasePrepend::writeConsent($this->dir, ['enforce' => false] + $consent);
 		
-		return $older === 'wp-json' && $unchanged === false
+		return $older === '' && $unchanged === false
 			&& $written === true && $read === 'api/v2'
 			&& $kept === false
 			&& $changed === true && BasePrepend::consent($this->dir)['rest_prefix'] === 'api/v2';
@@ -2750,7 +2760,8 @@ class Prepend extends Test
 			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
 		}
 		$command = $cgi ? [$binary, '-n', '-d', 'cgi.force_redirect=0'] : [$binary, $file];
-		$process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $this->dir, $environment);
+		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
+		$process = proc_open($command, [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $this->dir, $environment);
 		if(is_resource($process) === false)
 		{
 			return '';
@@ -2867,7 +2878,8 @@ class Prepend extends Test
 			$command[] = '-d';
 			$command[] = $setting;
 		}
-		$process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $this->dir, $environment);
+		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
+		$process = proc_open($command, [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $this->dir, $environment);
 		if(is_resource($process) === false)
 		{
 			return '';

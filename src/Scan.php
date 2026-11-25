@@ -62,7 +62,6 @@ use function is_file;
 use function is_link;
 use function is_multisite;
 use function is_string;
-use function json_validate;
 use function ltrim;
 use function max;
 use function md5_file;
@@ -2003,7 +2002,7 @@ class Scan
 	/**
 	 * A PHP file in one of the plugin's store directories, judged by what the
 	 * plugin writes there: its prepend stub byte for byte (PHP may run it on
-	 * every request), the data files by their exit guard and JSON body, a
+	 * every request), the data files by their exit guard, a
 	 * listing stub as anywhere. Any other PHP there is a stranger
 	 */
 	protected function inspectStoreFile(
@@ -2043,7 +2042,8 @@ class Scan
 		elseif(in_array($name, self::storeDataNames(), true)
 			|| (preg_match(Prepend::TEMP_PATTERN, $name, $temp) === 1 && in_array($temp[1], self::storeDataNames(), true)))
 		{
-			if($content !== null && str_starts_with($content, Prepend::GUARD) && json_validate(substr($content, strlen(Prepend::GUARD))))
+			// behind the exit guard nothing runs, whatever follows it: a write cut short is no finding
+			if($content !== null && str_starts_with($content, Prepend::GUARD))
 			{
 				$state['areas']['content']['verified']++;
 				
@@ -2051,7 +2051,7 @@ class Scan
 			}
 			
 			$this->finding($state, 'content', $path, 'store_modified', self::TIER_HIGH,
-				'the plugin\'s data file lacks its exit guard or JSON body', $meta);
+				'the plugin\'s data file lacks its exit guard', $meta);
 				
 			return;
 		}
@@ -2066,7 +2066,7 @@ class Scan
 	/**
 	 * The data files the plugin writes into its store, the queue a drainer
 	 * claimed among them; a write's temp file beside one (Prepend::TEMP_PATTERN)
-	 * is held to the same exit guard and JSON body
+	 * is held to the same exit guard
 	 *
 	 * @return list<string>
 	 */

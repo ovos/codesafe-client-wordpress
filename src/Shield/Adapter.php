@@ -9,6 +9,7 @@ use Ovos\Codesafe\Entries;
 use Ovos\Codesafe\Legacy;
 use Ovos\Codesafe\Redactor;
 use Ovos\Codesafe\Sender;
+use Ovos\Codesafe\Spool;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
@@ -394,13 +395,7 @@ final class Adapter
 			// Sender now — HERE, at plugins_loaded, because the Sender flushes its queue
 			// at shutdown before this adapter's own tick runs, and a report handed over
 			// in the tick would have been lost (the bed found exactly that, 2026-09-24)
-			$dir = self::storeDir();
-			if($dir !== '')
-			{
-				Prepend::drain($dir, fn(string $kind, string $message, array $extra, array $context) => $this->sender->reportRefusal($kind, $message, $extra, self::drained($context)),
-					// a Sender.php older than this file, met while an upgrade copies the files, drains all as it did
-					self::drainLimit(method_exists(Sender::class, 'releasable') === false || Sender::releasable()));
-			}
+			$this->drain();
 			// another plugin's older kernel, loaded first, lacks what the rest reads: the request goes unjudged without a throw
 			if(self::tooOld() !== '')
 			{
@@ -448,16 +443,41 @@ final class Adapter
 	}
 	
 	/**
+	 * The reports the layers before WordPress queued, through the Sender
+	 * (Prepend::drain()). Never throws: the request is judged whatever the
+	 * drain did
+	 */
+	public function drain(): void
+	{
+		try
+		{
+			$dir = self::storeDir();
+			if($dir !== '')
+			{
+				Prepend::drain($dir, fn(string $kind, string $message, array $extra, array $context) => $this->sender->reportRefusal($kind, $message, $extra, self::drained($context)),
+					// a Sender.php older than this file, met while an upgrade copies the files, drains all as it did
+					self::drainLimit(method_exists(Sender::class, 'releasable') === false || Sender::releasable(), Spool::forSite() !== null));
+			}
+		}
+		catch(Throwable)
+		{
+			// the reports wait for the next request's drain
+		}
+	}
+	
+	/**
 	 * How many queued reports a page drains (Prepend::drain()): all of them
 	 * where PHP releases the visitor before the Sender posts ($releasable,
-	 * Sender::releasable()), else one batch (Sender::MAX_BATCH), so the
-	 * visitor waits for one post and the next page drains the rest
+	 * Sender::releasable()) and a spool keeps what one flush does not post
+	 * ($spooled), else one batch (Sender::MAX_BATCH), so the visitor waits
+	 * for one post, nothing drained is lost, and the next page drains the rest
 	 */
 	public static function drainLimit(
 		bool $releasable,
+		bool $spooled = true,
 	): int
 	{
-		return $releasable ? 0 : Sender::MAX_BATCH;
+		return $releasable && $spooled ? 0 : Sender::MAX_BATCH;
 	}
 	
 	/**
@@ -1250,7 +1270,13 @@ final class Adapter
 			{
 				return;
 			}
-			$this->kernel()->pull($this->consent());
+			$pulled = $this->kernel()->pull($this->consent());
+			// once a pull interval, never a listing on every request: the temps a dead writer left
+			$dir = self::storeDir();
+			if($dir !== '' && in_array($pulled, [Kernel::PULL_SKIPPED, Kernel::PULL_OFF], true) === false)
+			{
+				Prepend::pruneTemps($dir);
+			}
 		}
 		catch(Throwable)
 		{
@@ -1330,8 +1356,13 @@ final class Adapter
 		$consent = $dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
 		$muDir ??= defined('WPMU_PLUGIN_DIR') ? (string)constant('WPMU_PLUGIN_DIR') : '';
 		
-		$line = match(self::staleConsent($this->config, $dir))
+		// no store directory on a WordPress that has a content directory: none could be made or written
+		$line = match($dir === '' && defined('WP_CONTENT_DIR') ? 'store' : self::staleConsent($this->config, $dir))
 		{
+			'store' => $line . ' ' . __('WARNING: no store directory can be written (wp-content/ovos-codesafe/, or the one CODESAFE_STORE_DIR names), so the plugin cannot write the consent the layers before WordPress (the auto_prepend_file stub, the must-use plugin) read. Where one is still there they keep judging by it as it was last written, switches included; where there is none they judge nothing and requests are judged at plugins_loaded. Check that the web server can write that directory.', 'ovos-codesafe'),
+			'unreadable' => $line . ' ' . sprintf(
+				/* translators: %s: the consent file's path */
+				__('WARNING: the layers before WordPress (the auto_prepend_file stub, the must-use plugin) cannot read their consent file %s, so they judge nothing until the plugin can write it again; requests are judged at plugins_loaded. Check that the web server can write that file and its directory.', 'ovos-codesafe'), $consent),
 			'seal' => $line . ' ' . sprintf(
 				/* translators: %s: the consent file's path */
 				__('WARNING: the layers before WordPress (the auto_prepend_file stub, the must-use plugin) cannot read the rules: their consent file %s was not rewritten after the API key changed, so requests are judged only at plugins_loaded and direct hits on plugin files pass unjudged. Check that the web server can write that file and its directory.', 'ovos-codesafe'), $consent),
@@ -1608,7 +1639,8 @@ final class Adapter
 	 * a file the plugin could not write (its owner, its permissions, a
 	 * read-only filesystem): 'seal' when it holds another key's seal, so
 	 * those layers read no rules; 'settings' when another field differs;
-	 * '' when it is current, or there is none to compare
+	 * 'unreadable' when the file is there and does not read; '' when it is
+	 * current, or there is none
 	 */
 	protected static function staleConsent(
 		Config $config,
@@ -1620,7 +1652,8 @@ final class Adapter
 			$written = $dir === '' ? null : Prepend::consent($dir);
 			if($written === null)
 			{
-				return '';
+				// there and unusable: the early layers judge nothing by it
+				return $dir !== '' && is_file($dir . DIRECTORY_SEPARATOR . Prepend::CONSENT) ? 'unreadable' : '';
 			}
 			$wanted = self::consentOf($config);
 			if($written['seal'] !== $wanted['seal'])
@@ -1863,17 +1896,38 @@ final class Adapter
 			{
 				return;
 			}
-			$dir = self::storeDir();
-			$stubDir = self::stubDir();
-			if($dir === '' || $stubDir === '')
-			{
-				return;
-			}
 			$connected = $config->enabled() && $config->url() !== '' && $config->apiKey() !== '';
 			// the must-use stage: the judge before the other plugins load, kept while the Shield is on. It loads this plugin's
 			// own kernel before any other plugin's copy, so it is written before anything here needs a kernel: beside an older
 			// copy loaded first it is what makes this plugin's kernel the one loaded from the next request on
 			$judges = $config->shieldDetect() && $connected && $config->shieldKill() === false;
+			$dir = self::storeDir();
+			$stubDir = self::stubDir();
+			if($dir === '' || $stubDir === '')
+			{
+				// no store to write: the must-use stage still goes while the Shield is off
+				if($judges === false && defined('WPMU_PLUGIN_DIR'))
+				{
+					Prepend::removeMuPlugin((string)constant('WPMU_PLUGIN_DIR'));
+				}
+				// the consent the early layers still read there: a switch turned off removes or empties it where it can
+				$there = self::storePaths()['store'];
+				if($there !== '' && is_file($there . DIRECTORY_SEPARATOR . Prepend::CONSENT))
+				{
+					Prepend::writeConsent($there, self::consentOf($config));
+				}
+				
+				return;
+			}
+		}
+		catch(Throwable)
+		{
+			// the layer then judges on what it last had, or nothing
+			return;
+		}
+		// each step fails alone: a must-use file that cannot be written never keeps the consent from being written
+		self::step(static function() use ($dir, $judges): void
+		{
 			if(defined('WPMU_PLUGIN_DIR'))
 			{
 				if($judges)
@@ -1885,41 +1939,59 @@ final class Adapter
 					Prepend::removeMuPlugin((string)constant('WPMU_PLUGIN_DIR'));
 				}
 			}
-			// a connected site's consent is sealed by Kernel::sealKey(), which another plugin's older kernel lacks:
-			// the early layers keep the consent they have, without a throw on every request
-			if(self::tooOld() !== '' && $connected)
-			{
-				return;
-			}
-			$consent = self::consentOf($config);
-			Prepend::writeConsent($dir, $consent);
-			// 1.0.2's plain-JSON files, or a store CODESAFE_STORE_DIR has moved since
+		});
+		// a connected site's consent is sealed by Kernel::sealKey(), which another plugin's older kernel lacks:
+		// the early layers keep the consent they have, without a throw on every request
+		if(self::step(static fn(): bool => self::tooOld() !== '') !== false && $connected)
+		{
+			return;
+		}
+		self::step(static fn(): bool => Prepend::writeConsent($dir, self::consentOf($config)));
+		// 1.0.2's plain-JSON files, or a store CODESAFE_STORE_DIR has moved since
+		self::step(static function() use ($dir, $stubDir): void
+		{
 			if(is_file($stubDir . DIRECTORY_SEPARATOR . 'shield-consent.json')
 				|| ($dir !== $stubDir && is_file($stubDir . DIRECTORY_SEPARATOR . Prepend::CONSENT)))
 			{
 				Prepend::migrate($stubDir, $dir);
 			}
-			// the stub stays where the operator's configuration names it; it judges
-			// against the data wherever that lives
-			Prepend::ensureStub($dir, $dir === $stubDir ? null : $stubDir . DIRECTORY_SEPARATOR . Prepend::STUB);
-			// PHP may still name an older stub — this directory's prepend.php, or
-			// the one ovos-console left: kept running this plugin, never deleted
-			// while named, since PHP fails every request whose prepend file is gone
-			Prepend::tendOldStub($dir, $stubDir, Prepend::status($stubDir, null, self::legacyStub() ?: null));
-			// the REST prefix the early layers tell a REST request by, the login
-			// cookie the must-use stage checks and the uploads directories the
-			// guard refuses scripts under: known only once the other plugins and
-			// the theme have added their filters and pluggable functions
-			if($judges)
+		});
+		// a stub or must-use temp a request left dying between its write and its rename
+		self::step(static fn(): int => Prepend::dropStubTemps($stubDir) + (defined('WPMU_PLUGIN_DIR') ? Prepend::dropStubTemps((string)constant('WPMU_PLUGIN_DIR')) : 0));
+		// the stub stays where the operator's configuration names it; it judges
+		// against the data wherever that lives
+		self::step(static fn(): string => Prepend::ensureStub($dir, $dir === $stubDir ? null : $stubDir . DIRECTORY_SEPARATOR . Prepend::STUB));
+		// PHP may still name an older stub — this directory's prepend.php, or
+		// the one ovos-console left: kept running this plugin, never deleted
+		// while named, since PHP fails every request whose prepend file is gone
+		self::step(static fn(): string => Prepend::tendOldStub($dir, $stubDir, Prepend::status($stubDir, null, self::legacyStub() ?: null)));
+		// the REST prefix the early layers tell a REST request by, the login
+		// cookie the must-use stage checks and the uploads directories the
+		// guard refuses scripts under: known only once the other plugins and
+		// the theme have added their filters and pluggable functions
+		if($judges)
+		{
+			self::step(static function(): void
 			{
 				add_action('init', [self::class, 'syncRestPrefix'], PHP_INT_MAX);
 				add_action('init', [self::class, 'syncLoginCookie'], PHP_INT_MAX);
 				add_action('init', [self::class, 'syncUploads'], PHP_INT_MAX);
-			}
+			});
+		}
+	}
+	
+	/** one step of syncPrepend(), its answer; null when it threw */
+	protected static function step(
+		callable $step,
+	): mixed
+	{
+		try
+		{
+			return $step();
 		}
 		catch(Throwable)
 		{
-			// the layer then judges on what it last had, or nothing
+			return null;
 		}
 	}
 	
@@ -2547,7 +2619,7 @@ final class Adapter
 	{
 		$dir = self::storeDir();
 		$consent = $dir === '' ? null : Prepend::consent($dir);
-		if($consent !== null)
+		if($consent !== null && $consent['rest_prefix'] !== '')
 		{
 			return $consent['rest_prefix'];
 		}

@@ -673,13 +673,25 @@ plugins — no adapter will ever run and the cookie's name proves nothing, so
 this layer judges the request whole, like any other. Requests refused at
 once queue their reports under one lock, so none is lost, and pages draining
 the queue at once take it by rename under the same lock, so none is sent
-twice; a report waits half a second at most for the lock and is given up
-past it, or wherever queueing it fails, and the refusal goes out all the
-same. A store that cannot lock at all (some network file systems) has its
-reports queued without the lock and without a wait, and a page finding the
-lock held drains nothing and waits for nothing. Where PHP cannot release the visitor before the
-reports are posted (mod_php, CGI), a page drains one batch of 50 reports and
-leaves the rest to the next page. The queued reports'
+twice. A refused request waits half a second at most for the lock, once for
+all its reports, and past it writes them without the lock; a report the
+layer only observed asks once and is given up while another request holds
+the lock. Wherever queueing fails the refusal goes out all the same. A store
+that cannot lock at all (some network file systems) has its reports queued
+without the lock and without a wait, and a page finding the lock held
+drains nothing and waits for nothing. Where PHP cannot release the visitor
+before the reports are posted (mod_php, CGI), or APCu cannot keep what one
+post does not carry, a page drains one batch of 50 reports and leaves the
+rest to the next page. A file of the store that cannot be read costs a
+request at most four reads over 12 ms, once; a file that cannot be written
+whole (a full disk, a quota) is left as it was, never written half, and the
+settings page's Shield line says when the layers before WordPress cannot
+read their consent file or no store directory can be written. Where the
+blocking box or detection is switched off and the consent file cannot take
+it, the plugin removes or empties the file, so those layers judge nothing
+rather than refuse by a switch the owner turned off; where the directory
+allows neither, they keep judging by the last consent, switches included,
+and the settings page says so. The queued reports'
 URLs are scrubbed before they are written, and what a queued report carries
 of its request is capped — the URL at 2 KB, the user agent, referer and host
 at 512 bytes each — since every refused request rewrites the queue. Behind a proxy or CDN the
@@ -1199,16 +1211,23 @@ was planted, never opened, and closes at once (see *Times the plugin keeps*).
 
 Reports leave at the end of the request in batches of at most 50 events and
 256 KB: four posts at most once the visitor has the page (php-fpm, and
-LiteSpeed's PHP), one a request while the visitor's connection still waits
-for them (mod_php, CGI; without APCu, one each time the request sends).
-What a request does not post, and a batch codesafe
-does not take, waits in APCu for a later request: ten batches, the newest
-kept, each posted within the hour. The oldest of them goes first in a
-waiting visitor's post, ahead of that request's own reports, and a request
-with nothing of its own posts one, so what an outage kept leaves with the
-next requests, plain page views included. The security events of a batch
-the site cannot keep, gives up to keep a newer one, or kept past the hour,
-are counted into their kind's summary, as a budget's excess is.
+LiteSpeed's PHP), none started after two seconds of posting, and one each
+time the request sends while the visitor's connection still waits for them
+(mod_php, CGI). WordPress's cron (`wp-cron.php`, unless `ALTERNATE_WP_CRON`
+is on) keeps nobody waiting and posts as a released page does. What a
+request does not post, and a batch codesafe certainly did not take, waits in
+APCu for a later request: ten batches, the newest kept, each posted within
+the hour, and posting backs off for 30 seconds after codesafe did not take
+one or its answer was lost. A kept batch is never mixed into a request's own
+reports: once codesafe took a request's own post, the oldest kept batch
+follows on its own, one a request, and a request with nothing of its own
+posts one only where nobody waits for it. A waiting visitor so waits for one
+post of its request's own at most, and a second once codesafe answered it
+(a second each, 1 s at most); a plain page view waits for none. A batch whose
+answer was lost after it went out counts as delivered and is never sent
+twice. The security events of a batch the site cannot keep, gives up to keep
+a newer one, kept past the hour, or that codesafe refused for good, are
+counted into their kind's summary, as a budget's excess is.
 
 It is on by default; untick Settings → ovos codesafe → *Security events*, or
 lock it off in `wp-config.php`:

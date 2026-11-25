@@ -17,6 +17,7 @@ use function array_map;
 use function array_replace;
 use function array_slice;
 use function array_values;
+use function constant;
 use function count;
 use function curl_exec;
 use function curl_getinfo;
@@ -47,6 +48,7 @@ use function json_encode;
 use function litespeed_finish_request;
 use function max;
 use function mb_substr;
+use function microtime;
 use function min;
 use function preg_match;
 use function preg_replace;
@@ -212,12 +214,13 @@ class Sender
 	
 	/**
 	 * Where the visitor's connection waits for the flush (mod_php, CGI): one
-	 * post, the oldest kept batch's events first in it (kept()), the rest
-	 * kept for a later request; no kept batch rides along after it. One a
-	 * request where the spool keeps what a later flush holds back, else one
-	 * a flush
+	 * post of the request's own a flush, the rest kept for a later request;
+	 * one kept batch after it once codesafe took it (carry())
 	 */
 	protected const MAX_POSTS_WAITING = 1;
+	
+	/** how long a flush nobody waits for posts, ms: no post, retry or carried batch starts past it, the rest is kept */
+	protected const POSTING_BOUND_MS = 2000;
 	
 	/**
 	 * How long a batch codesafe did not take waits before its one retry, ms —
@@ -306,8 +309,17 @@ class Sender
 	/** whether this request took a kept batch along already: one a request */
 	protected bool $carried = false;
 	
-	/** whether the visitor waited for a post of this request already: one a request where the spool keeps the rest, whichever flush made it */
-	protected bool $waited = false;
+	/** the posts this flush started */
+	protected int $posts = 0;
+	
+	/** when this flush started its first post (clock()); null before */
+	protected ?float $postingSince = null;
+	
+	/** the plugin's one answer from the release, asked once a request (releaseVisitor()) */
+	protected static ?bool $visitorReleased = null;
+	
+	/** whether a call to the spool threw this request: it then reads as none */
+	protected bool $spoolFailed = false;
 	
 	/** whether the visitor's connection was released, asked once: fastcgi_finish_request() answers false to a second call */
 	protected ?bool $releasedOnce = null;
@@ -861,13 +873,16 @@ class Sender
 	}
 	
 	/**
-	 * Builds and posts the batches — called once from the shutdown handler
-	 * after the response went out. Every queued event goes: in batches of
-	 * MAX_BATCH events and MAX_BODY bytes at most, MAX_POSTS of them posted
-	 * (maxPosts()), one where the visitor waits (MAX_POSTS_WAITING); the
-	 * rest wait in the spool for a later request, or are counted
-	 * (holdBack()). The oldest kept batch goes first where the visitor waits
-	 * and on a request with nothing of its own (kept())
+	 * Builds and posts the batches — called from the shutdown handler after
+	 * the response went out, and again by a later flush of the request.
+	 * Every queued event goes: in batches of MAX_BATCH events and MAX_BODY
+	 * bytes at most, MAX_POSTS of them posted (maxPosts()) where nobody
+	 * waits, none started past POSTING_BOUND_MS of posting, one a flush where
+	 * the visitor waits (MAX_POSTS_WAITING); the rest wait in the spool for a
+	 * later request, or are counted (holdBack()). A kept batch is never
+	 * merged with the request's own events: it goes alone, after a post of
+	 * the request's own was taken (carry()), or on a request with nothing of
+	 * its own that keeps nobody waiting
 	 */
 	public function flush(): void
 	{
@@ -908,28 +923,47 @@ class Sender
 				$errors[] = $this->decorate($payload, $context);
 			}
 			
-			// a batch kept earlier goes first: in the one post a waiting visitor pays for, and on a request with nothing of its own
-			if($enabled && ($errors === [] || $this->waits()))
+			$this->posts = 0;
+			$this->postingSince = null;
+			// without a spool nothing is kept and nothing backs off: a stop lasts the flush, and the next flush posts
+			if($this->spooled() === null)
 			{
-				$errors = [...$this->kept(), ...$errors];
+				$this->holding = false;
 			}
 			
-			$posts = 0;
+			// nothing of its own: a kept batch goes alone, only where nobody waits for it
+			if($errors === [])
+			{
+				if($enabled)
+				{
+					$this->carry(true);
+				}
+				
+				return;
+			}
+			
 			foreach(array_chunk($errors, self::MAX_BATCH) as $batch)
 			{
 				foreach($this->bodies($batch) as $json)
 				{
-					// past the bound, or once codesafe has not taken a batch: kept for a later request. Once a waiting visitor had
-					// its post only where the spool can keep the batch: without one it would be lost, so each flush posts one
-					if($this->holding || $posts >= $this->maxPosts() || ($this->waited && $this->spool() !== null))
+					// past the bound, past the posting time, or once codesafe did not take a batch: kept for a later request
+					if($this->holding || $this->posts >= $this->maxPosts() || $this->late())
 					{
 						$this->holdBack($json);
 						
 						continue;
 					}
-					$this->send($json);
-					$this->waited = $this->waits();
-					$posts++;
+					$this->posts++;
+					$this->postingSince ??= $this->clock();
+					try
+					{
+						$this->send($json);
+					}
+					catch(Throwable)
+					{
+						// a post that threw may have gone out: unknown, never sent again, and the rest kept
+						$this->unknown();
+					}
 				}
 			}
 		}
@@ -983,43 +1017,72 @@ class Sender
 	}
 	
 	/**
-	 * The events of the oldest batch the spool keeps, taken for this flush's
-	 * first post: where the visitor waits that post carries them ahead of the
-	 * request's own, so the spool drains where nothing ever releases the
-	 * visitor, and a request with nothing of its own drains one. [] while the
-	 * posts are held back, once this request took one or the visitor had its
-	 * post, or where nothing is kept
-	 *
-	 * @return list<mixed>
+	 * One kept batch posted alone, byte for byte as it was kept, once a
+	 * request: after a post of the request's own was taken, or on a request
+	 * with nothing of its own that keeps nobody waiting. The oldest batch,
+	 * kept before this point of the flush, so never this flush's own
+	 * overflow. Nothing while the posts are held back, past the posting
+	 * time, or where nothing is kept; $alone, nothing where the visitor waits
 	 */
-	protected function kept(): array
+	protected function carry(
+		bool $alone = false,
+	): void
 	{
-		if($this->carried || $this->holding || $this->waited)
+		if($this->carried || $this->holding || $this->late())
 		{
-			return [];
+			return;
 		}
-		$spool = $this->spool();
-		if($spool === null || $spool->size() === 0 || $spool->backingOff())
+		// the spool asked first: a request with nothing to post never asks the release
+		if($this->onSpool(static fn(Spool $spool): int => $spool->size(), 0) === 0
+			|| $this->onSpool(static fn(Spool $spool): bool => $spool->backingOff(), true)
+			|| ($alone && $this->waits()))
 		{
-			return [];
+			return;
+		}
+		$at = null;
+		$kept = $this->take($at);
+		if($kept === null)
+		{
+			return;
 		}
 		$this->carried = true;
-		$events = json_decode((string)$this->take($spool), true);
-		
-		return is_array($events) && array_is_list($events) ? $events : [];
+		$this->postingSince ??= $this->clock();
+		try
+		{
+			[$status, $sent] = $this->transmit($kept);
+		}
+		catch(Throwable)
+		{
+			$this->unknown();
+			
+			return;
+		}
+		if(self::retryable($status, $sent))
+		{
+			// back in the spool with the hour it was first kept, never a new one
+			$this->keep($kept, $at);
+			$this->backOff();
+			
+			return;
+		}
+		$this->answered($kept, $status);
 	}
 	
 	/**
-	 * The spool's oldest batch, taken; the security events of the batches it
-	 * passed over for their age (Spool::TTL) are counted, as an evicted
-	 * batch's are
+	 * The spool's oldest batch, taken, and the time it was first kept ($at);
+	 * the security events of the batches it passed over for their age
+	 * (Spool::TTL) are counted, as an evicted batch's are
 	 */
 	protected function take(
-		Spool $spool,
+		?int &$at = null,
 	): ?string
 	{
 		$expired = [];
-		$json = $spool->take($expired);
+		$at = null;
+		$json = $this->onSpool(static function(Spool $spool) use (&$expired, &$at): ?string
+		{
+			return $spool->take($expired, $at);
+		}, null);
 		foreach($expired as $gone)
 		{
 			$this->countUnsentIn($gone);
@@ -1031,17 +1094,89 @@ class Sender
 	/**
 	 * Whether PHP can release this request's visitor before the flush posts:
 	 * php-fpm's fastcgi_finish_request(), LiteSpeed's
-	 * litespeed_finish_request(); not on the CLI
+	 * litespeed_finish_request(), or WordPress's cron, which nobody waits
+	 * for (cron()); not on the CLI
 	 */
 	public static function releasable(): bool
 	{
-		return PHP_SAPI !== 'cli' && (function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request'));
+		return PHP_SAPI !== 'cli' && (self::cron() || function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request'));
 	}
 	
-	/** release(), asked once a request */
+	/**
+	 * Whether WordPress runs its cron in a request nobody waits for: DOING_CRON
+	 * defined and ALTERNATE_WP_CRON not on. WordPress spawned it with a
+	 * non-blocking post, or a system cron called it; under ALTERNATE_WP_CRON
+	 * wp-cron.php runs inside a visitor's own request
+	 */
+	public static function cron(): bool
+	{
+		return defined('DOING_CRON') && (bool)constant('DOING_CRON')
+			&& (defined('ALTERNATE_WP_CRON') && (bool)constant('ALTERNATE_WP_CRON')) === false;
+	}
+	
+	/**
+	 * The visitor released, asked once for the whole plugin: the first answer
+	 * stands for every later caller, since PHP answers a second call false.
+	 * False where neither release exists, where it threw, or on the CLI
+	 */
+	public static function releaseVisitor(): bool
+	{
+		if(self::$visitorReleased !== null)
+		{
+			return self::$visitorReleased;
+		}
+		self::$visitorReleased = false;
+		try
+		{
+			if(PHP_SAPI !== 'cli')
+			{
+				self::$visitorReleased = (function_exists('fastcgi_finish_request') && @fastcgi_finish_request() === true)
+					|| (function_exists('litespeed_finish_request') && @litespeed_finish_request() === true);
+			}
+		}
+		catch(Throwable)
+		{
+			// a release that threw released nobody: the visitor waits
+		}
+		
+		return self::$visitorReleased;
+	}
+	
+	/** release(), asked once a request; WordPress's cron is released whatever the release answers */
 	protected function released(): bool
 	{
-		return $this->releasedOnce ??= $this->release();
+		if($this->releasedOnce === null)
+		{
+			try
+			{
+				$this->releasedOnce = $this->cronRuns() || $this->release();
+			}
+			catch(Throwable)
+			{
+				// a release that threw released nobody: the visitor waits
+				$this->releasedOnce = false;
+			}
+		}
+		
+		return $this->releasedOnce;
+	}
+	
+	/** cron(), the seam a test sets */
+	protected function cronRuns(): bool
+	{
+		return self::cron();
+	}
+	
+	/** whether this flush may start no more posts: nobody waits, and POSTING_BOUND_MS of posting went by */
+	protected function late(): bool
+	{
+		return $this->postingSince !== null && $this->waits() === false && ($this->clock() - $this->postingSince) * 1000 >= self::POSTING_BOUND_MS;
+	}
+	
+	/** the clock the posting time is read by, in seconds; the seam a test moves */
+	protected function clock(): float
+	{
+		return microtime(true);
 	}
 	
 	/**
@@ -1055,8 +1190,7 @@ class Sender
 		string $json,
 	): void
 	{
-		$spool = $this->spool();
-		if($spool !== null && $this->keep($spool, $json))
+		if($this->keep($json))
 		{
 			return;
 		}
@@ -1066,7 +1200,7 @@ class Sender
 			return;
 		}
 		// the spool refused it for its size: each half may fit
-		if($spool !== null && count($events) > 1 && strlen($json) > Spool::MAX_BATCH_BYTES)
+		if($this->spooled() !== null && count($events) > 1 && strlen($json) > Spool::MAX_BATCH_BYTES)
 		{
 			$half = intdiv(count($events), 2);
 			$this->holdBack($this->encode(array_slice($events, 0, $half)));
@@ -1078,17 +1212,21 @@ class Sender
 	}
 	
 	/**
-	 * A batch into the spool; false when it was not kept. The security events
+	 * A batch into the spool, kept at $at (a batch kept again keeps its first
+	 * time) or now; false when it was not kept. The security events
 	 * of the batches the spool deleted to keep it (past Spool::MAX_BATCHES)
 	 * are counted as unsent, as a batch the spool cannot keep is
 	 */
 	protected function keep(
-		Spool $spool,
 		string $json,
+		?int $at = null,
 	): bool
 	{
 		$evicted = [];
-		$kept = $spool->keep($json, $evicted);
+		$kept = $this->onSpool(static function(Spool $spool) use ($json, $at, &$evicted): bool
+		{
+			return $spool->keep($json, $evicted, $at);
+		}, false);
 		foreach($evicted as $gone)
 		{
 			$this->countUnsentIn($gone);
@@ -1122,7 +1260,10 @@ class Sender
 			// a security event names its kind where an error names its class, and no class is a kind
 			if(in_array($kind, self::SECURITY_KINDS, true))
 			{
-				$this->unsent[$kind] = ($this->unsent[$kind] ?? 0) + 1;
+				// a summary lost stands for the events it counted and itself
+				$extra = $event['context']['extra'] ?? $event['extra'] ?? null;
+				$summary = is_array($extra) && ($extra['summary'] ?? false) === true;
+				$this->unsent[$kind] = ($this->unsent[$kind] ?? 0) + 1 + ($summary ? max(0, (int)($extra['suppressed'] ?? 0)) : 0);
 			}
 		}
 	}
@@ -1897,13 +2038,8 @@ class Sender
 		// HTTP call is invisible to the end user
 		$released = $this->released();
 		
-		// the batches codesafe did not take wait in APCu for a later request
-		// (Spool) — posted once and dropped, a codesafe deploy or outage lost
-		// every error of those seconds (codesafe's failure-mode audit)
-		$spool = $this->spool();
-		
 		// held back after a failure: kept, never a connect timeout per request
-		if($spool?->backingOff() === true)
+		if($this->onSpool(static fn(Spool $spool): bool => $spool->backingOff(), false))
 		{
 			$this->holdBack($json);
 			
@@ -1912,11 +2048,10 @@ class Sender
 		
 		[$status, $sent] = $this->transmit($json);
 		
-		// once more, a moment later, where the visitor already has the page —
-		// never blocking (MG 2026-10-05: a retry after fastcgi_finish_request):
+		// once more, a moment later, where the visitor already has the page:
 		// a codesafe restart's blip passes here, only a longer outage reaches
-		// the spool
-		if(self::retryable($status, $sent) && $released)
+		// the spool; never without a pause, never past the posting time
+		if(self::retryable($status, $sent) && $released && $this->canPause() && $this->late() === false)
 		{
 			$this->pause();
 			[$status, $sent] = $this->transmit($json);
@@ -1926,28 +2061,41 @@ class Sender
 			// this request posts nothing more: without APCu each post would wait for the same answer
 			$this->holding = true;
 			$this->holdBack($json);
-			$spool?->backOff();
+			$this->backOff();
 			
 			return;
 		}
-		
-		// codesafe answered: one kept batch rides along — at most one extra
-		// post per request until the spool is empty, and only once the visitor
-		// has the page: a visitor who waits pays for one post (kept())
-		if($status >= 200 && $status < 300 && $this->carried === false && ($released || $this->isCli()))
+		if($this->answered($json, $status))
 		{
-			$kept = $spool === null ? null : $this->take($spool);
-			if($kept !== null)
-			{
-				$this->carried = true;
-				[$status, $sent] = $this->transmit($kept);
-				if(self::retryable($status, $sent))
-				{
-					$this->keep($spool, $kept);
-					$spool->backOff();
-				}
-			}
+			// codesafe took it: one kept batch follows, once a request
+			$this->carry();
 		}
+	}
+	
+	/**
+	 * What an answer that is no "certainly not taken" does to a batch: true
+	 * when taken (2xx); a refusal for good (4xx) is never sent again; any
+	 * other answer is unknown (unknown())
+	 */
+	protected function answered(
+		string $json,
+		int $status,
+	): bool
+	{
+		if($status >= 200 && $status < 300)
+		{
+			return true;
+		}
+		if($status >= 400 && $status < 500)
+		{
+			// refused for good: dropped, its security events counted
+			$this->countUnsentIn($json);
+			
+			return false;
+		}
+		$this->unknown();
+		
+		return false;
 	}
 	
 	/**
@@ -1974,13 +2122,7 @@ class Sender
 	 */
 	protected function release(): bool
 	{
-		if(PHP_SAPI === 'cli')
-		{
-			return false;
-		}
-		
-		return (function_exists('fastcgi_finish_request') && @fastcgi_finish_request() === true)
-			|| (function_exists('litespeed_finish_request') && @litespeed_finish_request() === true);
+		return PHP_SAPI !== 'cli' && self::releaseVisitor();
 	}
 	
 	/** the moment before the retry — RETRY_DELAY_MS; the seam a test skips */
@@ -1989,10 +2131,86 @@ class Sender
 		usleep(self::RETRY_DELAY_MS * 1000);
 	}
 	
+	/** whether pause() can wait: without usleep() there is no retry, and the batch is kept */
+	protected function canPause(): bool
+	{
+		return function_exists('usleep');
+	}
+	
 	/** this site's spool (Spool), null without APCu — the seam a test points at a fixture prefix */
 	protected function spool(): ?Spool
 	{
 		return Spool::forSite();
+	}
+	
+	/** spool(), or null once a call to it threw this request: a failing spool is no spool */
+	protected function spooled(): ?Spool
+	{
+		if($this->spoolFailed)
+		{
+			return null;
+		}
+		try
+		{
+			return $this->spool();
+		}
+		catch(Throwable)
+		{
+			$this->spoolFailed = true;
+			
+			return null;
+		}
+	}
+	
+	/**
+	 * One call to the spool, its answer; $none where there is no spool, or
+	 * the call threw: the spool then reads as none for the rest of the request
+	 *
+	 * @param callable(Spool): mixed $call
+	 */
+	protected function onSpool(
+		callable $call,
+		mixed $none,
+	): mixed
+	{
+		$spool = $this->spooled();
+		if($spool === null)
+		{
+			return $none;
+		}
+		try
+		{
+			return $call($spool);
+		}
+		catch(Throwable)
+		{
+			$this->spoolFailed = true;
+			
+			return $none;
+		}
+	}
+	
+	/** the posts held back for Spool::BACKOFF seconds, where a spool exists */
+	protected function backOff(): void
+	{
+		$this->onSpool(static function(Spool $spool): bool
+		{
+			$spool->backOff();
+			
+			return true;
+		}, false);
+	}
+	
+	/**
+	 * An outcome nobody can tell (a post that threw, a lost answer, a 5xx
+	 * but the "later" ones, a 3xx): taken as delivered, never sent again.
+	 * This request posts nothing more, and where a spool exists the posts
+	 * back off: a slow codesafe would cost every waiting visitor its timeout
+	 */
+	protected function unknown(): void
+	{
+		$this->holding = true;
+		$this->backOff();
 	}
 	
 	/**
@@ -2011,7 +2229,8 @@ class Sender
 		$endpoint = $this->config->url() . '/api/v1/ingest';
 		$verify = $this->verifyTls();
 		
-		if(function_exists('curl_init'))
+		// every curl call this post makes, or none: a host may disable one of them alone
+		if(function_exists('curl_init') && function_exists('curl_setopt_array') && function_exists('curl_exec') && function_exists('curl_getinfo'))
 		{
 			$handle = curl_init($endpoint);
 			

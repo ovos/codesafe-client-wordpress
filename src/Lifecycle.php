@@ -339,7 +339,8 @@ final class Lifecycle
 			}
 			if($keeps($name, $path))
 			{
-				$kept = @file_put_contents($path, self::INERT_STUB) !== false || $kept;
+				// by rename, never in place: a cut stub would fail every request PHP prepends it to
+				$kept = ((string)@file_get_contents($path) === self::INERT_STUB || Prepend::replaceFile($path, self::INERT_STUB)) || $kept;
 				
 				continue;
 			}

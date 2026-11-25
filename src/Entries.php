@@ -35,6 +35,7 @@ use function max;
 use function mb_substr;
 use function md5;
 use function md5_file;
+use function method_exists;
 use function microtime;
 use function min;
 use function preg_match;
@@ -245,10 +246,8 @@ class Entries
 			
 			try
 			{
-				if(function_exists('fastcgi_finish_request'))
-				{
-					@fastcgi_finish_request();
-				}
+				// the plugin's one release; an older Sender.php, met while an update copies the files, has none
+				method_exists(Sender::class, 'releaseVisitor') ? Sender::releaseVisitor() : (function_exists('fastcgi_finish_request') && @fastcgi_finish_request());
 				
 				if($export)
 				{
@@ -282,7 +281,9 @@ class Entries
 	{
 		$stored = $this->option();
 		
-		if(is_file($dir . DIRECTORY_SEPARATOR . Prepend::ENTRIES) === false)
+		$path = $dir . DIRECTORY_SEPARATOR . Prepend::ENTRIES;
+		// one that does not decode, read once, is written again as a missing one is
+		if(is_file($path) === false || is_array(Prepend::read($path, 1)) === false)
 		{
 			return $this->retryDue('retry');
 		}

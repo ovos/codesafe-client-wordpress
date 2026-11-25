@@ -22,6 +22,7 @@ use function is_array;
 use function is_wp_error;
 use function json_encode;
 use function max;
+use function method_exists;
 use function min;
 use function register_shutdown_function;
 use function time;
@@ -180,10 +181,8 @@ class ScanRunner
 			
 			try
 			{
-				if(function_exists('fastcgi_finish_request'))
-				{
-					@fastcgi_finish_request();
-				}
+				// the plugin's one release; an older Sender.php, met while an update copies the files, has none
+				method_exists(Sender::class, 'releaseVisitor') ? Sender::releaseVisitor() : (function_exists('fastcgi_finish_request') && @fastcgi_finish_request());
 				
 				$this->run('background', self::BUDGET_BACKGROUND_MS);
 			}

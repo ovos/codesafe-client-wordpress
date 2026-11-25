@@ -62,6 +62,7 @@ use function json_decode;
 use function json_encode;
 use function ksort;
 use function md5;
+use function method_exists;
 use function microtime;
 use function post_type_exists;
 use function preg_match;
@@ -1226,10 +1227,8 @@ class Rollup
 		
 		// the response is already sent — release the connection so the
 		// HTTP call is invisible to the end user
-		if(function_exists('fastcgi_finish_request'))
-		{
-			@fastcgi_finish_request();
-		}
+		// the plugin's one release; an older Sender.php, met while an update copies the files, has none
+		method_exists(Sender::class, 'releaseVisitor') ? Sender::releaseVisitor() : (function_exists('fastcgi_finish_request') && @fastcgi_finish_request());
 		
 		$verify = $this->verifyTls();
 		

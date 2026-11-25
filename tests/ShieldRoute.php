@@ -69,6 +69,7 @@ use const DIRECTORY_SEPARATOR;
 use const PHP_BINARY;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
+use const PHP_OS_FAMILY;
 use const PHP_URL_QUERY;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
@@ -1976,7 +1977,8 @@ class ShieldRoute extends Test
 		}
 		$command = $cgi ? [$binary, '-n', '-d', 'cgi.force_redirect=0'] : [$binary, '-d', 'opcache.enable_cli=0', $file];
 		$output = '';
-		$process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $dir, $environment);
+		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
+		$process = proc_open($command, [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $dir, $environment);
 		if(is_resource($process))
 		{
 			$output = (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);

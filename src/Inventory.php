@@ -43,6 +43,7 @@ use function json_encode;
 use function ksort;
 use function max;
 use function mb_substr;
+use function method_exists;
 use function min;
 use function parse_url;
 use function preg_match;
@@ -990,10 +991,8 @@ class Inventory
 	/** the response out to the visitor before anything slow happens */
 	protected function release(): void
 	{
-		if(function_exists('fastcgi_finish_request'))
-		{
-			@fastcgi_finish_request();
-		}
+		// the plugin's one release; an older Sender.php, met while an update copies the files, has none
+		method_exists(Sender::class, 'releaseVisitor') ? Sender::releaseVisitor() : (function_exists('fastcgi_finish_request') && @fastcgi_finish_request());
 	}
 	
 	/**

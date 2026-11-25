@@ -15,6 +15,7 @@ use function in_array;
 use function is_array;
 use function json_encode;
 use function md5;
+use function method_exists;
 use function register_shutdown_function;
 use function time;
 use function update_option;
@@ -161,10 +162,8 @@ final class Hello
 		}
 		
 		// the response is already sent — the post stays invisible to the visitor
-		if(function_exists('fastcgi_finish_request') && PHP_SAPI !== 'cli')
-		{
-			fastcgi_finish_request();
-		}
+		// the plugin's one release; an older Sender.php, met while an update copies the files, has none
+		method_exists(Sender::class, 'releaseVisitor') ? Sender::releaseVisitor() : (function_exists('fastcgi_finish_request') && @fastcgi_finish_request());
 		
 		$code = $this->sender->hello($features);
 		if($code >= 200 && $code < 300)

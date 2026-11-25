@@ -17,6 +17,7 @@ use function ftell;
 use function ftruncate;
 use function fwrite;
 use function intdiv;
+use function max;
 use function min;
 use function rename;
 use function stat;
@@ -46,6 +47,15 @@ class StoreProbe
 	/** how many of the next reads find a file cut in half */
 	public static int $torn = 0;
 	
+	/** where 0 or more, each write takes at most this many bytes, as on a full disk */
+	public static int $short = -1;
+	
+	/** whether rename() can replace a file here */
+	public static bool $renames = true;
+	
+	/** @var array<string, int> how often each real path was opened to be read */
+	public static array $reads = [];
+	
 	/** @var resource|null set by PHP */
 	public $context;
 	
@@ -58,6 +68,9 @@ class StoreProbe
 	protected int $at = 0;
 	
 	protected string $real = '';
+	
+	/** the bytes this handle wrote */
+	protected int $wrote = 0;
 	
 	/** the real path behind a probe URL */
 	public static function real(
@@ -76,6 +89,10 @@ class StoreProbe
 	{
 		$this->real = self::real($path);
 		$reads = str_contains($mode, 'r') && str_contains($mode, '+') === false;
+		if($reads)
+		{
+			self::$reads[$this->real] = (self::$reads[$this->real] ?? 0) + 1;
+		}
 		if($reads && self::$torn > 0 && file_exists($this->real))
 		{
 			self::$torn--;
@@ -113,7 +130,12 @@ class StoreProbe
 		string $data,
 	): int
 	{
-		return (int)fwrite($this->handle, $data);
+		// a full disk takes the first bytes of a file and then nothing more
+		$room = self::$short >= 0 ? max(0, self::$short - $this->wrote) : strlen($data);
+		$wrote = $room === 0 ? 0 : (int)fwrite($this->handle, substr($data, 0, $room));
+		$this->wrote+= $wrote;
+		
+		return $wrote;
 	}
 	
 	public function stream_eof(): bool
@@ -174,7 +196,8 @@ class StoreProbe
 	{
 		if(self::$locks)
 		{
-			return $this->handle !== null && flock($this->handle, $operation);
+			// PHP asks with no operation whether the stream locks at all
+			return $this->handle !== null && ($operation === 0 || flock($this->handle, $operation));
 		}
 		// fails as a file system without locks fails it: a missing file's error, never "held by another" (EWOULDBLOCK)
 		@fopen($this->real . '.absent' . DIRECTORY_SEPARATOR . 'none', 'r');
@@ -204,6 +227,6 @@ class StoreProbe
 		string $to,
 	): bool
 	{
-		return @rename(self::real($from), self::real($to));
+		return self::$renames && @rename(self::real($from), self::real($to));
 	}
 }

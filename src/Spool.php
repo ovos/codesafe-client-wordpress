@@ -38,8 +38,9 @@ use function time;
  * (take()), and none while APCu has less than MIN_FREE_SHARE of its memory
  * free: the site's own object cache comes first. After a retryable failure
  * a backoff key holds the next posts back for BACKOFF seconds, so a dead
- * codesafe costs a request an APCu write, not a connect timeout. NO APCu,
- * NO SPOOL — one post, as before.
+ * codesafe costs a request an APCu write, not a connect timeout. Without
+ * APCu there is no spool: each flush posts, and what it does not post is
+ * counted or lost.
  *
  * @author Marcin Gil <mg@ovos.at>
  */
@@ -97,6 +98,7 @@ class Spool
 	public function keep(
 		string $json,
 		?array &$evicted = null,
+		?int $at = null,
 	): bool
 	{
 		$evicted = [];
@@ -110,8 +112,15 @@ class Spool
 		{
 			return false;
 		}
-		// the time it was kept rides with it: past TTL it is handed back as expired, its content still there to count
-		apcu_store($this->key('slot:' . $tail), [$this->now(), $json], self::HOLD);
+		// the slot holds the bare batch an older copy of this class reads; the time it was kept rides in a key beside it
+		apcu_store($this->key('at:' . $tail), $at ?? $this->now(), self::HOLD);
+		// APCu may refuse the store under memory pressure: then the batch was not kept
+		if(apcu_store($this->key('slot:' . $tail), $json, self::HOLD) === false)
+		{
+			apcu_delete($this->key('at:' . $tail));
+			
+			return false;
+		}
 		
 		// past the bound the head moves over the oldest, and their slots go
 		// at once — left to HOLD, an outage's every batch would sit in APCu
@@ -125,6 +134,7 @@ class Spool
 			{
 				$key = $this->key('slot:' . $slot);
 				$gone = self::batchOf(apcu_fetch($key));
+				apcu_delete($this->key('at:' . $slot));
 				if(apcu_delete($key) && $gone !== null)
 				{
 					$evicted[] = $gone;
@@ -144,9 +154,11 @@ class Spool
 	 */
 	public function take(
 		?array &$expired = null,
+		?int &$at = null,
 	): ?string
 	{
 		$expired = [];
+		$at = null;
 		// a few slots at most: one that is gone or was passed over is skipped
 		for($tries = 0; $tries < self::MAX_BATCHES; $tries++)
 		{
@@ -162,16 +174,19 @@ class Spool
 				return null;
 			}
 			$held = apcu_fetch($this->key('slot:' . $slot));
-			apcu_delete($this->key('slot:' . $slot));
+			// the time it was first kept, handed back so a batch kept again keeps its hour
+			$at = $this->keptAt($held, apcu_fetch($this->key('at:' . $slot)));
+			apcu_delete([$this->key('slot:' . $slot), $this->key('at:' . $slot)]);
 			$json = self::batchOf($held);
 			if($json === null)
 			{
 				continue;
 			}
-			// a bare batch, kept by an older copy of this class, carries no time and still has its own APCu TTL
-			if(is_array($held) && $held[0] + self::TTL < $this->now())
+			// a batch an older copy of this class kept carries no time and still has its own APCu TTL
+			if($at !== null && $at + self::TTL < $this->now())
 			{
 				$expired[] = $json;
+				$at = null;
 				
 				continue;
 			}
@@ -208,7 +223,7 @@ class Spool
 		$tail = apcu_fetch($this->key('tail'));
 		for($slot = $this->head() + 1; is_int($tail) && $slot <= $tail; $slot++)
 		{
-			apcu_delete($this->key('slot:' . $slot));
+			apcu_delete([$this->key('slot:' . $slot), $this->key('at:' . $slot)]);
 		}
 		apcu_delete([$this->key('tail'), $this->key('head'), $this->key('backoff')]);
 	}
@@ -222,7 +237,21 @@ class Spool
 		return $total > 0 && (int)($info['avail_mem'] ?? 0) >= $total * self::MIN_FREE_SHARE;
 	}
 	
-	/** the batch a slot holds: `[kept at, batch]`, or the batch alone as an older copy of this class kept it; null for anything else */
+	/** when a slot's batch was kept: the key beside it, or the pair a build before that key kept; null for none */
+	protected function keptAt(
+		mixed $held,
+		mixed $at,
+	): ?int
+	{
+		if(is_int($at))
+		{
+			return $at;
+		}
+		
+		return is_array($held) && is_int($held[0] ?? null) ? $held[0] : null;
+	}
+	
+	/** the batch a slot holds: the batch alone, or `[kept at, batch]` as a build before the time key kept it; null for anything else */
 	protected static function batchOf(
 		mixed $held,
 	): ?string

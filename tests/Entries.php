@@ -6,11 +6,13 @@ namespace Tests;
 use Ovos\Codesafe\Checksums;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Entries as BaseEntries;
+use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\Scan;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use ReflectionMethod;
 
 use function array_column;
 use function array_diff;
@@ -1117,7 +1119,27 @@ class Entries extends Test
 	}
 	
 	/**
-	 * RULE: a retry further ahead than the five minutes this code puts one
+	 * RULE: a known set that is there but does not decode is exported again
+	 * as a missing one is, whatever version the option says it was written
+	 * for. Falsify: ask only whether the file is there — the watch stays
+	 * blind until the next core or plugin update.
+	 */
+	public function a32AnUnusableKnownSetIsExportedAgain(): bool
+	{
+		$entries = $this->entries();
+		$dir = $this->root . '/store-a32';
+		mkdir($dir, 0700, true);
+		$current = (new ReflectionMethod($entries, 'coreVersion'))->invoke($entries);
+		$GLOBALS['wp']['options'][BaseEntries::OPTION] = ['core' => $current, 'plugin' => Plugin::VERSION, 'retry' => time() - 1];
+		Prepend::writeKnown($dir, $current, Plugin::VERSION, []);
+		$whole = $entries->exportDue($dir);
+		file_put_contents($dir . DIRECTORY_SEPARATOR . Prepend::ENTRIES, Prepend::GUARD . '{"core":');
+		
+		return $whole === false && $entries->exportDue($dir) === true;
+	}
+	
+	/**
+	 * RULE: a retry further ahead than the five minutes this code puts on
 	 * was planted: the export and the drain are due; a retry within the five
 	 * minutes holds them, one in the past does not, and an empty queue is
 	 * never drained.

@@ -21,6 +21,7 @@ declare(strict_types=1);
 namespace Tests\Files;
 
 use Ovos\Codesafe\Shield\Prepend;
+use ReflectionProperty;
 
 use function array_keys;
 use function dirname;
@@ -29,6 +30,7 @@ use function getmypid;
 use function json_decode;
 use function json_encode;
 use function microtime;
+use function property_exists;
 use function str_repeat;
 use function usleep;
 
@@ -69,6 +71,11 @@ for($round = 0; $round < $rounds; $round++)
 			
 			break;
 		case 'queuer':
+			// each round is a request of its own: its one wait for the lock is its own too
+			if(property_exists(Prepend::class, 'queueWaited'))
+			{
+				(new ReflectionProperty(Prepend::class, 'queueWaited'))->setValue(null, false);
+			}
 			Prepend::queue($dir, ['shield_block', 'report ' . getmypid() . ':' . $round, ['rule' => 7]], ['ip' => '203.0.113.9']);
 			
 			break;

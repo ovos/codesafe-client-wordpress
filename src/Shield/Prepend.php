@@ -27,6 +27,7 @@ use function array_values;
 use function basename;
 use function bin2hex;
 use function class_exists;
+use function clearstatcache;
 use function constant;
 use function count;
 use function define;
@@ -34,17 +35,22 @@ use function defined;
 use function dirname;
 use function explode;
 use function fclose;
+use function fflush;
 use function file_get_contents;
 use function file_put_contents;
 use function filemtime;
+use function filesize;
 use function flock;
 use function fopen;
+use function fsync;
+use function ftruncate;
 use function function_exists;
+use function fwrite;
 use function get_site_option;
 use function glob;
+use function has_filter;
 use function hash_equals;
 use function hash_hmac;
-use function has_filter;
 use function header;
 use function headers_sent;
 use function http_response_code;
@@ -88,6 +94,7 @@ use function str_ireplace;
 use function str_replace;
 use function str_starts_with;
 use function strcspn;
+use function stream_get_meta_data;
 use function strlen;
 use function strpos;
 use function strtolower;
@@ -96,6 +103,7 @@ use function strtr;
 use function substr;
 use function time;
 use function trim;
+use function uniqid;
 use function unlink;
 use function usleep;
 use function var_export;
@@ -264,6 +272,12 @@ final class Prepend
 	/** the file queue() and drain() hold an exclusive lock on around their read and write of the queue; empty */
 	public const QUEUE_LOCK = 'shield-reports.lock';
 	
+	/** the file record() and forget() hold an exclusive lock on around their read and write of the seen list; empty */
+	public const SEEN_LOCK = 'entries-seen.lock';
+	
+	/** how long a record waits for the seen list's lock, ms, once a request: past it the record is written without it */
+	public const SEEN_WAIT_MS = 50;
+	
 	/** the queue a drainer took by rename, read and removed while it holds the lock */
 	public const QUEUE_CLAIM = 'shield-reports-claimed.php';
 	
@@ -282,6 +296,19 @@ final class Prepend
 	 */
 	public const TEMP_PATTERN = '~^(.+)\.[0-9a-f]{16}\.tmp\.php$~';
 	
+	/**
+	 * The temp replaceFile() writes the stub or the must-use file to: the
+	 * file's name without `.php` (the first group), 16 hex and `.tmp`, never
+	 * `.php`, so neither WordPress nor a server takes it for PHP
+	 */
+	public const STUB_TEMP_PATTERN = '~^(.+)\.[0-9a-f]{16}\.tmp$~';
+	
+	/** the names replaceFile()'s temps start with: the stubs' and the must-use file's, without `.php` */
+	public const STUB_STEMS = ['codesafe-shield', 'prepend', 'ovos-codesafe-shield'];
+	
+	/** the kernel's temp (`<ruleset>.<24 hex>.tmp`) and failed pull (`<ruleset>.failed`) beside a ruleset: the ruleset's name, then which */
+	public const KERNEL_FILE_PATTERN = '~^(shield-[0-9a-f]{24}\.json)\.(failed|[0-9a-f]{24}\.tmp)$~';
+	
 	/** a temp file older than this, seconds, is no writer at work: the next rewrite of the consent removes it */
 	public const TEMP_AGE = 60;
 	
@@ -293,6 +320,15 @@ final class Prepend
 	
 	/** the login cookie names the consent keeps, newest first: one for each host name a site URL built per request gives */
 	public const LOGIN_COOKIES_MAX = 8;
+	
+	/** whether this request waited for the queue's lock past QUEUE_WAIT_MS: a refusal waits once a request */
+	protected static bool $queueWaited = false;
+	
+	/** whether this request waited for the seen list's lock past SEEN_WAIT_MS: once a request */
+	protected static bool $seenWaited = false;
+	
+	/** @var array<string, true> the store files read unusable this request, by path: their retries are paid once */
+	protected static array $unusable = [];
 	
 	/** defined by run() so the plugins_loaded adapter knows the request was judged */
 	public const MARK = 'CODESAFE_SHIELD_PREPENDED';
@@ -465,46 +501,61 @@ final class Prepend
 		string $dir,
 	): void
 	{
+		if(PHP_SAPI === 'cli')
+		{
+			return;
+		}
+		// each step below fails alone: a throw costs that step, never the steps after it, and no
+		// function is called outside a step: any of them may be disabled
+		if(self::attempt(static fn(): bool => defined(self::RAN)) === true)
+		{
+			self::attempt(static fn() => self::recheck($dir));
+			
+			return;
+		}
+		// unmarked, the must-use stage judges again: a count twice, never a refusal lost
+		self::attempt(static fn(): bool => define(self::RAN, true));
+		$consent = self::attempt(static fn(): ?array => self::consent($dir));
+		if($consent === null)
+		{
+			return;
+		}
+		$ip = self::attempt(static fn(): string => self::clientIp($_SERVER, $consent['proxy_header'], $consent['proxies']))
+			?? self::attempt(static fn(): string => (string)($_SERVER['REMOTE_ADDR'] ?? '')) ?? '';
+		// WordPress's update working directories and uploads, before any rule: nothing honest runs a script there
+		$guard = self::attempt(static fn(): ?array => self::guard($_SERVER, $consent));
+		// the executed-file watch records whatever the Shield's boxes say, a signed-in
+		// request like any other, and whether the guard kept the file from running
+		self::attempt(static fn(): ?string => self::entry($dir, $_SERVER, $consent, null, $guard !== null && $guard['block']));
+		if($guard !== null)
+		{
+			if($guard['block'])
+			{
+				self::queueRefused($dir, [$guard['report']], $_SERVER, 403, $ip);
+				self::refuse(0, 403, 0, $guard['guard']);
+			}
+			// observed: queued with the status the request ends with, and the rules still judge it
+			$report = $guard['report'];
+			self::attempt(static fn() => register_shutdown_function(static fn() => self::queueAtEnd($dir, $report, $ip)));
+		}
+		self::attempt(static fn() => self::decide($dir, $consent, $ip));
+	}
+	
+	/**
+	 * One step of run(), its answer; null when it threw. The layer fails open
+	 * step by step: a guard that throws still leaves the rules to judge
+	 */
+	protected static function attempt(
+		callable $step,
+	): mixed
+	{
 		try
 		{
-			if(PHP_SAPI === 'cli')
-			{
-				return;
-			}
-			if(defined(self::RAN))
-			{
-				self::recheck($dir);
-				
-				return;
-			}
-			define(self::RAN, true);
-			$consent = self::consent($dir);
-			if($consent === null)
-			{
-				return;
-			}
-			$ip = self::clientIp($_SERVER, $consent['proxy_header'], $consent['proxies']);
-			// WordPress's update working directories and uploads, before any rule: nothing honest runs a script there
-			$guard = self::guard($_SERVER, $consent);
-			// the executed-file watch records whatever the Shield's boxes say, a signed-in
-			// request like any other, and whether the guard kept the file from running
-			self::entry($dir, $_SERVER, $consent, null, $guard !== null && $guard['block']);
-			if($guard !== null)
-			{
-				if($guard['block'])
-				{
-					self::queueRefused($dir, [$guard['report']], $_SERVER, 403, $ip);
-					self::refuse(0, 403, 0, $guard['guard']);
-				}
-				// observed: queued with the status the request ends with, and the rules still judge it
-				$report = $guard['report'];
-				register_shutdown_function(static fn() => self::queueAtEnd($dir, $report, $ip));
-			}
-			self::decide($dir, $consent, $ip);
+			return $step();
 		}
 		catch(Throwable)
 		{
-			// fail open: served as if the layer were not there
+			return null;
 		}
 	}
 	
@@ -551,31 +602,28 @@ final class Prepend
 	): void
 	{
 		// the mu-plugin stage runs inside WordPress, which defined ABSPATH; the prepend layer runs before it
-		$wordpress = defined('ABSPATH');
+		$wordpress = self::attempt(static fn(): bool => defined('ABSPATH')) === true;
 		// inside WordPress the plugins load after the must-use ones, but not while it installs (wp-activate.php, the
 		// installer, the upgrader): no adapter judges those requests, so this stage judges them as no one
-		$loads = $wordpress ? self::installing() === false : null;
+		$loads = $wordpress ? self::attempt(static fn(): bool => self::installing()) !== true : null;
 		$ran = false;
 		$left = false;
 		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $loads, $_REQUEST, $signedIn, $left);
 		if($judged === null)
 		{
-			if($ran && defined(self::JUDGED) === false)
+			if($ran)
 			{
-				define(self::JUDGED, true);
+				self::attempt(static fn(): bool => defined(self::JUDGED) || define(self::JUDGED, true));
 			}
 			// the must-use stage checks the cookie this layer cannot (recheck())
-			if($left && $wordpress === false && defined(self::DEFERRED) === false)
+			if($left && $wordpress === false)
 			{
-				define(self::DEFERRED, true);
+				self::attempt(static fn(): bool => defined(self::DEFERRED) || define(self::DEFERRED, true));
 			}
 			
 			return;
 		}
-		if(defined(self::MARK) === false)
-		{
-			define(self::MARK, true);
-		}
+		self::attempt(static fn(): bool => defined(self::MARK) || define(self::MARK, true));
 		$GLOBALS[self::STASH] = ['verdict' => $judged['verdict'], 'reports' => $judged['reports'], 'claimed' => false];
 		$verdict = $judged['verdict'];
 		if($verdict->isBlock() && $verdict->rule !== null)
@@ -640,6 +688,8 @@ final class Prepend
 			return null;
 		}
 		$loads = $wordpress ?? self::loadsWordPress($server, (string)($consent['root'] ?? ''));
+		// a consent init has not fed yet knows no prefix: a request with Basic credentials is then the adapter's on any path
+		$restKnown = self::restPrefixKnown($consent['rest_prefix'] ?? null) !== '';
 		$restPrefix = self::restPrefixOf($consent['rest_prefix'] ?? null);
 		$query = $get ?? self::queryOf($server);
 		// every report the kernel makes of the request: a block is one, an observe one for each rule that observed
@@ -677,7 +727,7 @@ final class Prepend
 		// the request whole — a direct hit on a plugin file is the request it exists for. A login cookie the
 		// must-use stage found to sign no one in defers nothing: the caller is anonymous
 		$cookie = $cookie && $signedIn !== false;
-		$deferred = $loads && ($cookie || (self::carriesBasicAuth($server) && self::isRest($server, $query, $post, $restPrefix)));
+		$deferred = $loads && ($cookie || (self::carriesBasicAuth($server) && ($restKnown === false || self::isRest($server, $query, $post, $restPrefix))));
 		// who WordPress will run it as is told only later for a deferred request, an XML-RPC call (inside each
 		// method) and a request with a token: another plugin may sign it in at determine_current_user on any
 		// URL, before init. So the rules for anyone are judged here and what depends on who waits for the
@@ -714,8 +764,9 @@ final class Prepend
 		{
 			return null;
 		}
-		$counting->count($verdict, $now);
-		$counting->report($verdict, $facts);
+		// a verdict reached stands: its count and its reports fail alone
+		self::attempt(static fn() => $counting->count($verdict, $now));
+		self::attempt(static fn() => $counting->report($verdict, $facts));
 		
 		return ['verdict' => $verdict, 'report' => $reports[0] ?? null, 'reports' => $reports];
 	}
@@ -774,7 +825,7 @@ final class Prepend
 			'rules' => $rules,
 			'proxy_header' => $header,
 			'proxies' => is_array($decoded['proxies'] ?? null) ? array_values(array_filter($decoded['proxies'], 'is_string')) : [],
-			'rest_prefix' => self::restPrefixOf($decoded['rest_prefix'] ?? null),
+			'rest_prefix' => self::restPrefixKnown($decoded['rest_prefix'] ?? null),
 			'seal' => self::sealOf($decoded['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($decoded['login_cookie'] ?? null),
 		];
@@ -808,7 +859,7 @@ final class Prepend
 			($current['rules'] ?? '') !== '' => $current['rules'],
 			is_string($consent['rules'] ?? null) && preg_match(self::RULES_PATTERN, $consent['rules']) === 1 => $consent['rules'],
 			($held = self::rulesetIn($dir)) !== '' => $held,
-			default => 'shield-' . bin2hex(random_bytes(12)) . '.json',
+			default => self::newRulesetName(),
 		};
 		$wanted = [
 			'detect' => $consent['detect'] === true,
@@ -825,7 +876,7 @@ final class Prepend
 			'rules' => $rules,
 			'proxy_header' => (string)($consent['proxy_header'] ?? ''),
 			'proxies' => array_values(array_filter((array)($consent['proxies'] ?? []), 'is_string')),
-			'rest_prefix' => self::restPrefixOf($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
+			'rest_prefix' => self::restPrefixKnown($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
 			'seal' => self::sealOf($consent['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
 		];
@@ -833,13 +884,42 @@ final class Prepend
 		{
 			return false;
 		}
-		if(self::write($dir . DIRECTORY_SEPARATOR . self::CONSENT, $wanted + ['written_at' => time()]) === false)
+		$path = $dir . DIRECTORY_SEPARATOR . self::CONSENT;
+		if(self::write($path, $wanted + ['written_at' => time()]) === false)
 		{
+			// a switch the owner turned off must not keep refusing: no consent judges nothing
+			if($current !== null && self::switchesOff($current, $wanted))
+			{
+				self::unlinked($path);
+				if(is_file($path))
+				{
+					@file_put_contents($path, '');
+				}
+			}
+			
 			return false;
 		}
 		self::prune($dir, $rules);
 		
 		return true;
+	}
+	
+	/**
+	 * Whether $wanted turns off a switch $current has on: the kill constant
+	 * set, or detection, blocking or the uploads guard switched off
+	 *
+	 * @param array<string, mixed> $current
+	 * @param array<string, mixed> $wanted
+	 */
+	protected static function switchesOff(
+		array $current,
+		array $wanted,
+	): bool
+	{
+		return ($wanted['kill'] === true && $current['kill'] !== true)
+			|| ($wanted['detect'] === false && $current['detect'] === true)
+			|| ($wanted['enforce'] === false && $current['enforce'] === true)
+			|| ($wanted['uploads_guard'] === false && $current['uploads_guard'] === true);
 	}
 	
 	/**
@@ -852,7 +932,7 @@ final class Prepend
 	{
 		$newest = '';
 		$at = -1;
-		foreach(glob($dir . DIRECTORY_SEPARATOR . 'shield-*.json') ?: [] as $path)
+		foreach(self::listed($dir . DIRECTORY_SEPARATOR . 'shield-*.json') as $path)
 		{
 			$name = basename($path);
 			$time = (int)@filemtime($path);
@@ -881,7 +961,7 @@ final class Prepend
 		{
 			if(is_file($dir . DIRECTORY_SEPARATOR . $rules))
 			{
-				foreach(glob($dir . DIRECTORY_SEPARATOR . 'shield-*.json') ?: [] as $path)
+				foreach(self::listed($dir . DIRECTORY_SEPARATOR . 'shield-*.json') as $path)
 				{
 					$name = basename($path);
 					if($name !== $rules && preg_match(self::RULES_PATTERN, $name) === 1)
@@ -890,17 +970,47 @@ final class Prepend
 					}
 				}
 			}
-			foreach(glob($dir . DIRECTORY_SEPARATOR . '*.tmp.php') ?: [] as $path)
+			// the kernel's own files beside a ruleset: a pruned one's temp and failed pull, the kept one's temp, once no
+			// writer can be at work; never the kept one's failed pull, which the kernel still reads
+			foreach(self::listed($dir . DIRECTORY_SEPARATOR . 'shield-*.json.*') as $path)
+			{
+				$name = basename($path);
+				if(preg_match(self::KERNEL_FILE_PATTERN, $name, $match) === 1 && ($match[1] !== $rules || $match[2] !== 'failed')
+					&& (int)@filemtime($path) < time() - self::TEMP_AGE)
+				{
+					self::unlinked($path);
+				}
+			}
+			self::pruneTemps($dir);
+		}
+		catch(Throwable)
+		{
+			// the store keeps a stale file: no request depends on it
+		}
+	}
+	
+	/**
+	 * Every data temp a writer left more than TEMP_AGE ago, removed: at a
+	 * rewrite of the consent and at the plugin's shutdown tick once a pull
+	 * interval. Never throws
+	 */
+	public static function pruneTemps(
+		string $dir,
+	): void
+	{
+		try
+		{
+			foreach(self::listed($dir . DIRECTORY_SEPARATOR . '*.tmp.php') as $path)
 			{
 				if(preg_match(self::TEMP_PATTERN, basename($path)) === 1 && (int)@filemtime($path) < time() - self::TEMP_AGE)
 				{
-					@unlink($path);
+					self::unlinked($path);
 				}
 			}
 		}
 		catch(Throwable)
 		{
-			// the store keeps a stale file: no request depends on it
+			// a stale temp runs no code: it waits for the next prune
 		}
 	}
 	
@@ -1071,7 +1181,15 @@ final class Prepend
 		return $lead . implode('/', $segments);
 	}
 	
-	/** a REST prefix as the consent keeps it: without its slashes, WordPress's default when there is none */
+	/** a REST prefix as the consent keeps it: without its slashes; '' while init has not told it (unknown, never WordPress's default) */
+	public static function restPrefixKnown(
+		mixed $prefix,
+	): string
+	{
+		return is_string($prefix) ? trim($prefix, '/') : '';
+	}
+	
+	/** a REST prefix as a request is told by: without its slashes, WordPress's default when there is none */
 	public static function restPrefixOf(
 		mixed $prefix,
 	): string
@@ -1664,9 +1782,12 @@ final class Prepend
 	 */
 	public static function read(
 		string $path,
+		int $tries = self::READ_TRIES,
 	): mixed
 	{
-		for($try = 1; $try <= self::READ_TRIES; $try++)
+		// a file found unusable once this request is read once more, not waited for again
+		$tries = isset(self::$unusable[$path]) ? 1 : $tries;
+		for($try = 1; $try <= $tries; $try++)
 		{
 			if(is_file($path) === false)
 			{
@@ -1679,11 +1800,23 @@ final class Prepend
 				$raw = substr($raw, strlen(self::GUARD));
 			}
 			$decoded = json_decode($raw, true);
-			if($decoded !== null || $try === self::READ_TRIES)
+			if($decoded !== null)
 			{
+				unset(self::$unusable[$path]);
+				
 				return $decoded;
 			}
-			usleep($try * 2000);
+			if($try >= $tries)
+			{
+				self::$unusable[$path] = true;
+				
+				return null;
+			}
+			// without a pause one more read at once, never a loop of them
+			if(self::pause($try * 2000) === false)
+			{
+				$tries = $try + 1;
+			}
 		}
 		
 		return null;
@@ -1709,22 +1842,149 @@ final class Prepend
 			return false;
 		}
 		$body = self::GUARD . $json;
-		$temp = $path . '.' . bin2hex(random_bytes(8)) . '.tmp.php';
-		if(@file_put_contents($temp, $body) !== false)
+		$temp = self::tempName($path, '.tmp.php');
+		// a temp that cannot be made or written whole leaves the target as it is: written in place it could be cut
+		if($temp === '' || self::writeWhole($temp, $body, basename($path) === self::CONSENT) === false)
 		{
-			for($try = 1; $try <= self::RENAME_TRIES; $try++)
+			self::unlinked($temp);
+			
+			return false;
+		}
+		for($try = 1; $try <= self::RENAME_TRIES; $try++)
+		{
+			if(self::moved($temp, $path))
 			{
-				if(@rename($temp, $path))
-				{
-					return true;
-				}
-				usleep($try * 1000);
+				unset(self::$unusable[$path]);
+				
+				return true;
+			}
+			// without a pause one try alone: tries at once would meet the same open file
+			if(self::pause($try * 1000) === false)
+			{
+				break;
 			}
 		}
-		$written = @file_put_contents($path, $body, LOCK_EX) !== false;
-		@unlink($temp);
+		// the rename keeps failing (Windows, a reader holds the file): the room is there, so in place, the temp gone first
+		self::unlinked($temp);
+		$written = self::writeInPlace($path, $body);
+		if($written)
+		{
+			unset(self::$unusable[$path]);
+		}
 		
 		return $written;
+	}
+	
+	/**
+	 * $body into a new file at $path, whole: false when it could not be made,
+	 * the bytes written or its size read back are not the body's, or, where
+	 * $sync asks and the file is a plain one, fsync() answered false. A
+	 * stream that is no plain file cannot be synced at all and is held to
+	 * the size alone, as where fsync() is missing
+	 */
+	public static function writeWhole(
+		string $path,
+		string $body,
+		bool $sync,
+	): bool
+	{
+		try
+		{
+			$handle = @fopen($path, 'xb');
+			if($handle === false)
+			{
+				return false;
+			}
+			try
+			{
+				$written = @fwrite($handle, $body);
+				$flushed = @fflush($handle);
+				$plain = (stream_get_meta_data($handle)['wrapper_type'] ?? '') === 'plainfile';
+				$synced = $sync === false || $plain === false || function_exists('fsync') === false || @fsync($handle);
+			}
+			finally
+			{
+				self::close($handle);
+			}
+			clearstatcache(true, $path);
+			
+			return $written === strlen($body) && $flushed && $synced && @filesize($path) === strlen($body);
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+	}
+	
+	/**
+	 * $body over the file at $path in place, under an exclusive lock asked
+	 * without blocking, a few times a few ms apart; on a store that cannot
+	 * lock at all (the lock fails with nobody holding it) without the lock.
+	 * False when another holds the lock past the tries, or the write fails
+	 */
+	protected static function writeInPlace(
+		string $path,
+		string $body,
+	): bool
+	{
+		try
+		{
+			$handle = @fopen($path, 'cb');
+			if($handle === false)
+			{
+				return false;
+			}
+			try
+			{
+				$locked = false;
+				for($try = 1; $try <= self::RENAME_TRIES; $try++)
+				{
+					$locked = function_exists('flock') && @flock($handle, LOCK_EX | LOCK_NB, $held);
+					// held by nobody: this store cannot lock, and waiting would not change that
+					if($locked || ($held ?? 0) !== 1 || self::pause($try * 1000) === false)
+					{
+						break;
+					}
+				}
+				if($locked === false && ($held ?? 0) === 1)
+				{
+					return false;
+				}
+				$written = @ftruncate($handle, 0) && @fwrite($handle, $body) === strlen($body) && @fflush($handle);
+				if($locked)
+				{
+					@flock($handle, LOCK_UN);
+				}
+				
+				return $written;
+			}
+			finally
+			{
+				self::close($handle);
+			}
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+	}
+	
+	/** a file removed where it is there; never throws */
+	protected static function unlinked(
+		string $path,
+	): void
+	{
+		try
+		{
+			if($path !== '' && is_file($path))
+			{
+				@unlink($path);
+			}
+		}
+		catch(Throwable)
+		{
+			// a temp left behind goes past TEMP_AGE
+		}
 	}
 	
 	/**
@@ -1767,7 +2027,7 @@ final class Prepend
 			$moved++;
 		}
 		$rules = self::rules($to);
-		$old = glob($from . DIRECTORY_SEPARATOR . 'shield*.json') ?: [];
+		$old = self::listed($from . DIRECTORY_SEPARATOR . 'shield*.json');
 		foreach($old as $path)
 		{
 			$name = basename($path);
@@ -1779,7 +2039,7 @@ final class Prepend
 			{
 				continue;
 			}
-			if($rules !== '' && is_file($rules) === false && @rename($path, $rules))
+			if($rules !== '' && is_file($rules) === false && self::moved($path, $rules))
 			{
 				$moved++;
 				
@@ -2143,13 +2403,16 @@ final class Prepend
 		array $judged,
 	): void
 	{
-		$path = $dir . DIRECTORY_SEPARATOR . self::SEEN;
-		$seen = self::seen($dir);
-		foreach($judged as $relative)
+		self::seenLocked($dir, static function() use ($dir, $judged): bool
 		{
-			unset($seen['paths'][$relative]);
-		}
-		self::write($path, ['paths' => $seen['paths'] === [] ? new stdClass : $seen['paths'], 'dropped' => 0]);
+			$seen = self::seen($dir);
+			foreach($judged as $relative)
+			{
+				unset($seen['paths'][$relative]);
+			}
+			
+			return self::write($dir . DIRECTORY_SEPARATOR . self::SEEN, ['paths' => $seen['paths'] === [] ? new stdClass : $seen['paths'], 'dropped' => 0]);
+		});
 	}
 	
 	/**
@@ -2171,9 +2434,59 @@ final class Prepend
 		bool $refused = false,
 	): ?array
 	{
+		$context = self::contextOf($server, null, $ip);
+		
+		return self::seenLocked($dir, static fn(): ?array => self::recorded($dir, $relative, $file, $context, $now, $refused));
+	}
+	
+	/**
+	 * $work under the seen list's lock (SEEN_LOCK): waited for SEEN_WAIT_MS
+	 * once a request, asked once after; past the wait, or on a store that
+	 * cannot lock, run without it
+	 *
+	 * @template T
+	 * @param callable(): T $work
+	 * @return ?T
+	 */
+	protected static function seenLocked(
+		string $dir,
+		callable $work,
+	): mixed
+	{
+		$wait = self::$seenWaited ? 0 : self::SEEN_WAIT_MS;
+		$done = false;
+		$answer = self::lockedQueue($dir, static function() use ($work, &$done): mixed
+		{
+			$done = true;
+			
+			return $work();
+		}, $wait, self::SEEN_LOCK);
+		if($done)
+		{
+			return $answer;
+		}
+		self::$seenWaited = true;
+		
+		return $work();
+	}
+	
+	/**
+	 * record()'s read, count and write of the seen list
+	 *
+	 * @param array<string, mixed> $context
+	 * @return ?array<string, mixed>
+	 */
+	protected static function recorded(
+		string $dir,
+		string $relative,
+		string $file,
+		array $context,
+		int $now,
+		bool $refused,
+	): ?array
+	{
 		$path = $dir . DIRECTORY_SEPARATOR . self::SEEN;
 		$seen = self::seen($dir);
-		$context = self::contextOf($server, null, $ip);
 		if(isset($seen['paths'][$relative]))
 		{
 			$seen['paths'][$relative]['n'] = (int)($seen['paths'][$relative]['n'] ?? 0) + 1;
@@ -2224,13 +2537,17 @@ final class Prepend
 			{
 				return;
 			}
-			$seen = self::seen($dir);
-			if(($seen['paths'][$relative]['context'] ?? null) !== $context)
+			self::seenLocked($dir, static function() use ($dir, $relative, $context, $status): bool
 			{
-				return;
-			}
-			$seen['paths'][$relative]['context']['status'] = $status;
-			self::write($dir . DIRECTORY_SEPARATOR . self::SEEN, $seen);
+				$seen = self::seen($dir);
+				if(($seen['paths'][$relative]['context'] ?? null) !== $context)
+				{
+					return false;
+				}
+				$seen['paths'][$relative]['context']['status'] = $status;
+				
+				return self::write($dir . DIRECTORY_SEPARATOR . self::SEEN, $seen);
+			});
 		}
 		catch(Throwable)
 		{
@@ -2254,19 +2571,83 @@ final class Prepend
 	{
 		$path = $at ?? $dir . DIRECTORY_SEPARATOR . self::STUB;
 		$source = self::source();
-		$marker = sprintf('%s v%d', self::STUB_MARKER, self::STUB_VERSION);
 		// beside the data the stub runs against __DIR__, elsewhere against the data's path: the scan holds it to the same rule
 		$store = $at === null || self::spelled(dirname($at)) === self::spelled($dir) ? '__DIR__' : var_export($dir, true);
-		if(is_file($path))
+		$text = self::stubText($source, $store);
+		// told apart by its whole text: another version keeps the marker and the call
+		if(is_file($path) && (string)@file_get_contents($path) === $text)
 		{
-			$existing = (string)file_get_contents($path);
-			if(str_contains($existing, $marker) && str_contains($existing, $source) && str_contains($existing, '::run(' . $store . ')'))
+			return $path;
+		}
+		
+		return self::replaceFile($path, $text) ? $path : '';
+	}
+	
+	/**
+	 * A file PHP runs (the stub, the must-use file, the uninstall's inert
+	 * stub) replaced whole: $text into a temp beside it that is no `.php`
+	 * (STUB_TEMP_PATTERN), checked whole and synced, then renamed over it.
+	 * On any failure the old file stays and the temp goes: written in place a
+	 * cut file would fail every request. Never throws
+	 */
+	public static function replaceFile(
+		string $path,
+		string $text,
+	): bool
+	{
+		$temp = self::tempName(dirname($path) . DIRECTORY_SEPARATOR . self::stemOf(basename($path)), '.tmp');
+		if($temp === '' || self::writeWhole($temp, $text, true) === false)
+		{
+			self::unlinked($temp);
+			
+			return false;
+		}
+		for($try = 1; $try <= self::RENAME_TRIES; $try++)
+		{
+			if(self::moved($temp, $path))
 			{
-				return $path;
+				return true;
+			}
+			if(self::pause($try * 1000) === false)
+			{
+				break;
+			}
+		}
+		self::unlinked($temp);
+		
+		return false;
+	}
+	
+	/** a file's name without its `.php`: what its temp is named after, so the temp never reads as PHP */
+	protected static function stemOf(
+		string $name,
+	): string
+	{
+		return str_ends_with(strtolower($name), '.php') ? substr($name, 0, -4) : $name;
+	}
+	
+	/**
+	 * The temps replaceFile() left in $dir (a request that died between the
+	 * write and the rename) removed once older than TEMP_AGE; how many.
+	 * Never throws
+	 */
+	public static function dropStubTemps(
+		string $dir,
+	): int
+	{
+		$dropped = 0;
+		foreach(self::listed(rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . '*.tmp') as $path)
+		{
+			// only past TEMP_AGE: a younger one may be a writer's between its write and its rename
+			if(preg_match(self::STUB_TEMP_PATTERN, basename($path), $match) === 1 && in_array($match[1], self::STUB_STEMS, true)
+				&& (int)@filemtime($path) < time() - self::TEMP_AGE)
+			{
+				self::unlinked($path);
+				$dropped++;
 			}
 		}
 		
-		return @file_put_contents($path, self::stubText($source, $store), LOCK_EX) === false ? '' : $path;
+		return $dropped;
 	}
 	
 	/** this file as the stub and the mu-plugin name it, with forward slashes on every OS */
@@ -2288,19 +2669,26 @@ final class Prepend
 	{
 		return "<?php\n"
 			. "// " . sprintf('%s v%d', self::STUB_MARKER, self::STUB_VERSION) . " — the Shield before WordPress (auto_prepend_file). Written by the\n"
-			. "// ovos codesafe plugin; safe to delete: PHP's prepend then points at nothing and the\n"
-			. "// plugin writes it again on its next request. Judges the request against the cached\n"
+			. "// ovos codesafe plugin. PHP's configuration names this file: while it does, every request\n"
+			. "// fails without it, so remove that line first. Judges the request against the cached\n"
 			. "// ruleset only if the plugin's Prepend.php is still where it was; fails open otherwise.\n"
-			. "\$ovosCodesafePrepend = '" . str_replace("'", "\\'", $source) . "';\n"
-			. "if(is_file(\$ovosCodesafePrepend))\n"
+			. "try\n"
 			. "{\n"
-			. "\t@include_once \$ovosCodesafePrepend;\n"
-			. "\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false))\n"
+			. "\t\$ovosCodesafePrepend = '" . str_replace("'", "\\'", $source) . "';\n"
+			. "\tif(is_file(\$ovosCodesafePrepend))\n"
 			. "\t{\n"
-			. "\t\t\\Ovos\\Codesafe\\Shield\\Prepend::run(" . $store . ");\n"
+			. "\t\t@include_once \$ovosCodesafePrepend;\n"
+			. "\t\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false))\n"
+			. "\t\t{\n"
+			. "\t\t\t\\Ovos\\Codesafe\\Shield\\Prepend::run(" . $store . ");\n"
+			. "\t\t}\n"
 			. "\t}\n"
 			. "}\n"
-			. "unset(\$ovosCodesafePrepend);\n";
+			. "catch(\\Throwable \$ovosCodesafeError)\n"
+			. "{\n"
+			. "\t// a plugin file half copied by an update: the request goes on unjudged\n"
+			. "}\n"
+			. "unset(\$ovosCodesafePrepend, \$ovosCodesafeError);\n";
 	}
 	
 	/**
@@ -2321,12 +2709,12 @@ final class Prepend
 	{
 		$path = rtrim($muDir, '/\\') . DIRECTORY_SEPARATOR . self::MU_PLUGIN;
 		$source = self::source();
-		$marker = sprintf('%s v%d', self::MU_MARKER, self::MU_VERSION);
-		$store = var_export($dir, true);
+		$text = self::muPluginText($source, var_export($dir, true));
 		if(is_file($path))
 		{
-			$existing = (string)file_get_contents($path);
-			if(str_contains($existing, $marker) && str_contains($existing, $source) && str_contains($existing, '::run(' . $store . ')'))
+			$existing = (string)@file_get_contents($path);
+			// told apart by its whole text: another version keeps the marker and the call
+			if($existing === $text)
 			{
 				return $path;
 			}
@@ -2340,7 +2728,7 @@ final class Prepend
 			return '';
 		}
 		
-		return @file_put_contents($path, self::muPluginText($source, $store), LOCK_EX) === false ? '' : $path;
+		return self::replaceFile($path, $text) ? $path : '';
 	}
 	
 	/**
@@ -2359,18 +2747,25 @@ final class Prepend
 			. " * Plugin Name: ovos codesafe Shield, early stage\n"
 			. " * Description: Judges anonymous requests against the Shield's rules before the other plugins load. Kept by the ovos codesafe plugin while its Shield is on.\n"
 			. " */\n"
-			. "// " . sprintf('%s v%d', self::MU_MARKER, self::MU_VERSION) . " — safe to delete: the plugin writes it again while its Shield is on.\n"
+			. "// " . sprintf('%s v%d', self::MU_MARKER, self::MU_VERSION) . " — the plugin writes it again while its Shield is on.\n"
 			. "// Does nothing once the plugin's Prepend.php is gone or the PHP is older than the plugin's.\n"
-			. "\$ovosCodesafeShield = '" . str_replace("'", "\\'", $source) . "';\n"
-			. "if(PHP_VERSION_ID >= 80300 && is_file(\$ovosCodesafeShield))\n"
+			. "try\n"
 			. "{\n"
-			. "\t@include_once \$ovosCodesafeShield;\n"
-			. "\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false))\n"
+			. "\t\$ovosCodesafeShield = '" . str_replace("'", "\\'", $source) . "';\n"
+			. "\tif(PHP_VERSION_ID >= 80300 && is_file(\$ovosCodesafeShield))\n"
 			. "\t{\n"
-			. "\t\t\\Ovos\\Codesafe\\Shield\\Prepend::run(" . $store . ");\n"
+			. "\t\t@include_once \$ovosCodesafeShield;\n"
+			. "\t\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false))\n"
+			. "\t\t{\n"
+			. "\t\t\t\\Ovos\\Codesafe\\Shield\\Prepend::run(" . $store . ");\n"
+			. "\t\t}\n"
 			. "\t}\n"
 			. "}\n"
-			. "unset(\$ovosCodesafeShield);\n";
+			. "catch(\\Throwable \$ovosCodesafeError)\n"
+			. "{\n"
+			. "\t// a plugin file half copied by an update: the request goes on unjudged\n"
+			. "}\n"
+			. "unset(\$ovosCodesafeShield, \$ovosCodesafeError);\n";
 	}
 	
 	/** the mu-plugin taken away — only one this plugin wrote, never another file by that name */
@@ -2393,10 +2788,11 @@ final class Prepend
 	 * a block only when the queue holds nothing else — codesafe's alarm reads
 	 * the blocks, a request may queue several observes, and the hits keep the
 	 * count of every one. Read, added to and written under the queue's lock
-	 * (lockedQueue()), so requests refused at once lose none of each other's;
-	 * where the lock cannot be had in QUEUE_WAIT_MS, or anything in here
-	 * throws (a host that disabled usleep(), a store that fails), this one
-	 * report is given up, never the request. Never throws
+	 * (lockedQueue()), so requests refused at once lose none of each other's.
+	 * A refusal's report ($refusal) waits for the lock QUEUE_WAIT_MS once a
+	 * request, and past the wait is written without it, as on a store that
+	 * cannot lock; an observe asks once and gives its report up while another
+	 * holds the lock, so it never writes over a refusal's. Never throws
 	 *
 	 * @param array{0: string, 1: string, 2: array} $report
 	 * @param array<string, int|string> $context the request's facts (contextOf())
@@ -2405,12 +2801,12 @@ final class Prepend
 		string $dir,
 		array $report,
 		array $context = [],
+		bool $refusal = true,
 	): void
 	{
 		try
 		{
-			$entry = ['kind' => $report[0], 'message' => $report[1], 'extra' => $report[2], 'context' => $context, 'at' => time()];
-			self::lockedQueue($dir, static fn(): bool => self::writeQueue($dir, [...self::queued($dir . DIRECTORY_SEPARATOR . self::QUEUE), $entry]), self::QUEUE_WAIT_MS);
+			self::enqueue($dir, [self::entryOf($report, $context)], $refusal);
 		}
 		catch(Throwable)
 		{
@@ -2419,9 +2815,9 @@ final class Prepend
 	}
 	
 	/**
-	 * A refusal's reports queued, each with the refused request's facts
-	 * (contextOf()), before refuse() sends it: whatever fails here costs the
-	 * reports, never the refusal. Never throws
+	 * A refusal's reports queued in one write, each with the refused
+	 * request's facts (contextOf()), before refuse() sends it: whatever fails
+	 * here costs the reports, never the refusal. Never throws
 	 *
 	 * @param list<array{0: string, 1: string, 2: array}> $reports
 	 * @param array<string, mixed> $server
@@ -2437,15 +2833,61 @@ final class Prepend
 		try
 		{
 			$context = self::contextOf($server, $status, $ip);
+			$entries = [];
+			foreach($reports as $report)
+			{
+				$entries[] = self::entryOf($report, $context);
+			}
+			self::enqueue($dir, $entries, true);
 		}
 		catch(Throwable)
 		{
 			// without its own facts a report would wear the draining request's: none is queued
+		}
+	}
+	
+	/**
+	 * One report as the queue holds it
+	 *
+	 * @param array{0: string, 1: string, 2: array} $report
+	 * @param array<string, mixed> $context
+	 * @return array<string, mixed>
+	 */
+	protected static function entryOf(
+		array $report,
+		array $context,
+	): array
+	{
+		return ['kind' => $report[0], 'message' => $report[1], 'extra' => $report[2], 'context' => $context, 'at' => time()];
+	}
+	
+	/**
+	 * $entries onto the queue under its lock: a refusal's past the one wait
+	 * a request has (QUEUE_WAIT_MS) without the lock, an observe's given up
+	 *
+	 * @param list<array<string, mixed>> $entries
+	 */
+	protected static function enqueue(
+		string $dir,
+		array $entries,
+		bool $refusal,
+	): void
+	{
+		$write = static fn(): bool => self::writeQueue($dir, [...self::queued($dir . DIRECTORY_SEPARATOR . self::QUEUE), ...$entries]);
+		// the request spent its wait already: the lock is asked once
+		$wait = $refusal && self::$queueWaited === false ? self::QUEUE_WAIT_MS : 0;
+		if(self::lockedQueue($dir, $write, $wait) !== null)
+		{
 			return;
 		}
-		foreach($reports as $report)
+		if($wait > 0)
 		{
-			self::queue($dir, $report, $context);
+			self::$queueWaited = true;
+		}
+		// a holder that does not let go (a frozen process) never costs a refusal its report
+		if($refusal)
+		{
+			$write();
 		}
 	}
 	
@@ -2495,15 +2937,22 @@ final class Prepend
 		string $dir,
 		callable $work,
 		int $waitMs,
+		string $name = self::QUEUE_LOCK,
 	): mixed
 	{
-		$lock = $dir . DIRECTORY_SEPARATOR . self::QUEUE_LOCK;
-		// a lock file another user made (PHP under a second account, a CLI run) still locks read-only
-		$handle = @fopen($lock, 'c');
-		$handle = $handle === false ? @fopen($lock, 'r') : $handle;
-		if($handle === false)
+		$lock = $dir . DIRECTORY_SEPARATOR . $name;
+		$handle = self::lockHandle($lock);
+		// a lock file that cannot be opened, or no flock(): a lock that never comes, so the work runs without it
+		if($handle === false || function_exists('flock') === false)
 		{
-			return null;
+			try
+			{
+				return $work();
+			}
+			finally
+			{
+				self::close($handle);
+			}
 		}
 		try
 		{
@@ -2519,11 +2968,11 @@ final class Prepend
 					
 					break;
 				}
-				if(microtime(true) >= $deadline)
+				// without a pause the lock is asked once
+				if(microtime(true) >= $deadline || self::pause(2000) === false)
 				{
 					return null;
 				}
-				usleep(2000);
 			}
 			try
 			{
@@ -2533,13 +2982,143 @@ final class Prepend
 			{
 				if($locked)
 				{
-					flock($handle, LOCK_UN);
+					@flock($handle, LOCK_UN);
 				}
 			}
 		}
 		finally
 		{
-			fclose($handle);
+			self::close($handle);
+		}
+	}
+	
+	/**
+	 * The queue's lock file, open; false where it cannot be opened. One
+	 * another user made (PHP under a second account, a CLI run) still locks
+	 * read-only
+	 *
+	 * @return resource|false
+	 */
+	protected static function lockHandle(
+		string $lock,
+	): mixed
+	{
+		try
+		{
+			if(function_exists('fopen') === false)
+			{
+				return false;
+			}
+			$handle = @fopen($lock, 'c');
+			
+			return $handle === false ? @fopen($lock, 'r') : $handle;
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+	}
+	
+	/** a handle closed where there is one; never throws */
+	protected static function close(
+		mixed $handle,
+	): void
+	{
+		try
+		{
+			if($handle !== false && $handle !== null && function_exists('fclose'))
+			{
+				@fclose($handle);
+			}
+		}
+		catch(Throwable)
+		{
+			// the handle goes with the request
+		}
+	}
+	
+	/** a pause of $micro microseconds; false where usleep() is missing or failed, and the caller does not wait */
+	protected static function pause(
+		int $micro,
+	): bool
+	{
+		try
+		{
+			if(function_exists('usleep') === false)
+			{
+				return false;
+			}
+			usleep($micro);
+			
+			return true;
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+	}
+	
+	/** rename(); false where it is missing or failed */
+	protected static function moved(
+		string $from,
+		string $to,
+	): bool
+	{
+		try
+		{
+			return function_exists('rename') && @rename($from, $to);
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+	}
+	
+	/**
+	 * The files glob() lists for $pattern; [] where it is missing or failed
+	 *
+	 * @return list<string>
+	 */
+	protected static function listed(
+		string $pattern,
+	): array
+	{
+		try
+		{
+			return function_exists('glob') ? (glob($pattern) ?: []) : [];
+		}
+		catch(Throwable)
+		{
+			return [];
+		}
+	}
+	
+	/** $path with 16 random hex and $suffix: a temp file beside it; '' where no random bytes can be had */
+	protected static function tempName(
+		string $path,
+		string $suffix,
+	): string
+	{
+		try
+		{
+			return $path . '.' . bin2hex(random_bytes(8)) . $suffix;
+		}
+		catch(Throwable)
+		{
+			return '';
+		}
+	}
+	
+	/** a ruleset name drawn at random (RULES_PATTERN); where no random bytes can be had, one from the clock and the process */
+	protected static function newRulesetName(): string
+	{
+		try
+		{
+			return 'shield-' . bin2hex(random_bytes(12)) . '.json';
+		}
+		catch(Throwable)
+		{
+			return 'shield-' . substr(md5(uniqid('', true) . microtime()), 0, 24) . '.json';
 		}
 	}
 	
@@ -2635,22 +3214,30 @@ final class Prepend
 		?string $ip = null,
 	): bool
 	{
-		$reports = self::claimAll();
-		if($reports === [])
+		// a shutdown function never throws: a throw here would stop the ones after it
+		try
+		{
+			$reports = self::claimAll();
+			if($reports === [])
+			{
+				return false;
+			}
+			if($status === null)
+			{
+				$code = http_response_code();
+				$status = is_int($code) ? $code : null;
+			}
+			foreach($reports as $report)
+			{
+				self::queue($dir, $report, self::contextOf($server ?? $_SERVER, $status, $ip), false);
+			}
+			
+			return true;
+		}
+		catch(Throwable)
 		{
 			return false;
 		}
-		if($status === null)
-		{
-			$code = http_response_code();
-			$status = is_int($code) ? $code : null;
-		}
-		foreach($reports as $report)
-		{
-			self::queue($dir, $report, self::contextOf($server ?? $_SERVER, $status, $ip));
-		}
-		
-		return true;
 	}
 	
 	/**
@@ -2669,7 +3256,7 @@ final class Prepend
 		try
 		{
 			$code = http_response_code();
-			self::queue($dir, $report, self::contextOf($_SERVER, is_int($code) ? $code : null, $ip));
+			self::queue($dir, $report, self::contextOf($_SERVER, is_int($code) ? $code : null, $ip), false);
 		}
 		catch(Throwable)
 		{
@@ -2788,51 +3375,58 @@ final class Prepend
 	): int
 	{
 		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
-		// the request with nothing to drain pays a stat, never the lock
-		if(is_file($path) === false)
+		$claim = $dir . DIRECTORY_SEPARATOR . self::QUEUE_CLAIM;
+		// the request with nothing to drain pays two stats, never the lock: a claim a drainer left counts too
+		if(is_file($path) === false && is_file($claim) === false)
 		{
 			return 0;
 		}
-		$taken = self::lockedQueue($dir, static function() use ($dir, $path, $limit): array
+		$handed = 0;
+		self::lockedQueue($dir, static function() use ($dir, $path, $claim, $limit, $report, &$handed): bool
 		{
-			$claim = $dir . DIRECTORY_SEPARATOR . self::QUEUE_CLAIM;
-			// a claim a drainer left behind, dying between its rename and its read: the oldest reports
-			$queued = self::queued($claim);
-			@unlink($claim);
+			// a claim a drainer left behind, dying between its rename and its last step: the oldest reports, read whatever it holds
+			$queued = self::attempt(static fn(): array => self::queued($claim)) ?? [];
+			$inPlace = false;
 			if(is_file($path))
 			{
-				if(@rename($path, $claim))
+				if(self::moved($path, $claim))
 				{
 					$queued = [...$queued, ...self::queued($claim)];
-					@unlink($claim);
 				}
 				else
 				{
 					// Windows refuses the rename while another process holds the file open: read and emptied in place, under the same lock
 					$queued = [...$queued, ...self::queued($path)];
-					self::write($path, []);
+					$inPlace = true;
 				}
 			}
-			if($limit > 0 && count($queued) > $limit)
+			$rest = $limit > 0 && count($queued) > $limit ? array_slice($queued, $limit) : [];
+			$queued = $rest === [] ? $queued : array_slice($queued, 0, $limit);
+			// the rest goes back first, behind what an older copy of this file, which takes no lock, queued meanwhile;
+			// where it cannot, every report is handed on now rather than lost with the claim
+			if($inPlace || $rest !== [])
 			{
-				// behind what an older copy of this file, which takes no lock, may have queued meanwhile
-				self::writeQueue($dir, [...array_slice($queued, $limit), ...self::queued($path)]);
-				$queued = array_slice($queued, 0, $limit);
+				$back = $inPlace ? $rest : [...$rest, ...self::queued($path)];
+				if(self::writeQueue($dir, $back) === false)
+				{
+					$queued = [...$queued, ...$rest];
+				}
 			}
+			foreach($queued as $entry)
+			{
+				if(is_array($entry) && is_string($entry['kind'] ?? null) && is_string($entry['message'] ?? null))
+				{
+					$extra = is_array($entry['extra'] ?? null) ? $entry['extra'] : [];
+					$extra['layer'] = 'prepend';
+					$report($entry['kind'], $entry['message'], $extra, is_array($entry['context'] ?? null) ? $entry['context'] : []);
+					$handed++;
+				}
+			}
+			// handed on first, then removed, an unusable claim too
+			self::unlinked($claim);
 			
-			return $queued;
+			return true;
 		}, 0);
-		$handed = 0;
-		foreach($taken ?? [] as $entry)
-		{
-			if(is_array($entry) && is_string($entry['kind'] ?? null) && is_string($entry['message'] ?? null))
-			{
-				$extra = is_array($entry['extra'] ?? null) ? $entry['extra'] : [];
-				$extra['layer'] = 'prepend';
-				$report($entry['kind'], $entry['message'], $extra, is_array($entry['context'] ?? null) ? $entry['context'] : []);
-				$handed++;
-			}
-		}
 		
 		return $handed;
 	}
@@ -3228,16 +3822,24 @@ final class Prepend
 	): void
 	{
 		$limited = $status === 429;
-		if(headers_sent() === false)
+		// nothing here may undo the refusal: a header that cannot be sent costs that header, the request still ends
+		try
 		{
-			http_response_code($limited ? 429 : 403);
-			header($guard === '' ? self::HEADER_RULE . ': ' . $ruleId : self::HEADER_GUARD . ': ' . $guard);
-			header(self::HEADER_LAYER . ': prepend');
-			header('Content-Type: text/plain; charset=UTF-8');
-			if($limited)
+			if(headers_sent() === false)
 			{
-				header('Retry-After: ' . max(1, $retryAfter));
+				$code = $limited ? 429 : 403;
+				header($guard === '' ? self::HEADER_RULE . ': ' . $ruleId : self::HEADER_GUARD . ': ' . $guard, true, $code);
+				header(self::HEADER_LAYER . ': prepend');
+				header('Content-Type: text/plain; charset=UTF-8');
+				if($limited)
+				{
+					header('Retry-After: ' . max(1, $retryAfter));
+				}
 			}
+		}
+		catch(Throwable)
+		{
+			// the status went with the first header, or the server's default stands
 		}
 		echo $limited ? 'Too Many Requests' : 'Forbidden';
 		exit;

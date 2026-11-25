@@ -653,8 +653,9 @@ class ShieldRest extends Test
 	/**
 	 * RULE: init, last, writes the site's REST prefix — rest_get_url_prefix()
 	 * with every filter in place — into the consent the early layers read,
-	 * only when it changed, and the plugin's own write before plugins_loaded
-	 * keeps it. Falsify: write it on every request — a file write per page
+	 * only when it changed (a consent never fed knows none, so the first init
+	 * writes even WordPress's default), and the plugin's own write before
+	 * plugins_loaded keeps it. Falsify: write it on every request — a file write per page
 	 * view; leave it to the early write — a custom prefix is lost every
 	 * request and the site's integrations are judged as anonymous.
 	 */
@@ -669,7 +670,7 @@ class ShieldRest extends Test
 		$again = Adapter::syncRestPrefix($this->dir);
 		$kept = Prepend::writeConsent($this->dir, $consent);
 		
-		return $none === false && $default === false
+		return $none === false && $default === true
 			&& $changed === true && $again === false
 			&& $kept === false
 			&& Prepend::consent($this->dir)['rest_prefix'] === 'api';

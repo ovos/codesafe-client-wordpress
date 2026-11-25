@@ -57,6 +57,7 @@ use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
 use const PHP_BINARY;
+use const PHP_OS_FAMILY;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 // the kernel file holds Store, Ruleset and Verdict beside Kernel: the adapter's require brings it
@@ -899,7 +900,8 @@ class ShieldLoginCookie extends Test
 			$command[] = '-d';
 			$command[] = 'auto_prepend_file=' . $stub;
 		}
-		$process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $this->dir, $environment);
+		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
+		$process = proc_open($command, [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $this->dir, $environment);
 		if(is_resource($process) === false)
 		{
 			return '';
