@@ -6,7 +6,8 @@ declare(strict_types=1);
  * php-cgi: the shim's functions and classes, the state the test wrote
  * (CODESAFE_MU_STATE: the site options, the user meta, the users table,
  * wp-config's constants, the site root, the mu-plugin; where given, whether
- * it is a network, its options, and the options whose read throws), a
+ * it is a network, its options, whether this is its main site, and the
+ * options whose read throws), a
  * users table behind $wpdb, ABSPATH, then the mu-plugin. What the request leaves for
  * plugins_loaded is printed: whether an early layer judged and passed it
  * (Prepend::JUDGED), stashed a verdict (Prepend::MARK), that verdict, the
@@ -18,9 +19,10 @@ $state = json_decode((string)file_get_contents((string)getenv('CODESAFE_MU_STATE
 require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 $GLOBALS['wp']['options'] = $state['options'];
 $GLOBALS['wp']['user_meta'] = $state['user_meta'];
-// a network, where the state says so, and its options
+// a network, where the state says so, its options, and whether this is its main site
 $GLOBALS['wp']['multisite'] = $state['multisite'] ?? false;
 $GLOBALS['wp']['site_options'] = $state['site_options'] ?? [];
+$GLOBALS['wp']['main_site'] = $state['main_site'] ?? true;
 // an option whose read throws, as a filter on it may
 foreach($state['throwing'] ?? [] as $name)
 {

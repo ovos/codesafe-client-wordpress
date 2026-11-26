@@ -306,6 +306,22 @@ class SenderDelivery extends Test
 	}
 	
 	/**
+	 * RULE: without a spool an unknown outcome still ends the flush's posts:
+	 * nothing backs off, so the request itself holds, and the batches after
+	 * it are counted, not posted. Falsify: let the unknown outcome back off
+	 * alone — without a spool nothing holds and the flush posts on, a
+	 * timeout a batch.
+	 */
+	public function b11WithoutASpoolAnUnknownOutcomeEndsTheFlushsPosts(): bool
+	{
+		$sender = $this->sender(answers: [[500, true]]);
+		$sender->queueBlocks(150);
+		$sender->flush();
+		
+		return count($sender->posted) === 1 && $this->over('shield_block') === 100;
+	}
+	
+	/**
 	 * RULE: a released flush starts no post past two seconds of posting: the
 	 * rest is kept. Read off a clock that moves 0.9 s a post, never the
 	 * machine's. Falsify: no time bound — the fourth body is posted at 2.7 s.
@@ -318,6 +334,27 @@ class SenderDelivery extends Test
 		$sender->flush();
 		
 		return count($sender->posted) === 3 && $this->sent([(string)$spool->take()]) === self::blocks(150, 199) && $spool->take() === null;
+	}
+	
+	/**
+	 * RULE: a released flush starts its one retry only where the retry,
+	 * after its pause, starts within two seconds of posting; past them the
+	 * batch is not paused for, and is kept or counted. Read off a clock that
+	 * moves 0.5 s, then 1.2 s, a post, never the machine's. Falsify: ask the
+	 * bound as the pause begins — the late retry starts at 2.2 s, and the
+	 * flush holds its worker four seconds, not three.
+	 */
+	public function b6ARetryStartsWithinTwoSecondsOfPostingOrNotAtAll(): bool
+	{
+		$early = $this->sender(answers: [[503, true]], step: 0.5);
+		$early->queueBlocks(10);
+		$early->flush();
+		$late = $this->sender(answers: [[503, true]], step: 1.2);
+		$late->queueBlocks(10);
+		$late->flush();
+		
+		return count($early->posted) === 2 && $early->paused === 1
+			&& count($late->posted) === 1 && $late->paused === 0 && $this->over('shield_block') === 10;
 	}
 	
 	/**

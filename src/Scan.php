@@ -2042,8 +2042,10 @@ class Scan
 		elseif(in_array($name, self::storeDataNames(), true)
 			|| (preg_match(Prepend::TEMP_PATTERN, $name, $temp) === 1 && in_array($temp[1], self::storeDataNames(), true)))
 		{
-			// behind the exit guard nothing runs, whatever follows it: a write cut short is no finding
-			if($content !== null && str_starts_with($content, Prepend::GUARD))
+			// behind the exit guard nothing runs, whatever follows it: a write cut short is no finding; nor is an
+			// empty file, which runs nothing: the plugin empties its consent where an off switch can neither be
+			// written nor the file removed
+			if($content !== null && ($content === '' || str_starts_with($content, Prepend::GUARD)))
 			{
 				$state['areas']['content']['verified']++;
 				

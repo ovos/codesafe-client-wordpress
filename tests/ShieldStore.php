@@ -545,6 +545,35 @@ class ShieldStore extends Test
 	}
 	
 	/**
+	 * RULE: an observe that meets the queue's lock held asks once and gives
+	 * its report up: it never waits, and the request's one wait stays a
+	 * refusal's, which still waits and writes past it. Read off the request's
+	 * own record of its wait, never a clock. Falsify: let an observe wait like
+	 * a refusal — it pays the half second at shutdown and spends the
+	 * request's wait.
+	 */
+	public function a23AnObserveAsksTheLockOnceAndGivesItsReportUp(): bool
+	{
+		$waited = new ReflectionProperty(BasePrepend::class, 'queueWaited');
+		$lock = fopen($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_LOCK, 'c');
+		flock($lock, LOCK_EX);
+		try
+		{
+			BasePrepend::queue($this->dir, [Verdict::KIND_OBSERVE, 'observe', ['rule' => 8]], [], false);
+			$observed = $waited->getValue();
+			BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'refusal', ['rule' => 7]]);
+			$refused = $waited->getValue();
+		}
+		finally
+		{
+			flock($lock, LOCK_UN);
+			fclose($lock);
+		}
+		
+		return $observed === false && $refused === true && $this->drainedMessages() === ['refusal'];
+	}
+	
+	/**
 	 * RULE: a claim a drainer left, with no queue beside it, is drained; one
 	 * that does not decode is removed. Falsify: return when no queue is
 	 * there — the claim waits for the next refusal; read the claim before
@@ -720,6 +749,32 @@ class ShieldStore extends Test
 		$served = $this->runCgi($cgi, $stub, $plugin, '/wp-content/plugins/some-plugin/run.php', [], self::BOT);
 		
 		return str_contains($served, 'Status: 403') && str_contains($served, 'X-Shield-Rule: 7') && str_contains($served, 'plugin ran') === false
+			&& is_file($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE) === false;
+	}
+	
+	/**
+	 * RULE: the guard's refusal stands whatever its report costs, as a rule's
+	 * does: on a store where every look at the queue's files throws, a script
+	 * staged under wp-content/upgrade/ is refused, its report lost. Through
+	 * php-cgi, behind a stub that catches every throw as the real one does.
+	 * Falsify: queue the guard's report outside queueRefused()'s own try —
+	 * the throw leaves run() before refuse() and the staged script runs.
+	 */
+	public function a2AStoreThatThrowsNeverCostsTheGuardsRefusal(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$root = $this->site();
+		$staged = $this->stage($root, 'wp-content/upgrade/some-plugin-a1b2c3/run.php', "<?php\necho 'staged ran';\n");
+		BasePrepend::writeConsent($this->dir, ['content' => $root . '/wp-content'] + self::ENFORCE);
+		$stub = $this->dir . DIRECTORY_SEPARATOR . 'probe-stub.php';
+		file_put_contents($stub, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-probe.file.php', true) . ";\n"
+			. "stream_wrapper_register(Tests\\Files\\StoreProbe::SCHEME, Tests\\Files\\StoreProbe::class);\nTests\\Files\\StoreProbe::\$throws = 'shield-reports';\n"
+			. "require " . var_export(BasePrepend::source(), true) . ";\n"
+			. "try\n{\n\tOvos\\Codesafe\\Shield\\Prepend::run(Tests\\Files\\StoreProbe::SCHEME . '://' . " . var_export($this->dir, true) . ");\n}\n"
+			. "catch(Throwable)\n{\n}\n");
+		$served = $this->runCgi($cgi, $stub, $staged, '/wp-content/upgrade/some-plugin-a1b2c3/run.php');
+		
+		return str_contains($served, 'Status: 403') && str_contains($served, 'X-Shield-Guard: upgrade_dir') && str_contains($served, 'staged ran') === false
 			&& is_file($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE) === false;
 	}
 	

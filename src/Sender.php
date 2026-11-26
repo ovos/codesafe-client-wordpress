@@ -1196,10 +1196,16 @@ class Sender
 		return self::cron();
 	}
 	
-	/** whether this flush may start no more posts: nobody waits, and POSTING_BOUND_MS of posting went by */
-	protected function late(): bool
+	/**
+	 * Whether this flush may start no more posts $ahead ms from now: nobody
+	 * waits, and POSTING_BOUND_MS of posting will have gone by
+	 */
+	protected function late(
+		int $ahead = 0,
+	): bool
 	{
-		return $this->postingSince !== null && $this->waits() === false && ($this->clock() - $this->postingSince) * 1000 >= self::POSTING_BOUND_MS;
+		return $this->postingSince !== null && $this->waits() === false
+			&& ($this->clock() - $this->postingSince) * 1000 + $ahead >= self::POSTING_BOUND_MS;
 	}
 	
 	/** the clock the posting time is read by, in seconds; the seam a test moves */
@@ -2079,8 +2085,9 @@ class Sender
 		
 		// once more, a moment later, where the visitor already has the page:
 		// a codesafe restart's blip passes here, only a longer outage reaches
-		// the spool; never without a pause, never past the posting time
-		if(self::retryable($status, $sent) && $released && $this->canPause() && $this->late() === false)
+		// the spool; never without a pause, and only where the retry starts,
+		// after its pause, within the posting time
+		if(self::retryable($status, $sent) && $released && $this->canPause() && $this->late(self::RETRY_DELAY_MS) === false)
 		{
 			$this->pause();
 			[$status, $sent] = $this->transmit($json);

@@ -706,13 +706,16 @@ class ShieldLoginCookie extends Test
 	 * directory, the prepend refuses it as no one; its files there but the
 	 * plugin switched off, as the upgrader leaves it for the swap, the prepend
 	 * leaves it and the must-use stage refuses it, or the must-use stage
-	 * alone does, one block queued; network-active on a multisite it waits.
-	 * A check that cannot be made, a function disabled or an option that
-	 * throws, leaves it waiting. A valid login cookie and Basic credentials on
-	 * REST wait in every one of these states, as they always did. Falsify:
-	 * leave the token to the adapter whatever the plugin's state — while an
-	 * update swaps the plugin nothing judges who calls, and the exploit
-	 * reaches every init hook.
+	 * alone does, one block queued; network-active on a multisite it waits
+	 * on the main site, while on another site, which has no adapter, the
+	 * must-use stage refuses it, or the prepend alone leaves it, unable to
+	 * tell the site before WordPress. A check that cannot be made, a function
+	 * disabled or an option that throws, leaves it waiting. A valid login
+	 * cookie and Basic credentials on REST wait in every one of these states,
+	 * as they always did. Falsify: leave the token to the adapter whatever
+	 * the plugin's state — while an update swaps the plugin nothing judges
+	 * who calls, and the exploit reaches every init hook; on a subsite the
+	 * same for good.
 	 */
 	public function aTokenWaitsOnlyForAnAdapterThatWillRun(): bool
 	{
@@ -742,7 +745,7 @@ class ShieldLoginCookie extends Test
 			$state = $this->dir . DIRECTORY_SEPARATOR . 'state-' . uniqid() . '.json';
 			file_put_contents($state, json_encode(['options' => ['siteurl' => self::SITE] + ($wp['options'] ?? []), 'user_meta' => ['8' => ['session_tokens' => $live]],
 				'users' => self::USERS, 'constants' => self::CONSTANTS, 'root' => $this->root, 'mu_plugin' => $muPlugin !== '' ? $muPlugin : $mu]
-				+ array_intersect_key($wp, ['multisite' => true, 'site_options' => true, 'throwing' => true])));
+				+ array_intersect_key($wp, ['multisite' => true, 'main_site' => true, 'site_options' => true, 'throwing' => true])));
 			$output = $this->runCgi($cgi, $stubbed ? $stub : '', $entry, $query, $cookie, $state, $headers, $ini);
 			$queued = [];
 			Prepend::drain($this->dir, static function(string $kind, string $message, array $extra) use (&$queued): void
@@ -774,9 +777,15 @@ class ShieldLoginCookie extends Test
 		$switchedOff = [$refused($run($token, $off)), $refused($run($token, $off, '', false)), $waits($run([], $off, '', true, $valid)),
 			$waits($run($basic, $off, '', true, '', 'rest_route=/fx/v1/save&action=fx_save')),
 			$waits($run($token, ['throwing' => ['active_plugins']] + $off)), $waits($run($token, $off, '', true, '', 'action=fx_save', ['disable_functions=dirname']))];
-		$network = $waits($run($token, ['options' => ['active_plugins' => []], 'multisite' => true, 'site_options' => ['active_sitewide_plugins' => [$active[0] => time()]]]));
+		$networked = ['options' => ['active_plugins' => []], 'multisite' => true, 'site_options' => ['active_sitewide_plugins' => [$active[0] => time()]]];
+		$network = $waits($run($token, $networked));
+		// another site of the network: no adapter there
+		$sub = ['main_site' => false] + $networked;
+		$subsite = [$refused($run($token, $sub)), $refused($run($token, $sub, '', false)), $waits($run($token, $sub, $idle)), $waits($run([], $sub, '', true, $valid)),
+			$waits($run($basic, $sub, '', true, '', 'rest_route=/fx/v1/save&action=fx_save'))];
 		
-		return $waiting && $gone && $goneCookie && $goneBasic && $goneUnchecked && $goneJudging && $offPrepend && $switchedOff === [true, true, true, true, true, true] && $network;
+		return $waiting && $gone && $goneCookie && $goneBasic && $goneUnchecked && $goneJudging && $offPrepend && $switchedOff === [true, true, true, true, true, true] && $network
+			&& $subsite === [true, true, true, true, true];
 	}
 	
 	// ---- helpers --------------------------------------------------------------

@@ -632,11 +632,23 @@ and a rule on a method is left to the adapter. The evidence of a request they
 passed is counted once WordPress has the user. They leave a token to the
 adapter only where one will run: before WordPress while the plugin's main file
 and its adapter are there, at the must-use stage also while WordPress loads the
-plugin, active for the site or the network. While WordPress updates the
-plugin, which it switches off and then replaces, they judge a token as no one,
-so a rule for anonymous visitors refuses it there; a request that passes the
-check and loses the plugin in the instant its directory is replaced is not
-covered.
+plugin, active for the site or the network, and on a network's main site only,
+the one site the adapter runs on. While WordPress updates the plugin, which it
+switches off and then replaces, and on a network's other sites, they judge a
+token as no one, so a rule for anonymous visitors refuses it there; a request
+that passes the check and loses the plugin in the instant its directory is
+replaced is not covered. Before WordPress only the files can be asked, so the
+other sites of a network are told at the must-use stage alone: where its file
+cannot be written, a token there is left to an adapter that does not run. The
+must-use stage reads the plugin's activation from WordPress's options as they
+stand when it runs: a plugin made active only by a filter that a must-use file
+loaded after it adds reads as switched off there, so its token calls are judged
+as no one and a rule for anonymous visitors refuses them. On a network the
+rules that ask who calls are judged on the main site only: on the other sites
+the early layers judge every request, but a request with a login cookie, or
+with Basic credentials to the REST API, meets only the rules for anyone there,
+and a rule on an XML-RPC method or on a REST route as WordPress matches it is
+judged by no one.
 The must-use plugin, which runs inside WordPress, treats every request
 whose login cookie may sign its caller in as this layer treats one to a file
 WordPress runs through, whatever the script — except while WordPress
@@ -979,7 +991,7 @@ root is walked into its folders too, `wp-content/cache` is walked, and
 | PHP in a hidden path (`.x.php`, `.well-known/…`) | high | the hidden drop — dotfile tool configs in vendored packages are recognised |
 | PHP in `wp-content` outside any plugin, theme, mu-plugin or upload path | high | `wp-content/strange/s.php`; WordPress' own `.l10n.php` translations are recognised while they return literals — a translation's name over code is a stranger too. A file there that only returns or assigns data — Breeze's `breeze-config/`, WP-Optimize's `wpo-cache/config/`, Cache Enabler's `settings/cache-enabler/`, each behind a guard — is `inert_php` (info) |
 | PHP under uploads or in `wp-content` that stops before any code runs: its first statement is `__halt_compiler()`, or an `exit` / `die` that is bare or takes a literal | info | `inert_php` — the data files plugins keep under PHP names (AIOS's firewall settings, a W3 Total Cache config); an exit after other code, a conditional one or `exit(system(…))` is no guard |
-| this plugin's own store (`wp-content/ovos-codesafe/`, the legacy `ovos-console/`, a `CODESAFE_STORE_DIR` inside `wp-content`) and its mu-plugin, held against what the plugin writes: the prepend stub and the mu-plugin byte for byte, the data files by their exit guard and JSON body | urgent / high | `store_modified` — urgent for the stub and the mu-plugin, which run on every request, high for a data file; verified files are silent and any other PHP in the store is a stranger |
+| this plugin's own store (`wp-content/ovos-codesafe/`, the legacy `ovos-console/`, a `CODESAFE_STORE_DIR` inside `wp-content`) and its mu-plugin, held against what the plugin writes: the prepend stub and the mu-plugin byte for byte, the data files by their exit guard and JSON body; an empty data file runs nothing and is silent (the plugin empties its consent file where it can neither rewrite nor remove it) | urgent / high | `store_modified` — urgent for the stub and the mu-plugin, which run on every request, high for a data file; verified files are silent and any other PHP in the store is a stranger |
 | a drop-in (`object-cache.php`, `advanced-cache.php`, `db.php`, `wp-cache-config.php`, Autoptimize's `autoptimize_404_handler.php`) with none of its known plugins installed and no vendor header | high | the shell disguised as a cache config — a drop-in with a vendor header or an installed owner is listed as `info`, and read for the code shapes below all the same |
 | a plugin data directory (`wflogs`, `w3tc-config`, `updraft`, …) whose plugin is not installed | high | listed and never descended: the directory is the finding |
 | must-use plugins, drop-ins with an owner, `install.php` | info / high | listed for the operator (this plugin's own mu-plugin is verified instead); `install.php` on a live site is high |
@@ -1218,7 +1230,8 @@ was planted, never opened, and closes at once (see *Times the plugin keeps*).
 
 Reports leave at the end of the request in batches of at most 50 events and
 256 KB: four posts at most once the visitor has the page (php-fpm, and
-LiteSpeed's PHP), none started after two seconds of posting, and one each
+LiteSpeed's PHP), none started after two seconds of posting, a retry
+included, and one each
 time the request sends while the visitor's connection still waits for them
 (mod_php, CGI). WordPress's cron (`wp-cron.php`, unless `ALTERNATE_WP_CRON`
 is on) keeps nobody waiting and posts as a released page does. What a

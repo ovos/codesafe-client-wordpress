@@ -5,6 +5,7 @@ namespace Tests;
 
 use Closure;
 use ErrorException;
+use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Redactor;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
@@ -618,11 +619,15 @@ class Prepend extends Test
 	 * files, which are there, and leaves the token; the must-use stage also
 	 * asks whether WordPress loads the plugin: active for the site or for the
 	 * network leaves it, switched off refuses it, an option that throws
-	 * leaves it. A token left is said so, for the must-use stage to ask
-	 * again; a refusal is not. A login cookie and Basic credentials on REST
-	 * wait in every one of these states. Falsify: ask whether an adapter runs
-	 * for the cookie too — an editor signed in while the plugin updates is
-	 * refused as no one.
+	 * leaves it. On a network only the main site has an adapter: on another
+	 * site the must-use stage refuses a network-active plugin's token, which
+	 * the prepend, before WordPress, cannot tell and leaves. A token left is
+	 * said so, for the must-use stage to ask again; a refusal is not. A login
+	 * cookie and Basic credentials on REST wait in every one of these states.
+	 * Falsify: ask whether an adapter runs for the cookie too — an editor
+	 * signed in while the plugin updates is refused as no one; read
+	 * network-active as an adapter on every site — a token on a subsite skips
+	 * every rule that asks who calls.
 	 */
 	public function aTokenIsNoOneWhereNoAdapterWillRun(): bool
 	{
@@ -666,6 +671,11 @@ class Prepend extends Test
 			$GLOBALS['wp']['multisite'] = true;
 			$GLOBALS['wp']['site_options']['active_sitewide_plugins'] = ['ovos-codesafe/' . BasePrepend::MAIN_FILE => time()];
 			$asked[] = $state(true, null);
+			// a network's other site: the must-use stage, then the prepend
+			$GLOBALS['wp']['main_site'] = false;
+			$asked[] = $state(true, null);
+			$asked[] = $state(null, null);
+			$GLOBALS['wp']['main_site'] = true;
 			$GLOBALS['wp']['multisite'] = false;
 			$GLOBALS['wp']['filters']['option_active_plugins'] = [static fn(): never => throw new RuntimeException('unreadable')];
 			$asked[] = $state(true, null);
@@ -675,7 +685,7 @@ class Prepend extends Test
 			$GLOBALS['wp'] = $saved;
 		}
 		
-		return $told === [$refused, $refused, $left, $left] && $asked === [$left, $left, $refused, $left, $left];
+		return $told === [$refused, $refused, $left, $left] && $asked === [$left, $left, $refused, $left, $refused, $left, $left];
 	}
 	
 	/**
@@ -683,10 +693,13 @@ class Prepend extends Test
 	 * are both there, measured from the plugin's directory, and, asked inside
 	 * WordPress, where WordPress loads the plugin: listed active for the site
 	 * under whatever directory name, or for the whole network; a plugin whose
-	 * file only ends in the same letters is another. An option that throws
+	 * file only ends in the same letters is another. On a network only the
+	 * main site has an adapter, active for the network or for the site alone,
+	 * as Config tells where the plugin builds one. An option that throws
 	 * throws, which the layer reads as an adapter that runs. Falsify: ask for
 	 * Adapter.php alone — while an update has taken the main file away the
-	 * early layer still leaves a token to an adapter that never runs.
+	 * early layer still leaves a token to an adapter that never runs; read
+	 * network-active as an adapter on every site — a subsite has none.
 	 */
 	public function theAdapterRunsWhereItsFilesAreAndWordPressLoadsThePlugin(): bool
 	{
@@ -712,6 +725,21 @@ class Prepend extends Test
 			$otherNetwork = BasePrepend::adapterRuns(true, $plugin);
 			$GLOBALS['wp']['site_options']['active_sitewide_plugins']['ovos-codesafe/' . BasePrepend::MAIN_FILE] = time();
 			$network = BasePrepend::adapterRuns(true, $plugin);
+			// a network's other site, the plugin active for the network, then for that site as well
+			$GLOBALS['wp']['main_site'] = false;
+			$subsite = BasePrepend::adapterRuns(true, $plugin);
+			$GLOBALS['wp']['options']['active_plugins'] = ['ovos-codesafe/' . BasePrepend::MAIN_FILE];
+			$subsiteActive = BasePrepend::adapterRuns(true, $plugin);
+			// the answer is Config's, where the plugin builds its adapter: a single site, a network's main site, another site
+			$agrees = [];
+			foreach([[false, true], [true, true], [true, false]] as [$isNetwork, $isMain])
+			{
+				$GLOBALS['wp']['multisite'] = $isNetwork;
+				$GLOBALS['wp']['main_site'] = $isMain;
+				$agrees[] = BasePrepend::adapterRuns(true, $plugin) === (new Config())->ownsSharedStore();
+			}
+			$GLOBALS['wp']['main_site'] = true;
+			$GLOBALS['wp']['multisite'] = true;
 			unlink($adapter);
 			$noAdapter = $both();
 			file_put_contents($adapter, "<?php\n");
@@ -738,6 +766,7 @@ class Prepend extends Test
 		
 		// this plugin's own files, where the layer measures them
 		return $files && $none === false && $active && $lookalike === false && $otherNetwork === false && $network
+			&& $subsite === false && $subsiteActive === false && $agrees === [true, true, true]
 			&& $noAdapter === [false, false] && $noMain === [false, false] && $threw && BasePrepend::adapterRuns(false);
 	}
 	

@@ -360,6 +360,28 @@ class Scan extends Test
 	}
 	
 	/**
+	 * RULE: a data file of the store that is empty runs nothing and is no
+	 * finding: the plugin empties its consent in place where an off switch
+	 * cannot be written and the file cannot be removed. One that holds
+	 * anything but its guard is still HIGH. Falsify: ask an empty file for
+	 * the guard — the plugin's own emptied consent reads as a data file
+	 * without its exit guard.
+	 */
+	public function a7aAnEmptiedDataFileOfTheStoreIsNoFinding(): bool
+	{
+		$own = ['store' => $this->roots['content'] . '/ovos-codesafe', 'stub' => $this->roots['content'] . '/ovos-codesafe',
+			'legacy' => $this->roots['content'] . '/ovos-console'];
+		mkdir($own['store'], 0700, true);
+		Prepend::writeConsent($own['store'], ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => $this->root]);
+		file_put_contents($own['store'] . '/' . Prepend::CONSENT, '');
+		$this->write($own['store'] . '/' . Prepend::QUEUE, ' ');
+		$walked = $this->walk($own);
+		
+		return $this->verdict($walked, 'ovos-codesafe/' . Prepend::CONSENT) === ''
+			&& $this->verdict($walked, 'ovos-codesafe/' . Prepend::QUEUE) === 'store_modified high';
+	}
+	
+	/**
 	 * RULE: a stub is what the tokenizer reads as an opener, comments and
 	 * whitespace, and an optional closer — a `//` comment ended by a bare CR,
 	 * a closer inside a comment followed by HTML, and a `#[` attribute line

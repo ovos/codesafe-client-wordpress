@@ -64,6 +64,7 @@ use function is_array;
 use function is_dir;
 use function is_file;
 use function is_int;
+use function is_main_site;
 use function is_multisite;
 use function is_object;
 use function is_scalar;
@@ -174,8 +175,8 @@ catch(Throwable)
  *   after this layer, makes it a user's (isRest(), by the REST prefix the
  *   plugin keeps in the consent). A token another plugin may sign in waits
  *   for the adapter only while one will run (adapterRuns()): while WordPress
- *   updates the plugin, its files gone or the plugin switched off, the token
- *   is judged as no one;
+ *   updates the plugin, its files gone or the plugin switched off, and on a
+ *   network's sites but the main one, the token is judged as no one;
  * - every file it reads or writes but the stub and the kernel's ruleset
  *   begins with `<?php exit; ?>` (GUARD), and the ruleset's name is drawn at
  *   random: the directory's .htaccess is read by Apache alone (1.0.3);
@@ -581,8 +582,9 @@ final class Prepend
 	 * WordPress for a login cookie it could not check, having a ruleset to
 	 * judge it by, is checked here, inside WordPress, and decided whole when
 	 * the cookie signs no one in; one it left for a token is decided whole,
-	 * the token as no one, when WordPress will not load the plugin and so no
-	 * adapter will judge it (adapterRuns()). Nothing for a request a layer
+	 * the token as no one, when no adapter will judge it: WordPress will not
+	 * load the plugin, or this is a network's site other than the main one
+	 * (adapterRuns()). Nothing for a request a layer
 	 * judged already, or one the cookie signs in: the adapter judges that one
 	 * as its user
 	 */
@@ -595,8 +597,8 @@ final class Prepend
 			return;
 		}
 		$deferred = defined(self::DEFERRED);
-		// a token the prepend left to the adapter is judged here as no one when WordPress will not load the plugin, as while
-		// it updates it; a check that throws reads as a plugin that loads
+		// a token the prepend left to the adapter is judged here as no one where no adapter runs: WordPress will not load the
+		// plugin, as while it updates it, or a network's other site; a check that throws reads as an adapter that runs
 		$token = $deferred === false && defined(self::TOKEN_LEFT) && self::attempt(static fn(): bool => self::adapterRuns(true)) === false;
 		if($deferred === false && $token === false)
 		{
@@ -775,8 +777,9 @@ final class Prepend
 		// adapter, which reads the caller WordPress holds at plugins_loaded; but for the code an XML-RPC call
 		// runs before its method, which runs as no one
 		$xmlrpc = $loads && self::isXmlRpc($server);
-		// a token waits only for an adapter that will run: while WordPress updates the plugin none does, and the token is no
-		// one here, as on a plugin's own file. Asked only for a token; a check that throws reads as an adapter that runs
+		// a token waits only for an adapter that will run: while WordPress updates the plugin none does, nor on a network's
+		// other site, and the token is no one here, as on a plugin's own file. Asked only for a token; a check that throws
+		// reads as an adapter that runs
 		$token = $loads && $deferred === false && $xmlrpc === false && self::carriesToken($server)
 			&& ($adapter ?? self::attempt(static fn(): bool => self::adapterRuns($wordpress === true))) !== false;
 		$known = ($deferred || $xmlrpc || $token) === false;
@@ -3609,12 +3612,14 @@ final class Prepend
 	/**
 	 * Whether the plugin's adapter will judge this request at plugins_loaded:
 	 * the plugin's main file and its Adapter.php are there, measured from
-	 * this file's own place, and, asked inside WordPress ($inside), WordPress
-	 * loads the plugin: active for the site, or on a network for every site.
-	 * While WordPress updates the plugin neither holds: the upgrader switches
-	 * it off, then replaces its directory. Before WordPress only the files can
-	 * be asked. A missing function throws, which the layer reads as an
-	 * adapter that runs. $plugin stands in for the plugin's directory
+	 * this file's own place, and, asked inside WordPress ($inside), this is
+	 * no network's other site, where the plugin builds no adapter
+	 * (Config::ownsSharedStore()), and WordPress loads the plugin: active for
+	 * the site, or on a network for every site. While WordPress updates the
+	 * plugin neither holds: the upgrader switches it off, then replaces its
+	 * directory. Before WordPress only the files can be asked. A missing
+	 * function throws, which the layer reads as an adapter that runs. $plugin
+	 * stands in for the plugin's directory
 	 */
 	public static function adapterRuns(
 		bool $inside,
@@ -3632,6 +3637,11 @@ final class Prepend
 		if($inside === false)
 		{
 			return true;
+		}
+		// on a network the plugin builds its adapter on the main site alone: the test Config::ownsSharedStore() makes
+		if(is_multisite() && is_main_site() === false)
+		{
+			return false;
 		}
 		// what wp-settings.php loads the plugins from, through the same filters, the entry told by its main file: the
 		// directory may be a link of another name, and this file is included by its resolved path
