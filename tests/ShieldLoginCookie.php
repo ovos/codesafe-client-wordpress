@@ -15,6 +15,8 @@ use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 
+use function array_intersect_key;
+use function base64_encode;
 use function basename;
 use function bin2hex;
 use function copy;
@@ -41,6 +43,7 @@ use function proc_open;
 use function random_bytes;
 use function rawurlencode;
 use function realpath;
+use function rename;
 use function rmdir;
 use function scandir;
 use function str_contains;
@@ -649,9 +652,9 @@ class ShieldLoginCookie extends Test
 	 * upgrader define WP_INSTALLING, and no plugin loads after the must-use
 	 * ones) is no one there — rule 41 for anonymous callers refuses it, its
 	 * block queued; WordPress's own wp_installing() is asked where it is
-	 * there. The same token on index.php, where the plugins load, is left to
-	 * the adapter, which reads the caller WordPress holds at plugins_loaded.
-	 * Falsify: take WordPress for loading its plugins on every script it
+	 * there. The same token on index.php, where the plugins load and this one
+	 * is active, is left to the adapter, which reads the caller WordPress
+	 * holds at plugins_loaded. Falsify: take WordPress for loading its plugins on every script it
 	 * runs — the token on wp-activate.php waits for an adapter that never
 	 * runs, and no rule that asks who calls judges it; ignore wp_installing()
 	 * — WordPress's own answer goes unheard.
@@ -672,7 +675,8 @@ class ShieldLoginCookie extends Test
 		$state = function(bool $installing) use ($mu): string
 		{
 			$path = $this->dir . DIRECTORY_SEPARATOR . ($installing ? 'installing' : 'running') . '.json';
-			file_put_contents($path, json_encode(['options' => ['siteurl' => self::SITE], 'user_meta' => [], 'users' => self::USERS,
+			// the plugin active, as WordPress lists it
+			file_put_contents($path, json_encode(['options' => ['siteurl' => self::SITE, 'active_plugins' => ['ovos-codesafe/' . Prepend::MAIN_FILE]], 'user_meta' => [], 'users' => self::USERS,
 				'constants' => self::CONSTANTS + ($installing ? ['WP_INSTALLING' => true] : []), 'root' => $this->root, 'mu_plugin' => $mu]));
 			
 			return $path;
@@ -693,7 +697,109 @@ class ShieldLoginCookie extends Test
 			&& str_contains($upgraded, 'Status: 403') && str_contains($upgraded, 'X-Shield-Rule: 41');
 	}
 	
+	/**
+	 * RULE: through php-cgi, with a copy of the plugin as WordPress keeps it
+	 * and both early layers including the copy: a token waits for the
+	 * adapter only where one will run. The plugin's files there and the
+	 * plugin active, rule 41 for anonymous callers leaves the token to
+	 * plugins_loaded; its main file gone, as while an update replaces the
+	 * directory, the prepend refuses it as no one; its files there but the
+	 * plugin switched off, as the upgrader leaves it for the swap, the prepend
+	 * leaves it and the must-use stage refuses it, or the must-use stage
+	 * alone does, one block queued; network-active on a multisite it waits.
+	 * A check that cannot be made, a function disabled or an option that
+	 * throws, leaves it waiting. A valid login cookie and Basic credentials on
+	 * REST wait in every one of these states, as they always did. Falsify:
+	 * leave the token to the adapter whatever the plugin's state — while an
+	 * update swaps the plugin nothing judges who calls, and the exploit
+	 * reaches every init hook.
+	 */
+	public function aTokenWaitsOnlyForAnAdapterThatWillRun(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$prepend = $this->stagedPlugin();
+		$main = dirname($prepend, 3) . DIRECTORY_SEPARATOR . Prepend::MAIN_FILE;
+		$store = var_export($this->dir, true);
+		$stub = $this->dir . DIRECTORY_SEPARATOR . Prepend::STUB;
+		file_put_contents($stub, Prepend::stubText($prepend, $store));
+		mkdir($this->dir . DIRECTORY_SEPARATOR . 'mu-plugins');
+		$mu = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins' . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN;
+		file_put_contents($mu, Prepend::muPluginText($prepend, $store));
+		// a must-use plugin that does nothing: the prepend stands alone
+		$idle = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins' . DIRECTORY_SEPARATOR . 'idle.php';
+		file_put_contents($idle, "<?php\n");
+		$entry = $this->root . '/index.php';
+		file_put_contents($entry, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'mu-stage.file.php', true) . ";\n");
+		$live = [hash('sha256', self::TOKEN) => ['expiration' => time() + 3600]];
+		$active = ['ovos-codesafe/' . Prepend::MAIN_FILE];
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer x'];
+		$basic = ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('editor:abcd efgh ijkl mnop qrst uvwx')];
+		$valid = self::name() . '=' . rawurlencode($this->editor(time() + 3600));
+		// one request: the stub unless the must-use stage stands alone, the site's options and network, what was queued
+		$run = function(array $headers, array $wp, string $muPlugin = '', bool $stubbed = true, string $cookie = '', string $query = 'action=fx_save',
+			array $ini = []) use ($cgi, $stub, $mu, $entry, $live): array
+		{
+			$state = $this->dir . DIRECTORY_SEPARATOR . 'state-' . uniqid() . '.json';
+			file_put_contents($state, json_encode(['options' => ['siteurl' => self::SITE] + ($wp['options'] ?? []), 'user_meta' => ['8' => ['session_tokens' => $live]],
+				'users' => self::USERS, 'constants' => self::CONSTANTS, 'root' => $this->root, 'mu_plugin' => $muPlugin !== '' ? $muPlugin : $mu]
+				+ array_intersect_key($wp, ['multisite' => true, 'site_options' => true, 'throwing' => true])));
+			$output = $this->runCgi($cgi, $stubbed ? $stub : '', $entry, $query, $cookie, $state, $headers, $ini);
+			$queued = [];
+			Prepend::drain($this->dir, static function(string $kind, string $message, array $extra) use (&$queued): void
+			{
+				$queued[] = [$kind, $extra['rule'] ?? 0, $extra['authed'] ?? null];
+			});
+			
+			return [$output, $queued];
+		};
+		$refused = static fn(array $run): bool => str_contains($run[0], 'Status: 403') && str_contains($run[0], 'X-Shield-Rule: 41')
+			&& $run[1] === [[Verdict::KIND_BLOCK, 41, false]];
+		$waits = static fn(array $run): bool => str_contains($run[0], 'Status: 403') === false && str_contains($run[0], '"plugins":true,"judged":false,"mark":false')
+			&& $run[1] === [];
+		$on = ['options' => ['active_plugins' => $active]];
+		$off = ['options' => ['active_plugins' => ['another/another.php']]];
+		
+		$waiting = $waits($run($token, $on));
+		// the main file gone: the prepend has no adapter to leave the token to
+		rename($main, $main . '.gone');
+		$gone = $refused($run($token, $on));
+		$goneCookie = $waits($run([], $on, '', true, $valid));
+		$goneBasic = $waits($run($basic, $on, '', true, '', 'rest_route=/fx/v1/save&action=fx_save'));
+		// the check cannot be made where dirname() is disabled: the token waits, while the layers still judge
+		$goneUnchecked = $waits($run($token, $on, '', true, '', 'action=fx_save', ['disable_functions=dirname']));
+		$goneJudging = $refused($run([], $on, '', true, '', 'action=fx_save', ['disable_functions=dirname']));
+		rename($main . '.gone', $main);
+		// the files there, the plugin switched off
+		$offPrepend = $waits($run($token, $off, $idle));
+		$switchedOff = [$refused($run($token, $off)), $refused($run($token, $off, '', false)), $waits($run([], $off, '', true, $valid)),
+			$waits($run($basic, $off, '', true, '', 'rest_route=/fx/v1/save&action=fx_save')),
+			$waits($run($token, ['throwing' => ['active_plugins']] + $off)), $waits($run($token, $off, '', true, '', 'action=fx_save', ['disable_functions=dirname']))];
+		$network = $waits($run($token, ['options' => ['active_plugins' => []], 'multisite' => true, 'site_options' => ['active_sitewide_plugins' => [$active[0] => time()]]]));
+		
+		return $waiting && $gone && $goneCookie && $goneBasic && $goneUnchecked && $goneJudging && $offPrepend && $switchedOff === [true, true, true, true, true, true] && $network;
+	}
+	
 	// ---- helpers --------------------------------------------------------------
+	
+	/**
+	 * A copy of the plugin below the test's directory, as WordPress keeps it
+	 * in its plugins directory: the main file and the Shield's four files the
+	 * early layers and the adapter load. The copy's Prepend.php, as the stub
+	 * and the must-use file name it
+	 */
+	protected function stagedPlugin(): string
+	{
+		$source = dirname(__DIR__);
+		$plugin = $this->dir . DIRECTORY_SEPARATOR . 'plugins' . DIRECTORY_SEPARATOR . 'ovos-codesafe';
+		$shield = 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR;
+		mkdir($plugin . DIRECTORY_SEPARATOR . $shield, 0700, true);
+		foreach([Prepend::MAIN_FILE, $shield . 'Prepend.php', $shield . 'Kernel.php', $shield . 'Wordpress.php', $shield . 'Adapter.php'] as $file)
+		{
+			copy($source . DIRECTORY_SEPARATOR . $file, $plugin . DIRECTORY_SEPARATOR . $file);
+		}
+		
+		return str_replace('\\', '/', $plugin . DIRECTORY_SEPARATOR . $shield . 'Prepend.php');
+	}
 	
 	/** the site's login cookie name, as WordPress defines it from the site URL */
 	protected static function name(): string
@@ -869,12 +975,13 @@ class ShieldLoginCookie extends Test
 	}
 	
 	/**
-	 * One GET through php-cgi with no php.ini, the stub as auto_prepend_file
-	 * unless $stub is '', the cookie, the query and the request headers given
-	 * (as CGI names them, HTTP_*), and the fake WordPress's state: what it
-	 * printed, headers and body
+	 * One GET through php-cgi with no php.ini but the $ini settings given, the
+	 * stub as auto_prepend_file unless $stub is '', the cookie, the query and
+	 * the request headers given (as CGI names them, HTTP_*), and the fake
+	 * WordPress's state: what it printed, headers and body
 	 *
 	 * @param array<string, string> $headers
+	 * @param list<string> $ini
 	 */
 	protected function runCgi(
 		string $cgi,
@@ -884,6 +991,7 @@ class ShieldLoginCookie extends Test
 		string $cookie,
 		string $state,
 		array $headers = [],
+		array $ini = [],
 	): string
 	{
 		$environment = ['GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $script, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?' . $query,
@@ -899,6 +1007,11 @@ class ShieldLoginCookie extends Test
 		{
 			$command[] = '-d';
 			$command[] = 'auto_prepend_file=' . $stub;
+		}
+		foreach($ini as $setting)
+		{
+			$command[] = '-d';
+			$command[] = $setting;
 		}
 		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
 		$process = proc_open($command, [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $this->dir, $environment);

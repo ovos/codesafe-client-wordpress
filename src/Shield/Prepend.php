@@ -46,6 +46,7 @@ use function fsync;
 use function ftruncate;
 use function function_exists;
 use function fwrite;
+use function get_option;
 use function get_site_option;
 use function glob;
 use function has_filter;
@@ -63,6 +64,7 @@ use function is_array;
 use function is_dir;
 use function is_file;
 use function is_int;
+use function is_multisite;
 use function is_object;
 use function is_scalar;
 use function is_string;
@@ -170,7 +172,10 @@ catch(Throwable)
  *   (loadsWordPress()); a REST request carrying Basic credentials is judged
  *   the same way — an application password, which WordPress checks only
  *   after this layer, makes it a user's (isRest(), by the REST prefix the
- *   plugin keeps in the consent);
+ *   plugin keeps in the consent). A token another plugin may sign in waits
+ *   for the adapter only while one will run (adapterRuns()): while WordPress
+ *   updates the plugin, its files gone or the plugin switched off, the token
+ *   is judged as no one;
  * - every file it reads or writes but the stub and the kernel's ruleset
  *   begins with `<?php exit; ?>` (GUARD), and the ruleset's name is drawn at
  *   random: the directory's .htaccess is read by Apache alone (1.0.3);
@@ -333,11 +338,23 @@ final class Prepend
 	/** defined by run() so the plugins_loaded adapter knows the request was judged */
 	public const MARK = 'CODESAFE_SHIELD_PREPENDED';
 	
-	/** defined by run() as it starts: of the prepend and the mu-plugin, the first judges and the second only checks a login cookie the first left to WordPress (recheck()) */
+	/**
+	 * defined by run() as it starts: of the prepend and the mu-plugin, the first judges and the second only checks
+	 * what the first left to WordPress, a login cookie or a token (recheck())
+	 */
 	public const RAN = 'CODESAFE_SHIELD_RAN';
 	
 	/** defined by run() before WordPress when it left a request to WordPress for a login cookie it cannot check */
 	public const DEFERRED = 'CODESAFE_SHIELD_DEFERRED';
+	
+	/**
+	 * defined by run() before WordPress when a token left who calls to the adapter while the plugin's files were there:
+	 * the must-use stage judges the request whole when WordPress will not load the plugin
+	 */
+	public const TOKEN_LEFT = 'CODESAFE_SHIELD_TOKEN_LEFT';
+	
+	/** the plugin's main file, beside src/: WordPress's lists of active plugins name it after the plugin's directory */
+	public const MAIN_FILE = 'ovos-codesafe.php';
 	
 	/** defined by run() when it judged the request and passed it: judged again at plugins_loaded, a rate rule would count it twice */
 	public const JUDGED = 'CODESAFE_SHIELD_JUDGED';
@@ -563,25 +580,35 @@ final class Prepend
 	 * The mu-plugin's call after the prepend's: a request the prepend left to
 	 * WordPress for a login cookie it could not check, having a ruleset to
 	 * judge it by, is checked here, inside WordPress, and decided whole when
-	 * the cookie signs no one in. Nothing for a request a layer judged
-	 * already, or one the cookie signs in: the adapter judges that one as its
-	 * user
+	 * the cookie signs no one in; one it left for a token is decided whole,
+	 * the token as no one, when WordPress will not load the plugin and so no
+	 * adapter will judge it (adapterRuns()). Nothing for a request a layer
+	 * judged already, or one the cookie signs in: the adapter judges that one
+	 * as its user
 	 */
 	protected static function recheck(
 		string $dir,
 	): void
 	{
-		if(defined(self::DEFERRED) === false || defined('ABSPATH') === false || defined(self::MARK) || defined(self::JUDGED))
+		if(defined('ABSPATH') === false || defined(self::MARK) || defined(self::JUDGED))
+		{
+			return;
+		}
+		$deferred = defined(self::DEFERRED);
+		// a token the prepend left to the adapter is judged here as no one when WordPress will not load the plugin, as while
+		// it updates it; a check that throws reads as a plugin that loads
+		$token = $deferred === false && defined(self::TOKEN_LEFT) && self::attempt(static fn(): bool => self::adapterRuns(true)) === false;
+		if($deferred === false && $token === false)
 		{
 			return;
 		}
 		$consent = self::consent($dir);
 		// the switches read again before the database: one may have changed after the prepend read them
-		if($consent === null || $consent['kill'] || $consent['detect'] === false || self::loginCookieSignsIn($_COOKIE, $_SERVER, $consent) !== false)
+		if($consent === null || $consent['kill'] || $consent['detect'] === false || ($deferred && self::loginCookieSignsIn($_COOKIE, $_SERVER, $consent) !== false))
 		{
 			return;
 		}
-		self::decide($dir, $consent, self::clientIp($_SERVER, $consent['proxy_header'], $consent['proxies']), false);
+		self::decide($dir, $consent, self::clientIp($_SERVER, $consent['proxy_header'], $consent['proxies']), $deferred ? false : null, $token ? false : null);
 	}
 	
 	/**
@@ -589,8 +616,9 @@ final class Prepend
 	 * report queued, an observe's reports stashed for the adapter to claim (or
 	 * queued at shutdown), a pass marked judged. $signedIn is the login cookie's check
 	 * made already; inside WordPress the judge makes it otherwise, and before
-	 * WordPress a request left to WordPress for its login cookie is marked for
-	 * the must-use stage
+	 * WordPress a request left to WordPress for its login cookie, or for a
+	 * token, is marked for the must-use stage. $adapter is whether the
+	 * plugin's adapter will judge the request, asked already (judge())
 	 *
 	 * @param array{proxy_header: string, proxies: list<string>, login_cookie: string} $consent
 	 */
@@ -599,6 +627,7 @@ final class Prepend
 		array $consent,
 		string $ip,
 		?bool $signedIn = null,
+		?bool $adapter = null,
 	): void
 	{
 		// the mu-plugin stage runs inside WordPress, which defined ABSPATH; the prepend layer runs before it
@@ -608,7 +637,8 @@ final class Prepend
 		$loads = $wordpress ? self::attempt(static fn(): bool => self::installing()) !== true : null;
 		$ran = false;
 		$left = false;
-		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $loads, $_REQUEST, $signedIn, $left);
+		$waits = false;
+		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $loads, $_REQUEST, $signedIn, $left, $adapter, $waits);
 		if($judged === null)
 		{
 			if($ran)
@@ -619,6 +649,11 @@ final class Prepend
 			if($left && $wordpress === false)
 			{
 				self::attempt(static fn(): bool => defined(self::DEFERRED) || define(self::DEFERRED, true));
+			}
+			// and whether WordPress loads the plugin, which only the files tell here
+			if($waits && $wordpress === false)
+			{
+				self::attempt(static fn(): bool => defined(self::TOKEN_LEFT) || define(self::TOKEN_LEFT, true));
 			}
 			
 			return;
@@ -662,6 +697,9 @@ final class Prepend
 	 *     request is judged whole; true leaves a request carrying one to the adapter; null makes the check here where
 	 *     WordPress runs ($wordpress true), once there is a ruleset to judge by, and leaves it to the adapter before
 	 * @param ?bool $left set: whether a login cookie left the request to WordPress, judged here by the rules for anyone alone
+	 * @param ?bool $adapter whether the plugin's adapter will judge the request at plugins_loaded: false judges a token as no
+	 *     one here; null asks adapterRuns(), only for a request with a token, inside WordPress where $wordpress is true
+	 * @param ?bool $waits set: whether a token left the request to the adapter, judged here by the rules for anyone alone
 	 * @return ?array{verdict: Verdict, report: ?array{0: string, 1: string, 2: array}, reports: list<array{0: string, 1: string, 2: array}>}
 	 */
 	public static function judge(
@@ -678,10 +716,13 @@ final class Prepend
 		?array $request = null,
 		?bool $signedIn = null,
 		?bool &$left = null,
+		?bool $adapter = null,
+		?bool &$waits = null,
 	): ?array
 	{
 		$judged = false;
 		$left = false;
+		$waits = false;
 		$consent ??= self::consent($dir);
 		if($consent === null || $consent['kill'] || $consent['detect'] === false || self::ready() === false)
 		{
@@ -733,10 +774,15 @@ final class Prepend
 		// URL, before init. So the rules for anyone are judged here and what depends on who waits for the
 		// adapter, which reads the caller WordPress holds at plugins_loaded; but for the code an XML-RPC call
 		// runs before its method, which runs as no one
-		$known = ($deferred || ($loads && (self::isXmlRpc($server) || self::carriesToken($server)))) === false;
+		$xmlrpc = $loads && self::isXmlRpc($server);
+		// a token waits only for an adapter that will run: while WordPress updates the plugin none does, and the token is no
+		// one here, as on a plugin's own file. Asked only for a token; a check that throws reads as an adapter that runs
+		$token = $loads && $deferred === false && $xmlrpc === false && self::carriesToken($server)
+			&& ($adapter ?? self::attempt(static fn(): bool => self::adapterRuns($wordpress === true))) !== false;
+		$known = ($deferred || $xmlrpc || $token) === false;
 		// an XML-RPC call is no one until a method signs its caller in, a cookie or Basic credentials included: what runs
 		// before the method — every plugin's init hook — runs as no one, and a rule naming no XML-RPC method is judged so here
-		$standing = $loads && self::isXmlRpc($server) && self::stands() ? ['standing' => ['authed' => false, 'can' => static fn(string $capability): bool => false]] : [];
+		$standing = $xmlrpc && self::stands() ? ['standing' => ['authed' => false, 'can' => static fn(string $capability): bool => false]] : [];
 		// before WordPress: no user (the request is anonymous here) and no nonce check — a
 		// virtual patch that needs one only observes
 		$facts = Facts::fromServer($server, $post, static fn(): string => (string)file_get_contents('php://input'), false, ...$standing,
@@ -757,6 +803,9 @@ final class Prepend
 		// nowhere yet; a junk nonce must not turn a block into an observe here
 		if($verdict->reason === Verdict::REASON_UNANSWERED && $loads)
 		{
+			// left for a token: the must-use stage asks again whether an adapter will run (recheck())
+			$waits = $token;
+			
 			return null;
 		}
 		$judged = true;
@@ -3555,6 +3604,44 @@ final class Prepend
 		}
 		
 		return defined('WP_INSTALLING') && (bool)constant('WP_INSTALLING');
+	}
+	
+	/**
+	 * Whether the plugin's adapter will judge this request at plugins_loaded:
+	 * the plugin's main file and its Adapter.php are there, measured from
+	 * this file's own place, and, asked inside WordPress ($inside), WordPress
+	 * loads the plugin: active for the site, or on a network for every site.
+	 * While WordPress updates the plugin neither holds: the upgrader switches
+	 * it off, then replaces its directory. Before WordPress only the files can
+	 * be asked. A missing function throws, which the layer reads as an
+	 * adapter that runs. $plugin stands in for the plugin's directory
+	 */
+	public static function adapterRuns(
+		bool $inside,
+		string $plugin = '',
+	): bool
+	{
+		$plugin = $plugin !== '' ? $plugin : dirname(__DIR__, 2);
+		foreach([self::MAIN_FILE, 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Adapter.php'] as $file)
+		{
+			if(is_file($plugin . DIRECTORY_SEPARATOR . $file) === false)
+			{
+				return false;
+			}
+		}
+		if($inside === false)
+		{
+			return true;
+		}
+		// what wp-settings.php loads the plugins from, through the same filters, the entry told by its main file: the
+		// directory may be a link of another name, and this file is included by its resolved path
+		$named = static fn(mixed $entry): bool => is_string($entry) && str_ends_with('/' . $entry, '/' . self::MAIN_FILE);
+		if(array_filter((array)get_option('active_plugins', []), $named) !== [])
+		{
+			return true;
+		}
+		
+		return is_multisite() && array_filter(array_keys((array)get_site_option('active_sitewide_plugins', [])), $named) !== [];
 	}
 	
 	/**

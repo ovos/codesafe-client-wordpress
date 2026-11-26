@@ -629,7 +629,14 @@ and leave the rest to the adapter the same way: a plugin that signs the token
 in as WordPress determines the user has done so by `plugins_loaded`; an XML-RPC call they judge as no one, so a rule that names no
 XML-RPC method and a listed address refuse it there, before any plugin's code,
 and a rule on a method is left to the adapter. The evidence of a request they
-passed is counted once WordPress has the user.
+passed is counted once WordPress has the user. They leave a token to the
+adapter only where one will run: before WordPress while the plugin's main file
+and its adapter are there, at the must-use stage also while WordPress loads the
+plugin, active for the site or the network. While WordPress updates the
+plugin, which it switches off and then replaces, they judge a token as no one,
+so a rule for anonymous visitors refuses it there; a request that passes the
+check and loses the plugin in the instant its directory is replaced is not
+covered.
 The must-use plugin, which runs inside WordPress, treats every request
 whose login cookie may sign its caller in as this layer treats one to a file
 WordPress runs through, whatever the script — except while WordPress

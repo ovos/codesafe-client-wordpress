@@ -18,6 +18,7 @@ use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 use ReflectionClass;
 use ReflectionProperty;
+use RuntimeException;
 use Tests\Files\StoreProbe;
 use Throwable;
 
@@ -103,6 +104,8 @@ use const PHP_OS_FAMILY;
 require_once __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Adapter.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-probe.file.php';
+// the WordPress the must-use stage asks whether it loads the plugin
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 
 /**
  * The auto_prepend_file layer, without WordPress: a temp store directory holds
@@ -605,6 +608,137 @@ class Prepend extends Test
 		
 		return $front === null && ($file['verdict'] ?? null)?->isBlock() === true && (int)$file['verdict']->rule['id'] === 0
 			&& ($plain['verdict'] ?? null)?->isBlock() === true && (int)$plain['verdict']->rule['id'] === 0;
+	}
+	
+	/**
+	 * RULE: a token waits for the adapter only where one will run, and only a
+	 * token. Told no adapter will run, the early layer judges a token as no
+	 * one, before WordPress and at the must-use stage: rule 36 for anonymous
+	 * callers refuses it. Told nothing, the prepend asks the plugin's own
+	 * files, which are there, and leaves the token; the must-use stage also
+	 * asks whether WordPress loads the plugin: active for the site or for the
+	 * network leaves it, switched off refuses it, an option that throws
+	 * leaves it. A token left is said so, for the must-use stage to ask
+	 * again; a refusal is not. A login cookie and Basic credentials on REST
+	 * wait in every one of these states. Falsify: ask whether an adapter runs
+	 * for the cookie too — an editor signed in while the plugin updates is
+	 * refused as no one.
+	 */
+	public function aTokenIsNoOneWhereNoAdapterWillRun(): bool
+	{
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+			'contract' => 1,
+			'dialect' => 're2-2026',
+			'project' => 'harness',
+			'rules' => [['id' => 36, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null,
+				'who' => 'anonymous', 'conditions' => [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']]]],
+		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		$root = $this->site();
+		BasePrepend::writeConsent($this->dir, ['root' => $root] + self::ENFORCE);
+		$query = ['fx_hook' => 'evil'];
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer eyJhbGciOiJIUzI1NiJ9.e30.x'] + $this->server('Mozilla/5.0', '/?fx_hook=evil', $root . '/index.php');
+		$basic = ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('x:y')] + $this->server('Mozilla/5.0', '/wp-json/fx/v1/save?fx_hook=evil', $root . '/index.php');
+		$cookie = ['wordpress_logged_in_x' => '1'];
+		// one judgement, before WordPress ($wordpress null) or at the must-use stage (true): [refused by rule 36, left for a token]
+		$judged = function(array $server, ?bool $wordpress, ?bool $adapter, array $cookies = []) use ($query): array
+		{
+			$ran = null;
+			$left = null;
+			$waits = null;
+			$verdict = BasePrepend::judge($this->dir, $server, [], $cookies, null, null, $ran, $query, [], $wordpress, $query, null, $left, $adapter, $waits);
+			
+			return [($verdict['verdict'] ?? null)?->isBlock() === true && (int)$verdict['verdict']->rule['id'] === 36, $waits];
+		};
+		// the token, the cookie and Basic credentials in one state
+		$state = static fn(?bool $wordpress, ?bool $adapter): array => [$judged($token, $wordpress, $adapter), $judged($token, $wordpress, $adapter, $cookie),
+			$judged($basic, $wordpress, $adapter)];
+		$refused = [[true, false], [false, false], [false, false]];
+		$left = [[false, true], [false, false], [false, false]];
+		$saved = $GLOBALS['wp'];
+		try
+		{
+			$told = [$state(null, false), $state(true, false), $state(null, true), $state(true, true)];
+			$asked = [$state(null, null)];
+			$GLOBALS['wp']['options']['active_plugins'] = ['akismet/akismet.php', 'ovos-codesafe/' . BasePrepend::MAIN_FILE];
+			$asked[] = $state(true, null);
+			$GLOBALS['wp']['options']['active_plugins'] = ['akismet/akismet.php'];
+			$asked[] = $state(true, null);
+			$GLOBALS['wp']['multisite'] = true;
+			$GLOBALS['wp']['site_options']['active_sitewide_plugins'] = ['ovos-codesafe/' . BasePrepend::MAIN_FILE => time()];
+			$asked[] = $state(true, null);
+			$GLOBALS['wp']['multisite'] = false;
+			$GLOBALS['wp']['filters']['option_active_plugins'] = [static fn(): never => throw new RuntimeException('unreadable')];
+			$asked[] = $state(true, null);
+		}
+		finally
+		{
+			$GLOBALS['wp'] = $saved;
+		}
+		
+		return $told === [$refused, $refused, $left, $left] && $asked === [$left, $left, $refused, $left, $left];
+	}
+	
+	/**
+	 * RULE: the plugin's adapter runs where its main file and its Adapter.php
+	 * are both there, measured from the plugin's directory, and, asked inside
+	 * WordPress, where WordPress loads the plugin: listed active for the site
+	 * under whatever directory name, or for the whole network; a plugin whose
+	 * file only ends in the same letters is another. An option that throws
+	 * throws, which the layer reads as an adapter that runs. Falsify: ask for
+	 * Adapter.php alone — while an update has taken the main file away the
+	 * early layer still leaves a token to an adapter that never runs.
+	 */
+	public function theAdapterRunsWhereItsFilesAreAndWordPressLoadsThePlugin(): bool
+	{
+		$plugin = $this->dir . DIRECTORY_SEPARATOR . 'plugin';
+		$main = $plugin . DIRECTORY_SEPARATOR . BasePrepend::MAIN_FILE;
+		$adapter = $plugin . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Adapter.php';
+		mkdir(dirname($adapter), 0700, true);
+		file_put_contents($main, "<?php\n");
+		file_put_contents($adapter, "<?php\n");
+		$both = static fn(): array => [BasePrepend::adapterRuns(false, $plugin), BasePrepend::adapterRuns(true, $plugin)];
+		$saved = $GLOBALS['wp'];
+		try
+		{
+			$files = BasePrepend::adapterRuns(false, $plugin);
+			$none = BasePrepend::adapterRuns(true, $plugin);
+			// a directory of another name, as a link may give it
+			$GLOBALS['wp']['options']['active_plugins'] = ['akismet/akismet.php', 'codesafe-link/' . BasePrepend::MAIN_FILE];
+			$active = BasePrepend::adapterRuns(true, $plugin);
+			$GLOBALS['wp']['options']['active_plugins'] = ['akismet/akismet.php', 'other/not-' . BasePrepend::MAIN_FILE];
+			$lookalike = BasePrepend::adapterRuns(true, $plugin);
+			$GLOBALS['wp']['multisite'] = true;
+			$GLOBALS['wp']['site_options']['active_sitewide_plugins'] = ['akismet/akismet.php' => time()];
+			$otherNetwork = BasePrepend::adapterRuns(true, $plugin);
+			$GLOBALS['wp']['site_options']['active_sitewide_plugins']['ovos-codesafe/' . BasePrepend::MAIN_FILE] = time();
+			$network = BasePrepend::adapterRuns(true, $plugin);
+			unlink($adapter);
+			$noAdapter = $both();
+			file_put_contents($adapter, "<?php\n");
+			unlink($main);
+			$noMain = $both();
+			file_put_contents($main, "<?php\n");
+			$GLOBALS['wp']['multisite'] = false;
+			$GLOBALS['wp']['options']['active_plugins'] = ['ovos-codesafe/' . BasePrepend::MAIN_FILE];
+			$GLOBALS['wp']['filters']['option_active_plugins'] = [static fn(): never => throw new RuntimeException('unreadable')];
+			try
+			{
+				BasePrepend::adapterRuns(true, $plugin);
+				$threw = false;
+			}
+			catch(RuntimeException)
+			{
+				$threw = true;
+			}
+		}
+		finally
+		{
+			$GLOBALS['wp'] = $saved;
+		}
+		
+		// this plugin's own files, where the layer measures them
+		return $files && $none === false && $active && $lookalike === false && $otherNetwork === false && $network
+			&& $noAdapter === [false, false] && $noMain === [false, false] && $threw && BasePrepend::adapterRuns(false);
 	}
 	
 	/**
