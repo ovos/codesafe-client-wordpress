@@ -502,6 +502,15 @@ class Scan
 	 */
 	protected const STUB_STRICT = '~^\s*<\?php(?:\s|//(?:[^\r\n?]|\?(?!>))*+|/\*.*?\*/)*+(?:\?>\s*)?$~s';
 	
+	/** a header a directory guard may not send: a redirect sends the visitor elsewhere, it guards nothing */
+	protected const GUARD_REDIRECT = '~(?:^|[\r\n])\s*(?:location|refresh)\s*:~i';
+	
+	/**
+	 * What a directory guard's exit may print: text and a few tags without
+	 * attributes, so no script, frame or refresh rides along
+	 */
+	protected const GUARD_PAGE = '~^(?:[^<]|</?(?:html|head|title|body|h[1-6]|p|b|i|em|strong|center|div|span|br|hr)\s*/?>)*+$~i';
+	
 	/**
 	 * Drop-ins and other wp-content files WordPress or a plugin writes, and
 	 * the plugins that write them. A file here with none of its owners
@@ -627,6 +636,9 @@ class Scan
 	
 	/** the core list for this request, loaded once; false = unavailable this pass */
 	protected array|false|null $coreList = null;
+	
+	/** @var array<string, true> the files of the directory being walked that a core list verified, by name (ownerAnomaly()) */
+	protected array $vouched = [];
 	
 	/** @var ?array{uploads: string, temp: list<string>, owned: list<string>} places(), once per request */
 	protected ?array $places = null;
@@ -1126,6 +1138,7 @@ class Scan
 		$names = [];
 		$newest = 0;
 		$owners = [];
+		$this->vouched = [];
 		
 		$progress = false;
 		
@@ -1261,12 +1274,23 @@ class Scan
 			}
 			
 			$large = $this->checkpoint($area, $path);
+			$tally = $state['areas'][$area];
 			$stat = $this->inspect($state, $area, $path, $name, $flags + ['asset' => $asset]);
 			
 			if($large)
 			{
 				// judged: a chunk that dies from here on has no file to blame
 				$this->mark(null);
+			}
+			
+			// a verdict that waits for a list this chunk may not fetch (verify()): the next chunk judges the file again, counted once
+			if($state['yield'])
+			{
+				$state['areas'][$area] = $tally;
+				unset($names[$name]);
+				$state['stack'][] = [$area, $dir, $flags + ['done' => array_keys($names)]];
+				
+				return;
 			}
 			
 			// what a bounded walk finds is read again by a later pass that does not reach it
@@ -2105,7 +2129,10 @@ class Scan
 	 * A file under a root wordpress.org vouches for, against a list: listed
 	 * and equal → verified; listed and different → MODIFIED; not listed →
 	 * FOREIGN — the two verdicts with authority behind them. With no list
-	 * this pass, nothing is said.
+	 * this pass, nothing is said. A core file the locale's list does not
+	 * match is held against the en_US list too (englishCore()), fetched within
+	 * the chunk's budget or yielded for; a core file found equal is named to
+	 * ownerAnomaly() as vouched for.
 	 *
 	 * @param string $key the list's own path for the file
 	 * @param string $kind core|plugin|theme — the detector family and its tier
@@ -2159,9 +2186,26 @@ class Scan
 			return;
 		}
 		
-		if(Checksums::matches($list, $key, $md5))
+		$listed = Checksums::matches($list, $key, $md5);
+		// a site updated from the English package holds its files whatever its locale
+		$english = $kind === 'core' && $listed === false ? $this->englishCore($state) : false;
+		
+		if($english === null)
+		{
+			// no verdict without it: the chunk yields, and the next one fetches it and judges the file again
+			$state['yield'] = true;
+			
+			return;
+		}
+		
+		if($listed || ($english !== false && Checksums::matches($english, $key, $md5)))
 		{
 			$state['areas'][$area]['verified']++;
+			
+			if($kind === 'core')
+			{
+				$this->vouched[basename($path)] = true;
+			}
 			
 			return;
 		}
@@ -2170,6 +2214,31 @@ class Scan
 		
 		$this->finding($state, $area, $path, $kind . '_modified', $tier,
 			'md5 differs from the wordpress.org list for this version', $meta);
+	}
+	
+	/**
+	 * The en_US core list, for a core file the locale's list does not match:
+	 * false when the pass's list is en_US's already or the list is
+	 * unavailable, null when this chunk may fetch no more
+	 */
+	protected function englishCore(
+		array $state,
+	): array|false|null
+	{
+		$version = (string)$state['core_version'];
+		$locale = (string)(($state['checksums']['core_locale'] ?? '') !== '' ? $state['checksums']['core_locale'] : $state['locale']);
+		
+		if($this->sums === null || $locale === 'en_US')
+		{
+			return false;
+		}
+		
+		if($this->sums->coreCached($version, 'en_US') === false && $this->sums->fetches >= $this->fetchLimit)
+		{
+			return null;
+		}
+		
+		return $this->sums->core($version, 'en_US') ?? false;
 	}
 	
 	/**
@@ -2626,7 +2695,8 @@ class Scan
 	/**
 	 * A file whose owner differs from its directory's siblings: the
 	 * web server wrote among the deploy user's files. Silent on Windows and
-	 * on shared hosting, where everything is one uid.
+	 * on shared hosting, where everything is one uid, and for a file a core
+	 * list verified this walk.
 	 *
 	 * @param array<int, list<string>> $owners uid → file names
 	 */
@@ -2637,7 +2707,7 @@ class Scan
 		array $owners,
 	): void
 	{
-		if(DIRECTORY_SEPARATOR === '\\' || count($owners) < 2
+		if($this->ownersKnown() === false || count($owners) < 2
 			|| $state['polish']['owner_anomaly'] >= self::MAX_PER_POLISH)
 		{
 			return;
@@ -2677,12 +2747,24 @@ class Scan
 					return;
 				}
 				
+				// a file the core list verified byte for byte: its content is vouched for, and the updater writes as the web server's user
+				if(isset($this->vouched[$name]))
+				{
+					continue;
+				}
+				
 				$state['polish']['owner_anomaly']++;
 				
 				$this->finding($state, $area, $dir . '/' . $name, 'owner_anomaly', self::TIER_HIGH,
 					'owned by uid ' . $uid . ' among files owned by uid ' . $majorityUid);
 			}
 		}
+	}
+	
+	/** whether the file system tells owners apart: Windows' stat answers uid 0 for every file */
+	protected function ownersKnown(): bool
+	{
+		return DIRECTORY_SEPARATOR !== '\\';
 	}
 	
 	/**
@@ -3403,6 +3485,22 @@ class Scan
 		}
 		
 		return $owners;
+	}
+	
+	/**
+	 * The installed owner of a wp-content drop-in by its name
+	 * (CONTENT_OWNERS), as installedOwner() names it; null when the name is
+	 * no drop-in or none of its owners is installed. The executed-file watch
+	 * asks it for a drop-in requested directly
+	 *
+	 * @param array<string, string> $roots the area roots the caller judges against (roots())
+	 */
+	public function dropinOwner(
+		string $name,
+		array $roots,
+	): ?string
+	{
+		return isset(self::CONTENT_OWNERS[$name]) ? $this->installedOwner(self::CONTENT_OWNERS[$name], $roots) : null;
 	}
 	
 	/**
@@ -5226,7 +5324,8 @@ class Scan
 	 * installed plugin's directory, or a known root file whose plugin is
 	 * installed (Wordfence's prepend), or this plugin's own prepend stub in
 	 * its store directory (wp-content/ovos-codesafe/, or ovos-console/ under its
-	 * first name) while the plugin is installed. Anything else is nobody's.
+	 * first name) while the plugin is installed, under its own directory name
+	 * or the one it runs from. Anything else is nobody's.
 	 */
 	protected function ownerOfPath(
 		string $target,
@@ -5237,10 +5336,16 @@ class Scan
 		
 		// wp-content/ovos-console/ is the same directory under the plugin's first
 		// name: its stub may still be what PHP prepends, and runs this plugin
-		if((str_starts_with($target, $this->roots['content'] . '/ovos-codesafe/') || str_starts_with($target, $this->roots['content'] . '/ovos-console/'))
-			&& (is_dir($this->roots['plugins'] . '/ovos-codesafe') || is_dir($this->roots['mu'] . '/ovos-codesafe')))
+		if(str_starts_with($target, $this->roots['content'] . '/ovos-codesafe/') || str_starts_with($target, $this->roots['content'] . '/ovos-console/'))
 		{
-			return 'plugin:ovos-codesafe';
+			// the plugin by its own name, or by the directory it runs from, which a site may name otherwise
+			foreach(array_unique(['ovos-codesafe', basename(dirname(__DIR__))]) as $directory)
+			{
+				if(is_dir($this->roots['plugins'] . '/' . $directory) || is_dir($this->roots['mu'] . '/' . $directory))
+				{
+					return 'plugin:' . $directory;
+				}
+			}
 		}
 		
 		if(isset(self::ROOT_OWNERS[$name]))
@@ -5353,9 +5458,10 @@ class Scan
 	
 	/**
 	 * Whether $source is a stub by what PHP would run: an opener, comments and
-	 * whitespace, an optional closer with only whitespace after it. The
-	 * tokenizer judges because a pattern cannot: PHP ends a `//` comment at a
-	 * bare CR or at `?>`, and a `#[` line is an attribute
+	 * whitespace, an optional closer with only whitespace after it, and in
+	 * between at most a directory guard (guardShaped()). The tokenizer judges
+	 * because a pattern cannot: PHP ends a `//` comment at a bare CR or at
+	 * `?>`, and a `#[` line is an attribute. Without it a guard is no stub
 	 */
 	public static function stubShaped(
 		string $source,
@@ -5369,6 +5475,8 @@ class Scan
 		
 		// 0 before the opener, 1 inside PHP, 2 after the closer
 		$phase = 0;
+		// the PHP block's tokens but whitespace and comments
+		$code = [];
 		
 		foreach(token_get_all($source) as $token)
 		{
@@ -5387,14 +5495,186 @@ class Scan
 			elseif($phase === 1 && $id === T_CLOSE_TAG)
 			{
 				$phase = 2;
+				// the closer ends a statement as `;` does
+				$code[] = ';';
 			}
-			elseif($phase !== 1 || in_array($id, [T_COMMENT, T_DOC_COMMENT, T_WHITESPACE], true) === false)
+			elseif($phase !== 1)
+			{
+				return false;
+			}
+			elseif(in_array($id, [T_COMMENT, T_DOC_COMMENT, T_WHITESPACE], true) === false)
+			{
+				$code[] = $token;
+			}
+		}
+		
+		return $phase !== 0 && self::guardShaped($code);
+	}
+	
+	/**
+	 * Whether a stub's code is no code, or a directory guard: header() and
+	 * http_response_code() calls whose arguments are literals joined by `.`
+	 * ($_SERVER['SERVER_PROTOCOL'] the one read allowed), then at most an exit
+	 * or die, bare or with one literal, and nothing after it. A redirect is no
+	 * guard, sent as a header or printed as a page
+	 *
+	 * @param list<array{0: int, 1: string, 2: int}|string> $code the PHP block's tokens but whitespace and comments
+	 */
+	protected static function guardShaped(
+		array $code,
+	): bool
+	{
+		$at = 0;
+		$exited = false;
+		
+		while(isset($code[$at]))
+		{
+			$token = $code[$at];
+			
+			if($token === ';')
+			{
+				$at++;
+				
+				continue;
+			}
+			
+			// a guard stops at its exit: code after it, even code that never runs, is no guard's
+			if($exited)
+			{
+				return false;
+			}
+			
+			if(is_array($token) && $token[0] === T_EXIT)
+			{
+				$exited = true;
+				$at++;
+				
+				if(($code[$at] ?? null) === '(')
+				{
+					$printed = self::guardLiteral($code[$at + 1] ?? null);
+					$close = $printed === null ? $at + 1 : $at + 2;
+					
+					if(($code[$close] ?? null) !== ')' || ($printed !== null && preg_match(self::GUARD_PAGE, $printed) !== 1))
+					{
+						return false;
+					}
+					
+					$at = $close + 1;
+				}
+			}
+			elseif(is_array($token) && $token[0] === T_STRING && in_array(strtolower($token[1]), ['header', 'http_response_code'], true)
+				&& ($code[$at + 1] ?? null) === '(')
+			{
+				$at += 2;
+				$line = self::guardArguments($code, $at);
+				
+				if($line === null || preg_match(self::GUARD_REDIRECT, $line) === 1)
+				{
+					return false;
+				}
+			}
+			else
+			{
+				return false;
+			}
+			
+			// a statement ends at `;` or at the closer
+			if(($code[$at] ?? null) !== ';')
 			{
 				return false;
 			}
 		}
 		
-		return $phase !== 0;
+		return true;
+	}
+	
+	/**
+	 * A guard call's arguments from $at, just past its `(`, to its `)`: the
+	 * first argument's text when every argument is literals joined by `.`,
+	 * $_SERVER['SERVER_PROTOCOL'] read as a protocol; null for anything else.
+	 * $at is left past the `)`
+	 *
+	 * @param list<array{0: int, 1: string, 2: int}|string> $code
+	 */
+	protected static function guardArguments(
+		array $code,
+		int &$at,
+	): ?string
+	{
+		$first = null;
+		$text = '';
+		
+		while(isset($code[$at]))
+		{
+			$value = self::guardLiteral($code[$at]);
+			
+			if($value !== null)
+			{
+				$at++;
+			}
+			elseif(is_array($code[$at]) && $code[$at][0] === T_VARIABLE && $code[$at][1] === '$_SERVER'
+				&& ($code[$at + 1] ?? null) === '[' && self::guardLiteral($code[$at + 2] ?? null) === 'SERVER_PROTOCOL' && ($code[$at + 3] ?? null) === ']')
+			{
+				$value = 'HTTP/1.1';
+				$at += 4;
+			}
+			else
+			{
+				return null;
+			}
+			
+			$text.= $value;
+			$next = $code[$at] ?? null;
+			$at++;
+			
+			if($next === '.')
+			{
+				continue;
+			}
+			
+			$first ??= $text;
+			$text = '';
+			
+			if($next === ')')
+			{
+				return $first;
+			}
+			
+			if($next !== ',')
+			{
+				return null;
+			}
+		}
+		
+		return null;
+	}
+	
+	/**
+	 * A guard's literal token as PHP reads it: a number as written, a string
+	 * unquoted (literal()); null for any other token, and for a double-quoted
+	 * string with an escape, which can spell what a plain reading misses
+	 * (`\u{4c}ocation`)
+	 */
+	protected static function guardLiteral(
+		array|string|null $token,
+	): ?string
+	{
+		if(is_array($token) === false)
+		{
+			return null;
+		}
+		
+		if($token[0] === T_LNUMBER || $token[0] === T_DNUMBER)
+		{
+			return $token[1];
+		}
+		
+		if($token[0] !== T_CONSTANT_ENCAPSED_STRING || (ltrim($token[1], 'bB')[0] === '"' && str_contains($token[1], '\\')))
+		{
+			return null;
+		}
+		
+		return self::literal($token[1]);
 	}
 	
 	/**

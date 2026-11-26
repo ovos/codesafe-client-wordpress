@@ -733,6 +733,12 @@ function get_bloginfo(
 	return $show === 'version' ? (string)$GLOBALS['wp_version'] : 'Test site';
 }
 
+/** the site's locale: en_US unless a test sets `locale` */
+function get_locale(): string
+{
+	return (string)($GLOBALS['wp']['locale'] ?? 'en_US');
+}
+
 /** a site option: the network's on a multisite network, else the site's own option, as core keeps it */
 function get_site_option(
 	string $name,

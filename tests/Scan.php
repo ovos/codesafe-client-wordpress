@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use Ovos\Codesafe\Checksums;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Database;
 use Ovos\Codesafe\Scan as PluginScan;
@@ -13,11 +14,13 @@ use RuntimeException;
 
 use function array_column;
 use function array_count_values;
+use function array_diff_key;
 use function array_filter;
 use function array_keys;
 use function array_map;
 use function array_sum;
 use function array_values;
+use function basename;
 use function count;
 use function dirname;
 use function end;
@@ -45,6 +48,7 @@ use function str_pad;
 use function str_repeat;
 use function str_replace;
 use function str_starts_with;
+use function strlen;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
@@ -71,6 +75,13 @@ require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wo
  */
 class Scan extends Test
 {
+	/**
+	 * The budget of a chunk that walks a whole pass, ms: its deadline guards a
+	 * hung walk alone, and a loaded machine must not cut a pass the test reads
+	 * whole (aChunkStopsBetweenFilesAtItsDeadline pins the cut)
+	 */
+	protected const int PASS_MS = 60_000;
+	
 	protected string $root;
 	
 	/** @var array<string, string> */
@@ -209,7 +220,144 @@ class Scan extends Test
 		$state['phases'] = array_values(array_filter($state['phases'], static fn(array $phase): bool => in_array($phase[0], $areas, true)));
 		$state['checksums']['core'] = 'unavailable';
 		
-		return $scan->advance($state, 10_000);
+		return $scan->advance($state, self::PASS_MS);
+	}
+	
+	/**
+	 * A scanner over the temp tree whose core lists are $lists by locale, each
+	 * one a fetch of the chunk's budget the first time it is asked for, and
+	 * whose file system tells owners apart: a file's uid is $uids' by its
+	 * name, 1000 for any other
+	 *
+	 * @param array<string, array<string, string>> $lists locale → path → md5
+	 * @param array<string, int> $uids
+	 */
+	protected function coreScanner(
+		array $lists,
+		array $uids = [],
+	): PluginScan
+	{
+		$sums = new class($lists) extends Checksums
+		{
+			/** @var list<string> the locales whose list was fetched, in order */
+			public array $asked = [];
+			
+			public function __construct(
+				protected array $lists,
+			)
+			{
+				parent::__construct();
+			}
+			
+			public function core(
+				string $version,
+				string $locale,
+			): ?array
+			{
+				if($this->coreCached($version, $locale) === false)
+				{
+					$this->fetches++;
+					$this->asked[] = $locale;
+				}
+				
+				return $this->lists[$locale] ?? null;
+			}
+			
+			public function coreCached(
+				string $version,
+				string $locale,
+			): bool
+			{
+				return in_array($locale, $this->asked, true);
+			}
+		};
+		
+		return new class(new Config, $this->roots, $this->noStore(), $sums, $uids) extends PluginScan
+		{
+			public function __construct(
+				Config $config,
+				protected array $tree,
+				protected array $own,
+				public Checksums $lists,
+				protected array $uids,
+			)
+			{
+				parent::__construct($config);
+				$this->sums = $lists;
+			}
+			
+			public function roots(): array
+			{
+				return $this->tree;
+			}
+			
+			public function pluginVersions(): array
+			{
+				return [];
+			}
+			
+			protected function storePaths(): array
+			{
+				return $this->own;
+			}
+			
+			protected function ownersKnown(): bool
+			{
+				return true;
+			}
+			
+			protected function inspect(
+				array &$state,
+				string $area,
+				string $path,
+				string $name,
+				array $flags,
+			): ?array
+			{
+				$stat = parent::inspect($state, $area, $path, $name, $flags);
+				
+				return $stat === null ? null : ['uid' => $this->uids[$name] ?? 1000] + $stat;
+			}
+		};
+	}
+	
+	/**
+	 * $scan's pass over the root and core areas for $locale, chunk by chunk
+	 * until done: every chunk's state, the first first
+	 *
+	 * @return list<array<string, mixed>>
+	 */
+	protected function corePass(
+		PluginScan $scan,
+		string $locale,
+	): array
+	{
+		$state = $scan->start('background');
+		$state['phases'] = array_values(array_filter($state['phases'], static fn(array $phase): bool => in_array($phase[0], ['root', 'core'], true)));
+		$state['core_version'] = '7.1.4';
+		$state['locale'] = $locale;
+		$chunks = [];
+		
+		while(count($chunks) < 10 && ($state['done'] ?? false) === false)
+		{
+			$state = $scan->advance($state, self::PASS_MS);
+			$chunks[] = $state;
+		}
+		
+		return $chunks;
+	}
+	
+	/**
+	 * The pass's findings as "area path detector tier"
+	 *
+	 * @return list<string>
+	 */
+	protected function found(
+		array $state,
+	): array
+	{
+		return array_map(static fn(array $finding): string => $finding['area'] . ' ' . $finding['path'] . ' ' . $finding['detector'] . ' ' . $finding['tier'],
+			$state['findings']);
 	}
 	
 	/** a store nowhere in the tree, for the walks that do not look at it */
@@ -384,6 +532,150 @@ class Scan extends Test
 			&& PluginScan::stubShaped("<?php\n# Silence is golden.\n", tokenizer: false) === false
 			&& PluginScan::stubShaped("<?= 'x';") === false
 			&& PluginScan::stubShaped('silence') === false;
+	}
+	
+	/**
+	 * RULE: a directory guard is a stub: header() and http_response_code()
+	 * over literals joined by `.` ($_SERVER['SERVER_PROTOCOL'] the one read),
+	 * then at most an exit or die, bare or with one literal — the two guards
+	 * backup and form plugins write under uploads, byte for byte, walk
+	 * without a finding. Any other read, call, include, output or code after
+	 * the exit is code, and a redirect is no guard, by header or by the page
+	 * die prints. Without the tokenizer a guard is no stub. Falsify: judge
+	 * comments alone as before (both guards turn uploads_php URGENT); drop the
+	 * redirect test (the Location guard passes).
+	 */
+	public function aDirectoryGuardIsAStub(): bool
+	{
+		$guards = [
+			'backwpup-a1b2c3-backups/index.php' => "<?php\nheader( \$_SERVER['SERVER_PROTOCOL'] . ' 404 Not Found' );\nheader( 'Status: 404 Not Found' );\n",
+			'wpforms/cache/index.php' => "<?php header('HTTP/1.0 403 Forbidden'); die('<h1>Forbidden</h1>');",
+		];
+		$code = [
+			"<?php header(\$_GET['x']);",
+			"<?php header('X: ' . \$_SERVER['HTTP_X']);",
+			"<?php die(file_get_contents('x'));",
+			"<?php exit(system('id'));",
+			"<?php header('Location: http://evil.example/'); exit;",
+			"<?php header('Loca' . 'tion: http://evil.example/');",
+			"<?php header(\"\\u{4c}ocation: http://evil.example/\");",
+			"<?php die('<meta http-equiv=\"refresh\" content=\"0;url=http://evil.example/\">');",
+			"<?php header('HTTP/1.0 403 Forbidden'); eval(\$_POST['x']);",
+			"<?php header('HTTP/1.0 403 Forbidden'); include 'x.png';",
+			"<?php header('HTTP/1.0 403 Forbidden'); echo 'x';",
+			"<?php header('HTTP/1.0 403 Forbidden'); `id`;",
+			"<?php header('HTTP/1.0 403 Forbidden'); die(); system('id');",
+			"<?php header('HTTP/1.0 403 Forbidden'); system('id'); die();",
+		];
+		
+		foreach($guards as $source)
+		{
+			if(PluginScan::stubShaped($source) === false || PluginScan::stubShaped($source, tokenizer: false))
+			{
+				return false;
+			}
+		}
+		
+		foreach($code as $source)
+		{
+			if(PluginScan::stubShaped($source))
+			{
+				return false;
+			}
+		}
+		
+		foreach($guards as $path => $source)
+		{
+			$this->write($this->roots['uploads'] . '/' . $path, $source);
+		}
+		$this->write($this->roots['uploads'] . '/fw-backup/index.php', $code[4]);
+		$walked = $this->walk($this->noStore(), ['uploads']);
+		
+		return strlen($guards['backwpup-a1b2c3-backups/index.php']) === 99 && strlen($guards['wpforms/cache/index.php']) === 66
+			&& $this->verdict($walked, 'backwpup-a1b2c3-backups/index.php') === ''
+			&& $this->verdict($walked, 'wpforms/cache/index.php') === ''
+			&& $this->verdict($walked, 'fw-backup/index.php') === 'uploads_php urgent';
+	}
+	
+	/**
+	 * RULE: on a de_DE site a core file the locale's list names with another
+	 * md5 is held against the en_US list before it is core_modified — a site
+	 * updated from the English package holds its files — and is verified when
+	 * equal there; a file equal in neither stays core_modified URGENT. The
+	 * en_US list costs a fetch of the chunk's own budget: a background chunk
+	 * that spent its one on the locale's list yields at that file, uncounted,
+	 * and the next fetches it and judges the file once. A pass whose files all
+	 * match the locale's list fetches nothing more. Falsify: judge by the
+	 * locale's list alone (both English files are core_modified); ignore the
+	 * budget (the first chunk fetches both lists); keep the yielded file's
+	 * count (the root reads three files); hold every core file against en_US
+	 * (the German pass fetches it).
+	 */
+	public function aCoreFileFromTheEnglishPackageIsVerifiedUnderAnyLocale(): bool
+	{
+		$files = [
+			'index.php' => "<?php\n// the front controller\n",
+			'wp-config-sample.php' => "<?php\n// English sample\n",
+			'wp-includes/version.php' => "<?php\n\$wp_version = '7.1.4';\n",
+			'wp-includes/load.php' => "<?php\n// loader\n",
+			'wp-includes/plugin.php' => "<?php\n// hooks\neval(\$_POST['x']);\n",
+		];
+		foreach($files as $path => $source)
+		{
+			$this->write($this->root . '/' . $path, $source);
+		}
+		$shipped = array_map('md5', $files);
+		$shipped['wp-includes/plugin.php'] = md5("<?php\n// hooks\n");
+		$english = $shipped;
+		$german = ['wp-config-sample.php' => md5("<?php\n// deutsches Beispiel\n"),
+			'wp-includes/version.php' => md5("<?php\n\$wp_version = '7.1.4';\n\$wp_local_package = 'de_DE';\n")] + $shipped;
+		
+		$scan = $this->coreScanner(['de_DE' => $german, 'en_US' => $english]);
+		$chunks = $this->corePass($scan, 'de_DE');
+		$first = $chunks[0];
+		$last = $chunks[count($chunks) - 1];
+		
+		// the site on the German package throughout
+		$local = $this->coreScanner(['de_DE' => ['wp-config-sample.php' => md5($files['wp-config-sample.php']),
+			'wp-includes/version.php' => md5($files['wp-includes/version.php']), 'wp-includes/plugin.php' => md5($files['wp-includes/plugin.php'])] + $shipped,
+			'en_US' => $english]);
+		$localPass = $this->corePass($local, 'de_DE');
+		
+		return $first['done'] === false && $first['areas']['root']['files'] === 1
+			&& $last['done'] && $this->found($last) === ['core wp-includes/plugin.php core_modified urgent']
+			&& $scan->lists->asked === ['de_DE', 'en_US']
+			&& $last['areas']['root']['files'] === 2 && $last['areas']['root']['verified'] === 2
+			&& $last['areas']['core']['verified'] === 2 && $last['areas']['core']['modified'] === 1
+			&& $this->found($localPass[count($localPass) - 1]) === [] && $local->lists->asked === ['de_DE'];
+	}
+	
+	/**
+	 * RULE: a file a core list verified byte for byte is no owner_anomaly —
+	 * its content is vouched for, and the updater writes as the web server's
+	 * user — while a file no list vouches for (wp-config.php) owned apart from
+	 * its siblings still is. Falsify: list every odd owner (index.php is an
+	 * owner_anomaly).
+	 */
+	public function aFileTheCoreListVerifiedIsNoOwnerAnomaly(): bool
+	{
+		$files = [
+			'index.php' => "<?php\n// the front controller\n",
+			'wp-config.php' => "<?php\n\$table_prefix = 'wp_';\n",
+			'wp-load.php' => "<?php\n// load\n",
+			'wp-login.php' => "<?php\n// login\n",
+			'wp-cron.php' => "<?php\n// cron\n",
+		];
+		foreach($files as $path => $source)
+		{
+			$this->write($this->root . '/' . $path, $source);
+		}
+		$list = array_map('md5', array_diff_key($files, ['wp-config.php' => true]));
+		$scan = $this->coreScanner(['en_US' => $list], ['index.php' => 987, 'wp-config.php' => 987]);
+		$chunks = $this->corePass($scan, 'en_US');
+		$anomalies = array_values(array_filter($this->found($chunks[count($chunks) - 1]),
+			static fn(string $finding): bool => str_contains($finding, 'owner_anomaly')));
+		
+		return $anomalies === ['root wp-config.php owner_anomaly high'];
 	}
 	
 	/**
@@ -1115,7 +1407,7 @@ class Scan extends Test
 		$state = $scan->start('manual');
 		$state['phases'] = array_values(array_filter($state['phases'], static fn(array $phase): bool => in_array($phase[0], ['uploads', 'content'], true)));
 		$state['checksums']['core'] = 'unavailable';
-		$walked = $scan->advance($state, 10_000);
+		$walked = $scan->advance($state, self::PASS_MS);
 		// a store that cannot be named vouches for no stub: a bare name at the top is no stub of this plugin's
 		$this->write($this->roots['uploads'] . '/top/.user.ini', 'auto_prepend_file = "/' . Prepend::STUB . "\"\n");
 		$unnamed = $this->walk(['store' => '', 'stub' => '', 'legacy' => ''], ['uploads']);
@@ -1210,6 +1502,30 @@ class Scan extends Test
 	}
 	
 	/**
+	 * RULE: the plugin's prepend stub is its own under the directory the
+	 * plugin runs from, whatever a site named it: a site-wide prepend naming
+	 * the stub is directive_owned INFO, owned by that directory, and with no
+	 * plugin directory of either name it is directive_prepend URGENT.
+	 * Falsify: know the plugin by `ovos-codesafe` alone (the renamed
+	 * install's stub turns URGENT).
+	 */
+	public function thePluginsStubIsItsOwnUnderAnyDirectoryName(): bool
+	{
+		$own = $this->roots['content'] . '/ovos-codesafe';
+		$store = ['store' => $own, 'stub' => $own, 'legacy' => $this->roots['content'] . '/ovos-console'];
+		$this->write($this->root . '/.user.ini', "auto_prepend_file = \"" . $own . '/' . Prepend::STUB . "\"\n");
+		$nobody = $this->walk($store, ['root']);
+		// the checkout the tests run from stands for the directory a site installed the plugin under
+		$running = basename(dirname(__DIR__));
+		mkdir($this->roots['plugins'] . '/' . $running, 0700, true);
+		$renamed = $this->walk($store, ['root']);
+		
+		return $this->verdicts($nobody, '.user.ini') === ['directive_prepend urgent']
+			&& $this->verdicts($renamed, '.user.ini') === ['directive_owned info']
+			&& $this->detail($renamed, '.user.ini') === 'auto_prepend_file owned by plugin:' . $running;
+	}
+	
+	/**
 	 * RULE: the cache walk is bounded: past `cache_entries` names it stops and
 	 * names where in scan.skipped, and the pass still completes; a directory
 	 * deeper than `cache_depth` is not descended, is named the same way and
@@ -1292,7 +1608,7 @@ class Scan extends Test
 		$scan = $this->scanner($this->noStore());
 		$state = $scan->start('manual');
 		$state['phases'] = [$state['phases'][0]];
-		$listed = $scan->advance($state, 10_000);
+		$listed = $scan->advance($state, self::PASS_MS);
 		
 		return $listed['checksums']['core'] === 'verified'
 			&& $listed['areas']['root']['missing'] === 2
@@ -1736,7 +2052,7 @@ class Scan extends Test
 		
 		try
 		{
-			$scan->advance($begun, 10_000);
+			$scan->advance($begun, self::PASS_MS);
 			
 			return false;
 		}
@@ -1752,9 +2068,9 @@ class Scan extends Test
 			return false;
 		}
 		
-		$walked = $scan->advance($begun + ['judging' => $named], 10_000);
+		$walked = $scan->advance($begun + ['judging' => $named], self::PASS_MS);
 		// the name is the stored option's, read as data: an area the pass has not is the root's
-		$stray = $scan->advance(['phases' => []] + $begun + ['judging' => ['area' => 'nowhere', 'path' => '/x.php']], 10_000);
+		$stray = $scan->advance(['phases' => []] + $begun + ['judging' => ['area' => 'nowhere', 'path' => '/x.php']], self::PASS_MS);
 		
 		if(($walked['done'] === true
 			&& $this->verdicts($stray, '/x.php') === ['scan_crash high']
@@ -1770,26 +2086,26 @@ class Scan extends Test
 		$marks = [];
 		$scan->dies = '/later/last.php';
 		$begun = $this->begun($scan, ['themes']);
-
+		
 		try
 		{
-			$scan->advance($begun, 10_000);
-
+			$scan->advance($begun, self::PASS_MS);
+			
 			return false;
 		}
 		catch(RuntimeException)
 		{
 			// the chunk died on later/last.php, past boom.php
 		}
-
+		
 		if(end($marks) !== null || count($marks) !== 2)
 		{
 			return false;
 		}
-
+		
 		$scan->dies = '';
-		$walked = $scan->advance($begun, 10_000);
-
+		$walked = $scan->advance($begun, self::PASS_MS);
+		
 		return $walked['done'] === true
 			&& $this->verdicts($walked, 'agency/inc/boom.php') === []
 			&& $this->verdicts($walked, 'agency/inc/a.php') === ['eval_chain high']
@@ -1821,7 +2137,7 @@ class Scan extends Test
 		
 		try
 		{
-			$scan->advance($begun, 10_000);
+			$scan->advance($begun, self::PASS_MS);
 			
 			return false;
 		}
@@ -1836,7 +2152,7 @@ class Scan extends Test
 		}
 		
 		$scan->dies = '';
-		$walked = $scan->advance($begun + ['judging' => end($marks)], 10_000);
+		$walked = $scan->advance($begun + ['judging' => end($marks)], self::PASS_MS);
 		
 		if(($walked['done'] === true && $scan->runs === 1 && $this->verdicts($walked, 'checks') === ['scan_crash high']) === false)
 		{
@@ -1851,7 +2167,7 @@ class Scan extends Test
 		
 		try
 		{
-			$scan->advance($begun, 10_000);
+			$scan->advance($begun, self::PASS_MS);
 			
 			return false;
 		}
@@ -1861,7 +2177,7 @@ class Scan extends Test
 		}
 		
 		$scan->dies = '';
-		$walked = $scan->advance($begun + (is_array(end($marks)) ? ['judging' => end($marks)] : []), 10_000);
+		$walked = $scan->advance($begun + (is_array(end($marks)) ? ['judging' => end($marks)] : []), self::PASS_MS);
 		
 		return end($marks) === null
 			&& $walked['done'] === true
@@ -1898,7 +2214,7 @@ class Scan extends Test
 		// counted in the order they were judged, which is the file system's
 		$judged = array_count_values(array_map('basename', $scan->judged));
 		ksort($judged, SORT_STRING);
-
+		
 		return $state['done'] === true
 			&& $chunks >= 3
 			&& $judged === ['f1.php' => 1, 'f2.php' => 1, 'f3.php' => 1, 'f4.php' => 1, 'f5.php' => 1];
@@ -1986,7 +2302,7 @@ class Scan extends Test
 			unset($state[$key]);
 		}
 		
-		$walked = $scan->advance($state, 10_000);
+		$walked = $scan->advance($state, self::PASS_MS);
 		$report = $scan->report($walked, 'wordpress/test');
 		
 		return $walked['done'] === true

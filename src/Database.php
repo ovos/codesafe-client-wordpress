@@ -116,6 +116,18 @@ class Database
 	protected const SUSPICIOUS_HOOK = '~(?:eval|base64|shell|exec|backdoor|payload|inject|cmd)|^[a-f0-9]{16,}$~i';
 	
 	/**
+	 * The cron hooks WordPress core schedules itself. Core hooks some of their
+	 * listeners only on some requests (the update checks outside ajax and on
+	 * the main site alone), so has_action() says nothing about them
+	 */
+	protected const CORE_CRON_HOOKS = ['wp_version_check', 'wp_update_plugins', 'wp_update_themes', 'wp_delete_temp_updater_backups',
+		'wp_maybe_auto_update', 'wp_scheduled_delete', 'wp_scheduled_auto_draft_delete', 'delete_expired_transients',
+		'wp_privacy_delete_old_export_files', 'wp_privacy_personal_data_cleanup_requests', 'recovery_mode_clean_expired_keys',
+		'wp_site_health_scheduled_check', 'wp_https_detection', 'wp_update_user_counts', 'update_network_counts',
+		'wp_split_shared_term_batch', 'wp_update_comment_type_batch', 'publish_future_post', 'do_pings', 'do_all_pings',
+		'importer_scheduled_cleanup', 'upgrader_scheduled_cleanup'];
+	
+	/**
 	 * Third-party script hosts a site embeds on purpose — analytics, fonts,
 	 * players, CDNs. A `<script src>` to any other host in post content is
 	 * the injection to look at.
@@ -366,7 +378,8 @@ class Database
 	 * (a deactivated plugin's, usually: info) or a stranger's (a name shaped
 	 * like a payload: high). A hook WITH a listener is judged by the file
 	 * that defined the listener (listenerFinding()): a backdoor schedules its
-	 * own hook and listens to it. Each kind keeps its own cap, so leftovers
+	 * own hook and listens to it. A hook core schedules itself is never an
+	 * orphan (CORE_CRON_HOOKS). Each kind keeps its own cap, so leftovers
 	 * never crowd a foreign listener out
 	 *
 	 * @return list<array<string, mixed>>
@@ -408,6 +421,12 @@ class Database
 						$foreign++;
 					}
 					
+					continue;
+				}
+				
+				// core's own hook is no leftover, whether or not this request hooked its listener
+				if(in_array($hook, self::CORE_CRON_HOOKS, true))
+				{
 					continue;
 				}
 				
@@ -748,8 +767,9 @@ class Database
 	
 	/**
 	 * The uninstall registry: a callable WordPress runs when a plugin is
-	 * deleted, for a plugin that is not there — code execution waiting for
-	 * an admin's click
+	 * deleted, for a plugin that is not there. Listed, no more: WordPress
+	 * includes the plugin's file before it runs the callable, and a plugin
+	 * that is not installed cannot be deleted
 	 *
 	 * @return list<array<string, mixed>>
 	 */
@@ -767,12 +787,12 @@ class Database
 				continue;
 			}
 			
-			if($this->overflow(count($findings), Scan::TIER_HIGH))
+			if($this->overflow(count($findings), Scan::TIER_INFO))
 			{
 				continue;
 			}
 			
-			$findings[] = $this->finding('uninstall_orphan', Scan::TIER_HIGH, 'options/uninstall_plugins/' . $file,
+			$findings[] = $this->finding('uninstall_orphan', Scan::TIER_INFO, 'options/uninstall_plugins/' . $file,
 				'an uninstall callable registered for a plugin that is not installed'
 				. (is_string($callable) ? ' (' . $this->clip($callable, 40) . ')' : ''));
 		}

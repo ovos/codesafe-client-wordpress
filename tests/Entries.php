@@ -234,17 +234,18 @@ class Entries extends Test
 	 * akismet 5.7 for akismet.php ('a'); premium has no list. `$cached` false
 	 * makes every list cost a fetch, so the budget of one shows. The scan's
 	 * roots are the temp tree; every fixture plugin and theme runs until a
-	 * test sets `running`
+	 * test sets `running`. A test that needs other lists hands its own
 	 *
 	 * @return BaseEntries&object{learnNow: callable, running: ?array}
 	 */
 	protected function entries(
 		bool $cached = true,
 		?Sender $sender = null,
+		?Checksums $lists = null,
 	): BaseEntries
 	{
 		$config = new Config;
-		$lists = new class($cached) extends Checksums
+		$lists ??= new class($cached) extends Checksums
 		{
 			public int $fetched = 0;
 			
@@ -653,6 +654,95 @@ class Entries extends Test
 			&& $shipped['learn'] === true
 			&& $onDisk['finding'] === null
 			&& $onDisk['learn'] === true;
+	}
+	
+	/**
+	 * RULE: on a site whose locale is not en_US, a core file the locale's
+	 * list names with another md5 is held against the en_US list before it is
+	 * executed_core_modified — a site updated from the English package holds
+	 * its files — and is shipped, learnt, when equal there. The en_US list
+	 * costs the drain's one fetch like any list: past it the path waits. A
+	 * file equal in the locale's list, or a site on en_US, fetches nothing
+	 * more; a file equal in neither stays modified. Falsify: judge by the
+	 * locale's list alone (the English file is modified); fetch en_US for
+	 * every file (the German one spends a fetch).
+	 */
+	public function aCoreFileFromTheEnglishPackageIsShippedUnderAnyLocale(): bool
+	{
+		$lists = static fn(): Checksums => new class extends Checksums
+		{
+			/** @var list<string> the locales whose list was fetched, in order */
+			public array $asked = [];
+			
+			public function core(
+				string $version,
+				string $locale,
+			): ?array
+			{
+				if(in_array($locale, $this->asked, true) === false)
+				{
+					$this->asked[] = $locale;
+				}
+				
+				return ['wp-includes/version.php' => md5($locale === 'en_US' ? 'en' : 'de')];
+			}
+			
+			public function coreCached(
+				string $version,
+				string $locale,
+			): bool
+			{
+				return in_array($locale, $this->asked, true);
+			}
+		};
+		$GLOBALS['wp']['locale'] = 'de_DE';
+		
+		$german = $lists();
+		$local = $this->judge('wp-includes/version.php', $this->record(md5('de')), $this->entries(lists: $german));
+		
+		$shared = $lists();
+		$waiting = $this->judge('wp-includes/version.php', $this->record(md5('en')), $this->entries(lists: $shared));
+		$entries = $this->entries(lists: $shared);
+		$english = $this->judge('wp-includes/version.php', $this->record(md5('en')), $entries);
+		$modified = $this->judge('wp-includes/version.php', $this->record(md5('x')), $entries);
+		
+		$GLOBALS['wp']['locale'] = 'en_US';
+		$site = $lists();
+		$plain = $this->judge('wp-includes/version.php', $this->record(md5('x')), $this->entries(lists: $site));
+		unset($GLOBALS['wp']['locale']);
+		
+		return $local['finding'] === null && $local['learn'] && $german->asked === ['de_DE']
+			&& $waiting['wait'] && $waiting['finding'] === null
+			&& $english['finding'] === null && $english['learn'] && $english['wait'] === false
+			&& ($modified['finding']['detector'] ?? '') === 'executed_core_modified'
+			&& $shared->asked === ['de_DE', 'en_US']
+			&& ($plain['finding']['detector'] ?? '') === 'executed_core_modified' && $site->asked === ['en_US'];
+	}
+	
+	/**
+	 * RULE: a drop-in requested directly whose owner is installed is
+	 * executed_unverified INFO, learnt, its detail naming the owner — the
+	 * scan reads its code — while a drop-in name none of whose owners is
+	 * installed stays executed_content URGENT. Falsify: judge it as any file
+	 * loose in wp-content (W3 Total Cache's advanced-cache.php turns URGENT).
+	 */
+	public function aDropInItsOwnerWritesIsNoStranger(): bool
+	{
+		$cache = $this->root . '/wp-content/advanced-cache.php';
+		$settings = $this->root . '/wp-content/wp-cache-config.php';
+		file_put_contents($cache, "<?php echo 1; // W3 Total Cache's page cache\n");
+		file_put_contents($settings, "<?php echo 1; // WP Super Cache's settings, the plugin not installed\n");
+		$owned = $this->judge('wp-content/advanced-cache.php', $this->record());
+		$orphan = $this->judge('wp-content/wp-cache-config.php', $this->record());
+		unlink($cache);
+		unlink($settings);
+		
+		return ($owned['finding']['detector'] ?? '') === 'executed_unverified'
+			&& $owned['finding']['tier'] === 'info'
+			&& str_contains($owned['finding']['detail'], 'a drop-in owned by w3-total-cache, requested directly')
+			&& $owned['learn'] === true
+			&& ($orphan['finding']['detector'] ?? '') === 'executed_content'
+			&& $orphan['finding']['tier'] === 'urgent';
 	}
 	
 	public function judgePluginsAgainstTheirLists(): bool
