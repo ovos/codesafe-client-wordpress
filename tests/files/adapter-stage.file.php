@@ -63,7 +63,11 @@ declare(strict_types=1);
  *   there after it;
  * - `unwritable`: a content directory where a file holds the store
  *   directory's name, and the must-use file an earlier sync wrote for that
- *   store: the store directory and the settings line.
+ *   store: the store directory and the settings line;
+ * - `network-consent` (php-cgi): syncPrepend() on a single site, a
+ *   network's main site, then a single site again: the must-use directory
+ *   the consent names each time, whether writing the same consent again
+ *   rewrites it, and whether the settings line calls the consent behind.
  *
  * Prints what reached the Sender, or the kernel's reporter, as JSON.
  *
@@ -133,6 +137,7 @@ use function unlink;
 use function var_export;
 
 use const DIRECTORY_SEPARATOR;
+use const WPMU_PLUGIN_DIR;
 
 $given = json_decode((string)getenv('OVOS_ADAPTER_STAGE'), true);
 // the site a stage that syncs the early layers writes under, unless the test keeps one of its own
@@ -154,7 +159,7 @@ if($given['mode'] === 'older-prepend')
 }
 // a released kernel loaded first, as another plugin's copy, and its own module where the test took one too
 $released = in_array($given['mode'], ['real-older', 'real-older-sync', 'real-older-cured'], true);
-if(in_array($given['mode'], ['real-older-sync', 'mu-switches', 'mu-line', 'sync-steps', 'unwritable'], true))
+if(in_array($given['mode'], ['real-older-sync', 'mu-switches', 'mu-line', 'sync-steps', 'unwritable', 'network-consent'], true))
 {
 	$content = $given['site'] . DIRECTORY_SEPARATOR . 'wp-content';
 	define('WP_CONTENT_DIR', $content);
@@ -627,6 +632,21 @@ elseif($given['mode'] === 'unwritable')
 	mkdir($given['site'] . '/wp-content/mu-plugins', 0700, true);
 	file_put_contents($given['site'] . '/wp-content/mu-plugins/' . Prepend::MU_PLUGIN, Prepend::muPluginText(Prepend::source(), var_export(Adapter::storePaths()['store'], true)));
 	echo json_encode(['dir' => Adapter::storeDir(), 'status' => $adapter->status()]);
+}
+elseif($given['mode'] === 'network-consent')
+{
+	[$config->detects, $config->kills, $config->key] = [true, false, 'stage-key'];
+	// the must-use directory the consent names as written, and whether the request's consent written again rewrites it
+	$named = static fn(): mixed => ((array)Prepend::read(Adapter::storeDir() . DIRECTORY_SEPARATOR . Prepend::CONSENT))['network_mu'] ?? null;
+	$again = static fn(): bool => Prepend::writeConsent(Adapter::storeDir(), Adapter::consentOf($config));
+	Adapter::syncPrepend($config);
+	$single = [$named(), $again()];
+	$GLOBALS['wp']['multisite'] = true;
+	Adapter::syncPrepend($config);
+	$network = [$named() === WPMU_PLUGIN_DIR, $again(), str_contains($adapter->status(), 'no longer shows')];
+	$GLOBALS['wp']['multisite'] = false;
+	Adapter::syncPrepend($config);
+	echo json_encode(['single' => $single, 'network' => $network, 'back' => [$named(), $again()]]);
 }
 elseif($given['mode'] === 'no-platform')
 {

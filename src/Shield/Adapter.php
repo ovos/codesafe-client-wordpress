@@ -2001,15 +2001,17 @@ final class Adapter
 	 * gives it (Prepend::consent()). It carries the seal key of the API key,
 	 * never the key: syncPrepend() compares it on every request, so a new
 	 * key — a settings save, a Connect, a constant — reaches the file on the
-	 * next one, whose shutdown pull seals the store under that key
+	 * next one, whose shutdown pull seals the store under that key. On a
+	 * network it also names the must-use directory (networkMu())
 	 *
-	 * @return array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads_guard: bool, entries: bool, proxy_header: string, proxies: list<string>, seal: string}
+	 * @return array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads_guard: bool, entries: bool, proxy_header: string, proxies: list<string>, seal: string, network_mu?: string}
 	 */
 	public static function consentOf(
 		Config $config,
 	): array
 	{
 		$connected = $config->enabled() && $config->url() !== '' && $config->apiKey() !== '';
+		$mu = self::networkMu();
 		
 		return [
 			'detect' => $config->shieldDetect() && $connected,
@@ -2031,7 +2033,24 @@ final class Adapter
 			// the key kernel() seals the store under: the layer reads the record with it and the same modules (Prepend::platforms());
 			// another plugin's kernel without sealKey() (this plugin's 1.0.1, php-library's up to v8.5.50) seals nothing
 			'seal' => $connected && class_exists(Kernel::class, false) && method_exists(Kernel::class, 'sealKey') ? Kernel::sealKey($config->apiKey()) : '',
-		];
+		] + ($mu === '' ? [] : ['network_mu' => $mu]);
+	}
+	
+	/**
+	 * On a network, the must-use directory WordPress loads the must-use
+	 * plugins from: the layer before WordPress cannot tell which site a
+	 * request is for, so it leaves a token to what follows only while the
+	 * must-use file is there to tell it (Prepend::adapterRuns()). '' on a
+	 * single site
+	 */
+	public static function networkMu(): string
+	{
+		if(function_exists('is_multisite') === false || is_multisite() === false || defined('WPMU_PLUGIN_DIR') === false)
+		{
+			return '';
+		}
+		
+		return (string)constant('WPMU_PLUGIN_DIR');
 	}
 	
 	/** what the settings page says about the prepend layer: its state, PHP's ini value, the stub and the two lines to paste */

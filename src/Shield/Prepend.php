@@ -176,7 +176,9 @@ catch(Throwable)
  *   plugin keeps in the consent). A token another plugin may sign in waits
  *   for the adapter only while one will run (adapterRuns()): while WordPress
  *   updates the plugin, its files gone or the plugin switched off, and on a
- *   network's sites but the main one, the token is judged as no one;
+ *   network's sites but the main one, the token is judged as no one. Before
+ *   WordPress nothing tells which site of a network a request is for, so
+ *   there a token waits only where the must-use stage runs next and can;
  * - every file it reads or writes but the stub and the kernel's ruleset
  *   begins with `<?php exit; ?>` (GUARD), and the ruleset's name is drawn at
  *   random: the directory's .htaccess is read by Apache alone (1.0.3);
@@ -687,7 +689,7 @@ final class Prepend
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $post
 	 * @param array<string, mixed> $cookies
-	 * @param ?array{detect: bool, enforce: bool, kill: bool, prefix: string, rest_prefix?: string, seal?: string} $consent the consent read already, or null to read it
+	 * @param ?array{detect: bool, enforce: bool, kill: bool, prefix: string, rest_prefix?: string, seal?: string, network_mu?: string} $consent the consent read already, or null to read it
 	 * @param ?bool $judged set: whether the kernel judged the request (false when the layer left it alone)
 	 * @param ?array<string, mixed> $get the parsed query; null = the raw URI's
 	 * @param array<string, mixed> $files the uploads — a virtual patch reads their names
@@ -700,7 +702,8 @@ final class Prepend
 	 *     WordPress runs ($wordpress true), once there is a ruleset to judge by, and leaves it to the adapter before
 	 * @param ?bool $left set: whether a login cookie left the request to WordPress, judged here by the rules for anyone alone
 	 * @param ?bool $adapter whether the plugin's adapter will judge the request at plugins_loaded: false judges a token as no
-	 *     one here; null asks adapterRuns(), only for a request with a token, inside WordPress where $wordpress is true
+	 *     one here; null asks adapterRuns(), only for a request with a token, inside WordPress where $wordpress is true,
+	 *     else before it, with the consent's must-use directory on a network
 	 * @param ?bool $waits set: whether a token left the request to the adapter, judged here by the rules for anyone alone
 	 * @return ?array{verdict: Verdict, report: ?array{0: string, 1: string, 2: array}, reports: list<array{0: string, 1: string, 2: array}>}
 	 */
@@ -778,10 +781,11 @@ final class Prepend
 		// runs before its method, which runs as no one
 		$xmlrpc = $loads && self::isXmlRpc($server);
 		// a token waits only for an adapter that will run: while WordPress updates the plugin none does, nor on a network's
-		// other site, and the token is no one here, as on a plugin's own file. Asked only for a token; a check that throws
-		// reads as an adapter that runs
-		$token = $loads && $deferred === false && $xmlrpc === false && self::carriesToken($server)
-			&& ($adapter ?? self::attempt(static fn(): bool => self::adapterRuns($wordpress === true))) !== false;
+		// other site, and the token is no one here, as on a plugin's own file. Before WordPress, on a network, it waits only
+		// where the must-use stage runs next, the one stage that can tell which site the request is for. Asked only for a
+		// token; a check that throws reads as an adapter that runs
+		$runs = static fn(): bool => self::adapterRuns($wordpress === true, '', is_string($consent['network_mu'] ?? null) ? $consent['network_mu'] : '');
+		$token = $loads && $deferred === false && $xmlrpc === false && self::carriesToken($server) && ($adapter ?? self::attempt($runs)) !== false;
 		$known = ($deferred || $xmlrpc || $token) === false;
 		// an XML-RPC call is no one until a method signs its caller in, a cookie or Basic credentials included: what runs
 		// before the method — every plugin's init hook — runs as no one, and a rule naming no XML-RPC method is judged so here
@@ -843,10 +847,13 @@ final class Prepend
 	 * one space apart: a site URL built from the request's host names a
 	 * cookie for each host (loginCookieSignsIn(), loginCookiesOf(); '' when
 	 * the check does not run or is not known yet: a login cookie then defers
-	 * as it always did). A file that is there but does not decode is read
+	 * as it always did), and on a network only `network_mu`, the must-use
+	 * directory the plugin keeps its must-use file in (adapterRuns()); not
+	 * there on a single site, nor in a consent an older version wrote, which
+	 * reads as no network. A file that is there but does not decode is read
 	 * again (read()): a writer of another version may be in the middle of it
 	 *
-	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string}
+	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string, network_mu?: string}
 	 */
 	public static function consent(
 		string $dir,
@@ -880,7 +887,22 @@ final class Prepend
 			'rest_prefix' => self::restPrefixKnown($decoded['rest_prefix'] ?? null),
 			'seal' => self::sealOf($decoded['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($decoded['login_cookie'] ?? null),
-		];
+		] + self::networkMuOf($decoded['network_mu'] ?? null);
+	}
+	
+	/**
+	 * The consent's `network_mu` as it is kept: a string that is not empty,
+	 * which only a network has; anything else means no network and leaves
+	 * the field out. Reading and writing both use this, so a file reads back
+	 * exactly as it was written
+	 *
+	 * @return array{network_mu?: string}
+	 */
+	protected static function networkMuOf(
+		mixed $dir,
+	): array
+	{
+		return is_string($dir) && $dir !== '' ? ['network_mu' => $dir] : [];
 	}
 	
 	/**
@@ -893,10 +915,12 @@ final class Prepend
 	 * the uploads directories are kept unless given: the writer before
 	 * plugins_loaded cannot know them (writeRestPrefix(), writeLoginCookie(),
 	 * writeUploads()). The seal key is the given one, '' when none: a writer
-	 * without the API key leaves the layer no ruleset to read. A rewrite
-	 * leaves the store the one ruleset it names (prune())
+	 * without the API key leaves the layer no ruleset to read. The network's
+	 * must-use directory too, written only where one is given: a single
+	 * site's file keeps the fields it always had. A rewrite leaves the store
+	 * the one ruleset it names (prune())
 	 *
-	 * @param array{detect: bool, enforce: bool, kill: bool, prefix: string, root?: string, content?: string, plugins?: string, uploads?: list<string>, uploads_guard?: bool, entries?: bool, rules?: string, proxy_header?: string, proxies?: list<string>, rest_prefix?: string, seal?: string, login_cookie?: string} $consent
+	 * @param array{detect: bool, enforce: bool, kill: bool, prefix: string, root?: string, content?: string, plugins?: string, uploads?: list<string>, uploads_guard?: bool, entries?: bool, rules?: string, proxy_header?: string, proxies?: list<string>, rest_prefix?: string, seal?: string, login_cookie?: string, network_mu?: string} $consent
 	 * @return bool whether the file was (re)written
 	 */
 	public static function writeConsent(
@@ -931,7 +955,7 @@ final class Prepend
 			'rest_prefix' => self::restPrefixKnown($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
 			'seal' => self::sealOf($consent['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
-		];
+		] + self::networkMuOf($consent['network_mu'] ?? null);
 		if($current === $wanted)
 		{
 			return false;
@@ -3617,13 +3641,17 @@ final class Prepend
 	 * (Config::ownsSharedStore()), and WordPress loads the plugin: active for
 	 * the site, or on a network for every site. While WordPress updates the
 	 * plugin neither holds: the upgrader switches it off, then replaces its
-	 * directory. Before WordPress only the files can be asked. A missing
-	 * function throws, which the layer reads as an adapter that runs. $plugin
-	 * stands in for the plugin's directory
+	 * directory. Before WordPress only files can be asked: the plugin's own,
+	 * and on a network the must-use file in $networkMu (the consent's). Only
+	 * the must-use stage can tell which site a request is for, and only the
+	 * main site has an adapter, so without that file the answer is no, on
+	 * every site. A missing function throws, which the layer reads as an
+	 * adapter that runs. $plugin stands in for the plugin's directory
 	 */
 	public static function adapterRuns(
 		bool $inside,
 		string $plugin = '',
+		string $networkMu = '',
 	): bool
 	{
 		$plugin = $plugin !== '' ? $plugin : dirname(__DIR__, 2);
@@ -3636,7 +3664,8 @@ final class Prepend
 		}
 		if($inside === false)
 		{
-			return true;
+			// a single site, or a network whose must-use stage follows and tells the main site from the others
+			return $networkMu === '' || self::muInPlace($networkMu);
 		}
 		// on a network the plugin builds its adapter on the main site alone: the test Config::ownsSharedStore() makes
 		if(is_multisite() && is_main_site() === false)
@@ -3652,6 +3681,26 @@ final class Prepend
 		}
 		
 		return is_multisite() && array_filter(array_keys((array)get_site_option('active_sitewide_plugins', [])), $named) !== [];
+	}
+	
+	/**
+	 * Whether WordPress will run this layer's must-use stage from the
+	 * must-use directory $muDir: the plugin's must-use file is there and
+	 * loads this very file. Another plugin's file by that name runs no stage
+	 */
+	public static function muInPlace(
+		string $muDir,
+	): bool
+	{
+		$path = rtrim($muDir, '/\\') . DIRECTORY_SEPARATOR . self::MU_PLUGIN;
+		if(is_file($path) === false)
+		{
+			return false;
+		}
+		// a file PHP cannot read, WordPress cannot load either
+		$text = (string)@file_get_contents($path);
+		
+		return str_contains($text, self::MU_MARKER) && str_contains($text, self::source());
 	}
 	
 	/**

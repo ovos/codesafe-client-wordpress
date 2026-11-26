@@ -10,8 +10,9 @@ declare(strict_types=1);
  * - `writer`: rewrites the consent every round, its prefix flipping between
  *   two values as two host names did, the ruleset's name never given;
  *   `prefix` set, that one prefix every round, as one version writes it;
+ *   the rounds that rewrote the file are kept;
  * - `reader`: reads the consent and the ruleset's path every round, as the
- *   early layers and the adapter read them;
+ *   early layers and the adapter read them, the last consent read kept;
  * - `host`: one site's request under one host name every round: the consent
  *   synced, then that host's login cookie name (`cookie`) written;
  * - `queuer`: queues one report a round, each named by the process and round;
@@ -19,10 +20,11 @@ declare(strict_types=1);
  * - `dier`: drains once and dies without a word, `at` `hand-on` at the first
  *   report it is handed, `post` once the drain returned, before any post.
  *
- * Every process waits for the barrier file to appear before its first
- * round, so the rounds start together however slowly the processes were
- * started. Prints what it saw as JSON. Under tests/files/, so the runner
- * never takes it for a test.
+ * A writer and a host write a network's consent where `network_mu` names
+ * its must-use directory. Every process waits for the barrier file to
+ * appear before its first round, so the rounds start together however
+ * slowly the processes were started. Prints what it saw as JSON. Under
+ * tests/files/, so the runner never takes it for a test.
  */
 
 namespace Tests\Files;
@@ -54,14 +56,18 @@ for($waited = 0; is_file((string)$given['barrier']) === false && $waited < 60000
 {
 	usleep(1000);
 }
-$consent = ['detect' => true, 'enforce' => true, 'kill' => false, 'root' => '', 'seal' => str_repeat('a', 64)];
+$consent = ['detect' => true, 'enforce' => true, 'kill' => false, 'root' => '', 'seal' => str_repeat('a', 64)]
+	+ (isset($given['network_mu']) ? ['network_mu' => (string)$given['network_mu']] : []);
 for($round = 0; $round < $rounds; $round++)
 {
 	switch($given['role'])
 	{
 		case 'writer':
 			// two host names' prefixes in turn: every round is a rewrite
-			Prepend::writeConsent($dir, ['prefix' => (string)($given['prefix'] ?? 'ovos:codesafe:shield:' . ($round % 2) . ':')] + $consent);
+			if(Prepend::writeConsent($dir, ['prefix' => (string)($given['prefix'] ?? 'ovos:codesafe:shield:' . ($round % 2) . ':')] + $consent))
+			{
+				$seen['rewrites'][] = $round;
+			}
 			
 			break;
 		case 'reader':
@@ -73,6 +79,7 @@ for($round = 0; $round < $rounds; $round++)
 			else
 			{
 				$seen['rules'][$read['rules']] = true;
+				$seen['read'] = $read;
 			}
 			$seen['paths'][Prepend::rules($dir)] = true;
 			

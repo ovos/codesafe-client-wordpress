@@ -631,19 +631,22 @@ XML-RPC method and a listed address refuse it there, before any plugin's code,
 and a rule on a method is left to the adapter. The evidence of a request they
 passed is counted once WordPress has the user. They leave a token to the
 adapter only where one will run: before WordPress while the plugin's main file
-and its adapter are there, at the must-use stage also while WordPress loads the
-plugin, active for the site or the network, and on a network's main site only,
-the one site the adapter runs on. While WordPress updates the plugin, which it
+and its adapter are there, and on a network the must-use file too; at the
+must-use stage also while WordPress loads the plugin, active for the site or
+the network, and on a network's main site only, the one site the adapter runs
+on. While WordPress updates the plugin, which it
 switches off and then replaces, and on a network's other sites, they judge a
 token as no one, so a rule for anonymous visitors refuses it there; a request
 that passes the check and loses the plugin in the instant its directory is
-replaced is not covered. Before WordPress only the files can be asked, so the
-other sites of a network are told at the must-use stage alone: where its file
-cannot be written, a token there is left to an adapter that does not run. The
-must-use stage reads the plugin's activation from WordPress's options as they
-stand when it runs: a plugin made active only by a filter that a must-use file
-loaded after it adds reads as switched off there, so its token calls are judged
-as no one and a rule for anonymous visitors refuses them. On a network the
+replaced is not covered. Before WordPress nothing tells which site of a network
+a request is for; only the must-use stage can. So where its file cannot be
+written, the layer before WordPress judges a token as no one on every site of
+the network, the main one included, and a rule for anonymous visitors refuses
+an honest token call there too, on the REST API as well. The must-use stage
+reads the plugin's activation from WordPress's options as they stand when it
+runs: a plugin made active only by a filter that a must-use file loaded after
+it adds reads as switched off there, so its token calls are judged as no one
+and a rule for anonymous visitors refuses them. On a network the
 rules that ask who calls are judged on the main site only: on the other sites
 the early layers judge every request, but a request with a login cookie, or
 with Basic credentials to the REST API, meets only the rules for anyone there,

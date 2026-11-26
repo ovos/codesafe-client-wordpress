@@ -621,7 +621,8 @@ class Prepend extends Test
 	 * network leaves it, switched off refuses it, an option that throws
 	 * leaves it. On a network only the main site has an adapter: on another
 	 * site the must-use stage refuses a network-active plugin's token, which
-	 * the prepend, before WordPress, cannot tell and leaves. A token left is
+	 * the prepend, before WordPress, cannot tell and leaves, its consent
+	 * naming no must-use directory. A token left is
 	 * said so, for the must-use stage to ask again; a refusal is not. A login
 	 * cookie and Basic credentials on REST wait in every one of these states.
 	 * Falsify: ask whether an adapter runs for the cookie too — an editor
@@ -686,6 +687,94 @@ class Prepend extends Test
 		}
 		
 		return $told === [$refused, $refused, $left, $left] && $asked === [$left, $left, $refused, $left, $refused, $left, $left];
+	}
+	
+	/**
+	 * RULE: before WordPress nothing tells which site of a network a request
+	 * is for, and only the main site has an adapter: a token waits there only
+	 * where the must-use stage runs next and can tell. The consent names the
+	 * network's must-use directory. With the plugin's must-use file in it the
+	 * token is left and said so, the main site and another alike; without
+	 * it, with another plugin's file by that name, or with one that loads
+	 * another copy of this layer, rule 36 for anonymous callers refuses the
+	 * token here, on every site. A consent without the field, a single
+	 * site's or one an older version wrote, leaves the token as before, and
+	 * so does a check that throws. A login cookie and Basic credentials on
+	 * REST wait in every one of these states. Falsify: leave the token on a
+	 * network whatever the must-use file — where it cannot be written, a
+	 * token on a site with no adapter skips every rule that asks who calls.
+	 */
+	public function aTokenBeforeWordPressOnANetworkWaitsOnlyForTheMustUseStage(): bool
+	{
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+			'contract' => 1,
+			'dialect' => 're2-2026',
+			'project' => 'harness',
+			'rules' => [['id' => 36, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null,
+				'who' => 'anonymous', 'conditions' => [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']]]],
+		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		$root = $this->site();
+		$mu = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		$file = $mu . DIRECTORY_SEPARATOR . BasePrepend::MU_PLUGIN;
+		$network = ['root' => $root, 'network_mu' => $mu] + self::ENFORCE;
+		$query = ['fx_hook' => 'evil'];
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer eyJhbGciOiJIUzI1NiJ9.e30.x'] + $this->server('Mozilla/5.0', '/?fx_hook=evil', $root . '/index.php');
+		$basic = ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('x:y')] + $this->server('Mozilla/5.0', '/wp-json/fx/v1/save?fx_hook=evil', $root . '/index.php');
+		$cookie = ['wordpress_logged_in_x' => '1'];
+		// one judgement before WordPress: [refused by rule 36, left for a token]
+		$judged = function(array $server, array $cookies = []) use ($query): array
+		{
+			$ran = null;
+			$left = null;
+			$waits = null;
+			$verdict = BasePrepend::judge($this->dir, $server, [], $cookies, null, null, $ran, $query, [], null, $query, null, $left, null, $waits);
+			
+			return [($verdict['verdict'] ?? null)?->isBlock() === true && (int)$verdict['verdict']->rule['id'] === 36, $waits];
+		};
+		// the token, the cookie and Basic credentials in one state
+		$state = static fn(): array => [$judged($token), $judged($token, $cookie), $judged($basic)];
+		$refused = [[true, false], [false, false], [false, false]];
+		$left = [[false, true], [false, false], [false, false]];
+		$saved = $GLOBALS['wp'];
+		$registered = @stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		try
+		{
+			$GLOBALS['wp']['multisite'] = true;
+			BasePrepend::writeConsent($this->dir, $network);
+			BasePrepend::ensureMuPlugin($this->dir, $mu);
+			// in place, then the same on another site: before WordPress the site is not asked
+			$seen = [$state()];
+			$GLOBALS['wp']['main_site'] = false;
+			$seen[] = $state();
+			// not in place, as where its directory cannot be written
+			unlink($file);
+			$seen[] = $state();
+			$GLOBALS['wp']['main_site'] = true;
+			$seen[] = $state();
+			// another plugin's file by that name, then the plugin's file loading another copy of this layer
+			file_put_contents($file, "<?php\n// another plugin's own file by this name\n");
+			$seen[] = $state();
+			file_put_contents($file, BasePrepend::muPluginText('/elsewhere/ovos-codesafe/src/Shield/Prepend.php', var_export($this->dir, true)));
+			$seen[] = $state();
+			// a consent without the field: a single site's, or one an older version wrote
+			BasePrepend::writeConsent($this->dir, ['root' => $root] + self::ENFORCE);
+			$seen[] = $state();
+			// the check throws, as a stream layer of the host may
+			BasePrepend::writeConsent($this->dir, ['network_mu' => StoreProbe::SCHEME . '://' . $mu] + $network);
+			StoreProbe::$throws = BasePrepend::MU_PLUGIN;
+			$seen[] = $state();
+		}
+		finally
+		{
+			StoreProbe::$throws = '';
+			if($registered)
+			{
+				stream_wrapper_unregister(StoreProbe::SCHEME);
+			}
+			$GLOBALS['wp'] = $saved;
+		}
+		
+		return $seen === [$left, $left, $refused, $refused, $refused, $refused, $left, $left];
 	}
 	
 	/**

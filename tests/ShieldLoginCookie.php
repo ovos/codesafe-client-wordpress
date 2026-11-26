@@ -709,7 +709,8 @@ class ShieldLoginCookie extends Test
 	 * alone does, one block queued; network-active on a multisite it waits
 	 * on the main site, while on another site, which has no adapter, the
 	 * must-use stage refuses it, or the prepend alone leaves it, unable to
-	 * tell the site before WordPress. A check that cannot be made, a function
+	 * tell the site before WordPress, its consent naming no must-use
+	 * directory. A check that cannot be made, a function
 	 * disabled or an option that throws, leaves it waiting. A valid login
 	 * cookie and Basic credentials on REST wait in every one of these states,
 	 * as they always did. Falsify: leave the token to the adapter whatever
@@ -786,6 +787,88 @@ class ShieldLoginCookie extends Test
 		
 		return $waiting && $gone && $goneCookie && $goneBasic && $goneUnchecked && $goneJudging && $offPrepend && $switchedOff === [true, true, true, true, true, true] && $network
 			&& $subsite === [true, true, true, true, true];
+	}
+	
+	/**
+	 * RULE: through php-cgi, on a network whose consent names its must-use
+	 * directory, as the main site writes it, the plugin active for the
+	 * network. With the must-use file there the prepend leaves a token: the
+	 * main site's adapter judges it, another site's must-use stage refuses
+	 * it. With the file not in place, its directory closed to the plugin,
+	 * the prepend alone refuses the token as no one on every site, one block
+	 * queued. A check that throws, and a consent without the field, leave
+	 * the token waiting as before. A valid login cookie and Basic credentials
+	 * on REST wait in every one of these states, on both sites. Falsify:
+	 * leave the token before WordPress whatever the must-use file — with the
+	 * prepend alone a token on a site with no adapter reaches every init hook,
+	 * and no rule that asks who calls judges it.
+	 */
+	public function aTokenBeforeWordPressOnANetworkWaitsOnlyWhereTheMustUseFileIs(): bool
+	{
+		$cgi = $this->cgiBinary();
+		// the path PHP names the included file by, which the must-use file must name too
+		$prepend = str_replace('\\', '/', (string)realpath($this->stagedPlugin()));
+		$store = var_export($this->dir, true);
+		$stub = $this->dir . DIRECTORY_SEPARATOR . Prepend::STUB;
+		file_put_contents($stub, Prepend::stubText($prepend, $store));
+		// the stub after a stream layer that throws at every look at the must-use file, as a host's may
+		$probing = $this->dir . DIRECTORY_SEPARATOR . 'probing.php';
+		file_put_contents($probing, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-probe.file.php', true) . ";\n"
+			. "stream_wrapper_register(Tests\\Files\\StoreProbe::SCHEME, Tests\\Files\\StoreProbe::class);\n"
+			. "Tests\\Files\\StoreProbe::\$throws = " . var_export(Prepend::MU_PLUGIN, true) . ";\nrequire " . var_export($stub, true) . ";\n");
+		$muDir = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		mkdir($muDir);
+		$mu = $muDir . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN;
+		file_put_contents($mu, Prepend::muPluginText($prepend, $store));
+		// a must-use plugin that does nothing: the prepend stands alone
+		$idle = $muDir . DIRECTORY_SEPARATOR . 'idle.php';
+		file_put_contents($idle, "<?php\n");
+		$entry = $this->root . '/index.php';
+		file_put_contents($entry, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'mu-stage.file.php', true) . ";\n");
+		$live = [hash('sha256', self::TOKEN) => ['expiration' => time() + 3600]];
+		$network = ['ovos-codesafe/' . Prepend::MAIN_FILE => time()];
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer x'];
+		$basic = ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('editor:abcd efgh ijkl mnop qrst uvwx')];
+		$valid = self::name() . '=' . rawurlencode($this->editor(time() + 3600));
+		$rest = 'rest_route=/fx/v1/save&action=fx_save';
+		// one request on the main site or another: the PHP prepend file, the must-use plugin WordPress loads, what was queued
+		$run = function(bool $main, array $headers, string $prepended, string $muPlugin, string $cookie = '', string $query = 'action=fx_save')
+			use ($cgi, $entry, $live, $network): array
+		{
+			$state = $this->dir . DIRECTORY_SEPARATOR . 'state-' . uniqid() . '.json';
+			file_put_contents($state, json_encode(['options' => ['siteurl' => self::SITE, 'active_plugins' => []], 'user_meta' => ['8' => ['session_tokens' => $live]],
+				'users' => self::USERS, 'constants' => self::CONSTANTS, 'root' => $this->root, 'mu_plugin' => $muPlugin, 'multisite' => true, 'main_site' => $main,
+				'site_options' => ['active_sitewide_plugins' => $network]]));
+			$output = $this->runCgi($cgi, $prepended, $entry, $query, $cookie, $state, $headers);
+			$queued = [];
+			Prepend::drain($this->dir, static function(string $kind, string $message, array $extra) use (&$queued): void
+			{
+				$queued[] = [$kind, $extra['rule'] ?? 0, $extra['authed'] ?? null];
+			});
+			
+			return [$output, $queued];
+		};
+		$refused = static fn(array $run): bool => str_contains($run[0], 'Status: 403') && str_contains($run[0], 'X-Shield-Rule: 41')
+			&& $run[1] === [[Verdict::KIND_BLOCK, 41, false]];
+		$waits = static fn(array $run): bool => str_contains($run[0], 'Status: 403') === false && str_contains($run[0], '"plugins":true,"judged":false,"mark":false')
+			&& $run[1] === [];
+		// a valid login cookie and Basic credentials on REST, on the main site and another
+		$others = static fn(string $prepended, string $muPlugin): array => [$waits($run(true, [], $prepended, $muPlugin, $valid)),
+			$waits($run(false, [], $prepended, $muPlugin, $valid)), $waits($run(true, $basic, $prepended, $muPlugin, '', $rest)),
+			$waits($run(false, $basic, $prepended, $muPlugin, '', $rest))];
+		Prepend::writeConsent($this->dir, ['network_mu' => $muDir] + $this->consent());
+		$placed = [$waits($run(true, $token, $stub, $mu)), $refused($run(false, $token, $stub, $mu)), ...$others($stub, $mu)];
+		// the must-use file not in place: the prepend stands alone
+		unlink($mu);
+		$unplaced = [$refused($run(true, $token, $stub, $idle)), $refused($run(false, $token, $stub, $idle)), ...$others($stub, $idle)];
+		Prepend::writeConsent($this->dir, ['network_mu' => 'ovos-probe://' . $muDir] + $this->consent());
+		$throwing = [$waits($run(true, $token, $probing, $idle)), $waits($run(false, $token, $probing, $idle))];
+		// a consent without the field: a single site's, or one an older version wrote
+		Prepend::writeConsent($this->dir, $this->consent());
+		$unnamed = [$waits($run(true, $token, $stub, $idle)), $waits($run(false, $token, $stub, $idle))];
+		$all = [true, true, true, true, true, true];
+		
+		return $placed === $all && $unplaced === $all && $throwing === [true, true] && $unnamed === [true, true];
 	}
 	
 	// ---- helpers --------------------------------------------------------------

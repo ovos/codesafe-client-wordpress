@@ -802,6 +802,25 @@ class Shield extends Test
 	}
 	
 	/**
+	 * RULE: the consent the plugin keeps names WordPress's must-use
+	 * directory on a network's main site, where the layer before WordPress
+	 * needs it, and on no single site: a single site's consent keeps the
+	 * fields it always had, is not written again for the field, and loses it
+	 * when the site stops being a network. Written once, the same consent is
+	 * not rewritten, and the settings line does not call it behind. Through
+	 * php-cgi, where the sync runs. Falsify: name the directory on every
+	 * site — every single site's consent is rewritten once for nothing;
+	 * leave the field out of what the consent reads back — the settings line
+	 * says on every request that the early layers judge by old switches.
+	 */
+	public function a6OnlyANetworksConsentNamesItsMustUseDirectory(): bool
+	{
+		$answer = json_decode($this->stage('network-consent', $this->cgiBinary()), true);
+		
+		return $answer === ['single' => [null, false], 'network' => [true, false, false], 'back' => [null, false]];
+	}
+	
+	/**
 	 * RULE: where no store directory can be made or written under the
 	 * content directory, the settings line says so: the layers before
 	 * WordPress keep judging by the consent last written, or judge nothing;

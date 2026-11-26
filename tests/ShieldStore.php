@@ -59,6 +59,7 @@ use function set_error_handler;
 use function sort;
 use function str_contains;
 use function str_ends_with;
+use function str_repeat;
 use function str_replace;
 use function stream_get_contents;
 use function stream_wrapper_register;
@@ -782,25 +783,30 @@ class ShieldStore extends Test
 	 * RULE: a consent that decodes but holds fields missing, of the wrong
 	 * type, unknown or another version's (1.0.2's plain JSON, 1.0.3's one
 	 * cookie name) reads each field by its type with its safe default — off,
-	 * empty, the uploads guard on, the REST prefix unknown — and is
-	 * rewritten as wanted on the plugin's next request. Falsify: read a
-	 * truthy field as on — a string "yes" turns blocking on; drop the
-	 * uploads guard's default — a 1.0.2 consent switches the guard off.
+	 * empty, the uploads guard on, the REST prefix unknown, no network — and
+	 * is rewritten as wanted on the plugin's next request; a network's
+	 * must-use directory reads as written. Falsify: read a truthy field as
+	 * on — a string "yes" turns blocking on; drop the uploads guard's
+	 * default — a 1.0.2 consent switches the guard off; read any value as a
+	 * must-use directory — a number makes a single site a network.
 	 */
 	public function a6AConsentOfAnotherShapeReadsEachFieldBySafeDefaults(): bool
 	{
 		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
 		file_put_contents($path, BasePrepend::GUARD . (string)json_encode(['detect' => 'yes', 'enforce' => 1, 'kill' => null, 'prefix' => 5, 'proxies' => 'no',
-			'rules' => '../../etc/passwd', 'login_cookie' => 'wordpress_logged_in_0123', 'unknown' => true]));
+			'rules' => '../../etc/passwd', 'login_cookie' => 'wordpress_logged_in_0123', 'unknown' => true, 'network_mu' => 5]));
 		$odd = BasePrepend::consent($this->dir);
 		file_put_contents($path, (string)json_encode(['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => 'ovos:codesafe:shield:']));
 		$plain = BasePrepend::consent($this->dir);
+		file_put_contents($path, BasePrepend::GUARD . (string)json_encode(['network_mu' => '/srv/www/wp-content/mu-plugins'] + self::ENFORCE));
+		$network = BasePrepend::consent($this->dir);
 		$rewritten = BasePrepend::writeConsent($this->dir, self::ENFORCE);
 		
 		return $odd !== null && $odd['detect'] === false && $odd['enforce'] === false && $odd['kill'] === false && $odd['prefix'] === ''
 			&& $odd['proxies'] === [] && $odd['rules'] === '' && $odd['uploads_guard'] === true && $odd['rest_prefix'] === ''
-			&& $odd['login_cookie'] === 'wordpress_logged_in_0123' && isset($odd['unknown']) === false
+			&& $odd['login_cookie'] === 'wordpress_logged_in_0123' && isset($odd['unknown']) === false && isset($odd['network_mu']) === false
 			&& $plain !== null && $plain['detect'] === true && $plain['enforce'] === true && $plain['uploads_guard'] === true && $plain['seal'] === ''
+			&& isset($plain['network_mu']) === false && ($network['network_mu'] ?? null) === '/srv/www/wp-content/mu-plugins'
 			&& $rewritten && BasePrepend::consent($this->dir)['seal'] === self::SEAL;
 	}
 	
@@ -960,14 +966,18 @@ class ShieldStore extends Test
 	 * requests stop rewriting the file. Real processes behind a start
 	 * barrier. Two late rewrites at most: on Windows a rename over a file
 	 * another process reads fails, the consent is then written in place, and
-	 * a read that meets it half written rewrites it once more.
-	 * Falsify: keep one name, the newest — the two hosts rewrite the file for
-	 * each other on every request.
+	 * a read that meets it half written rewrites it once more. The site is
+	 * a network's, its must-use directory in the consent. Falsify: keep one
+	 * name, the newest — the two hosts rewrite the file for each other on
+	 * every request; read the must-use directory back unlike it was written
+	 * — every request rewrites the file.
 	 */
 	public function a11TwoHostNamesAddTheirCookieOnceThenRewriteNoMore(): bool
 	{
+		$mu = '/srv/www/wp-content/mu-plugins';
 		BasePrepend::writeConsent($this->dir, ['prefix' => 'ovos:codesafe:shield:site:', 'login_cookie' => ''] + self::ENFORCE);
-		$seen = $this->race([['role' => 'host', 'cookie' => 'wordpress_logged_in_alpha'], ['role' => 'host', 'cookie' => 'wordpress_logged_in_beta']], 60);
+		$seen = $this->race([['role' => 'host', 'cookie' => 'wordpress_logged_in_alpha', 'network_mu' => $mu],
+			['role' => 'host', 'cookie' => 'wordpress_logged_in_beta', 'network_mu' => $mu]], 60);
 		$late = [];
 		foreach($seen as $one)
 		{
@@ -977,7 +987,7 @@ class ShieldStore extends Test
 		sort($names);
 		
 		return count($seen) === 2 && count($late) <= 2 && $names === ['wordpress_logged_in_alpha', 'wordpress_logged_in_beta']
-			&& BasePrepend::consent($this->dir)['rules'] === self::RULES_NAME;
+			&& BasePrepend::consent($this->dir)['rules'] === self::RULES_NAME && (BasePrepend::consent($this->dir)['network_mu'] ?? null) === $mu;
 	}
 	
 	/**
@@ -1014,6 +1024,50 @@ class ShieldStore extends Test
 		return count($seen) === 4 && isset($seen[0]['error']) === false && array_values(array_unique($names)) === [self::RULES_NAME] && $torn === self::RULES_NAME
 			&& (BasePrepend::consent($this->dir)['rules'] ?? null) === self::RULES_NAME
 			&& glob($this->dir . DIRECTORY_SEPARATOR . 'shield-*.json') === [$this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME];
+	}
+	
+	/**
+	 * RULE: on a network this version's consent names the must-use
+	 * directory, which v1.0.3 neither reads nor writes. Written in turn under
+	 * one prefix, v1.0.3's first write and this version's first are the only
+	 * rewrites: v1.0.3 never rewrites the file for the field, and this
+	 * version, having added it, finds it there. v1.0.3's reader takes the
+	 * file as before, the field unseen. Under each version's own prefix, as
+	 * the two really write, every turn is a rewrite with the field as
+	 * without it. Each write a process of its own, v1.0.3 from its git tag.
+	 * Falsify: read the field back unlike it was written — this version
+	 * rewrites the file on every request.
+	 */
+	public function a13TheNetworksFieldAddsNoRewriteWhileV103AndThisVersionWriteInTurn(): bool
+	{
+		$old = $this->released('v1.0.3', 'src/Shield/Prepend.php');
+		$network = ['network_mu' => '/srv/www/wp-content/mu-plugins'];
+		// one write in a process of its own: whether it rewrote the file, 2 where the process failed
+		$write = fn(string $prefix, array $writer): int => count($this->race([['role' => 'writer', 'prefix' => $prefix] + $writer], 1)[0]['rewrites'] ?? [0, 0]);
+		$turns = [];
+		for($turn = 0; $turn < 3; $turn++)
+		{
+			$turns[] = $write('ovos:codesafe:shield:same:', ['prepend' => $old]);
+			$turns[] = $write('ovos:codesafe:shield:same:', $network);
+		}
+		$read = $this->race([['role' => 'reader', 'prepend' => $old]], 1)[0]['read'] ?? [];
+		// each version's own prefix, this version with the field and without it
+		$apart = static function(array $field) use ($write, $old): array
+		{
+			$counts = [];
+			for($turn = 0; $turn < 2; $turn++)
+			{
+				$counts[] = $write('ovos:codesafe:shield:old:', ['prepend' => $old]);
+				$counts[] = $write('ovos:codesafe:shield:new:', $field);
+			}
+			
+			return $counts;
+		};
+		
+		return $turns === [1, 1, 0, 0, 0, 0]
+			&& ($read['detect'] ?? null) === true && ($read['prefix'] ?? null) === 'ovos:codesafe:shield:same:' && ($read['seal'] ?? null) === str_repeat('a', 64)
+			&& isset($read['network_mu']) === false
+			&& $apart($network) === [1, 1, 1, 1] && $apart([]) === [1, 1, 1, 1];
 	}
 	
 	/**
