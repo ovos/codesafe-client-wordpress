@@ -2228,6 +2228,24 @@ class Prepend extends Test
 			&& BasePrepend::consent($this->dir) === $expected;
 	}
 	
+	/**
+	 * RULE: the writers that change one field of the consent keep a network's
+	 * must-use directory. Falsify: write the field anew without the current
+	 * one — the next sign-in or upload takes it out of a network's consent,
+	 * and a token before WordPress is left again whatever the must-use file.
+	 */
+	public function theOneFieldWritersKeepTheNetworksMustUseDirectory(): bool
+	{
+		$mu = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		BasePrepend::writeConsent($this->dir, ['network_mu' => $mu] + self::ENFORCE);
+		$kept = fn(): bool => (BasePrepend::consent($this->dir)['network_mu'] ?? null) === $mu;
+		$prefix = BasePrepend::writeRestPrefix($this->dir, 'api') && $kept();
+		$cookie = BasePrepend::writeLoginCookie($this->dir, 'wordpress_logged_in_' . md5('alpha.test')) && $kept();
+		$uploads = BasePrepend::writeUploads($this->dir, ['/srv/a/uploads']) && $kept();
+		
+		return $prefix && $cookie && $uploads;
+	}
+	
 	// ---- the guard: WordPress's update working directories -------------------
 	
 	/**
