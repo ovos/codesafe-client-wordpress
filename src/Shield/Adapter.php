@@ -1372,7 +1372,8 @@ final class Adapter
 			default => $line,
 		};
 		
-		return $line . self::earlyLine($dir, $muDir, self::prependStatus()['state']);
+		// a store no one can write is still the one the must-use file names: it is in place and runs on the consent there
+		return $line . self::earlyLine($dir === '' ? self::storePaths()['store'] : $dir, $muDir, self::prependStatus()['state']);
 	}
 	
 	/**

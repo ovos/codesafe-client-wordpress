@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace Tests\Files;
 
+use RuntimeException;
+
 use function fclose;
 use function feof;
 use function fflush;
@@ -29,11 +31,14 @@ use function unlink;
 use const DIRECTORY_SEPARATOR;
 
 /**
- * A store directory reached through `ovos-probe://<path>`, for Tests\Prepend:
+ * A store directory reached through `ovos-probe://<path>`, for the store tests:
  * every file operation goes to the real path, but where $locks is false
  * every flock() fails with no one holding the lock, as on a network file
  * system that cannot lock, and the next $torn reads of a file find only its
- * first half, as a reader meets a file a writer is in the middle of.
+ * first half, as a reader meets a file a writer is in the middle of. Where
+ * $throws names part of a file name, every open and stat of such a file
+ * throws; $onRead runs another
+ * process's work when a file is next opened to be read.
  *
  * Under tests/files/, so the runner never takes it for a test.
  */
@@ -55,6 +60,12 @@ class StoreProbe
 	
 	/** @var array<string, int> how often each real path was opened to be read */
 	public static array $reads = [];
+	
+	/** part of a file name: every open and stat of such a file throws, as a stream layer or an error handler of the host may; '' for none */
+	public static string $throws = '';
+	
+	/** @var array<string, callable(): void> run once when the real path given is next opened to be read: another process at work meanwhile */
+	public static array $onRead = [];
 	
 	/** @var resource|null set by PHP */
 	public $context;
@@ -89,9 +100,19 @@ class StoreProbe
 	{
 		$this->real = self::real($path);
 		$reads = str_contains($mode, 'r') && str_contains($mode, '+') === false;
+		if(self::$throws !== '' && str_contains($this->real, self::$throws))
+		{
+			throw new RuntimeException('the store threw on ' . $path);
+		}
 		if($reads)
 		{
 			self::$reads[$this->real] = (self::$reads[$this->real] ?? 0) + 1;
+			if(isset(self::$onRead[$this->real]))
+			{
+				$meanwhile = self::$onRead[$this->real];
+				unset(self::$onRead[$this->real]);
+				$meanwhile();
+			}
 		}
 		if($reads && self::$torn > 0 && file_exists($this->real))
 		{
@@ -211,6 +232,10 @@ class StoreProbe
 	): array|false
 	{
 		$real = self::real($path);
+		if(self::$throws !== '' && str_contains($real, self::$throws))
+		{
+			throw new RuntimeException('the store threw on ' . $path);
+		}
 		
 		return file_exists($real) ? stat($real) : false;
 	}

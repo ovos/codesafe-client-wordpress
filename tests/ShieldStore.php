@@ -20,6 +20,8 @@ use Tests\Files\StoreProbe;
 use Throwable;
 
 use function array_filter;
+use function array_unique;
+use function array_values;
 use function base64_encode;
 use function basename;
 use function count;
@@ -28,12 +30,15 @@ use function explode;
 use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function filesize;
 use function flock;
 use function fopen;
 use function function_exists;
 use function getenv;
 use function glob;
 use function implode;
+use function in_array;
+use function intdiv;
 use function is_array;
 use function is_dir;
 use function is_file;
@@ -51,17 +56,21 @@ use function restore_error_handler;
 use function rmdir;
 use function scandir;
 use function set_error_handler;
+use function sort;
 use function str_contains;
 use function str_ends_with;
 use function str_replace;
 use function stream_get_contents;
 use function stream_wrapper_register;
+use function strlen;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
 use function touch;
+use function trim;
 use function uniqid;
 use function unlink;
+use function var_export;
 
 use const DIRECTORY_SEPARATOR;
 use const LOCK_EX;
@@ -394,16 +403,19 @@ class ShieldStore extends Test
 	}
 	
 	/**
-	 * RULE: the stub never says it is safe to delete: PHP fails every
-	 * request while its configuration names a stub that is gone. Falsify:
-	 * keep the old wording — the text says so.
+	 * RULE: the stub never says it is safe to delete, nor does the settings
+	 * page: PHP fails every request while its configuration names a stub that
+	 * is gone. Falsify: keep the old wording — the text says so.
 	 */
 	public function a38TheStubNeverSaysItIsSafeToDelete(): bool
 	{
 		$stub = BasePrepend::stubText(BasePrepend::source(), '__DIR__');
 		$mu = BasePrepend::muPluginText(BasePrepend::source(), "'/srv/store'");
 		
-		return str_contains($stub, 'safe to delete') === false && str_contains($mu, 'safe to delete') === false
+		// the settings page tells the owner the same
+		$settings = (string)file_get_contents(__DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Settings.php');
+		
+		return str_contains($stub, 'safe to delete') === false && str_contains($mu, 'safe to delete') === false && str_contains($settings, 'safe to delete') === false
 			&& str_contains($stub, BasePrepend::STUB_MARKER . ' v1') && str_contains($stub, '::run(__DIR__)');
 	}
 	
@@ -686,6 +698,442 @@ class ShieldStore extends Test
 		return is_file($stale) === false && is_file($young);
 	}
 	
+	/**
+	 * RULE: a throw inside one operation costs that operation alone and a
+	 * verdict reached stands: on a store where every look at the queue's
+	 * files throws, a request a blocking rule matches is still refused, its
+	 * report lost. Through php-cgi, the layer run on the store reached
+	 * through the probe. Falsify: drop queueRefused()'s own try — the throw
+	 * leaves decide() before refuse() and the request is served.
+	 */
+	public function a2AStoreThatThrowsCostsTheReportNeverTheRefusal(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$root = $this->site();
+		$plugin = $this->stage($root, 'wp-content/plugins/some-plugin/run.php', "<?php\necho 'plugin ran';\n");
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$stub = $this->dir . DIRECTORY_SEPARATOR . 'probe-stub.php';
+		file_put_contents($stub, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-probe.file.php', true) . ";\n"
+			. "stream_wrapper_register(Tests\\Files\\StoreProbe::SCHEME, Tests\\Files\\StoreProbe::class);\nTests\\Files\\StoreProbe::\$throws = 'shield-reports';\n"
+			. "require " . var_export(BasePrepend::source(), true) . ";\n"
+			. "Ovos\\Codesafe\\Shield\\Prepend::run(Tests\\Files\\StoreProbe::SCHEME . '://' . " . var_export($this->dir, true) . ");\n");
+		$served = $this->runCgi($cgi, $stub, $plugin, '/wp-content/plugins/some-plugin/run.php', [], self::BOT);
+		
+		return str_contains($served, 'Status: 403') && str_contains($served, 'X-Shield-Rule: 7') && str_contains($served, 'plugin ran') === false
+			&& is_file($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE) === false;
+	}
+	
+	/**
+	 * RULE: a consent that decodes but holds fields missing, of the wrong
+	 * type, unknown or another version's (1.0.2's plain JSON, 1.0.3's one
+	 * cookie name) reads each field by its type with its safe default — off,
+	 * empty, the uploads guard on, the REST prefix unknown — and is
+	 * rewritten as wanted on the plugin's next request. Falsify: read a
+	 * truthy field as on — a string "yes" turns blocking on; drop the
+	 * uploads guard's default — a 1.0.2 consent switches the guard off.
+	 */
+	public function a6AConsentOfAnotherShapeReadsEachFieldBySafeDefaults(): bool
+	{
+		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		file_put_contents($path, BasePrepend::GUARD . (string)json_encode(['detect' => 'yes', 'enforce' => 1, 'kill' => null, 'prefix' => 5, 'proxies' => 'no',
+			'rules' => '../../etc/passwd', 'login_cookie' => 'wordpress_logged_in_0123', 'unknown' => true]));
+		$odd = BasePrepend::consent($this->dir);
+		file_put_contents($path, (string)json_encode(['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => 'ovos:codesafe:shield:']));
+		$plain = BasePrepend::consent($this->dir);
+		$rewritten = BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		
+		return $odd !== null && $odd['detect'] === false && $odd['enforce'] === false && $odd['kill'] === false && $odd['prefix'] === ''
+			&& $odd['proxies'] === [] && $odd['rules'] === '' && $odd['uploads_guard'] === true && $odd['rest_prefix'] === ''
+			&& $odd['login_cookie'] === 'wordpress_logged_in_0123' && isset($odd['unknown']) === false
+			&& $plain !== null && $plain['detect'] === true && $plain['enforce'] === true && $plain['uploads_guard'] === true && $plain['seal'] === ''
+			&& $rewritten && BasePrepend::consent($this->dir)['seal'] === self::SEAL;
+	}
+	
+	/**
+	 * RULE: a ruleset that is not there, or is sealed under another key,
+	 * reads as none: the early layers leave the request to the adapter.
+	 * Falsify: judge by a record the seal does not hold — a ruleset another
+	 * install wrote, or anyone who can write the store, decides here.
+	 */
+	public function a14ARulesetMissingOrSealedElsewhereReadsAsNone(): bool
+	{
+		$server = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/x', 'REMOTE_ADDR' => '203.0.113.9', 'HTTP_USER_AGENT' => self::BOT];
+		$sealed = BasePrepend::judge($this->dir, $server, [], [], null, self::ENFORCE, $ran);
+		$missing = BasePrepend::judge($this->dir, $server, [], [], null, ['rules' => 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json'] + self::ENFORCE, $ran);
+		$elsewhere = BasePrepend::judge($this->dir, $server, [], [], null, ['seal' => Kernel::sealKey('another-key')] + self::ENFORCE, $ran);
+		
+		return ($sealed['verdict'] ?? null)?->isBlock() === true && $missing === null && $elsewhere === null;
+	}
+	
+	/**
+	 * RULE: a ruleset whose new record cannot be written whole (a disk that
+	 * takes a few bytes) leaves the old file as it was: a short write never
+	 * replaces it. Falsify: write it in place — the ruleset is cut and every
+	 * layer reads none.
+	 */
+	public function a15ARulesetThatCannotBeWrittenLeavesTheOldOne(): bool
+	{
+		return $this->probed(function(string $dir): bool
+		{
+			$real = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . self::RULES_NAME;
+			$before = (string)file_get_contents($real);
+			StoreProbe::$short = 10;
+			(new Store($dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness',
+				'rules' => []], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+			StoreProbe::$short = -1;
+			
+			return (string)file_get_contents($real) === $before && glob($real . '.*.tmp') === [];
+		});
+	}
+	
+	/**
+	 * RULE: a queue that does not decode hands nothing on, is removed by the
+	 * drain, and the next refusal starts a new list. Falsify: leave it — every
+	 * later report is appended to a file nobody can read.
+	 */
+	public function a18AnUnusableQueueIsRemovedAndANewListStarts(): bool
+	{
+		$queue = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE;
+		file_put_contents($queue, BasePrepend::GUARD . '[{"kind":"shield_block","mess');
+		$first = $this->drainedMessages();
+		$gone = is_file($queue) === false;
+		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'after', ['rule' => 7]]);
+		
+		return $first === [] && $gone && $this->drainedMessages() === ['after'];
+	}
+	
+	/**
+	 * RULE: a queued entry of another shape — no context, no time, unknown
+	 * keys — is handed on with what it has; one without a kind or a message
+	 * is skipped. Falsify: require every key — an older version's entries
+	 * are lost; hand on one without a kind — the Sender gets no event type.
+	 */
+	public function a19AQueueEntryOfAnotherShapeIsHandedOnWithWhatItHas(): bool
+	{
+		BasePrepend::write($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE, [
+			['kind' => Verdict::KIND_BLOCK, 'message' => 'bare'],
+			['kind' => Verdict::KIND_OBSERVE, 'message' => 'odd', 'extra' => 'not a list', 'context' => 5, 'future' => ['x' => 1]],
+			['message' => 'no kind'],
+			['kind' => Verdict::KIND_BLOCK],
+			'not an entry',
+		]);
+		$handed = [];
+		BasePrepend::drain($this->dir, static function(string $kind, string $message, array $extra, array $context) use (&$handed): void
+		{
+			$handed[] = [$kind, $message, $extra, $context];
+		});
+		
+		return $handed === [[Verdict::KIND_BLOCK, 'bare', ['layer' => 'prepend'], []], [Verdict::KIND_OBSERVE, 'odd', ['layer' => 'prepend'], []]];
+	}
+	
+	/**
+	 * RULE: a must-use file that is missing is written again while the
+	 * Shield is on, in this version's exact text. Falsify: write it only on
+	 * activation — once deleted, the must-use stage never comes back.
+	 */
+	public function a37AMissingMustUseFileIsWrittenAgain(): bool
+	{
+		$mu = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		$path = BasePrepend::ensureMuPlugin($this->dir, $mu);
+		unlink($path);
+		$again = BasePrepend::ensureMuPlugin($this->dir, $mu);
+		
+		return $again === $path && (string)file_get_contents($path) === BasePrepend::muPluginText(BasePrepend::source(), var_export($this->dir, true));
+	}
+	
+	/**
+	 * RULE: a file by the must-use file's name that is not the plugin's is
+	 * never touched: not rewritten while the Shield is on, not removed while
+	 * it is off. Falsify: write or remove by name alone — another plugin's
+	 * file is replaced or deleted.
+	 */
+	public function a42AForeignFileByTheMustUseNameIsNeverTouched(): bool
+	{
+		$mu = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		mkdir($mu);
+		$path = $mu . DIRECTORY_SEPARATOR . BasePrepend::MU_PLUGIN;
+		$foreign = "<?php\n// another plugin's own file by this name\n";
+		file_put_contents($path, $foreign);
+		
+		return BasePrepend::ensureMuPlugin($this->dir, $mu) === '' && BasePrepend::removeMuPlugin($mu) === false
+			&& (string)file_get_contents($path) === $foreign;
+	}
+	
+	/**
+	 * RULE: Kernel.php and Wordpress.php of v1.0.3 and of this version link
+	 * whichever pair a copy leaves side by side, both ways: each pair is
+	 * loaded in a process of its own from the release's git tag. A pair
+	 * that fatals is named. Falsify: give Platform a method v1.0.3's module
+	 * lacks — the new kernel beside the old module fatals at its
+	 * declaration.
+	 */
+	public function a41aKernelAndModuleOfTwoVersionsLinkBothWays(): bool
+	{
+		$kernels = ['new' => __DIR__ . '/../src/Shield/Kernel.php', 'v1.0.3' => $this->released('v1.0.3', 'src/Shield/Kernel.php')];
+		$modules = ['new' => __DIR__ . '/../src/Shield/Wordpress.php', 'v1.0.3' => $this->released('v1.0.3', 'src/Shield/Wordpress.php')];
+		$fatal = [];
+		foreach($kernels as $kernelOf => $kernel)
+		{
+			foreach($modules as $moduleOf => $module)
+			{
+				$code = 'require ' . var_export($kernel, true) . '; require ' . var_export($module, true) . '; new Ovos\\Codesafe\\Shield\\Wordpress(); echo \'linked\';';
+				$process = proc_open([PHP_BINARY, '-n', '-r', $code], [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'],
+					2 => ['pipe', 'w']], $pipes);
+				$linked = '';
+				if(is_resource($process))
+				{
+					$linked = (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
+					fclose($pipes[1]);
+					fclose($pipes[2]);
+					proc_close($process);
+				}
+				if(str_ends_with(trim($linked), 'linked') === false)
+				{
+					$fatal[] = 'kernel ' . $kernelOf . ' x module ' . $moduleOf;
+				}
+			}
+		}
+		
+		// the pairs that fatal, named in the run's table
+		return $fatal === [] ?: throw new RuntimeException(implode(', ', $fatal));
+	}
+	
+	/**
+	 * RULE: one site under two host names, a request of each at once, each
+	 * syncing the consent and naming its host's login cookie: both names end
+	 * up kept, the ruleset's name never changes, and once both are kept the
+	 * requests stop rewriting the file. Real processes behind a start
+	 * barrier. Two late rewrites at most: on Windows a rename over a file
+	 * another process reads fails, the consent is then written in place, and
+	 * a read that meets it half written rewrites it once more.
+	 * Falsify: keep one name, the newest — the two hosts rewrite the file for
+	 * each other on every request.
+	 */
+	public function a11TwoHostNamesAddTheirCookieOnceThenRewriteNoMore(): bool
+	{
+		BasePrepend::writeConsent($this->dir, ['prefix' => 'ovos:codesafe:shield:site:', 'login_cookie' => ''] + self::ENFORCE);
+		$seen = $this->race([['role' => 'host', 'cookie' => 'wordpress_logged_in_alpha'], ['role' => 'host', 'cookie' => 'wordpress_logged_in_beta']], 60);
+		$late = [];
+		foreach($seen as $one)
+		{
+			$late = [...$late, ...array_filter($one['rewrites'] ?? [30, 31, 32], static fn(int $round): bool => $round >= 30)];
+		}
+		$names = explode(' ', (string)(BasePrepend::consent($this->dir)['login_cookie'] ?? ''));
+		sort($names);
+		
+		return count($seen) === 2 && count($late) <= 2 && $names === ['wordpress_logged_in_alpha', 'wordpress_logged_in_beta']
+			&& BasePrepend::consent($this->dir)['rules'] === self::RULES_NAME;
+	}
+	
+	/**
+	 * RULE: v1.0.3 and this version writing the consent in turn, each with
+	 * its own prefix, while this version's readers read it: the ruleset's
+	 * name never changes and the file ends whole; a reader may meet v1.0.3's
+	 * in-place write, which reads as none for that read. v1.0.3 from its git
+	 * tag, real processes behind a start barrier; then, without the race's
+	 * luck, a writer of this version that meets v1.0.3's write half done in
+	 * every read keeps the name too. Falsify: draw a new name for a consent
+	 * that does not read — the store gains a ruleset with each torn read.
+	 */
+	public function a13OldAndNewVersionsWriteInTurnAndKeepOneRuleset(): bool
+	{
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$old = $this->released('v1.0.3', 'src/Shield/Prepend.php');
+		$seen = $this->race([['role' => 'writer', 'prefix' => 'ovos:codesafe:shield:', 'prepend' => $old], ['role' => 'writer', 'prefix' => 'ovos:codesafe:shield:new:'],
+			['role' => 'reader'], ['role' => 'reader']], 100);
+		$names = [];
+		foreach($seen as $one)
+		{
+			$names = [...$names, ...($one['rules'] ?? [])];
+		}
+		// v1.0.3's in-place write caught half done, by every read the new writer makes of it
+		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		$whole = (string)file_get_contents($path);
+		file_put_contents($path, substr($whole, 0, intdiv(strlen($whole), 2)));
+		// the writer names no ruleset, as the race's writers name none
+		$consent = ['prefix' => 'ovos:codesafe:shield:torn:'] + self::ENFORCE;
+		unset($consent['rules']);
+		BasePrepend::writeConsent($this->dir, $consent);
+		$torn = BasePrepend::consent($this->dir)['rules'] ?? null;
+		
+		return count($seen) === 4 && isset($seen[0]['error']) === false && array_values(array_unique($names)) === [self::RULES_NAME] && $torn === self::RULES_NAME
+			&& (BasePrepend::consent($this->dir)['rules'] ?? null) === self::RULES_NAME
+			&& glob($this->dir . DIRECTORY_SEPARATOR . 'shield-*.json') === [$this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME];
+	}
+	
+	/**
+	 * RULE: a drainer killed between the claim's rename and its removal
+	 * loses nothing: the next drain hands every report on (the claim it
+	 * left); one killed once its drain returned, before the post, loses what
+	 * it was handed, never hands it twice. Real processes. Falsify: remove
+	 * the claim before handing on — the first kill loses the reports.
+	 */
+	public function a26ADrainerKilledAtASeam(): bool
+	{
+		$fill = function(): void
+		{
+			foreach(['one', 'two', 'three'] as $message)
+			{
+				BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, $message, ['rule' => 7]]);
+			}
+		};
+		$fill();
+		$this->race([['role' => 'dier', 'at' => 'hand-on']], 1);
+		$afterHandOn = $this->drainedMessages();
+		$fill();
+		$this->race([['role' => 'dier', 'at' => 'post']], 1);
+		$afterPost = $this->drainedMessages();
+		
+		return $afterHandOn === ['one', 'two', 'three'] && $afterPost === []
+			&& is_file($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_CLAIM) === false;
+	}
+	
+	/**
+	 * RULE: a drain that hands on a batch writes the rest back behind what
+	 * was queued meanwhile without the lock, as v1.0.3 queues in place: the
+	 * queue is read again under the lock before the write-back. The older
+	 * version's write is made while the drain reads its claim. Falsify:
+	 * write the rest back alone — the report queued meanwhile is gone.
+	 */
+	public function a30AnOlderVersionsReportQueuedDuringADrainIsKept(): bool
+	{
+		return $this->probed(function(string $dir): bool
+		{
+			$real = StoreProbe::real($dir);
+			$entries = [];
+			for($index = 0; $index < 60; $index++)
+			{
+				$entries[] = ['kind' => Verdict::KIND_BLOCK, 'message' => 'r' . $index, 'extra' => [], 'context' => [], 'at' => time()];
+			}
+			BasePrepend::write($real . DIRECTORY_SEPARATOR . BasePrepend::QUEUE, $entries);
+			// v1.0.3's queue() meanwhile: the file written in place, no lock asked
+			StoreProbe::$onRead = [$real . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_CLAIM => static function() use ($real): void
+			{
+				file_put_contents($real . DIRECTORY_SEPARATOR . BasePrepend::QUEUE, BasePrepend::GUARD
+					. (string)json_encode([['kind' => Verdict::KIND_BLOCK, 'message' => 'old', 'extra' => [], 'context' => [], 'at' => time()]]));
+			}];
+			$first = [];
+			BasePrepend::drain($dir, static function(string $kind, string $message) use (&$first): void
+			{
+				$first[] = $message;
+			}, 50);
+			StoreProbe::$onRead = [];
+			$rest = [];
+			BasePrepend::drain($dir, static function(string $kind, string $message) use (&$rest): void
+			{
+				$rest[] = $message;
+			});
+			
+			return count($first) === 50 && count($rest) === 11 && in_array('old', $rest, true);
+		});
+	}
+	
+	/**
+	 * RULE: v1.0.3 running alone beside a claim and a data temp a crashed
+	 * request of this version left hands nothing of the claim on and leaves
+	 * both; this version, once back, hands the claim's reports on at its
+	 * next drain and removes the temp past its age. v1.0.3 from its git tag,
+	 * in a process of its own. Falsify: return from the drain where no queue
+	 * is there — the claim's reports wait for the next refusal.
+	 */
+	public function a43AClaimAndATempLeftForAnOlderVersionAreClearedOnReturn(): bool
+	{
+		$claim = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_CLAIM;
+		BasePrepend::write($claim, [['kind' => Verdict::KIND_BLOCK, 'message' => 'claimed', 'extra' => [], 'context' => [], 'at' => time()]]);
+		$temp = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT . '.0123456789abcdef.tmp.php';
+		file_put_contents($temp, BasePrepend::GUARD . '{"cut');
+		touch($temp, time() - 120);
+		$old = $this->race([['role' => 'drainer', 'prepend' => $this->released('v1.0.3', 'src/Shield/Prepend.php')]], 1);
+		$leftByOld = is_file($claim) && is_file($temp);
+		$handed = $this->drainedMessages();
+		BasePrepend::pruneTemps($this->dir);
+		
+		return ($old[0]['handed'] ?? null) === [] && $leftByOld && $handed === ['claimed'] && is_file($claim) === false && is_file($temp) === false;
+	}
+	
+	/**
+	 * tests/files/store-race.file.php, one CLI process for each of $roles
+	 * (its role and settings), all started before the barrier file is made:
+	 * what each saw, in their order
+	 *
+	 * @param list<array<string, mixed>> $roles
+	 * @return list<array<string, mixed>>
+	 */
+	protected function race(
+		array $roles,
+		int $rounds,
+	): array
+	{
+		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-race.file.php';
+		$barrier = $this->dir . DIRECTORY_SEPARATOR . 'race-barrier-' . uniqid();
+		$running = [];
+		foreach($roles as $index => $role)
+		{
+			$environment = ['OVOS_STORE_RACE' => (string)json_encode(['dir' => $this->dir, 'rounds' => $rounds, 'barrier' => $barrier] + $role)];
+			// Windows' own libraries need it in any process
+			if(getenv('SYSTEMROOT') !== false)
+			{
+				$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
+			}
+			// what a process prints goes to a file: a pipe nobody reads yet fills and stalls it
+			$out = $barrier . '-' . $index . '.out';
+			$process = proc_open([PHP_BINARY, '-d', 'opcache.enable_cli=0', $file], [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'],
+				1 => ['file', $out, 'w'], 2 => ['file', $out . '.err', 'w']], $pipes, $this->dir, $environment);
+			if(is_resource($process))
+			{
+				$running[] = [$process, $out];
+			}
+		}
+		touch($barrier);
+		$seen = [];
+		foreach($running as [$process, $out])
+		{
+			proc_close($process);
+			$decoded = json_decode((string)file_get_contents($out), true);
+			$seen[] = is_array($decoded) ? $decoded : ['error' => (string)file_get_contents($out) . (string)file_get_contents($out . '.err')];
+			unlink($out);
+			unlink($out . '.err');
+		}
+		unlink($barrier);
+		
+		return $seen;
+	}
+	
+	/**
+	 * A file of a released version, as its git tag holds it, written into
+	 * the store's scratch directory; the test is skipped where git or the tag
+	 * is not there (a shallow checkout)
+	 */
+	protected function released(
+		string $tag,
+		string $file,
+	): string
+	{
+		$path = $this->dir . DIRECTORY_SEPARATOR . str_replace('.', '-', $tag) . '-' . basename($file);
+		try
+		{
+			$process = proc_open(['git', '-C', dirname(__DIR__), 'show', $tag . ':' . $file], [1 => ['file', $path, 'w'], 2 => ['pipe', 'w']], $pipes);
+		}
+		catch(Throwable)
+		{
+			// no git on this box: PHP throws where it cannot start the command
+			throw new SkipException('No git to read ' . $tag . ':' . $file . ' with.');
+		}
+		$status = 1;
+		if(is_resource($process))
+		{
+			stream_get_contents($pipes[2]);
+			fclose($pipes[2]);
+			$status = proc_close($process);
+		}
+		if($status !== 0 || is_file($path) === false || filesize($path) === 0)
+		{
+			throw new SkipException('No ' . $tag . ':' . $file . ' in this checkout.');
+		}
+		
+		return $path;
+	}
+	
 	/** the queued reports' messages, oldest first, the queue drained */
 	protected function drainedMessages(): array
 	{
@@ -702,11 +1150,11 @@ class ShieldStore extends Test
 	 * $check run against the store reached through the StoreProbe wrapper,
 	 * its switches reset after
 	 *
-	 * @param callable(string): bool $check
+	 * @param callable(string): mixed $check
 	 */
 	protected function probed(
 		callable $check,
-	): bool
+	): mixed
 	{
 		@stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
 		try
@@ -720,6 +1168,8 @@ class ShieldStore extends Test
 			StoreProbe::$locks = true;
 			StoreProbe::$torn = 0;
 			StoreProbe::$reads = [];
+			StoreProbe::$throws = '';
+			StoreProbe::$onRead = [];
 		}
 	}
 	

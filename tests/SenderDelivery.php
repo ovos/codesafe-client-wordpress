@@ -9,6 +9,7 @@ use Ovos\Codesafe\Spool;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
+use ReflectionFunction;
 use RuntimeException;
 use Tests\Files\V103\Spool as V103Spool;
 
@@ -16,25 +17,45 @@ use function abs;
 use function apcu_enabled;
 use function array_column;
 use function array_fill;
+use function array_keys;
 use function array_map;
 use function array_merge;
 use function array_shift;
+use function basename;
 use function count;
+use function dirname;
 use function escapeshellarg;
+use function explode;
+use function fclose;
+use function file_get_contents;
 use function function_exists;
+use function getenv;
+use function implode;
 use function is_array;
 use function is_callable;
+use function is_file;
+use function is_resource;
 use function json_decode;
 use function json_encode;
+use function php_ini_loaded_file;
+use function preg_match_all;
+use function proc_close;
+use function proc_open;
 use function range;
 use function shell_exec;
+use function str_contains;
 use function str_repeat;
+use function str_replace;
+use function stream_get_contents;
+use function sys_get_temp_dir;
 use function time;
+use function trim;
 use function var_export;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
 use const PHP_BINARY;
+use const PHP_OS_FAMILY;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress-extra.file.php';
@@ -398,6 +419,184 @@ class SenderDelivery extends Test
 		$sender->flush();
 		
 		return $this->over('shield_block') === 42;
+	}
+	
+	/**
+	 * RULE: where the visitor waits, one to fifty events of the request go
+	 * in one body and one post, nothing kept. Falsify: hold the request's
+	 * own batch back where the visitor waits — nothing is posted and the
+	 * events wait for another request.
+	 */
+	public function b3WhereTheVisitorWaitsUpToFiftyEventsAreOnePost(): bool
+	{
+		$spool = $this->spool();
+		$sender = $this->sender(released: false, spooled: true);
+		$sender->queueBlocks(30);
+		$sender->flush();
+		
+		return count($sender->posted) === 1 && $this->sent($sender->posted) === self::blocks(0, 29) && $spool->size() === 0;
+	}
+	
+	/**
+	 * RULE: on the CLI a flush posts up to four bodies with no pause and no
+	 * retry; past them, with no spool, the security events are counted.
+	 * Falsify: retry on the CLI — a batch codesafe did not take is posted
+	 * twice after a pause; post past four — the fifth body goes.
+	 */
+	public function b7TheCliPostsFourBodiesWithoutPauseOrRetry(): bool
+	{
+		$cli = $this->sender(released: false, cli: true);
+		$cli->queueBlocks(230);
+		$cli->flush();
+		$refused = $this->sender(released: false, cli: true, answers: [[503, true]]);
+		$refused->queueBlocks(10);
+		$refused->flush();
+		
+		return $this->sizes($cli->posted) === [50, 50, 50, 50] && $cli->paused === 0
+			&& count($refused->posted) === 1 && $refused->paused === 0
+			&& $this->over('shield_block') === 40;
+	}
+	
+	/**
+	 * RULE: without a spool nothing is kept and nothing backs off: a stop
+	 * after a batch codesafe did not take, or after an unknown outcome,
+	 * lasts the flush only, and a later flush of the request posts its own
+	 * batch; the security events that were not posted are counted. Falsify:
+	 * hold the request back after the first failure without a spool — the
+	 * later flush's events are counted, never posted.
+	 */
+	public function b17WithoutASpoolEveryFlushPostsAndNothingIsKept(): bool
+	{
+		$refused = $this->sender(released: false, answers: [[503, true], [202, true]]);
+		$refused->queueBlocks(5);
+		$refused->flush();
+		$refused->queueBlocks(5);
+		$refused->flush();
+		$unknown = $this->sender(released: false, answers: [[500, true], [202, true]]);
+		$unknown->queueBlocks(5);
+		$unknown->flush();
+		$unknown->queueBlocks(5);
+		$unknown->flush();
+		
+		return count($refused->posted) === 2 && $this->sent([$refused->posted[1]]) === self::blocks(5, 9)
+			&& count($unknown->posted) === 2 && $this->sent([$unknown->posted[1]]) === self::blocks(5, 9)
+			&& $this->over('shield_block') === 5;
+	}
+	
+	/**
+	 * RULE: a release that answers false at the flush, though one exists
+	 * (someone else finished the request, as wp-cron.php does inside a
+	 * visitor's request), is a waiting visitor: one post, the rest of what
+	 * was drained kept in order; without a spool, counted. Falsify: read the
+	 * release's presence instead of its answer — four posts while the
+	 * visitor waits.
+	 */
+	public function b27AReleaseThatAnswersFalseIsAWaitingVisitor(): bool
+	{
+		$spool = $this->spool();
+		$kept = $this->sender(released: false, spooled: true);
+		$kept->queueBlocks(100);
+		$kept->flush();
+		$taken = (string)$spool->take();
+		$counted = $this->sender(released: false);
+		$counted->queueBlocks(100);
+		$counted->flush();
+		
+		return $kept->releases === 1 && count($kept->posted) === 1 && $this->sent([$taken]) === self::blocks(50, 99) && $spool->take() === null
+			&& count($counted->posted) === 1 && $this->over('shield_block') === 50;
+	}
+	
+	/**
+	 * RULE: any function the Sender or the spool imports may be missing.
+	 * Generated from the `use function` lines of src/Sender.php and
+	 * src/Spool.php: each internal one disabled in turn, one request's work
+	 * runs through php-cgi (tests/files/sender-call.file.php): the handlers
+	 * registered, events captured, a flush whose posts are kept, a flush
+	 * that carries a kept batch, a flush through the real transport. No step
+	 * lets a throw out. Falsify: call set_error_handler() unguarded in
+	 * register() — that case throws at the plugin's load.
+	 */
+	public function a1EveryFunctionTheSenderImportsMayBeMissing(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$functions = [];
+		foreach(['Sender.php', 'Spool.php'] as $file)
+		{
+			preg_match_all('~^use function ([a-z0-9_]+);$~m', (string)file_get_contents(__DIR__ . '/../src/' . $file), $matches);
+			foreach($matches[1] as $function)
+			{
+				// WordPress's own functions are the host's, not PHP's: only an internal one can be disabled
+				if(function_exists($function) && (new ReflectionFunction($function))->isInternal())
+				{
+					$functions[$function] = true;
+				}
+			}
+		}
+		$failed = [];
+		foreach(array_keys($functions) as $function)
+		{
+			$printed = $this->runSender($cgi, $function);
+			if(str_contains($printed, 'flush wire ok') === false || str_contains($printed, ' threw') || str_contains($printed, 'Fatal error'))
+			{
+				$failed[] = $function . ': ' . trim(explode("\r\n\r\n", $printed, 2)[1] ?? $printed);
+			}
+		}
+		
+		// the cases that failed, named in the run's table
+		return count($functions) > 40 && ($failed === [] ?: throw new RuntimeException(implode('; ', $failed)));
+	}
+	
+	/**
+	 * tests/files/sender-call.file.php through php-cgi with $disabled switched
+	 * off, with this PHP's own configuration (its extensions: APCu, curl):
+	 * what it printed
+	 */
+	protected function runSender(
+		string $cgi,
+		string $disabled,
+	): string
+	{
+		$script = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'sender-call.file.php';
+		$environment = ['GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $script, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/',
+			'REMOTE_ADDR' => '203.0.113.9', 'HTTP_USER_AGENT' => 'Mozilla/5.0'];
+		// Windows' own libraries need it in any process
+		if(getenv('SYSTEMROOT') !== false)
+		{
+			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
+		}
+		$ini = php_ini_loaded_file();
+		$command = [$cgi, ...($ini === false ? [] : ['-c', $ini]), '-d', 'cgi.force_redirect=0', '-d', 'display_errors=1', '-d', 'opcache.enable=0',
+			'-d', 'auto_prepend_file=', '-d', 'disable_functions=' . $disabled];
+		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
+		$process = proc_open($command, [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes,
+			sys_get_temp_dir(), $environment);
+		if(is_resource($process) === false)
+		{
+			return '';
+		}
+		$output = (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
+		fclose($pipes[1]);
+		fclose($pipes[2]);
+		proc_close($process);
+		
+		return $output;
+	}
+	
+	/** php-cgi beside this PHP; the test is skipped without one */
+	protected function cgiBinary(): string
+	{
+		$dir = dirname(PHP_BINARY);
+		// Windows ships php-cgi.exe beside php.exe; Debian's packages name it php-cgi8.x beside php8.x
+		foreach([$dir . DIRECTORY_SEPARATOR . 'php-cgi.exe', $dir . DIRECTORY_SEPARATOR . str_replace('php', 'php-cgi', basename(PHP_BINARY)),
+			$dir . DIRECTORY_SEPARATOR . 'php-cgi'] as $candidate)
+		{
+			if(is_file($candidate))
+			{
+				return $candidate;
+			}
+		}
+		
+		throw new SkipException('No php-cgi beside ' . PHP_BINARY . '.');
 	}
 	
 	/**

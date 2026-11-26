@@ -13,6 +13,7 @@ use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Test;
 use Ovos\Test\Internal;
 use ReflectionMethod;
+use Tests\Files\StoreProbe;
 
 use function array_column;
 use function array_diff;
@@ -40,8 +41,11 @@ use function scandir;
 use function str_contains;
 use function str_replace;
 use function str_starts_with;
+use function stream_wrapper_register;
+use function stream_wrapper_unregister;
 use function substr;
 use function sys_get_temp_dir;
+use function time;
 use function uniqid;
 use function unlink;
 use function wp_shim_reset;
@@ -52,6 +56,7 @@ use const PHP_BINARY;
 // the layer's file brings the kernel classes the way the stub does
 require_once __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-probe.file.php';
 
 /**
  * The executed-file watch without WordPress (ovos/codesafe docs/plans/
@@ -486,7 +491,14 @@ class Entries extends Test
 			&& Prepend::entry($this->dir, [], $this->consent()) === null;
 	}
 	
-	public function theQueueIsCappedAtSeenMaxAndCountsTheRest(): bool
+	/**
+	 * RULE: the seen list holds SEEN_MAX paths: past them only the dropped
+	 * count grows; a list that cannot be written (a disk that takes a few
+	 * bytes) loses that record and keeps the list as it was. Falsify: grow
+	 * past the cap — a flood narrates itself; write the list in place — it
+	 * is cut and every record before is lost.
+	 */
+	public function a34TheSeenListFullOrUnwritableLosesTheRecord(): bool
 	{
 		$this->clearQueue();
 		$consent = $this->consent();
@@ -501,9 +513,57 @@ class Entries extends Test
 			Prepend::entry($this->dir, $this->server($path), $consent);
 		}
 		$seen = Prepend::seen($this->dir);
+		$path = $this->dir . DIRECTORY_SEPARATOR . Prepend::SEEN;
+		$before = (string)file_get_contents($path);
+		Prepend::forget($this->dir, ['wp-content/uploads/many/0.php']);
+		$freed = (string)file_get_contents($path);
+		@stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		StoreProbe::$short = 10;
+		try
+		{
+			Prepend::entry(StoreProbe::SCHEME . '://' . $this->dir, $this->server('wp-content/uploads/many/0.php'), $consent);
+		}
+		finally
+		{
+			StoreProbe::$short = -1;
+			stream_wrapper_unregister(StoreProbe::SCHEME);
+		}
 		
 		return count($seen['paths']) === Prepend::SEEN_MAX
-			&& $seen['dropped'] === 3;
+			&& $seen['dropped'] === 3
+			&& $before !== $freed && (string)file_get_contents($path) === $freed;
+	}
+	
+	/**
+	 * RULE: a seen list that is missing or does not decode reads as empty,
+	 * and the next record starts a new list. Falsify: keep appending to the
+	 * file as it is — the record is lost behind bytes nobody can read.
+	 */
+	public function a33AnUnusableSeenListStartsANewOne(): bool
+	{
+		$this->clearQueue();
+		file_put_contents($this->dir . DIRECTORY_SEPARATOR . Prepend::SEEN, Prepend::GUARD . '{"paths":{"x.php":');
+		$read = Prepend::seen($this->dir);
+		Prepend::entry($this->dir, $this->server('about.php'), $this->consent());
+		
+		return $read === ['paths' => [], 'dropped' => 0] && array_keys(Prepend::seen($this->dir)['paths']) === ['about.php'];
+	}
+	
+	/**
+	 * RULE: a missing known set records nothing — the watch cannot tell a
+	 * stranger — and is exported at the plugin's next shutdown. Falsify: ask
+	 * the option alone whether it is due — a store that lost the file stays
+	 * blind until the next core or plugin update.
+	 */
+	public function a31AMissingKnownSetRecordsNothingAndIsExportedAgain(): bool
+	{
+		$entries = $this->entries();
+		$dir = $this->root . '/store-a31';
+		mkdir($dir, 0700, true);
+		$current = (new ReflectionMethod($entries, 'coreVersion'))->invoke($entries);
+		$GLOBALS['wp']['options'][BaseEntries::OPTION] = ['core' => $current, 'plugin' => Plugin::VERSION, 'retry' => time() - 1];
+		
+		return Prepend::entry($dir, $this->server('about.php'), $this->consent()) === null && $entries->exportDue($dir) === true;
 	}
 	
 	public function forgetDropsTheJudgedAndKeepsWhatArrivedMeanwhile(): bool

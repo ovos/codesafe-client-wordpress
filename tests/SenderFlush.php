@@ -85,7 +85,7 @@ class SenderFlush extends Test
 	 * keep the first half alone — 25 of the 50 never leave; halve a single
 	 * event — the flush never ends.
 	 */
-	public function aBatchOverTheBodyCapGoesInHalves(): bool
+	public function b18ABatchOverTheBodyCapGoesInHalves(): bool
 	{
 		$sender = $this->sender();
 		$sender->queueBlocks(50, 8000);
@@ -109,7 +109,7 @@ class SenderFlush extends Test
 	 * waits; drop what is past it — the spool is empty; keep it whole — the
 	 * spool refuses it.
 	 */
-	public function pastItsBoundABatchWaitsInTheSpool(): bool
+	public function b4PastItsBoundABatchWaitsInTheSpool(): bool
 	{
 		$spool = $this->spool();
 		$released = $this->sender(spooled: true);
@@ -179,7 +179,7 @@ class SenderFlush extends Test
 	 * post, halved until each part fits the spool, never lost for its size.
 	 * Falsify: keep it whole — the spool refuses it and it is gone.
 	 */
-	public function whileThePostsAreHeldBackABatchIsKeptInParts(): bool
+	public function b19WhileThePostsAreHeldBackABatchIsKeptInParts(): bool
 	{
 		$spool = $this->spool();
 		$spool->backOff();
@@ -264,7 +264,7 @@ class SenderFlush extends Test
 	 * posts resume. Falsify: take the oldest batch while held back — it is
 	 * kept again behind the request's own.
 	 */
-	public function whileHeldBackTheSpoolKeepsItsOrder(): bool
+	public function b2WhileHeldBackTheSpoolKeepsItsOrder(): bool
 	{
 		$spool = $this->spool();
 		$spool->keep('["kept one"]');
@@ -283,7 +283,7 @@ class SenderFlush extends Test
 	 * outage longer than ten batches loses its oldest refusals without a
 	 * word to codesafe.
 	 */
-	public function aBatchTheSpoolEvictsIsCounted(): bool
+	public function b20ABatchTheSpoolEvictsIsCounted(): bool
 	{
 		$spool = $this->spool();
 		$old = (string)json_encode(array_fill(0, 3, ['events' => [['className' => 'shield_block', 'message' => 'old']]]));
@@ -304,7 +304,7 @@ class SenderFlush extends Test
 	 * kind's window, never dropped unseen. Falsify: return at the full queue
 	 * before counting — the window says nothing of it.
 	 */
-	public function aFullQueueCountsTheRefusalItCannotHold(): bool
+	public function b9AFullQueueCountsTheRefusalItCannotHold(): bool
 	{
 		$sender = $this->sender();
 		for($index = 0; $index < 101; $index++)

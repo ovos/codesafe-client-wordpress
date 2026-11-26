@@ -23,6 +23,7 @@ use ReflectionClass;
 
 use function apcu_delete;
 use function array_diff;
+use function array_splice;
 use function basename;
 use function chmod;
 use function class_exists;
@@ -769,6 +770,55 @@ class Shield extends Test
 	}
 	
 	/**
+	 * RULE: the drain is its own boundary at plugins_loaded: a drain that
+	 * throws (here the Sender, at the first queued report it is handed)
+	 * costs the queued reports this request, never the request's own
+	 * judging, whose two observes still reach the Sender. Through php-cgi.
+	 * Falsify: drop the drain's own try — the throw ends judge() and the
+	 * request's reports are lost.
+	 */
+	public function boundary22ADrainThatThrowsLeavesTheRequestJudged(): bool
+	{
+		$answer = json_decode($this->stage('drain-throws', $this->cgiBinary()), true);
+		
+		return $answer === ['said' => [[Verdict::KIND_OBSERVE, ['rule' => 8, 'layer' => 'prepend']], [Verdict::KIND_OBSERVE, ['rule' => 9, 'layer' => 'prepend']]],
+			'claimed' => true];
+	}
+	
+	/**
+	 * RULE: each step of syncPrepend() fails alone: a must-use file that
+	 * cannot be written (here var_export() disabled, which only its text
+	 * needs) leaves the consent and the stub written. Through php-cgi.
+	 * Falsify: one try around the steps — the must-use step's throw leaves
+	 * neither the consent nor the stub.
+	 */
+	public function boundary22ASyncStepThatThrowsLeavesTheOthers(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$healthy = json_decode($this->stage('sync-steps', $cgi), true);
+		$failing = json_decode($this->stage('sync-steps', $cgi, ['disable_functions=var_export']), true);
+		
+		return $healthy === ['mu' => true, 'consent' => true, 'stub' => true] && $failing === ['mu' => false, 'consent' => true, 'stub' => true];
+	}
+	
+	/**
+	 * RULE: where no store directory can be made or written under the
+	 * content directory, the settings line says so: the layers before
+	 * WordPress keep judging by the consent last written, or judge nothing;
+	 * the must-use file an earlier sync wrote for that store is in place and
+	 * is never said missing. Falsify: drop that line — the page says nothing
+	 * while the early layers run on an old consent; check the must-use file
+	 * against no store — the page says it is not in place.
+	 */
+	public function a9AStoreDirectoryNoOneCanWriteIsSaid(): bool
+	{
+		$answer = json_decode($this->stage('unwritable', PHP_BINARY), true);
+		$status = (string)($answer['status'] ?? '');
+		
+		return ($answer['dir'] ?? null) === '' && str_contains($status, 'WARNING: no store directory can be written') && str_contains($status, 'is not in place') === false;
+	}
+	
+	/**
 	 * RULE: a kernel older than the adapter — php-library's, loaded first by
 	 * another plugin, or this plugin's own mid-upgrade — has no rejudge(); a
 	 * held request is then judged again with that kernel's judge(): refused
@@ -994,10 +1044,17 @@ class Shield extends Test
 		return is_dir($beside . 'codesafe') ? $beside . 'codesafe' : $beside . 'console';
 	}
 	
-	/** tests/files/adapter-stage.file.php in its $mode, run by $binary — the CLI, or php-cgi with no ini; what it printed, the CGI headers left out */
+	/**
+	 * tests/files/adapter-stage.file.php in its $mode, run by $binary — the
+	 * CLI, or php-cgi with no ini but the $ini settings; what it printed,
+	 * the CGI headers left out
+	 *
+	 * @param list<string> $ini
+	 */
 	protected function stage(
 		string $mode,
 		string $binary,
+		array $ini = [],
 	): string
 	{
 		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'adapter-stage.file.php';
@@ -1012,6 +1069,10 @@ class Shield extends Test
 			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
 		}
 		$command = $cgi ? [$binary, '-n', '-d', 'cgi.force_redirect=0'] : [$binary, '-d', 'opcache.enable_cli=0', $file];
+		foreach($ini as $setting)
+		{
+			array_splice($command, 2, 0, ['-d', $setting]);
+		}
 		$output = '';
 		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
 		$process = proc_open($command, [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $dir, $environment);

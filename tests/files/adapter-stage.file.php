@@ -55,6 +55,15 @@ declare(strict_types=1);
  * - `mu-line` (php-cgi): the settings line with the must-use file the plugin
  *   wrote, then with another plugin's file by its name: whether it says
  *   wp-activate.php is judged by nothing.
+ * - `drain-throws` (php-cgi): a report queued before WordPress, the Sender
+ *   throwing at the first report it is handed, and a request the prepend
+ *   layer marked with two observes: what reached the Sender;
+ * - `sync-steps` (php-cgi, run with a function disabled): syncPrepend() with
+ *   the Shield on: which of the must-use file, the consent and the stub are
+ *   there after it;
+ * - `unwritable`: a content directory where a file holds the store
+ *   directory's name, and the must-use file an earlier sync wrote for that
+ *   store: the store directory and the settings line.
  *
  * Prints what reached the Sender, or the kernel's reporter, as JSON.
  *
@@ -77,6 +86,7 @@ use Ovos\Codesafe\Shield\Wordpress;
 use ReflectionClass;
 use ReflectionMethod;
 use ReflectionParameter;
+use RuntimeException;
 use Throwable;
 use WP_REST_Request;
 
@@ -120,6 +130,7 @@ use function str_starts_with;
 use function substr;
 use function time;
 use function unlink;
+use function var_export;
 
 use const DIRECTORY_SEPARATOR;
 
@@ -143,7 +154,7 @@ if($given['mode'] === 'older-prepend')
 }
 // a released kernel loaded first, as another plugin's copy, and its own module where the test took one too
 $released = in_array($given['mode'], ['real-older', 'real-older-sync', 'real-older-cured'], true);
-if(in_array($given['mode'], ['real-older-sync', 'mu-switches', 'mu-line'], true))
+if(in_array($given['mode'], ['real-older-sync', 'mu-switches', 'mu-line', 'sync-steps', 'unwritable'], true))
 {
 	$content = $given['site'] . DIRECTORY_SEPARATOR . 'wp-content';
 	define('WP_CONTENT_DIR', $content);
@@ -306,6 +317,9 @@ $sender = new class extends Sender
 	
 	public int $asked = 0;
 	
+	/** throws at the next report it is handed, once, as a Sender of another version mid-update may */
+	public bool $throws = false;
+	
 	public function __construct()
 	{
 	}
@@ -318,6 +332,12 @@ $sender = new class extends Sender
 		?int $priority = null,
 	): void
 	{
+		if($this->throws)
+		{
+			$this->throws = false;
+			
+			throw new RuntimeException('the Sender threw');
+		}
 		$this->said[] = [$kind, $extra];
 	}
 	
@@ -576,6 +596,37 @@ elseif($given['mode'] === 'mu-line')
 	file_put_contents($given['site'] . '/wp-content/mu-plugins/' . Prepend::MU_PLUGIN, "<?php\n// another plugin's file by this name\n");
 	Adapter::syncPrepend($config);
 	echo json_encode(['written' => str_contains($written, 'wp-activate.php'), 'foreign' => str_contains($adapter->status(), 'wp-activate.php')]);
+}
+elseif($given['mode'] === 'drain-throws')
+{
+	define('CODESAFE_STORE_DIR', $given['dir']);
+	Prepend::queue($given['dir'], [Verdict::KIND_BLOCK, 'shield rule 7 refused GET /x.php', ['rule' => 7]], ['ip' => '203.0.113.9']);
+	define(Prepend::MARK, true);
+	$GLOBALS[Prepend::STASH] = ['verdict' => new Verdict(Verdict::OBSERVE), 'reports' => [
+		[Verdict::KIND_OBSERVE, 'shield rule 8 observed GET /x.php', ['rule' => 8]],
+		[Verdict::KIND_OBSERVE, 'shield rule 9 observed GET /x.php', ['rule' => 9]],
+	], 'claimed' => false];
+	$sender->throws = true;
+	$adapter->judge();
+	echo json_encode(['said' => $sender->said, 'claimed' => $GLOBALS[Prepend::STASH]['claimed']]);
+}
+elseif($given['mode'] === 'sync-steps')
+{
+	[$config->detects, $config->kills, $config->key] = [true, false, 'stage-key'];
+	Adapter::syncPrepend($config);
+	$data = Adapter::storeDir();
+	echo json_encode(['mu' => is_file($given['site'] . '/wp-content/mu-plugins/' . Prepend::MU_PLUGIN), 'consent' => is_file($data . DIRECTORY_SEPARATOR . Prepend::CONSENT),
+		'stub' => is_file($data . DIRECTORY_SEPARATOR . Prepend::STUB)]);
+}
+elseif($given['mode'] === 'unwritable')
+{
+	// a file where the store directory would be: no directory can be made there
+	mkdir($given['site'] . '/wp-content', 0700, true);
+	file_put_contents($given['site'] . '/wp-content/' . Adapter::DIR, 'a file');
+	// the must-use file an earlier sync wrote for that store, still in place
+	mkdir($given['site'] . '/wp-content/mu-plugins', 0700, true);
+	file_put_contents($given['site'] . '/wp-content/mu-plugins/' . Prepend::MU_PLUGIN, Prepend::muPluginText(Prepend::source(), var_export(Adapter::storePaths()['store'], true)));
+	echo json_encode(['dir' => Adapter::storeDir(), 'status' => $adapter->status()]);
 }
 elseif($given['mode'] === 'no-platform')
 {

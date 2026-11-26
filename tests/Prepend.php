@@ -848,7 +848,7 @@ class Prepend extends Test
 	 * requests read the same queue and the second write drops the first's
 	 * report.
 	 */
-	public function reportsQueuedAtOnceAreAllKept(): bool
+	public function a27ReportsQueuedAtOnceAreAllKept(): bool
 	{
 		$this->race(['queuer', 'queuer', 'queuer', 'queuer'], 25);
 		$messages = $this->drained();
@@ -863,7 +863,7 @@ class Prepend extends Test
 	 * waits for the next drain. Falsify: drain by read and empty without the
 	 * lock — two drainers read the same queue and every report is sent twice.
 	 */
-	public function drainersAtOnceHandEveryReportOnce(): bool
+	public function a28DrainersAtOnceHandEveryReportOnce(): bool
 	{
 		for($i = 0; $i < 60; $i++)
 		{
@@ -1130,7 +1130,7 @@ class Prepend extends Test
 	 * a request queues up to four observes, and a few dozen observed
 	 * requests between two drains push out the blocks Shield\Alarm reads.
 	 */
-	public function aFullQueueGivesUpObservesBeforeBlocks(): bool
+	public function a21AFullQueueGivesUpObservesBeforeBlocks(): bool
 	{
 		$block = static fn(string $path): array => [Verdict::KIND_BLOCK, 'shield rule 7 refused GET /' . $path, ['rule' => 7]];
 		$observe = static fn(string $path): array => [Verdict::KIND_OBSERVE, 'shield rule 8 observed GET /' . $path, ['rule' => 8]];
@@ -1583,7 +1583,7 @@ class Prepend extends Test
 	 * write the file in place — a reader between the truncation and the
 	 * write reads nothing, and a writer that does draws a new name.
 	 */
-	public function aConsentRewrittenUnderReadersIsAlwaysWhole(): bool
+	public function a10AConsentRewrittenUnderReadersIsAlwaysWhole(): bool
 	{
 		BasePrepend::writeConsent($this->dir, self::ENFORCE);
 		$seen = $this->race(['writer', 'writer', 'writer', 'reader', 'reader', 'reader'], 150);
@@ -2776,8 +2776,9 @@ class Prepend extends Test
 	
 	/**
 	 * tests/files/store-race.file.php, one CLI process a role, all started
-	 * before any is waited for and running their rounds from the same moment:
-	 * what each saw, in the order of $roles
+	 * before any is waited for and running their rounds from the same moment,
+	 * the barrier file made once every process runs: what each saw, in the
+	 * order of $roles
 	 *
 	 * @param list<string> $roles
 	 * @return list<array<string, mixed>>
@@ -2789,12 +2790,11 @@ class Prepend extends Test
 	): array
 	{
 		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'store-race.file.php';
-		// late enough for the last process to have started on a slow box
-		$start = microtime(true) + 1.5;
+		$barrier = $this->dir . DIRECTORY_SEPARATOR . 'race-barrier';
 		$running = [];
 		foreach($roles as $role)
 		{
-			$environment = ['OVOS_STORE_RACE' => (string)json_encode(['dir' => $this->dir, 'role' => $role, 'rounds' => $rounds, 'limit' => $limit, 'start' => $start])];
+			$environment = ['OVOS_STORE_RACE' => (string)json_encode(['dir' => $this->dir, 'role' => $role, 'rounds' => $rounds, 'limit' => $limit, 'barrier' => $barrier])];
 			// Windows' own libraries need it in any process
 			if(getenv('SYSTEMROOT') !== false)
 			{
@@ -2809,6 +2809,7 @@ class Prepend extends Test
 				$running[] = [$process, $out];
 			}
 		}
+		touch($barrier);
 		$seen = [];
 		foreach($running as [$process, $out])
 		{

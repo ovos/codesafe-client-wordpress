@@ -768,7 +768,7 @@ class Settings
 				. ' <code>' . esc_html($status['lines']['ini']) . '</code></p>'
 				. '<p class="description" style="margin: 4px 0 0;">' . esc_html__('.htaccess (Apache with mod_php):', 'ovos-codesafe')
 				. ' <code>' . esc_html($status['lines']['htaccess']) . '</code></p>'
-				. '<p class="description" style="margin: 4px 0 0;">' . esc_html__('The stub is written by the plugin and is safe to delete — PHP then prepends nothing until the plugin writes it again. Everything fails open: a stub that cannot judge serves the request.', 'ovos-codesafe') . '</p>';
+				. '<p class="description" style="margin: 4px 0 0;">' . esc_html__('The stub is written and kept current by the plugin. Never delete it while PHP\'s configuration names it: PHP then fails every request. Remove the line first, then the stub. Everything else fails open: a stub that cannot judge serves the request.', 'ovos-codesafe') . '</p>';
 		}
 		echo '</td></tr>';
 	}

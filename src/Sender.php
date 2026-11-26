@@ -402,9 +402,23 @@ class Sender
 	
 	public function register(): void
 	{
-		$this->previousErrorHandler = set_error_handler([$this, 'handleError']);
-		
-		register_shutdown_function([$this, 'handleShutdown']);
+		// a handler PHP cannot set (a disabled function) leaves the other one set and the plugin's load going
+		try
+		{
+			$this->previousErrorHandler = set_error_handler([$this, 'handleError']);
+		}
+		catch(Throwable)
+		{
+			$this->previousErrorHandler = null;
+		}
+		try
+		{
+			register_shutdown_function([$this, 'handleShutdown']);
+		}
+		catch(Throwable)
+		{
+			// nothing is flushed at shutdown then: a later flush of the request still posts
+		}
 	}
 	
 	public function isEnabled(): bool
@@ -480,14 +494,14 @@ class Sender
 		bool $keepQuery = false,
 	): void
 	{
-		if($this->config->report404() === false
-			|| count($this->queue) >= self::MAX_QUEUE)
-		{
-			return;
-		}
-		
 		try
 		{
+			if($this->config->report404() === false
+				|| count($this->queue) >= self::MAX_QUEUE)
+			{
+				return;
+			}
+			
 			// secrets out, the people in: codesafe masks an address in the line
 			// on arrival and keeps the original (Redactor::scrub())
 			$path = $path !== ''
@@ -539,34 +553,41 @@ class Sender
 		?int $priority = null,
 	): void
 	{
-		// a shield kind rides on "Exploit detection" alone: detection is its own
-		// consent, and an unreported match is a shield nobody can see; the
-		// executed-file watch's kind rides on its own switch the same way
-		$gate = match(true)
+		try
 		{
-			str_starts_with($kind, 'shield_') => $this->config->shieldDetect(),
-			$kind === Entries::KIND => $this->config->entryWatch(),
-			// the sensor's own words pass whatever the box says: they are about this plugin, not the site
-			str_starts_with($kind, 'sensor_') => true,
-			default => $this->config->securityEvents(),
-		};
-		if($gate === false || in_array($kind, self::SECURITY_KINDS, true) === false)
-		{
-			return;
-		}
-		// a full queue counts the event where a budget's excess is counted, never drops it unseen
-		if(count($this->queue) >= self::MAX_QUEUE)
-		{
-			$this->unsent[$kind] = ($this->unsent[$kind] ?? 0) + 1;
+			// a shield kind rides on "Exploit detection" alone: detection is its own
+			// consent, and an unreported match is a shield nobody can see; the
+			// executed-file watch's kind rides on its own switch the same way
+			$gate = match(true)
+			{
+				str_starts_with($kind, 'shield_') => $this->config->shieldDetect(),
+				$kind === Entries::KIND => $this->config->entryWatch(),
+				// the sensor's own words pass whatever the box says: they are about this plugin, not the site
+				str_starts_with($kind, 'sensor_') => true,
+				default => $this->config->securityEvents(),
+			};
+			if($gate === false || in_array($kind, self::SECURITY_KINDS, true) === false)
+			{
+				return;
+			}
+			// a full queue counts the event where a budget's excess is counted, never drops it unseen
+			if(count($this->queue) >= self::MAX_QUEUE)
+			{
+				$this->unsent[$kind] = ($this->unsent[$kind] ?? 0) + 1;
+				
+				return;
+			}
+			if($this->allowSecurity($kind) === false)
+			{
+				return;
+			}
 			
-			return;
+			$this->queueSecurity($kind, $message, $extra, $context, $priority);
 		}
-		if($this->allowSecurity($kind) === false)
+		catch(Throwable)
 		{
-			return;
+			// never break the host site: the event is lost, the request goes on
 		}
-		
-		$this->queueSecurity($kind, $message, $extra, $context, $priority);
 	}
 	
 	/**
@@ -675,14 +696,14 @@ class Sender
 		array $extra = [],
 	): int
 	{
-		$url = rtrim(trim($url), '/');
-		$key = trim($key);
-		if($url === '' || $key === '' || in_array($kind, self::SECURITY_KINDS, true) === false)
-		{
-			return 0;
-		}
 		try
 		{
+			$url = rtrim(trim($url), '/');
+			$key = trim($key);
+			if($url === '' || $key === '' || in_array($kind, self::SECURITY_KINDS, true) === false)
+			{
+				return 0;
+			}
 			// no request on it: the word is about switches, and the request that saved them carries the form
 			$payload = $this->decorate($this->securityPayload($kind, $message, $extra, self::withoutRequest(), null), $this->buildContext());
 			$response = wp_remote_post($url . '/api/v1/ingest', [
@@ -886,9 +907,17 @@ class Sender
 	 */
 	public function flush(): void
 	{
-		// a console and a key: a switched-off plugin still posts the sensor's own words
-		if($this->flushing || $this->isConnected() === false)
+		try
 		{
+			// a console and a key: a switched-off plugin still posts the sensor's own words
+			if($this->flushing || $this->isConnected() === false)
+			{
+				return;
+			}
+		}
+		catch(Throwable)
+		{
+			// settings that cannot be read post nothing: the request goes on
 			return;
 		}
 		
