@@ -21,8 +21,7 @@ declare(strict_types=1);
  *   report it is handed, `post` once the drain returned, before any post.
  *
  * A writer and a host write a network's consent where `network_mu` names
- * its must-use directory, and a deactivation's mark where `off_at` gives
- * its time. Every process waits for the barrier file to
+ * its must-use directory. Every process waits for the barrier file to
  * appear before its first round, so the rounds start together however
  * slowly the processes were started. Prints what it saw as JSON. Under
  * tests/files/, so the runner never takes it for a test.
@@ -58,8 +57,7 @@ for($waited = 0; is_file((string)$given['barrier']) === false && $waited < 60000
 	usleep(1000);
 }
 $consent = ['detect' => true, 'enforce' => true, 'kill' => false, 'root' => '', 'seal' => str_repeat('a', 64)]
-	+ (isset($given['network_mu']) ? ['network_mu' => (string)$given['network_mu']] : [])
-	+ (isset($given['off_at']) ? ['off_at' => (int)$given['off_at']] : []);
+	+ (isset($given['network_mu']) ? ['network_mu' => (string)$given['network_mu']] : []);
 for($round = 0; $round < $rounds; $round++)
 {
 	switch($given['role'])

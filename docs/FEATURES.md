@@ -731,29 +731,45 @@ the floor as they are. The form saves the rest and says why, and a range
 from `CODESAFE_TRUSTED_PROXIES` or an option written past the form is never
 read, which the settings page says under the field. Deactivating the plugin says goodbye to
 codesafe (`sensor_goodbye`, see *Security events*), then rewrites the consent
-with every box off and the time of the deactivation (`off_at`), and removes the
-must-use file, so the layers stop on the next request. WordPress runs the
-deactivation before it saves its list of active plugins, and the requests in
-between still run the plugin: while `off_at` is in the consent none of them
-writes the consent on again or the must-use file back. From 10 seconds after
-the deactivation a request that runs the plugin asks the database (never its
-own cached options or an object cache) whether the plugin is active, and only
-then switches the layers on and takes `off_at` out; the activation hook takes
-it out at once, so a reactivation is on from its next request. The layers
-before WordPress never read `off_at`; v1.0.3 reads and rewrites such a consent
-as any other. Every write of the consent reads the file again under a lock
-(`shield-consent.lock`), so a writer that read it before the deactivation
-never writes the boxes back on. Two moments remain: a request that read the
-consent just before the deactivation wrote it is still judged by the layers
-before WordPress (that one request; nothing is written back), and a plugin
-activated again without its activation hook within 10 seconds of a
-deactivation keeps those layers off until the 10 seconds have passed, while
-the adapter at `plugins_loaded` judges every request; the settings line says
-so meanwhile. An update is no deactivation: WordPress switches the plugin off
-and on without the hooks, and no `off_at` is written. On a multisite
-network the store is one for every site, and only the main site — set by a
-super admin — drives it; one site deactivating its own copy leaves the
-consent as it is. An observe
+with every box off and removes the must-use file, so the layers stop on the
+next request; where the store directory can no longer be written, the consent
+is emptied in place, which the layers read as none. WordPress runs the
+deactivation before it saves its list of active plugins, and a request that
+runs the plugin in between may write the consent on again and the must-use
+file back. So the deactivation also hooks the end of its own request
+(`shutdown`): there, once the database no longer lists the plugin, or cannot
+be asked, the consent is written off and the must-use file removed once more.
+A write that would switch the layers on (no consent, or one with detection and
+the executed-file watch both off, or no must-use file) first asks whether the
+request's view is out of date: whether the lists of active plugins it loaded
+(`active_plugins`, on a network also `active_sitewide_plugins`, as stored in
+WordPress's object cache, no filter applied) name the plugin while the
+database's tables no longer do; behind a persistent object cache, that
+cache's own copy must no longer name it either. Only such a request writes
+nothing. Where it cannot tell (lists that name no plugin of this name, as when
+a filter or a must-use loader runs the plugin, or a list or the database that
+cannot be read) it writes as its settings say. A request with nothing to
+switch on asks nothing and reads the consent once. Each write of the consent,
+and a must-use file written where there is none, is decided under a lock
+(`shield-consent.lock`) on the file as read again: one request's waits for it
+add up to 0.2 seconds at most, each of the deactivation's writes waits up to
+2 seconds, and past the wait, or on a store that cannot lock, the write goes
+on without it. The writers at `init` that change one field add it to the
+consent as read under the lock. The consent has the fields it has in v1.0.3.
+What remains: until the end of the deactivating request, a request that still
+runs the plugin may switch the layers on again, and the end switches them off;
+a deactivating request that dies before its end (a timeout, a kill) can leave
+them on, as in v1.0.3, and deactivating once more switches them off; on a
+store that cannot lock, or past the wait, a request that asked the database
+just before WordPress saved can still write after the deactivation's last
+write; and an object cache that hands a running request the options as they
+are now makes it write as its settings say. An update is no deactivation:
+WordPress switches the plugin off and on without the hooks, and a request
+that finds the layers on switches nothing on. On a multisite network the
+store is one for every site, and only the main site — set by a super admin —
+drives it: only its requests switch the layers on, and one site deactivating
+its own copy leaves the consent as it is. The network's other sites are
+judged by the layers before WordPress alone. An observe
 verdict is handed to the plugin to report with the request's full context
 (one count and one report for each rule that observed it, four at most); a block's report — and an
 observe verdict on a request WordPress never loads for, such as a direct hit

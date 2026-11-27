@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Codesafe\Shield;
 
+use Closure;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
@@ -264,26 +265,17 @@ final class Prepend
 	public const CONSENT = 'shield-consent.php';
 	
 	/**
-	 * The consent's field a deactivation writes with every box off
-	 * (Lifecycle::deactivate()): the time of that write. While it is there
-	 * nothing switches the layers on but a request that finds the plugin
-	 * active in the database (Adapter::offMark()). The layers never read it
+	 * The file writeConsent(), and a write of the must-use file where there
+	 * is none, hold an exclusive lock on around their read, check and write
+	 * (consentLocked()); empty
 	 */
-	public const OFF_AT = 'off_at';
-	
-	/**
-	 * Seconds after a deactivation's mark in which the plugin's requests
-	 * switch nothing on, the database not asked: WordPress saves its list of
-	 * active plugins after the deactivation hook, so the requests between
-	 * the two still load the plugin
-	 */
-	public const OFF_HOLD = 10;
-	
-	/** the file writeConsent() holds an exclusive lock on around its read, check and write of the consent; empty */
 	public const CONSENT_LOCK = 'shield-consent.lock';
 	
-	/** how long a consent write waits for that lock, ms, once a request: past it the write goes on without it */
+	/** how long one request's waits for that lock may add up to, ms: past it a write goes on without the lock */
 	public const CONSENT_WAIT_MS = 200;
+	
+	/** how long each of a deactivation's writes waits for that lock, ms: the off switch is the write that must not be lost */
+	public const CONSENT_OFF_WAIT_MS = 2000;
 	
 	/** the blocks this layer refused before the plugin could report them */
 	public const QUEUE = 'shield-reports.php';
@@ -357,8 +349,8 @@ final class Prepend
 	/** whether this request waited for the seen list's lock past SEEN_WAIT_MS: once a request */
 	protected static bool $seenWaited = false;
 	
-	/** whether this request waited for the consent's lock past CONSENT_WAIT_MS: once a request */
-	protected static bool $consentWaited = false;
+	/** how long this request waited for the consent's lock, ms: its waits share CONSENT_WAIT_MS */
+	protected static float $consentWaitedMs = 0.0;
 	
 	/** @var array<string, true> the store files read unusable this request, by path: their retries are paid once */
 	protected static array $unusable = [];
@@ -875,11 +867,10 @@ final class Prepend
 	 * as it always did), and on a network only `network_mu`, the must-use
 	 * directory the plugin keeps its must-use file in (adapterRuns()); not
 	 * there on a single site, nor in a consent an older version wrote, which
-	 * reads as no network. `off_at` (OFF_AT) only while a deactivation's mark
-	 * is there. A file that is there but does not decode is read again
-	 * (read()): a writer of another version may be in the middle of it
+	 * reads as no network. A file that is there but does not decode is read
+	 * again (read()): a writer of another version may be in the middle of it
 	 *
-	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string, network_mu?: string, off_at?: int}
+	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string, network_mu?: string}
 	 */
 	public static function consent(
 		string $dir,
@@ -913,7 +904,7 @@ final class Prepend
 			'rest_prefix' => self::restPrefixKnown($decoded['rest_prefix'] ?? null),
 			'seal' => self::sealOf($decoded['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($decoded['login_cookie'] ?? null),
-		] + self::networkMuOf($decoded['network_mu'] ?? null) + self::offAtOf($decoded[self::OFF_AT] ?? null);
+		] + self::networkMuOf($decoded['network_mu'] ?? null);
 	}
 	
 	/**
@@ -932,40 +923,6 @@ final class Prepend
 	}
 	
 	/**
-	 * The consent's OFF_AT as it is kept: a time above 0, which only a
-	 * deactivation writes; anything else means no mark and leaves the field
-	 * out. Reading and writing both use this, so a file reads back exactly
-	 * as it was written
-	 *
-	 * @return array{off_at?: int}
-	 */
-	protected static function offAtOf(
-		mixed $at,
-	): array
-	{
-		return is_int($at) && $at > 0 ? [self::OFF_AT => $at] : [];
-	}
-	
-	/**
-	 * Whether $consent carries a deactivation's mark a writer may not take
-	 * out: any mark but the one $clears names, the mark that writer found
-	 * old enough and checked against the database; none where $clears is
-	 * null, the writer whose check failed and who writes as the site's
-	 * settings say
-	 *
-	 * @param ?array<string, mixed> $consent
-	 */
-	public static function holds(
-		?array $consent,
-		?int $clears,
-	): bool
-	{
-		$mark = $consent[self::OFF_AT] ?? 0;
-		
-		return $mark !== 0 && $clears !== null && $mark !== $clears;
-	}
-	
-	/**
 	 * The plugin's half: the consent written when it differs from what is
 	 * there (one small read per request, one write per change). The ruleset's
 	 * name is drawn once and kept: the one there, else the one given, else
@@ -977,57 +934,72 @@ final class Prepend
 	 * writeUploads()). The seal key is the given one, '' when none: a writer
 	 * without the API key leaves the layer no ruleset to read. The network's
 	 * must-use directory too, written only where one is given: a single
-	 * site's file keeps the fields it always had; and a deactivation's mark
-	 * the same way. A consent that drops the mark the file carries is not
-	 * written unless $clears names that mark (holds()). The file is read
-	 * again and written under CONSENT_LOCK, so a writer that read it before
-	 * another wrote it never writes over that one's mark. $current is the
-	 * consent read already this request, or null to read it. A rewrite
-	 * leaves the store the one ruleset it names (prune())
+	 * site's file keeps the fields it always had. A rewrite leaves the store
+	 * the one ruleset it names (prune()). Where the file differs it is read
+	 * again under CONSENT_LOCK, and the write is decided on that read
+	 * (consentLocked()); a write given $waitMs, a deactivation's, waits that
+	 * long for the lock even where the file says what is wanted already, so
+	 * a write another request has under way lands first. $consent is the
+	 * consent wanted, or a Closure that answers it for the consent read, null
+	 * for no write: a one-field writer's, asked again under the lock, so what
+	 * another writer changed meanwhile is kept. A write that switches the early
+	 * layers on (switchesOn()) is not made where $stale answers true: a
+	 * request whose view of the active plugins is out of date
+	 * (Adapter::stale())
 	 *
-	 * @param array{detect: bool, enforce: bool, kill: bool, prefix: string, root?: string, content?: string, plugins?: string, uploads?: list<string>, uploads_guard?: bool, entries?: bool, rules?: string, proxy_header?: string, proxies?: list<string>, rest_prefix?: string, seal?: string, login_cookie?: string, network_mu?: string, off_at?: int} $consent
-	 * @param ?array<string, mixed> $current
+	 * @param array{detect: bool, enforce: bool, kill: bool, prefix: string, root?: string, content?: string, plugins?: string, uploads?: list<string>, uploads_guard?: bool, entries?: bool, rules?: string, proxy_header?: string, proxies?: list<string>, rest_prefix?: string, seal?: string, login_cookie?: string, network_mu?: string}|Closure(?array<string, mixed>): ?array<string, mixed> $consent
+	 * @param ?callable(): bool $stale
 	 * @return bool whether the file was (re)written
 	 */
 	public static function writeConsent(
 		string $dir,
-		array $consent,
-		?int $clears = 0,
-		?array $current = null,
+		array|Closure $consent,
+		?callable $stale = null,
+		?int $waitMs = null,
 	): bool
 	{
-		$current ??= self::consent($dir);
-		// a file that says what is wanted needs neither the lock nor another read: every request asks
-		if($current === self::wantedConsent($dir, $consent, $current))
+		$of = $consent instanceof Closure ? $consent : static fn(?array $current): array => $consent;
+		$current = self::consent($dir);
+		$given = $of($current);
+		// a file that says what is wanted needs neither the lock nor another read: every request asks. A deactivation's write
+		// ($waitMs) waits for the lock all the same, so a write that another request has under way lands before it
+		if($given === null || ($waitMs === null && $current === self::wantedConsent($dir, $given, $current)))
 		{
 			return false;
 		}
 		
-		return self::consentLocked($dir, static fn(): bool => self::consentWritten($dir, $consent, $clears)) === true;
+		return self::consentLocked($dir, static fn(): bool => self::consentWritten($dir, $of, $stale), $waitMs);
 	}
 	
 	/**
-	 * writeConsent()'s work under the lock: the file read again, left as it
-	 * is where it says what is wanted or keeps a mark the wanted consent
-	 * drops, else written. A write that fails and turns off a switch the
-	 * file has on removes the file, else empties it
+	 * writeConsent()'s work under the lock: the file read again, and the
+	 * consent $of answers for that read written where it differs, unless it
+	 * switches the early layers on and $stale answers true. A write that
+	 * fails and turns off a switch the file has on removes the file, else
+	 * empties it
 	 *
-	 * @param array<string, mixed> $consent
+	 * @param Closure(?array<string, mixed>): ?array<string, mixed> $of
+	 * @param ?callable(): bool $stale
 	 */
 	protected static function consentWritten(
 		string $dir,
-		array $consent,
-		?int $clears,
+		Closure $of,
+		?callable $stale,
 	): bool
 	{
 		$current = self::consent($dir);
-		$wanted = self::wantedConsent($dir, $consent, $current);
+		$given = $of($current);
+		if($given === null)
+		{
+			return false;
+		}
+		$wanted = self::wantedConsent($dir, $given, $current);
 		if($current === $wanted)
 		{
 			return false;
 		}
-		// a writer that read the consent before a deactivation wrote it never switches the layers on again
-		if(isset($wanted[self::OFF_AT]) === false && self::holds($current, $clears))
+		// a request that loaded its active plugins before WordPress saved a deactivation switches nothing on
+		if($stale !== null && self::switchesOn($current, $wanted) && $stale() === true)
 		{
 			return false;
 		}
@@ -1052,34 +1024,33 @@ final class Prepend
 	}
 	
 	/**
-	 * $work under the consent's lock (CONSENT_LOCK): waited for
-	 * CONSENT_WAIT_MS once a request, asked once after; past the wait, or on
-	 * a store that cannot lock, run without it
+	 * $work under the consent's lock (CONSENT_LOCK), its answer: waited for
+	 * $waitMs, a deactivation's own wait, else for what is left of this
+	 * request's CONSENT_WAIT_MS, which every wait uses up; past the wait, or
+	 * on a store that cannot lock, run without the lock
 	 *
 	 * @template T
 	 * @param callable(): T $work
-	 * @return ?T
+	 * @return T
 	 */
-	protected static function consentLocked(
+	public static function consentLocked(
 		string $dir,
 		callable $work,
+		?int $waitMs = null,
 	): mixed
 	{
-		$wait = self::$consentWaited ? 0 : self::CONSENT_WAIT_MS;
-		$done = false;
-		$answer = self::lockedQueue($dir, static function() use ($work, &$done): mixed
+		$started = microtime(true);
+		$waited = null;
+		$answer = self::lockedQueue($dir, static function() use ($work, $started, &$waited): mixed
 		{
-			$done = true;
+			$waited = (microtime(true) - $started) * 1000;
 			
 			return $work();
-		}, $wait, self::CONSENT_LOCK);
-		if($done)
-		{
-			return $answer;
-		}
-		self::$consentWaited = true;
+		}, $waitMs ?? (int)max(0, self::CONSENT_WAIT_MS - self::$consentWaitedMs), self::CONSENT_LOCK);
+		// a wait that ended with the lock uses the budget up as one that ran out
+		self::$consentWaitedMs+= $waited ?? (microtime(true) - $started) * 1000;
 		
-		return $work();
+		return $waited !== null ? $answer : $work();
 	}
 	
 	/**
@@ -1123,7 +1094,7 @@ final class Prepend
 			'rest_prefix' => self::restPrefixKnown($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
 			'seal' => self::sealOf($consent['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
-		] + self::networkMuOf($consent['network_mu'] ?? null) + self::offAtOf($consent[self::OFF_AT] ?? null);
+		] + self::networkMuOf($consent['network_mu'] ?? null);
 	}
 	
 	/**
@@ -1142,6 +1113,23 @@ final class Prepend
 			|| ($wanted['detect'] === false && $current['detect'] === true)
 			|| ($wanted['enforce'] === false && $current['enforce'] === true)
 			|| ($wanted['uploads_guard'] === false && $current['uploads_guard'] === true);
+	}
+	
+	/**
+	 * Whether writing $wanted over $current switches the early layers on:
+	 * there is no consent, or detection and the executed-file watch are both
+	 * off, and $wanted has either on
+	 *
+	 * @param ?array<string, mixed> $current
+	 * @param array<string, mixed> $wanted
+	 */
+	protected static function switchesOn(
+		?array $current,
+		array $wanted,
+	): bool
+	{
+		return ($current === null || ($current['detect'] === false && $current['entries'] === false))
+			&& ($wanted['detect'] === true || $wanted['entries'] === true);
 	}
 	
 	/**
@@ -1246,13 +1234,16 @@ final class Prepend
 		string $prefix,
 	): bool
 	{
-		$current = self::consent($dir);
-		if($current === null || $current['rest_prefix'] === self::restPrefixOf($prefix))
+		// asked again of the file as read under the lock: what another writer changed meanwhile is kept
+		return self::writeConsent($dir, static function(?array $current) use ($prefix): ?array
 		{
-			return false;
-		}
-		
-		return self::writeConsent($dir, ['rest_prefix' => $prefix] + $current);
+			if($current === null || $current['rest_prefix'] === self::restPrefixOf($prefix))
+			{
+				return null;
+			}
+			
+			return ['rest_prefix' => $prefix] + $current;
+		});
 	}
 	
 	/**
@@ -1269,25 +1260,28 @@ final class Prepend
 		string $name,
 	): bool
 	{
-		$current = self::consent($dir);
-		if($current === null)
+		// asked again of the file as read under the lock: a name another host added meanwhile is kept
+		return self::writeConsent($dir, static function(?array $current) use ($name): ?array
 		{
-			return false;
-		}
-		$kept = self::loginCookieNames($current['login_cookie']);
-		$name = self::loginCookieOf($name);
-		$wanted = match(true)
-		{
-			$name === '' => [],
-			in_array($name, $kept, true) => $kept,
-			default => array_slice([$name, ...$kept], 0, self::LOGIN_COOKIES_MAX),
-		};
-		if($wanted === $kept)
-		{
-			return false;
-		}
-		
-		return self::writeConsent($dir, ['login_cookie' => implode(' ', $wanted)] + $current);
+			if($current === null)
+			{
+				return null;
+			}
+			$kept = self::loginCookieNames($current['login_cookie']);
+			$name = self::loginCookieOf($name);
+			$wanted = match(true)
+			{
+				$name === '' => [],
+				in_array($name, $kept, true) => $kept,
+				default => array_slice([$name, ...$kept], 0, self::LOGIN_COOKIES_MAX),
+			};
+			if($wanted === $kept)
+			{
+				return null;
+			}
+			
+			return ['login_cookie' => implode(' ', $wanted)] + $current;
+		});
 	}
 	
 	/**
@@ -1307,50 +1301,32 @@ final class Prepend
 		array $bases,
 	): bool
 	{
-		$current = self::consent($dir);
-		if($current === null)
+		// asked again of the file as read under the lock: what another writer changed meanwhile is kept
+		return self::writeConsent($dir, static function(?array $current) use ($bases): ?array
 		{
-			return false;
-		}
-		$wanted = self::uploadsOf($bases);
-		foreach($current['uploads'] as $prior)
-		{
-			// the same checks the layer makes before it guards a directory, so a kept one never refuses the site
-			if(in_array($prior, $wanted, true) === false && is_dir($prior)
-				&& self::safeBase($prior, $current['root'], $current['content'], $current['plugins']))
+			if($current === null)
 			{
-				$wanted[] = $prior;
+				return null;
 			}
-		}
-		// cut before the sort, so a kept directory never pushes out a given one
-		$wanted = self::uploadsOf(array_slice($wanted, 0, self::UPLOADS_MAX));
-		if($current['uploads'] === $wanted)
-		{
-			return false;
-		}
-		
-		return self::writeConsent($dir, ['uploads' => $wanted] + $current);
-	}
-	
-	/**
-	 * The plugin's half at its activation: a deactivation's mark taken out
-	 * of the consent, every other field kept, so the plugin's next request
-	 * writes the consent as the site's settings say. False when there is no
-	 * consent or no mark, or the file could not be written
-	 */
-	public static function clearOffMark(
-		string $dir,
-	): bool
-	{
-		$current = self::consent($dir);
-		$mark = $current[self::OFF_AT] ?? 0;
-		if($mark === 0)
-		{
-			return false;
-		}
-		unset($current[self::OFF_AT]);
-		
-		return self::writeConsent($dir, $current, $mark);
+			$wanted = self::uploadsOf($bases);
+			foreach($current['uploads'] as $prior)
+			{
+				// the same checks the layer makes before it guards a directory, so a kept one never refuses the site
+				if(in_array($prior, $wanted, true) === false && is_dir($prior)
+					&& self::safeBase($prior, $current['root'], $current['content'], $current['plugins']))
+				{
+					$wanted[] = $prior;
+				}
+			}
+			// cut before the sort, so a kept directory never pushes out a given one
+			$wanted = self::uploadsOf(array_slice($wanted, 0, self::UPLOADS_MAX));
+			if($current['uploads'] === $wanted)
+			{
+				return null;
+			}
+			
+			return ['uploads' => $wanted] + $current;
+		});
 	}
 	
 	/**
@@ -2943,21 +2919,24 @@ final class Prepend
 	 * the rules that refuse whoever asks, the rest left to plugins_loaded.
 	 * Written only when it is not the
 	 * current one, never over a file by that name it did not write; '' when
-	 * it is not there (the plugins_loaded judge then stands alone)
+	 * it is not there (the plugins_loaded judge then stands alone). Where
+	 * there is none, writing one switches that stage on: decided under the
+	 * consent's lock, as the deactivation's last removal is, and not made
+	 * where $stale answers true (writeConsent())
 	 *
-	 * @param ?bool $written set: whether this call wrote the file
+	 * @param ?callable(): bool $stale
 	 */
 	public static function ensureMuPlugin(
 		string $dir,
 		string $muDir,
-		?bool &$written = null,
+		?callable $stale = null,
 	): string
 	{
-		$written = false;
 		$path = rtrim($muDir, '/\\') . DIRECTORY_SEPARATOR . self::MU_PLUGIN;
 		$source = self::source();
 		$text = self::muPluginText($source, var_export($dir, true));
-		if(is_file($path))
+		$there = is_file($path);
+		if($there)
 		{
 			$existing = (string)@file_get_contents($path);
 			// told apart by its whole text: another version keeps the marker and the call
@@ -2974,9 +2953,14 @@ final class Prepend
 		{
 			return '';
 		}
-		$written = self::replaceFile($path, $text);
+		$write = static fn(): string => self::replaceFile($path, $text) ? $path : '';
+		if($there === false && $stale !== null)
+		{
+			// a request that loaded its active plugins before WordPress saved a deactivation switches nothing on
+			return self::consentLocked($dir, static fn(): string => $stale() === true ? '' : $write());
+		}
 		
-		return $written ? $path : '';
+		return $write();
 	}
 	
 	/**

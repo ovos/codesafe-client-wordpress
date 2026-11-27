@@ -821,165 +821,117 @@ class Shield extends Test
 	}
 	
 	/**
-	 * RULE: while a deactivation's mark is in the consent, a request's sync
-	 * switches nothing on: younger than OFF_HOLD seconds, the database not
-	 * asked, the consent stays off and marked, the must-use file goes and no
-	 * writer is hooked at init; older, the database is asked once (on a
-	 * network the network's list too, never another network's), and only a
-	 * plugin it lists as active — by its main file, in any folder — switches
-	 * the layers on and takes the mark out. A mark ahead of the clock asks
-	 * the database. No mark: as before, the database never asked and the
-	 * consent not rewritten. A database the check cannot reach reads as no
-	 * mark: the layers follow the request's settings. A held request takes
-	 * no lock on the consent, and an object in a stored list is never built.
-	 * Through php-cgi, where the sync runs. Falsify: switch on whatever the
-	 * mark — the requests that loaded the plugin before WordPress saved its
-	 * active plugins write the consent on again; read this request's options
-	 * — they predate the deactivation; ask the database without a mark —
-	 * every request pays a query.
+	 * RULE: after a deactivation a request's sync switches the early layers
+	 * on, the consent and the must-use file, unless its view of the active
+	 * plugins is out of date: the lists it loaded name the plugin, by its
+	 * main file in any folder, and the database's lists do not (on a
+	 * network the network's list too, of its own network; on a single site
+	 * never the network's). Behind a persistent object cache (where WordPress
+	 * says there is one; without a drop-in it says nothing), also only
+	 * where that cache's own copy does not name it, and the lists the
+	 * request loaded are the ones it read first, though the cache keeps its
+	 * fresh copy in their place. Wherever it cannot tell, the request writes
+	 * as its settings say: lists that name no such plugin (a filter, a
+	 * loader among the must-use plugins), lists or a database that cannot be
+	 * read. The database is asked once for each write that would switch the
+	 * layers on, and never where the layers are on already; an object in a
+	 * stored list is never built. Through php-cgi, where the sync runs.
+	 * Falsify: switch on as the settings say — the requests that loaded the
+	 * plugin before WordPress saved its deactivation switch the layers on
+	 * again; ask the request's own lists alone, or a persistent cache's copy
+	 * read after its fresh one — the same; hold the layers off where the
+	 * lists cannot be read — a site that loads the plugin another way keeps
+	 * them off; ask the database on every request — every request pays a
+	 * query.
 	 */
-	public function aDeactivationsMarkHoldsTheEarlyLayersOffUntilTheDatabaseListsThePlugin(): bool
+	public function aRequestWhoseViewOfTheActivePluginsIsOutOfDateSwitchesNothingOn(): bool
 	{
-		$answer = json_decode($this->stage('off-mark', $this->cgiBinary()), true);
-		// the consent on, the mark there, the must-use file there, the writers hooked at init, the database's reads, a rewrite, the lock taken
-		$on = [true, false, true, 3, 1, true, true];
-		$held = [false, true, false, 0, 1, false, false];
+		$answer = json_decode($this->stage('switch-on', $this->cgiBinary()), true);
+		// the consent on, the must-use file there, the database's reads
+		$on = [true, true, 2];
+		$off = [false, false, 2];
 		
-		return $answer === ['none' => [true, false, true, 3, 0, false, false], 'young' => [false, true, false, 0, 0, false, false], 'inactive' => $held,
-			'active' => $on, 'unreachable' => [true, false, true, 3, 0, true, true], 'renamed' => $on, 'lookalike' => $held, 'objects' => $held,
-			'not-a-list' => $held, 'ahead' => $held, 'network' => [true, false, true, 3, 2, true, true], 'main-site' => $on,
-			'other-network' => [false, true, false, 0, 2, false, false], 'single-site' => $held, 'woken' => false];
+		return $answer === ['listed' => $on, 'saved' => $off, 'filter' => [true, true, 0], 'unreadable' => [true, true, 0], 'not-autoloaded' => $off,
+			'failed' => $on, 'no-database' => [true, true, 0], 'not-a-list' => $on, 'objects' => $off, 'renamed' => $on, 'lookalike' => $off,
+			'persistent-current' => [true, true, 0], 'persistent-saved' => $off, 'persistent-unreadable' => [true, true, 0], 'no-persistent-cache' => $off,
+			'already-on' => [true, true, 0],
+			'network' => [false, false, 4], 'network-listed' => [true, true, 4], 'network-site-list' => [false, false, 4], 'other-network' => [false, false, 4],
+			'single-site' => $off,
+			'single-site-cache' => [true, true, 0], 'woken' => false];
 	}
 	
 	/**
-	 * RULE: a request's sync reads the consent once when there is no mark
-	 * and when a mark holds, and once more, under the lock, only where it
-	 * writes. Through php-cgi, the store behind a wrapper that counts reads.
-	 * Falsify: let the writer read the consent again on every request — the
-	 * ordinary request pays a second read.
+	 * RULE: where the stub's directory cannot be made and the sync keeps the
+	 * consent only where the data lives, a request whose view of the active
+	 * plugins is out of date switches the consent on there neither; a
+	 * current one, or one that loaded the plugin another way, does. Through
+	 * php-cgi. Falsify: write the consent in that branch as the settings
+	 * say — the layers come back on there after a deactivation.
 	 */
-	public function aSyncReadsTheConsentOnceUnlessItWrites(): bool
+	public function aRequestWhoseViewIsOutOfDateSwitchesNothingOnWhereOnlyTheDataDirectoryCanBeWritten(): bool
 	{
-		return json_decode($this->stage('off-mark-reads', $this->cgiBinary()), true) === ['none' => 1, 'young' => 1, 'active' => 2];
-	}
-	
-	/**
-	 * RULE: where the stub's directory cannot be made and the sync only
-	 * keeps the consent where the data lives, a deactivation's mark holds
-	 * the same way: the consent is left off and marked and the must-use file
-	 * goes until the database lists the plugin; without a mark the consent
-	 * is written as before. Through php-cgi. Falsify: write the consent in
-	 * that branch whatever the mark — the layers come back on there.
-	 */
-	public function aDeactivationsMarkHoldsWhereOnlyTheDataDirectoryCanBeWritten(): bool
-	{
-		$answer = json_decode($this->stage('off-mark-unwritable', $this->cgiBinary()), true);
+		$answer = json_decode($this->stage('switch-on-unwritable', $this->cgiBinary()), true);
 		
-		return $answer === ['none' => [true, false, true, 0, 0, false, false], 'young' => [false, true, false, 0, 0, false, false],
-			'inactive' => [false, true, false, 0, 1, false, false], 'active' => [true, false, true, 0, 1, true, true], 'unreachable' => [true, false, true, 0, 0, true, true]];
+		return $answer === ['listed' => [true, false, 1], 'saved' => [false, false, 1], 'filter' => [true, false, 0]];
 	}
 	
 	/**
-	 * RULE: a deactivation writes the off consent with its mark in the store
-	 * the plugin keeps, then removes the must-use file; the activation takes
-	 * the mark out there and leaves the boxes to the next request; a consent
-	 * that cannot be read or written still leaves the must-use file removed.
-	 * Falsify: remove the file only once the consent is written — a store
-	 * that throws keeps the must-use stage judging after the deactivation;
-	 * look for the consent anywhere else at activation — the mark stays.
+	 * RULE: a request that switches nothing on costs what it always did: one
+	 * read of the consent, no lock, no database; a settings change between
+	 * two consents that are on, and a switch-off, read the file once more
+	 * and take the lock to write it, the database still not asked; only a
+	 * write that switches the layers on asks it, once for the must-use file
+	 * and once for the consent. Through php-cgi, the store behind a wrapper
+	 * that counts reads. Falsify: ask the database for every write — every
+	 * settings change pays a query; take the lock or read again with nothing
+	 * to write — every request pays for both.
 	 */
-	public function aDeactivationRemovesTheMustUseFileWhateverTheConsentDoes(): bool
+	public function aSyncPaysNothingMoreUnlessItSwitchesTheLayersOn(): bool
+	{
+		$answer = json_decode($this->stage('sync-cost', $this->cgiBinary()), true);
+		
+		// the consent's reads, the database's reads, the lock taken, the file changed
+		return $answer === ['none' => [1, 0, false, false], 'settings' => [2, 0, true, true], 'off' => [2, 0, true, true], 'on' => [2, 2, true, true],
+			'saved' => [2, 2, true, false]];
+	}
+	
+	/**
+	 * RULE: a deactivation writes the consent with every box off and then
+	 * removes the must-use file, whatever the consent's write did; at the
+	 * end of its request, where the database does not list the plugin, it
+	 * switches both off once more after a request switched them on, and the
+	 * must-use file goes only once a request that holds the consent's lock
+	 * has written it; where the database still lists the plugin, both stay.
+	 * Over a store whose consent throws at every read the must-use file goes
+	 * all the same and nothing throws. Falsify: remove the must-use file
+	 * first — a request between the two writes the file back over the
+	 * consent still on; remove it at the end without the lock — the file a
+	 * request was writing comes back after the removal; remove it only once
+	 * the consent is written — a store that throws keeps the must-use stage
+	 * judging after the deactivation.
+	 */
+	public function aDeactivationSwitchesTheLayersOffAndTheEndOfItsRequestAgain(): bool
 	{
 		$answer = json_decode($this->stage('deactivate', PHP_BINARY), true);
 		
-		return $answer === ['marked' => true, 'first' => false, 'cleared' => true, 'throwing' => false];
+		// the hook: the consent on, the must-use file there, the file still there whenever the consent was read, the end hooked
+		return $answer === ['hook' => [false, false, true, 1], 'saved' => [false, false], 'listed' => [true, true], 'held' => [false, false],
+			'throwing' => [false, false, false]];
 	}
 	
 	/**
-	 * RULE: a deactivation's mark holds, the database not asked, from the
-	 * second it was written to the last second below OFF_HOLD; from OFF_HOLD
-	 * on, and for a mark ahead of the clock, the database decides: active,
-	 * the mark is the one the request may clear, else it holds. No mark
-	 * asks nothing. Falsify: count the hold from the next second — a request
-	 * in the deactivation's own second asks the database; hold through
-	 * OFF_HOLD itself — the silent reactivation waits a second more; hold a
-	 * mark ahead of the clock — a clock set back keeps the layers off for
-	 * as long.
+	 * RULE: where the web server cannot write the store directory, its files
+	 * still the web server's, a deactivation still switches off the consent
+	 * the early layers read there: it cannot be written whole, so it is
+	 * emptied in place and reads as none; the must-use file goes. Falsify:
+	 * write the consent only where a store directory can be written — the
+	 * early layers keep judging by the consent as it was, switches included.
 	 */
-	public function aMarkHoldsBelowTenSecondsAndTheDatabaseDecidesAfter(): bool
+	public function aDeactivationSwitchesOffAConsentInAStoreThatCannotBeWritten(): bool
 	{
-		$asked = 0;
-		$active = static function() use (&$asked): bool
-		{
-			$asked++;
-			
-			return true;
-		};
-		$inactive = static fn(): bool => false;
-		$mark = [Prepend::OFF_AT => 1700000000];
-		$answers = [
-			Adapter::offMark(null, $active, 1700000000),
-			Adapter::offMark(['detect' => true], $active, 1700000000),
-			Adapter::offMark($mark, $active, 1700000000),
-			Adapter::offMark($mark, $active, 1700000000 + Prepend::OFF_HOLD - 1),
-		];
-		$before = $asked;
-		$answers[] = Adapter::offMark($mark, $active, 1700000000 + Prepend::OFF_HOLD);
-		$answers[] = Adapter::offMark($mark, $inactive, 1700000000 + Prepend::OFF_HOLD);
-		$answers[] = Adapter::offMark($mark, $active, 1700000000 - 1);
-		$answers[] = Adapter::offMark($mark, $inactive, 1700000000 - 1);
+		$answer = json_decode($this->stage('deactivate-readonly', PHP_BINARY), true);
 		
-		return $before === 0 && $asked === 2 && $answers === [0, 0, -1, -1, 1700000000, -1, 1700000000, -1];
-	}
-	
-	/**
-	 * RULE: the must-use file is written while the Shield judges and no
-	 * mark holds, else removed; a file this request wrote goes again where
-	 * the consent carries a mark by then that the request may not clear — a
-	 * deactivation that wrote its mark and removed the file after the
-	 * request's check — and stays where the mark is the one the request
-	 * clears, or its check failed. A file found in place costs no read of
-	 * the consent. Falsify: write the file on the check alone — after a
-	 * deactivation under traffic the must-use file is back and nothing
-	 * removes it; read the consent after every request — the ordinary
-	 * request pays a read.
-	 */
-	public function aMustUseFileWrittenOverAFreshMarkGoesAgain(): bool
-	{
-		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-mu-' . uniqid();
-		$muDir = $dir . DIRECTORY_SEPARATOR . 'mu-plugins';
-		mkdir($dir, 0700, true);
-		$file = $muDir . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN;
-		$on = ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'rules' => 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json'];
-		$marked = ['detect' => false, 'enforce' => false, Prepend::OFF_AT => 1700000000] + $on;
-		// the state the request meets, the must-use file there or not; whether the file is there after the request's step
-		$step = static function(array $consent, bool $there, bool $judges, ?int $mark) use ($dir, $muDir, $file): bool
-		{
-			Prepend::writeConsent($dir, $consent, null);
-			$there ? Prepend::ensureMuPlugin($dir, $muDir) : Prepend::removeMuPlugin($muDir);
-			Adapter::syncMuPlugin($dir, $muDir, $judges, $mark);
-			
-			return is_file($file);
-		};
-		try
-		{
-			$seen = [
-				$step($on, false, true, 0),
-				$step($on, true, false, 0),
-				$step($on, true, true, -1),
-				$step($marked, false, true, 0),
-				$step($marked, false, true, 1600000000),
-				$step($marked, false, true, 1700000000),
-				$step($marked, false, true, null),
-				$step($marked, true, true, 0),
-			];
-		}
-		finally
-		{
-			$this->remove($dir);
-		}
-		
-		return $seen === [true, false, false, false, false, true, true, true];
+		return $answer === ['store' => '', 'unreadable' => true, 'size' => 0, 'mu' => false];
 	}
 	
 	/**
@@ -1272,24 +1224,6 @@ class Shield extends Test
 		rmdir($dir);
 		
 		return $cgi ? (explode("\r\n\r\n", $output, 2)[1] ?? '') : $output;
-	}
-	
-	/** a scratch directory with everything in it removed */
-	protected function remove(
-		string $path,
-	): void
-	{
-		foreach(is_dir($path) ? (array)scandir($path) : [] as $entry)
-		{
-			if($entry !== '.' && $entry !== '..')
-			{
-				is_dir($path . DIRECTORY_SEPARATOR . $entry) ? $this->remove($path . DIRECTORY_SEPARATOR . $entry) : unlink($path . DIRECTORY_SEPARATOR . $entry);
-			}
-		}
-		if(is_dir($path))
-		{
-			rmdir($path);
-		}
 	}
 	
 	/** php-cgi beside this PHP — the SAPI a site's plugins_loaded runs in; the test is skipped without one */

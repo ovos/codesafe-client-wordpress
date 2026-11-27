@@ -7,6 +7,7 @@ use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Prepend;
 use Throwable;
 
+use function add_action;
 use function array_map;
 use function constant;
 use function defined;
@@ -122,13 +123,12 @@ final class Lifecycle
 	 * register_deactivation_hook: the plugin's cached update offer withdrawn,
 	 * since a deactivated plugin verifies no update (Updater::withdraw()); the
 	 * goodbye, while the sender still speaks for a live site; then every box
-	 * of the consent off, with the deactivation's mark (Prepend::OFF_AT), and
-	 * the must-use file removed — unless this is one site of a network
-	 * deactivating its own copy, whose word never drove the shared store
-	 * (Config::ownsSharedStore). WordPress runs this hook before it saves its
-	 * active plugins, and the requests in between still run the plugin: the
-	 * mark keeps them from switching the early layers on again
-	 * (Adapter::syncPrepend())
+	 * of the consent off, and the must-use file removed whatever that write
+	 * did — unless this is one site of a network deactivating its own copy,
+	 * whose word never drove the shared store (Config::ownsSharedStore).
+	 * Where no store directory can be written, the consent is switched off
+	 * where the early layers read it all the same: emptied or removed where
+	 * it cannot be written whole (Prepend::writeConsent())
 	 *
 	 * @param ?Sender $sender the plugin's, unless a test hands its own
 	 * @param string $dir the store directory, unless a test hands its own
@@ -148,18 +148,72 @@ final class Lifecycle
 			{
 				return;
 			}
+			$dir = $dir !== '' ? $dir : Adapter::storeDir();
+			$dir = $dir !== '' ? $dir : Adapter::storePaths()['store'];
+			if($dir === '')
+			{
+				self::removeMuPlugin();
+				
+				return;
+			}
+			// WordPress saves its active plugins after this hook, and a request that runs the plugin until then may switch the
+			// layers on again: the end of this request switches them off once more, early at shutdown, before other plugins'
+			// shutdown work can delay or stop it
+			add_action('shutdown', static function() use ($dir): void
+			{
+				self::deactivated($dir);
+			}, 1, 0);
 			try
 			{
-				$dir = $dir !== '' ? $dir : Adapter::storeDir();
-				// the consent before the must-use file: a request that finds the mark never writes that file back
-				if($dir !== '')
-				{
-					self::disable($dir, time());
-				}
+				self::disable($dir);
 			}
 			finally
 			{
 				self::removeMuPlugin();
+			}
+		}
+		catch(Throwable)
+		{
+			// a deactivation never fails on our account
+		}
+	}
+	
+	/**
+	 * The end of the deactivating request (deactivate()): WordPress has saved
+	 * its active plugins by then. Where the database does not list the
+	 * plugin, or cannot be asked, the consent in $dir is written off again
+	 * and the must-use file removed, each under the consent's lock, so a
+	 * request that ran the plugin after the hook and switched them on goes
+	 * first and is undone. Where it still lists it, the deactivation did not
+	 * happen and nothing changes. Never throws
+	 */
+	public static function deactivated(
+		string $dir,
+	): void
+	{
+		try
+		{
+			try
+			{
+				$active = Adapter::activeInDatabase();
+			}
+			catch(Throwable)
+			{
+				// off, as the hook wrote it: a plugin still active switches the layers on again at its next request
+				$active = false;
+			}
+			if($active)
+			{
+				return;
+			}
+			try
+			{
+				self::disable($dir);
+			}
+			finally
+			{
+				// a request that checked the database before WordPress saved and holds the lock writes the file first
+				Prepend::consentLocked($dir, self::removeMuPlugin(...), Prepend::CONSENT_OFF_WAIT_MS);
 			}
 		}
 		catch(Throwable)
@@ -192,46 +246,25 @@ final class Lifecycle
 	/**
 	 * register_activation_hook: the hello's record forgotten, so a
 	 * reactivated plugin says hello at once — the word that ends the goodbye's
-	 * case — instead of a day later; and a deactivation's mark taken out of
-	 * the consent, so the plugin's next request switches the early layers on
-	 * as its settings say
-	 *
-	 * @param mixed $networkWide what WordPress hands the hook; any activation takes the mark out
-	 * @param string $dir the store directory, unless a test hands its own
+	 * case — instead of a day later
 	 */
-	public static function activate(
-		mixed $networkWide = false,
-		string $dir = '',
-	): void
+	public static function activate(): void
 	{
 		delete_option(Hello::OPTION);
-		try
-		{
-			$dir = $dir !== '' ? $dir : Adapter::storePaths()['store'];
-			if($dir !== '')
-			{
-				Prepend::clearOffMark($dir);
-			}
-		}
-		catch(Throwable)
-		{
-			// an activation never fails on our account: the mark then goes with the plugin's first request after it holds
-		}
 	}
 	
 	/**
 	 * The consent with everything off: the layer reads it, judges nothing and
 	 * records nothing. The ruleset's name is kept, so a reactivation finds its
-	 * rules again; so is a deactivation's mark the consent carries, and
-	 * $offAt, a time above 0, writes a new one
+	 * rules again. It waits for the consent's lock as long as a deactivation's
+	 * write may (Prepend::CONSENT_OFF_WAIT_MS): the off switch must not be
+	 * written over by a writer that read the file before it
 	 */
 	public static function disable(
 		string $dir,
-		int $offAt = 0,
 	): bool
 	{
 		$current = Prepend::consent($dir);
-		$mark = $offAt > 0 ? $offAt : $current[Prepend::OFF_AT] ?? 0;
 		
 		return Prepend::writeConsent($dir, [
 			'detect' => false,
@@ -240,9 +273,7 @@ final class Lifecycle
 			'prefix' => (string)($current['prefix'] ?? ''),
 			'root' => (string)($current['root'] ?? ''),
 			'entries' => false,
-			// 0, no mark, is left out as any value that is no time
-			Prepend::OFF_AT => $mark,
-		]);
+		], null, Prepend::CONSENT_OFF_WAIT_MS);
 	}
 	
 	/** the Shield's mu-plugin stage goes with the plugin (Prepend::ensureMuPlugin) */

@@ -19,6 +19,7 @@ use function ftell;
 use function ftruncate;
 use function fwrite;
 use function intdiv;
+use function is_dir;
 use function max;
 use function min;
 use function rename;
@@ -38,7 +39,9 @@ use const DIRECTORY_SEPARATOR;
  * first half, as a reader meets a file a writer is in the middle of. Where
  * $throws names part of a file name, every open and stat of such a file
  * throws; $onRead runs another
- * process's work when a file is next opened to be read.
+ * process's work when a file is next opened to be read. Where $readOnly is
+ * true the directories read as ones the web server cannot write: no file is
+ * made, renamed or removed there, and one that is there is written in place.
  *
  * Under tests/files/, so the runner never takes it for a test.
  */
@@ -66,6 +69,9 @@ class StoreProbe
 	
 	/** @var array<string, callable(): void> run once when the real path given is next opened to be read: another process at work meanwhile */
 	public static array $onRead = [];
+	
+	/** whether the directories here read as ones the web server cannot write, their files still its own */
+	public static bool $readOnly = false;
 	
 	/** @var resource|null set by PHP */
 	public $context;
@@ -113,6 +119,11 @@ class StoreProbe
 				unset(self::$onRead[$this->real]);
 				$meanwhile();
 			}
+		}
+		// a directory that cannot be written takes no new file
+		if(self::$readOnly && $reads === false && file_exists($this->real) === false)
+		{
+			return false;
 		}
 		if($reads && self::$torn > 0 && file_exists($this->real))
 		{
@@ -237,14 +248,21 @@ class StoreProbe
 			throw new RuntimeException('the store threw on ' . $path);
 		}
 		
-		return file_exists($real) ? stat($real) : false;
+		$stat = file_exists($real) ? stat($real) : false;
+		if(self::$readOnly && is_dir($real))
+		{
+			// no write bit for anyone, as for a directory owned by another user
+			$stat[2] = $stat['mode'] = $stat['mode'] & ~0222;
+		}
+		
+		return $stat;
 	}
 	
 	public function unlink(
 		string $path,
 	): bool
 	{
-		return @unlink(self::real($path));
+		return self::$readOnly === false && @unlink(self::real($path));
 	}
 	
 	public function rename(
@@ -252,6 +270,6 @@ class StoreProbe
 		string $to,
 	): bool
 	{
-		return self::$renames && @rename(self::real($from), self::real($to));
+		return self::$renames && self::$readOnly === false && @rename(self::real($from), self::real($to));
 	}
 }

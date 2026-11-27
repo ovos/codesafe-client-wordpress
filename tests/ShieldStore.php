@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests;
 
 use ErrorException;
+use Ovos\Codesafe\Lifecycle;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend as BasePrepend;
@@ -19,7 +20,9 @@ use RuntimeException;
 use Tests\Files\StoreProbe;
 use Throwable;
 
+use function array_fill;
 use function array_filter;
+use function array_pop;
 use function array_unique;
 use function array_values;
 use function base64_encode;
@@ -72,6 +75,7 @@ use function touch;
 use function trim;
 use function uniqid;
 use function unlink;
+use function usleep;
 use function var_export;
 
 use const DIRECTORY_SEPARATOR;
@@ -123,7 +127,7 @@ class ShieldStore extends Test
 		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
 		unset($GLOBALS[BasePrepend::STASH]);
 		// what the layer keeps for one request starts over with each test, as with each request
-		foreach(['queueWaited' => false, 'seenWaited' => false, 'consentWaited' => false, 'unusable' => []] as $name => $value)
+		foreach(['queueWaited' => false, 'seenWaited' => false, 'consentWaitedMs' => 0.0, 'unusable' => []] as $name => $value)
 		{
 			if(property_exists(BasePrepend::class, $name))
 			{
@@ -812,41 +816,14 @@ class ShieldStore extends Test
 	}
 	
 	/**
-	 * RULE: a deactivation's mark reads as one only as a whole number above
-	 * 0: a string, zero, a negative number, a fraction or true reads as no
-	 * mark, so a consent of another shape never holds the layers off; a mark
-	 * reads back as written, and the same consent written again is no
-	 * rewrite. Falsify: read any value as a mark — a stray field keeps a
-	 * reactivated plugin's early layers off until the database is asked;
-	 * read the mark back unlike it was written — every request rewrites the
-	 * file.
-	 */
-	public function a6TheDeactivationMarkReadsOnlyAsATime(): bool
-	{
-		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
-		$read = [];
-		foreach(['1700000000', 0, -5, 1.5, true] as $odd)
-		{
-			file_put_contents($path, BasePrepend::GUARD . (string)json_encode([BasePrepend::OFF_AT => $odd] + self::ENFORCE));
-			$consent = (array)BasePrepend::consent($this->dir);
-			$read[] = isset($consent[BasePrepend::OFF_AT]);
-		}
-		$marked = [BasePrepend::OFF_AT => 1700000000] + self::ENFORCE;
-		$written = BasePrepend::writeConsent($this->dir, $marked);
-		$again = BasePrepend::writeConsent($this->dir, $marked);
-		
-		return $read === [false, false, false, false, false] && $written && $again === false
-			&& BasePrepend::consent($this->dir) === self::ENFORCE + [BasePrepend::OFF_AT => 1700000000];
-	}
-	
-	/**
 	 * RULE: a consent write decides on the file as it reads it under the
-	 * consent's lock: a deactivation's mark written after the writer's first
-	 * read and before its write is kept, and a consent another writer wrote
-	 * as wanted meanwhile is not written again. A write with nothing to
-	 * change takes no lock and reads the file once, or not at all where the
-	 * caller hands the consent it read. Falsify: decide on the first read —
-	 * the request that read the consent before the deactivation switches the
+	 * consent's lock: an off switch written after the writer's first read and
+	 * before its lock makes the write one that switches the layers on, which
+	 * a request whose view of the active plugins is out of date does not
+	 * make and a current one does; a consent another writer wrote as wanted
+	 * meanwhile is not written again. A write with nothing to change takes no
+	 * lock and reads the file once. Falsify: decide on the first read — the
+	 * request that read the consent before the deactivation switches the
 	 * layers on again; lock and read again on every call — every request
 	 * pays for both.
 	 */
@@ -856,8 +833,8 @@ class ShieldStore extends Test
 		{
 			$real = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
 			$lock = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT_LOCK;
-			BasePrepend::writeConsent($dir, self::ENFORCE);
 			$wanted = ['prefix' => 'other:'] + self::ENFORCE;
+			$off = ['detect' => false, 'enforce' => false] + self::ENFORCE;
 			// the first read hands the next read of the file another process's write: the one the writer makes under the lock
 			$meanwhile = static function(array $written) use ($real): void
 			{
@@ -866,59 +843,103 @@ class ShieldStore extends Test
 					StoreProbe::$onRead[$real] = static fn(): bool => BasePrepend::write($real, $written + ['written_at' => time()]);
 				};
 			};
-			$meanwhile(['detect' => false, 'enforce' => false, BasePrepend::OFF_AT => 1700000000] + self::ENFORCE);
-			$late = BasePrepend::writeConsent($dir, $wanted);
-			$marked = BasePrepend::consent($dir);
-			BasePrepend::writeConsent($dir, self::ENFORCE, null);
+			BasePrepend::writeConsent($dir, self::ENFORCE);
+			$meanwhile($off);
+			$late = BasePrepend::writeConsent($dir, $wanted, static fn(): bool => true);
+			$kept = BasePrepend::consent($dir);
+			BasePrepend::writeConsent($dir, self::ENFORCE);
+			$meanwhile($off);
+			$current = BasePrepend::writeConsent($dir, $wanted, static fn(): bool => false);
+			$switched = BasePrepend::consent($dir);
+			BasePrepend::writeConsent($dir, self::ENFORCE);
 			$meanwhile($wanted);
 			$same = BasePrepend::writeConsent($dir, $wanted);
 			@unlink($lock);
 			StoreProbe::$reads = [];
 			$unchanged = BasePrepend::writeConsent($dir, $wanted);
 			$once = StoreProbe::$reads[$real] ?? 0;
-			// the consent read once more, as the sync reads it before it writes
-			$given = BasePrepend::writeConsent($dir, $wanted, 0, BasePrepend::consent($dir));
-			$twice = StoreProbe::$reads[$real] ?? 0;
 			
-			return $late === false && ($marked[BasePrepend::OFF_AT] ?? 0) === 1700000000 && $marked['detect'] === false
+			return $late === false && $kept['detect'] === false && $kept['prefix'] === ''
+				&& $current && $switched['detect'] === true && $switched['prefix'] === 'other:'
 				&& $same === false && BasePrepend::consent($dir)['prefix'] === 'other:'
-				&& $unchanged === false && $once === 1 && $given === false && $twice === 2 && is_file($lock) === false;
+				&& $unchanged === false && $once === 1 && is_file($lock) === false;
 		});
 	}
 	
 	/**
-	 * RULE: while another holds the consent's lock a write waits for it
-	 * CONSENT_WAIT_MS once a request and writes past the wait without the
-	 * lock; a later write of the same request asks once. Falsify: give the
-	 * write up past the wait — a frozen writer's lock keeps a deactivation's
-	 * off switch out of the file; never ask for the lock — two writers
-	 * interleave their reads and writes; wait on every write — a request
-	 * pays the wait once for each.
+	 * RULE: one request's waits for the consent's lock add up to
+	 * CONSENT_WAIT_MS at most: a wait that ends with the lock uses up the
+	 * time it took, a later write waits only for what is left, and past it a
+	 * write asks once and is made without the lock. Another process holds
+	 * the lock first and lets go of it 100 ms on; then this one holds it.
+	 * Falsify: count only a wait that ran out — a request whose waits each
+	 * end just short of it waits that long for each of its writes; give the
+	 * write up past the wait — the file is not written; a budget above
+	 * 200 ms — a request that is served waits past the store's bound.
 	 */
-	public function a10AConsentWriteWaitsOnceForItsLockAndWritesPastIt(): bool
+	public function a10OneRequestsWaitsForTheConsentsLockShareOneBudget(): bool
 	{
-		$waited = new ReflectionProperty(BasePrepend::class, 'consentWaited');
+		$spent = new ReflectionProperty(BasePrepend::class, 'consentWaitedMs');
+		$running = $this->consentRace([['role' => 'holder', 'hold_ms' => 100]]);
+		$this->heldElsewhere();
+		$first = BasePrepend::writeConsent($this->dir, ['prefix' => 'one:'] + self::ENFORCE);
+		$afterFirst = $spent->getValue();
+		$this->finished($running);
 		$lock = fopen($this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT_LOCK, 'c');
 		flock($lock, LOCK_EX);
 		try
 		{
-			$started = microtime(true);
-			$first = BasePrepend::writeConsent($this->dir, self::ENFORCE);
-			$firstTook = microtime(true) - $started;
-			$afterFirst = $waited->getValue();
-			$started = microtime(true);
-			$second = BasePrepend::writeConsent($this->dir, ['prefix' => 'other:'] + self::ENFORCE);
-			$secondTook = microtime(true) - $started;
+			$second = BasePrepend::writeConsent($this->dir, ['prefix' => 'two:'] + self::ENFORCE);
+			$afterSecond = $spent->getValue();
+			$third = BasePrepend::writeConsent($this->dir, ['prefix' => 'three:'] + self::ENFORCE);
+			$afterThird = $spent->getValue();
+			// a request that waited 200 ms already
+			$spent->setValue(null, 200.0);
+			$fourth = BasePrepend::writeConsent($this->dir, ['prefix' => 'four:'] + self::ENFORCE);
+			$afterFourth = $spent->getValue();
 		}
 		finally
 		{
 			flock($lock, LOCK_UN);
 			fclose($lock);
 		}
-		$wait = BasePrepend::CONSENT_WAIT_MS / 1000;
 		
-		return $first && $second && $afterFirst === true && BasePrepend::consent($this->dir)['prefix'] === 'other:'
-			&& $firstTook >= $wait * 0.9 && $secondTook < $wait * 0.75;
+		return $first && $second && $third && $fourth && BasePrepend::consent($this->dir)['prefix'] === 'four:'
+			&& $afterFirst >= 60 && $afterFirst < 190 && $afterSecond >= 199 && $afterSecond < 250
+			&& $afterThird - $afterSecond < 20 && $afterFourth - 200.0 < 20;
+	}
+	
+	/**
+	 * RULE: a deactivation's write of the consent waits for the lock up to
+	 * CONSENT_OFF_WAIT_MS, far past what a request waits, and writes once it
+	 * comes: another process that holds the lock 1.2 s and writes the boxes
+	 * on before it lets go is written over, and the consent ends off. It
+	 * waits also where the file says off already when it starts, as the
+	 * hook left it, while another process holds the lock to write it on.
+	 * Falsify: let the deactivation wait as a request does, or a second —
+	 * past it the off switch is written without the lock and the other's
+	 * write lands after it; skip the lock where the file says off already —
+	 * the write that other process has under way lands after the end of the
+	 * deactivating request.
+	 */
+	public function a10ADeactivationsWriteWaitsForTheLockPastARequestsBudget(): bool
+	{
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$running = $this->consentRace([['role' => 'holder', 'hold_ms' => 1200, 'consent' => true]]);
+		$this->heldElsewhere();
+		$started = microtime(true);
+		$written = Lifecycle::disable($this->dir);
+		$took = microtime(true) - $started;
+		$this->finished($running);
+		$consent = BasePrepend::consent($this->dir);
+		$running = $this->consentRace([['role' => 'holder', 'hold_ms' => 300, 'consent' => true]]);
+		$this->heldElsewhere();
+		$again = Lifecycle::disable($this->dir);
+		$this->finished($running);
+		$after = BasePrepend::consent($this->dir);
+		
+		return $written && $consent['detect'] === false && $consent['enforce'] === false && $took >= 1.0
+			&& $took < BasePrepend::CONSENT_OFF_WAIT_MS / 1000 && $again && $after['detect'] === false && $after['enforce'] === false;
 	}
 	
 	/**
@@ -1102,6 +1123,96 @@ class ShieldStore extends Test
 	}
 	
 	/**
+	 * RULE: a one-field writer adds its field to the consent as it reads it
+	 * under the lock, so what another writer wrote between this writer's
+	 * first read and its lock is kept: another host's login cookie name and
+	 * an off switch. No host's name is lost, and a writer at init never
+	 * switches the layers on again. Each of the three writers; and where the
+	 * consent is gone by then, nothing is written. Falsify: write the field
+	 * over the consent of the first read — the other host's name is gone,
+	 * and the boxes come back on over the off switch; write over a consent
+	 * that is gone — a consent of empty fields appears.
+	 */
+	public function a11AFieldWriterKeepsWhatAnotherWroteBeforeItsLock(): bool
+	{
+		return $this->probed(function(string $dir): bool
+		{
+			$real = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+			$uploads = BasePrepend::uploadsOf([$this->dir . DIRECTORY_SEPARATOR . 'uploads']);
+			// the other writer's consent lands between this writer's first read and its read under the lock
+			$other = ['detect' => false, 'enforce' => false, 'login_cookie' => 'wordpress_logged_in_beta'] + self::ENFORCE;
+			$writes = [
+				'prefix' => static fn(): bool => BasePrepend::writeRestPrefix($dir, 'api'),
+				'cookie' => static fn(): bool => BasePrepend::writeLoginCookie($dir, 'wordpress_logged_in_alpha'),
+				'uploads' => static fn(): bool => BasePrepend::writeUploads($dir, $uploads),
+			];
+			$seen = [];
+			foreach($writes as $field => $write)
+			{
+				BasePrepend::writeConsent($dir, self::ENFORCE);
+				StoreProbe::$onRead[$real] = static function() use ($real, $other): void
+				{
+					StoreProbe::$onRead[$real] = static fn(): bool => BasePrepend::write($real, $other + ['written_at' => time()]);
+				};
+				$written = $write();
+				$consent = (array)BasePrepend::consent($this->dir);
+				$seen[$field] = [$written, $consent['detect'], $consent['enforce'], $consent['login_cookie'], $consent['rest_prefix'], $consent['uploads']];
+			}
+			// the consent removed between a writer's first read and its read under the lock
+			BasePrepend::writeConsent($dir, self::ENFORCE);
+			StoreProbe::$onRead[$real] = static function() use ($real): void
+			{
+				StoreProbe::$onRead[$real] = static fn(): bool => unlink($real);
+			};
+			$gone = BasePrepend::writeLoginCookie($dir, 'wordpress_logged_in_gamma') === false && is_file($real) === false;
+			
+			return $gone && $seen === [
+				'prefix' => [true, false, false, 'wordpress_logged_in_beta', 'api', []],
+				'cookie' => [true, false, false, 'wordpress_logged_in_alpha wordpress_logged_in_beta', 'wp-json', []],
+				'uploads' => [true, false, false, 'wordpress_logged_in_beta', 'wp-json', $uploads],
+			];
+		});
+	}
+	
+	/**
+	 * RULE: a deactivation among requests that loaded the plugin as active
+	 * and keep syncing ends with the early layers off, the consent off and
+	 * no must-use file, in every round. Between the hook and WordPress's save
+	 * the requests switch both on again; once it saved, each is a request
+	 * whose view of the active plugins is out of date and switches nothing
+	 * on; the end of the deactivating request switches both off once more,
+	 * under the lock. Four request processes and the deactivation, real
+	 * processes, three rounds. Falsify: let an out-of-date request switch
+	 * the layers on — they are on again after the end of the deactivating
+	 * request; leave that end out — what the requests switched on before
+	 * the save stays on.
+	 */
+	public function aDeactivationAmongSyncingRequestsEndsWithTheEarlyLayersOff(): bool
+	{
+		$mu = $this->dir . DIRECTORY_SEPARATOR . 'mu';
+		$ends = [];
+		$between = 0;
+		for($round = 0; $round < 3; $round++)
+		{
+			@unlink($this->dir . DIRECTORY_SEPARATOR . 'stop');
+			file_put_contents($this->dir . DIRECTORY_SEPARATOR . 'db', (string)json_encode(['active' => true]));
+			BasePrepend::writeConsent($this->dir, self::ENFORCE);
+			BasePrepend::ensureMuPlugin($this->dir, $mu);
+			$running = $this->consentRace([...array_fill(0, 4, ['role' => 'request']), ['role' => 'deactivation', 'delay_ms' => 150, 'save_ms' => 150]]);
+			$deactivation = $this->finished([array_pop($running)]);
+			// the requests go on a while after the deactivating request ended
+			usleep(200000);
+			touch($this->dir . DIRECTORY_SEPARATOR . 'stop');
+			$requests = $this->finished($running);
+			$ends[] = [BasePrepend::consent($this->dir)['detect'] ?? null, is_file($mu . DIRECTORY_SEPARATOR . BasePrepend::MU_PLUGIN),
+				count(array_filter($requests, static fn(array $one): bool => ($one['rounds'] ?? 0) > 0))];
+			$between+= (int)(($deactivation[0]['on_before_save'] ?? false) === true);
+		}
+		
+		return $ends === [[false, false, 4], [false, false, 4], [false, false, 4]] && $between > 0;
+	}
+	
+	/**
 	 * RULE: v1.0.3 and this version writing the consent in turn, each with
 	 * its own prefix, while this version's readers read it: the ruleset's
 	 * name never changes and the file ends whole; a reader may meet v1.0.3's
@@ -1179,48 +1290,6 @@ class ShieldStore extends Test
 			&& ($read['detect'] ?? null) === true && ($read['prefix'] ?? null) === 'ovos:codesafe:shield:same:' && ($read['seal'] ?? null) === str_repeat('a', 64)
 			&& isset($read['network_mu']) === false
 			&& $apart($network) === [1, 1, 1, 1] && $apart([]) === [1, 1, 1, 1];
-	}
-	
-	/**
-	 * RULE: a deactivation's mark in this version's consent, which v1.0.3
-	 * neither reads nor writes, adds no rewrite while the two write in turn:
-	 * under one prefix v1.0.3's first write and this version's first are the
-	 * only rewrites, and the mark stays; v1.0.3's reader takes the file as
-	 * before, the field unseen. Under each version's own prefix every turn
-	 * is a rewrite with the mark as without it. Each write a process of its
-	 * own, v1.0.3 from its git tag. Falsify: read the mark back unlike it
-	 * was written — this version rewrites the file on every request.
-	 */
-	public function a13TheDeactivationMarkAddsNoRewriteWhileV103AndThisVersionWriteInTurn(): bool
-	{
-		$old = $this->released('v1.0.3', 'src/Shield/Prepend.php');
-		$marked = ['off_at' => 1700000000];
-		// one write in a process of its own: whether it rewrote the file, 2 where the process failed
-		$write = fn(string $prefix, array $writer): int => count($this->race([['role' => 'writer', 'prefix' => $prefix] + $writer], 1)[0]['rewrites'] ?? [0, 0]);
-		$turns = [];
-		for($turn = 0; $turn < 3; $turn++)
-		{
-			$turns[] = $write('ovos:codesafe:shield:same:', ['prepend' => $old]);
-			$turns[] = $write('ovos:codesafe:shield:same:', $marked);
-		}
-		$kept = BasePrepend::consent($this->dir);
-		$read = $this->race([['role' => 'reader', 'prepend' => $old]], 1)[0]['read'] ?? [];
-		// each version's own prefix, this version with the mark and without it
-		$apart = static function(array $field) use ($write, $old): array
-		{
-			$counts = [];
-			for($turn = 0; $turn < 2; $turn++)
-			{
-				$counts[] = $write('ovos:codesafe:shield:old:', ['prepend' => $old]);
-				$counts[] = $write('ovos:codesafe:shield:new:', $field);
-			}
-			
-			return $counts;
-		};
-		
-		return $turns === [1, 1, 0, 0, 0, 0] && ($kept[BasePrepend::OFF_AT] ?? 0) === 1700000000
-			&& ($read['detect'] ?? null) === true && ($read['prefix'] ?? null) === 'ovos:codesafe:shield:same:' && isset($read['off_at']) === false
-			&& $apart($marked) === [1, 1, 1, 1] && $apart([]) === [1, 1, 1, 1];
 	}
 	
 	/**
@@ -1359,6 +1428,88 @@ class ShieldStore extends Test
 		unlink($barrier);
 		
 		return $seen;
+	}
+	
+	/**
+	 * tests/files/consent-race.file.php, one CLI process for each of $roles
+	 * over the store and the must-use directory `mu` in it, all started
+	 * before the barrier file is made: the running processes, each with the
+	 * file its output goes to
+	 *
+	 * @param list<array<string, mixed>> $roles
+	 * @return list<array{0: resource, 1: string}>
+	 */
+	protected function consentRace(
+		array $roles,
+	): array
+	{
+		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'consent-race.file.php';
+		$barrier = $this->dir . DIRECTORY_SEPARATOR . 'barrier';
+		if(is_file($barrier))
+		{
+			unlink($barrier);
+		}
+		$running = [];
+		foreach($roles as $role)
+		{
+			$environment = ['OVOS_CONSENT_RACE' => (string)json_encode(['dir' => $this->dir, 'mu' => $this->dir . DIRECTORY_SEPARATOR . 'mu'] + $role)];
+			// Windows' own libraries need it in any process
+			if(getenv('SYSTEMROOT') !== false)
+			{
+				$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
+			}
+			// what a process prints goes to a file: a pipe nobody reads yet fills and stalls it
+			$out = $this->dir . DIRECTORY_SEPARATOR . 'consent-race-' . uniqid() . '.out';
+			$process = proc_open([PHP_BINARY, '-d', 'opcache.enable_cli=0', $file], [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'],
+				1 => ['file', $out, 'w'], 2 => ['file', $out . '.err', 'w']], $pipes, $this->dir, $environment);
+			if(is_resource($process))
+			{
+				$running[] = [$process, $out];
+			}
+		}
+		touch($barrier);
+		
+		return $running;
+	}
+	
+	/**
+	 * What each of the processes consentRace() started printed, once it
+	 * ended
+	 *
+	 * @param list<array{0: resource, 1: string}> $running
+	 * @return list<array<string, mixed>>
+	 */
+	protected function finished(
+		array $running,
+	): array
+	{
+		$seen = [];
+		foreach($running as [$process, $out])
+		{
+			proc_close($process);
+			$decoded = json_decode((string)file_get_contents($out), true);
+			$seen[] = is_array($decoded) ? $decoded : ['error' => (string)file_get_contents($out) . (string)file_get_contents($out . '.err')];
+			unlink($out);
+			unlink($out . '.err');
+		}
+		
+		return $seen;
+	}
+	
+	/** waits until a holder consentRace() started has the consent's lock: its `ready` file, which is taken away */
+	protected function heldElsewhere(): void
+	{
+		$ready = $this->dir . DIRECTORY_SEPARATOR . 'ready';
+		$until = microtime(true) + 30;
+		while(is_file($ready) === false)
+		{
+			if(microtime(true) > $until)
+			{
+				throw new RuntimeException('The process that holds the consent\'s lock never took it.');
+			}
+			usleep(1000);
+		}
+		unlink($ready);
 	}
 	
 	/**
@@ -1589,6 +1740,10 @@ class ShieldStore extends Test
 			$path = $dir . DIRECTORY_SEPARATOR . $name;
 			is_dir($path) ? $this->remove($path) : unlink($path);
 		}
-		rmdir($dir);
+		// Windows keeps a directory busy for a moment after a process that worked in it has ended
+		for($tries = 0; @rmdir($dir) === false && is_dir($dir) && $tries < 50; $tries++)
+		{
+			usleep(20000);
+		}
 	}
 }

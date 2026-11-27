@@ -57,6 +57,7 @@ use function is_dir;
 use function is_file;
 use function is_int;
 use function is_resource;
+use function is_string;
 use function json_decode;
 use function json_encode;
 use function md5;
@@ -97,6 +98,7 @@ use function var_export;
 
 use const DIRECTORY_SEPARATOR;
 use const LOCK_EX;
+use const LOCK_NB;
 use const LOCK_UN;
 use const PHP_BINARY;
 use const PHP_OS_FAMILY;
@@ -159,7 +161,7 @@ class Prepend extends Test
 		
 		unset($GLOBALS[BasePrepend::STASH]);
 		// what the layer keeps for one request starts over with each test, as with each request
-		foreach(['queueWaited' => false, 'seenWaited' => false, 'consentWaited' => false, 'unusable' => []] as $name => $value)
+		foreach(['queueWaited' => false, 'seenWaited' => false, 'consentWaitedMs' => 0.0, 'unusable' => []] as $name => $value)
 		{
 			if(property_exists(BasePrepend::class, $name))
 			{
@@ -2248,114 +2250,138 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: the writers that change one field of the consent keep a
-	 * deactivation's mark and every box off as they read them. Falsify:
-	 * write the field without the current mark — an init that runs after
-	 * the deactivation takes the mark out, and the requests still running
-	 * the plugin switch the layers on again.
+	 * RULE: a consent write asks whether the request's view of the active
+	 * plugins is out of date only where it switches the early layers on: the
+	 * file is missing or unreadable, or has detection and the executed-file
+	 * watch both off, and the consent wanted has either on. Asked under the
+	 * consent's lock: answered yes, nothing is written, answered no, the
+	 * write is made. A change between two consents that are on, a switch-off
+	 * and a write that leaves the layers off ask nothing. Falsify: ask on
+	 * every write — every settings change pays a database query; ask only
+	 * where there is no file — a request that loaded the plugin before a
+	 * deactivation was saved switches the off consent on again; ask before
+	 * the lock — a deactivation's last write can fall between the answer and
+	 * the write.
 	 */
-	public function theOneFieldWritersKeepTheDeactivationMark(): bool
+	public function aConsentWriteAsksWhetherTheRequestIsStaleOnlyWhereItSwitchesTheLayersOn(): bool
 	{
-		BasePrepend::writeConsent($this->dir, ['detect' => false, 'enforce' => false, BasePrepend::OFF_AT => 1700000000] + self::ENFORCE);
-		$kept = function(): bool
-		{
-			$consent = BasePrepend::consent($this->dir);
-			
-			return ($consent[BasePrepend::OFF_AT] ?? 0) === 1700000000 && $consent['detect'] === false && $consent['enforce'] === false;
-		};
-		$prefix = BasePrepend::writeRestPrefix($this->dir, 'api') && $kept();
-		$cookie = BasePrepend::writeLoginCookie($this->dir, 'wordpress_logged_in_' . md5('alpha.test')) && $kept();
-		$uploads = BasePrepend::writeUploads($this->dir, ['/srv/a/uploads']) && $kept();
-		
-		return $prefix && $cookie && $uploads;
-	}
-	
-	/**
-	 * RULE: a consent carrying a deactivation's mark is not written over by
-	 * a writer that drops the mark: one that read the consent before the
-	 * deactivation (a one-field writer at init, the sync of a request that
-	 * loaded the plugin first), one that saw no mark, one that names
-	 * another mark. A writer naming the mark it checked takes it out, and so
-	 * does one whose check failed (null: any mark); a deactivation's own
-	 * write with a new mark goes over an older one. Falsify: write whatever
-	 * differs — the request that loaded the plugin before the deactivation
-	 * switches the layers on again; refuse every write over a mark — a
-	 * second deactivation is lost and a reactivated plugin never switches
-	 * the layers on.
-	 */
-	public function aWriterThatDropsTheMarkIsRefusedUnlessItClearsThatMark(): bool
-	{
-		BasePrepend::writeConsent($this->dir, self::ENFORCE);
-		$stale = BasePrepend::consent($this->dir);
-		$off = ['detect' => false, 'enforce' => false, BasePrepend::OFF_AT => 1700000000] + self::ENFORCE;
-		BasePrepend::writeConsent($this->dir, $off);
-		$marked = BasePrepend::consent($this->dir);
-		$refused = [
-			BasePrepend::writeConsent($this->dir, ['rest_prefix' => 'api'] + $stale),
-			BasePrepend::writeConsent($this->dir, self::ENFORCE),
-			BasePrepend::writeConsent($this->dir, self::ENFORCE, 1600000000),
-		];
-		$untouched = BasePrepend::consent($this->dir) === $marked;
-		$newer = BasePrepend::writeConsent($this->dir, [BasePrepend::OFF_AT => 1700000100] + $off);
-		$cleared = BasePrepend::writeConsent($this->dir, self::ENFORCE, 1700000100) && BasePrepend::consent($this->dir) === self::ENFORCE;
-		// the mark it checked is gone already (the activation took it out): nothing holds the write
-		$gone = BasePrepend::writeConsent($this->dir, ['prefix' => 'later:'] + self::ENFORCE, 1700000100);
-		BasePrepend::writeConsent($this->dir, $off);
-		$failed = BasePrepend::writeConsent($this->dir, self::ENFORCE, null) && BasePrepend::consent($this->dir) === self::ENFORCE;
-		
-		return $refused === [false, false, false] && $untouched && ($marked[BasePrepend::OFF_AT] ?? 0) === 1700000000 && $newer && $cleared && $gone && $failed;
-	}
-	
-	/**
-	 * RULE: the activation's writer takes a deactivation's mark out and
-	 * keeps every other field; with no mark, or no consent at all, it
-	 * writes nothing and never throws. Falsify: rewrite the consent from
-	 * defaults — the REST prefix and the login cookies init wrote are lost;
-	 * call the writer with no consent — the activation hook throws.
-	 */
-	public function theActivationsWriterTakesOnlyTheMarkOut(): bool
-	{
-		$none = BasePrepend::clearOffMark($this->dir);
-		$off = ['detect' => false, 'enforce' => false, 'rest_prefix' => 'api', 'login_cookie' => 'wordpress_logged_in_0123', BasePrepend::OFF_AT => 1700000000]
-			+ self::ENFORCE;
-		BasePrepend::writeConsent($this->dir, $off);
-		$expected = BasePrepend::consent($this->dir);
-		unset($expected[BasePrepend::OFF_AT]);
-		$cleared = BasePrepend::clearOffMark($this->dir);
-		$again = BasePrepend::clearOffMark($this->dir);
-		
-		return $none === false && $cleared && BasePrepend::consent($this->dir) === $expected && $again === false;
-	}
-	
-	/**
-	 * RULE: the early layers never read a deactivation's mark: they judge by
-	 * the consent's boxes, which the deactivation writes off, so a marked
-	 * consent judges, guards and records nothing — and one whose boxes are
-	 * on judges as any other. Falsify: let the layers read the mark — a
-	 * field the early layers need not know decides what they refuse.
-	 */
-	public function theEarlyLayersJudgeAMarkedConsentByItsBoxes(): bool
-	{
-		$root = $this->site();
-		$script = $this->stage($root, 'wp-content/uploads/2026/x.php');
-		$marked = static fn(array $consent): string => BasePrepend::GUARD . (string)json_encode(['off_at' => 1700000000] + $consent);
 		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
-		$layers = function() use ($root, $script): array
+		$off = ['detect' => false, 'enforce' => false, 'entries' => false] + self::ENFORCE;
+		$watch = ['entries' => true] + $off;
+		[$stale, $asked, $locked] = $this->staleAnswer();
+		// from no file, a file's bytes or a consent written first, the write of $wanted: whether it wrote, how often it asked
+		$case = function(array|string|null $from, array $wanted, bool $answer) use ($path, $stale, $asked): array
 		{
-			$consent = (array)BasePrepend::consent($this->dir);
-			$server = ['SCRIPT_FILENAME' => $script, 'REQUEST_URI' => '/wp-content/uploads/2026/x.php'] + $this->server(self::BOT);
+			if(is_file($path))
+			{
+				unlink($path);
+			}
+			if(is_string($from))
+			{
+				file_put_contents($path, $from);
+			}
+			elseif($from !== null)
+			{
+				BasePrepend::writeConsent($this->dir, $from);
+			}
+			$before = $asked();
+			$written = BasePrepend::writeConsent($this->dir, $wanted, $stale($answer));
 			
-			return [BasePrepend::judge($this->dir, $this->server(self::BOT)) !== null, BasePrepend::guard($server, $consent) !== null,
-				BasePrepend::entry($this->dir, $server, $consent) !== null];
+			return [$written, $asked() - $before];
 		};
-		BasePrepend::writeKnown($this->dir, '6.8', '1.0.3', []);
-		$on = ['content' => $root . '/wp-content', 'plugins' => $root . '/wp-content/plugins', 'root' => $root, 'entries' => true] + self::ENFORCE;
-		file_put_contents($path, $marked(['detect' => false, 'enforce' => false, 'entries' => false] + $on));
-		$off = $layers();
-		file_put_contents($path, $marked($on));
-		$boxes = $layers();
+		$seen = [
+			'none' => $case(null, self::ENFORCE, true),
+			'unreadable' => $case(BasePrepend::GUARD . '{"cut', self::ENFORCE, true),
+			'off' => $case($off, self::ENFORCE, true),
+			'watch' => $case($off, $watch, true),
+			'current' => $case($off, self::ENFORCE, false),
+			'between' => $case(self::ENFORCE, ['enforce' => false] + self::ENFORCE, true),
+			'watch-on' => $case($watch, ['detect' => true] + $watch, true),
+			'switch-off' => $case(self::ENFORCE, $off, true),
+			'stays-off' => $case($off, ['prefix' => 'other:'] + $off, true),
+			'unchanged' => $case(self::ENFORCE, self::ENFORCE, true),
+		];
 		
-		return $off === [false, false, false] && $boxes === [true, true, true];
+		return $seen === ['none' => [false, 1], 'unreadable' => [false, 1], 'off' => [false, 1], 'watch' => [false, 1], 'current' => [true, 1],
+			'between' => [true, 0], 'watch-on' => [true, 0], 'switch-off' => [true, 0], 'stays-off' => [true, 0], 'unchanged' => [false, 0]]
+			&& BasePrepend::consent($this->dir)['detect'] === true && $locked();
+	}
+	
+	/**
+	 * RULE: writing the must-use file where there is none switches that
+	 * stage on: it asks, under the consent's lock, whether the request's
+	 * view of the active plugins is out of date, and writes nothing where it
+	 * is. A file in place, or another version's file rewritten, asks
+	 * nothing. Falsify: write it on the request's settings alone — a request
+	 * that loaded the plugin before a deactivation was saved puts the file
+	 * back; ask for every file — every request pays a database query.
+	 */
+	public function aMustUseFileWrittenWhereThereIsNoneAsksWhetherTheRequestIsStale(): bool
+	{
+		$muDir = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		$file = $muDir . DIRECTORY_SEPARATOR . BasePrepend::MU_PLUGIN;
+		[$stale, $asked, $locked] = $this->staleAnswer();
+		// from the file given (null for none), the must-use step: whether it is there after, and how often it asked
+		$case = function(?string $from, bool $answer) use ($muDir, $file, $stale, $asked): array
+		{
+			if(is_file($file))
+			{
+				unlink($file);
+			}
+			if($from !== null)
+			{
+				file_put_contents($file, $from);
+			}
+			$before = $asked();
+			$written = BasePrepend::ensureMuPlugin($this->dir, $muDir, $stale($answer));
+			
+			return [$written === $file, is_file($file), $asked() - $before];
+		};
+		$current = BasePrepend::muPluginText(BasePrepend::source(), var_export($this->dir, true));
+		$seen = [
+			'stale' => $case(null, true),
+			'current' => $case(null, false),
+			'in-place' => $case($current, true),
+			'other-version' => $case(str_replace('::run(', '::run(/* older */ ', $current), true),
+		];
+		
+		return $seen === ['stale' => [false, false, 1], 'current' => [true, true, 1], 'in-place' => [true, true, 0], 'other-version' => [true, true, 0]]
+			&& (string)file_get_contents($file) === $current && $locked();
+	}
+	
+	/**
+	 * A gate for writeConsent() and ensureMuPlugin(): a closure that answers
+	 * the given answer to whether the request is stale, how often one was
+	 * asked, and whether every one was asked while another could not take
+	 * the consent's lock
+	 *
+	 * @return array{0: Closure(bool): Closure(): bool, 1: Closure(): int, 2: Closure(): bool}
+	 */
+	protected function staleAnswer(): array
+	{
+		$asked = 0;
+		$locked = true;
+		$lock = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT_LOCK;
+		$stale = static function(bool $answer) use (&$asked, &$locked, $lock): Closure
+		{
+			return static function() use ($answer, &$asked, &$locked, $lock): bool
+			{
+				$asked++;
+				$handle = fopen($lock, 'c');
+				$locked = $locked && flock($handle, LOCK_EX | LOCK_NB) === false;
+				fclose($handle);
+				
+				return $answer;
+			};
+		};
+		
+		return [$stale, static function() use (&$asked): int
+		{
+			return $asked;
+		}, static function() use (&$locked): bool
+		{
+			return $locked;
+		}];
 	}
 	
 	// ---- the guard: WordPress's update working directories -------------------

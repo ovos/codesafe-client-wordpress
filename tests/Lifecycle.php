@@ -17,7 +17,10 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 
 use function addcslashes;
+use function array_filter;
+use function array_keys;
 use function array_merge;
+use function array_values;
 use function count;
 use function escapeshellarg;
 use function exec;
@@ -29,12 +32,17 @@ use function implode;
 use function in_array;
 use function is_dir;
 use function is_file;
+use function json_decode;
 use function mkdir;
 use function preg_match_all;
 use function rmdir;
 use function scandir;
+use function serialize;
+use function sort;
 use function str_contains;
 use function str_replace;
+use function strlen;
+use function substr;
 use function sys_get_temp_dir;
 use function time;
 use function uniqid;
@@ -387,71 +395,131 @@ class Lifecycle extends Test
 	}
 	
 	/**
-	 * RULE: a deactivation writes every box off with its mark, the time of
-	 * that write, keeping the ruleset's name and the prefix. Falsify: write
-	 * the off consent without the mark — a request that loaded the plugin
-	 * before WordPress saved its active plugins switches the early layers
-	 * on again.
+	 * RULE: a deactivation writes the consent with every box off, the
+	 * ruleset's name and the prefix kept, and no field but the ones every
+	 * consent has, so v1.0.3 and this version read and write it alike;
+	 * and it hooks the end of its own request once, at shutdown, early.
+	 * Falsify: write a field of the deactivation's own — v1.0.3 and this
+	 * version rewrite the file for each other; leave the hook out — what a
+	 * request switched on between the hook and WordPress's save stays on.
 	 */
-	public function aDeactivationMarksTheOffConsentWithItsTime(): bool
+	public function aDeactivationWritesEveryBoxOffAndHooksTheEndOfItsRequest(): bool
 	{
-		$before = time();
 		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
-		$after = time();
 		$consent = Prepend::consent($this->dir);
-		$mark = $consent[Prepend::OFF_AT] ?? 0;
+		$fields = array_keys((array)json_decode(substr((string)file_get_contents($this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT), strlen(Prepend::GUARD)), true));
+		sort($fields);
+		$hooked = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'shutdown'));
 		
-		return $mark >= $before && $mark <= $after
-			&& $consent['detect'] === false && $consent['enforce'] === false && $consent['entries'] === false
-			&& $consent['rules'] === self::RULES && $consent['prefix'] === 'p:';
+		return $consent['detect'] === false && $consent['enforce'] === false && $consent['kill'] === false && $consent['entries'] === false
+			&& $consent['rules'] === self::RULES && $consent['prefix'] === 'p:'
+			&& $fields === ['content', 'detect', 'enforce', 'entries', 'kill', 'login_cookie', 'plugins', 'prefix', 'proxies', 'proxy_header', 'rest_prefix', 'root',
+				'rules', 'seal', 'uploads', 'uploads_guard', 'written_at']
+			&& count($hooked) === 1 && $hooked[0][2] === 1 && $hooked[0][3] === 0;
 	}
 	
 	/**
-	 * RULE: the activation hook takes the deactivation's mark out of the
-	 * consent and keeps every other field, so the plugin's next request
-	 * writes the consent as its settings say; a consent without a mark is
-	 * not rewritten. Falsify: leave the mark — a reactivation through the
-	 * hook keeps the early layers off for ten seconds more.
+	 * RULE: the end of the deactivating request writes the consent off again
+	 * where the database does not list the plugin, has no list, or cannot
+	 * be asked, whatever a request switched on after the hook; where it
+	 * still lists the plugin (the deactivation did not happen) the consent
+	 * stays as it is, byte for byte. It asks the database, never the
+	 * request's own options, and writes where the hook wrote. Falsify: leave
+	 * the end of the request out — what a request switched on between the
+	 * hook and the save stays on; write the consent off whatever the
+	 * database says — a deactivation that did not happen leaves the layers
+	 * off; ask the request's own options — they were loaded before the save.
 	 */
-	public function theActivationTakesTheMarkOutAndKeepsEveryOtherField(): bool
+	public function theEndOfTheDeactivatingRequestSwitchesOffAgainUnlessThePluginIsStillListed(): bool
 	{
-		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
-		$marked = Prepend::consent($this->dir);
-		BaseLifecycle::activate(false, $this->dir);
-		$cleared = Prepend::consent($this->dir);
+		$database = new class
+		{
+			public string $options = 'wp_options';
+			
+			public string $sitemeta = 'wp_sitemeta';
+			
+			public int $siteid = 1;
+			
+			public string $last_error = '';
+			
+			/** @var array<string, string> what get_var() answers, by the values prepare() was handed */
+			public array $rows = [];
+			
+			/** whether every query fails, as on a database that went away */
+			public bool $fails = false;
+			
+			public function prepare(
+				string $query,
+				mixed ...$values,
+			): string
+			{
+				return (string)($values[0] ?? '');
+			}
+			
+			public function get_var(
+				string $query,
+			): ?string
+			{
+				$this->last_error = $this->fails ? 'MySQL server has gone away' : '';
+				
+				return $this->fails ? null : $this->rows[$query] ?? null;
+			}
+		};
 		$path = $this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
-		$written = (string)file_get_contents($path);
-		BaseLifecycle::activate(false, $this->dir);
-		$expected = $marked;
-		unset($expected[Prepend::OFF_AT]);
+		$on = ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => 'p:', 'root' => '/srv/wp', 'entries' => true, 'rules' => self::RULES];
+		// this request's own options still list the plugin: the database's word alone may count
+		$GLOBALS['wp']['options']['active_plugins'] = ['ovos-codesafe/ovos-codesafe.php'];
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$atEnd = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'shutdown'))[0][1];
+		// a request switched the layers on again after the hook; then the end of the deactivating request
+		$end = function(?object $wpdb, array $rows = [], bool $fails = false) use ($database, $path, $on, $atEnd): array
+		{
+			Prepend::writeConsent($this->dir, $on);
+			$before = (string)file_get_contents($path);
+			[$database->rows, $database->fails] = [$rows, $fails];
+			$GLOBALS['wpdb'] = $wpdb;
+			$atEnd();
+			$consent = (array)Prepend::consent($this->dir);
+			
+			return [$consent['detect'] ?? null, $consent['entries'] ?? null, (string)file_get_contents($path) === $before];
+		};
+		$seen = [
+			'saved' => $end($database, ['active_plugins' => serialize(['akismet/akismet.php'])]),
+			'listed' => $end($database, ['active_plugins' => serialize(['akismet/akismet.php', 'ovos-codesafe/ovos-codesafe.php'])]),
+			'no-row' => $end($database),
+			'failed' => $end($database, ['active_plugins' => serialize(['ovos-codesafe/ovos-codesafe.php'])], true),
+			'no-database' => $end(null),
+		];
 		
-		return isset($marked[Prepend::OFF_AT]) && $cleared === $expected && (string)file_get_contents($path) === $written;
+		return $seen === ['saved' => [false, false, false], 'listed' => [true, true, true], 'no-row' => [false, false, false],
+			'failed' => [false, false, false], 'no-database' => [false, false, false]];
 	}
 	
 	/**
-	 * RULE: the off consent keeps a deactivation's mark the consent carries,
-	 * and a new time writes a new one. Falsify: write the off consent
-	 * without the mark it read — the write is refused over the mark, and the
-	 * boxes another writer switched meanwhile stay as they are.
+	 * RULE: the activation hook leaves the consent as it is, byte for byte,
+	 * on a running site as after a deactivation: the plugin's first request
+	 * switches the layers on as its settings say. Falsify: write the
+	 * consent from the activation hook — its request runs before WordPress
+	 * lists the plugin, and on a network for any one site.
 	 */
-	public function disableKeepsTheMarkTheConsentCarries(): bool
+	public function theActivationLeavesTheConsentAsItIs(): bool
 	{
-		$first = BaseLifecycle::disable($this->dir, 1700000000);
-		$mark = Prepend::consent($this->dir)[Prepend::OFF_AT] ?? 0;
-		// a writer that kept the mark switched the watch on meanwhile
-		Prepend::writeConsent($this->dir, ['entries' => true] + (array)Prepend::consent($this->dir));
-		$kept = BaseLifecycle::disable($this->dir);
-		$consent = Prepend::consent($this->dir);
+		$path = $this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
+		$running = (string)file_get_contents($path);
+		BaseLifecycle::activate();
+		$kept = (string)file_get_contents($path) === $running;
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$off = (string)file_get_contents($path);
+		BaseLifecycle::activate();
 		
-		return $first && $mark === 1700000000 && $kept && ($consent[Prepend::OFF_AT] ?? 0) === 1700000000
-			&& $consent['entries'] === false && $consent['detect'] === false;
+		return $kept && (string)file_get_contents($path) === $off && Prepend::consent($this->dir)['detect'] === false;
 	}
 	
 	/**
 	 * RULE: one site of a network deactivating its own copy leaves the
-	 * shared consent exactly as it was: no box, no mark. Falsify: write the
-	 * mark there too — a subsite's deactivation holds the main site's early
-	 * layers off.
+	 * shared consent exactly as it was and hooks nothing at the end of its
+	 * request. Falsify: switch the consent off there too — a subsite's
+	 * deactivation switches the main site's early layers off.
 	 */
 	public function aNetworkSiteDeactivatingItsOwnCopyLeavesTheConsentAsItWas(): bool
 	{
@@ -461,7 +529,8 @@ class Lifecycle extends Test
 		$before = (string)file_get_contents($path);
 		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
 		
-		return (string)file_get_contents($path) === $before;
+		return (string)file_get_contents($path) === $before
+			&& array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'shutdown') === [];
 	}
 	
 	/**

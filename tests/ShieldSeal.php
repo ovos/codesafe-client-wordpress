@@ -25,7 +25,6 @@ use function scandir;
 use function sprintf;
 use function str_contains;
 use function str_replace;
-use function str_starts_with;
 use function strtoupper;
 use function sys_get_temp_dir;
 use function time;
@@ -266,34 +265,6 @@ class ShieldSeal extends Test
 			&& str_contains($rotated, 'cannot read the rules') && str_contains($rotated, $this->dir)
 			&& str_contains($lagging, 'WARNING') && str_contains($lagging, 'cannot read the rules') === false
 			&& str_contains($lagging, $this->dir);
-	}
-	
-	/**
-	 * RULE: a consent a deactivation marked less than OFF_HOLD seconds ago
-	 * is said on the settings page's Shield line as the layers before
-	 * WordPress being off until the plugin's first request after those
-	 * seconds, never as a file the plugin could not rewrite; a marked
-	 * consent still there after them is such a file. The marked file keeps
-	 * the exit guard the integrity scan holds every store data file to.
-	 * Falsify: read the marked consent as any other — the line warns of a
-	 * consent the plugin could not rewrite (or seal) while it waits for no
-	 * one; say it off at any age — a consent the plugin cannot write is
-	 * never warned of.
-	 */
-	public function aFreshDeactivationMarkIsSaidAsTheEarlyLayersOff(): bool
-	{
-		$store = $this->adapter()->kernel()->store();
-		$store->write($this->ruleset([self::RULE])->toRecord(Kernel::sealKey(self::KEY)));
-		$off = ['detect' => false, 'enforce' => false, 'kill' => false, 'prefix' => '', 'entries' => false];
-		Prepend::writeConsent($this->dir, [Prepend::OFF_AT => time() - 2] + $off);
-		$fresh = $this->adapter()->status($this->dir);
-		$guarded = str_starts_with((string)file_get_contents($this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT), Prepend::GUARD);
-		Prepend::writeConsent($this->dir, [Prepend::OFF_AT => time() - Prepend::OFF_HOLD - 5] + $off);
-		$old = $this->adapter()->status($this->dir);
-		
-		return str_contains($fresh, '1 rule live') && str_contains($fresh, 'are off: the plugin was deactivated less than 10 seconds ago')
-			&& str_contains($fresh, 'WARNING') === false && $guarded
-			&& str_contains($old, 'WARNING') && str_contains($old, 'are off') === false;
 	}
 	
 	/**
