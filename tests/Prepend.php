@@ -59,6 +59,7 @@ use function is_int;
 use function is_resource;
 use function json_decode;
 use function json_encode;
+use function md5;
 use function microtime;
 use function min;
 use function mkdir;
@@ -158,7 +159,7 @@ class Prepend extends Test
 		
 		unset($GLOBALS[BasePrepend::STASH]);
 		// what the layer keeps for one request starts over with each test, as with each request
-		foreach(['queueWaited' => false, 'seenWaited' => false, 'unusable' => []] as $name => $value)
+		foreach(['queueWaited' => false, 'seenWaited' => false, 'consentWaited' => false, 'unusable' => []] as $name => $value)
 		{
 			if(property_exists(BasePrepend::class, $name))
 			{
@@ -2244,6 +2245,117 @@ class Prepend extends Test
 		$uploads = BasePrepend::writeUploads($this->dir, ['/srv/a/uploads']) && $kept();
 		
 		return $prefix && $cookie && $uploads;
+	}
+	
+	/**
+	 * RULE: the writers that change one field of the consent keep a
+	 * deactivation's mark and every box off as they read them. Falsify:
+	 * write the field without the current mark — an init that runs after
+	 * the deactivation takes the mark out, and the requests still running
+	 * the plugin switch the layers on again.
+	 */
+	public function theOneFieldWritersKeepTheDeactivationMark(): bool
+	{
+		BasePrepend::writeConsent($this->dir, ['detect' => false, 'enforce' => false, BasePrepend::OFF_AT => 1700000000] + self::ENFORCE);
+		$kept = function(): bool
+		{
+			$consent = BasePrepend::consent($this->dir);
+			
+			return ($consent[BasePrepend::OFF_AT] ?? 0) === 1700000000 && $consent['detect'] === false && $consent['enforce'] === false;
+		};
+		$prefix = BasePrepend::writeRestPrefix($this->dir, 'api') && $kept();
+		$cookie = BasePrepend::writeLoginCookie($this->dir, 'wordpress_logged_in_' . md5('alpha.test')) && $kept();
+		$uploads = BasePrepend::writeUploads($this->dir, ['/srv/a/uploads']) && $kept();
+		
+		return $prefix && $cookie && $uploads;
+	}
+	
+	/**
+	 * RULE: a consent carrying a deactivation's mark is not written over by
+	 * a writer that drops the mark: one that read the consent before the
+	 * deactivation (a one-field writer at init, the sync of a request that
+	 * loaded the plugin first), one that saw no mark, one that names
+	 * another mark. A writer naming the mark it checked takes it out, and so
+	 * does one whose check failed (null: any mark); a deactivation's own
+	 * write with a new mark goes over an older one. Falsify: write whatever
+	 * differs — the request that loaded the plugin before the deactivation
+	 * switches the layers on again; refuse every write over a mark — a
+	 * second deactivation is lost and a reactivated plugin never switches
+	 * the layers on.
+	 */
+	public function aWriterThatDropsTheMarkIsRefusedUnlessItClearsThatMark(): bool
+	{
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$stale = BasePrepend::consent($this->dir);
+		$off = ['detect' => false, 'enforce' => false, BasePrepend::OFF_AT => 1700000000] + self::ENFORCE;
+		BasePrepend::writeConsent($this->dir, $off);
+		$marked = BasePrepend::consent($this->dir);
+		$refused = [
+			BasePrepend::writeConsent($this->dir, ['rest_prefix' => 'api'] + $stale),
+			BasePrepend::writeConsent($this->dir, self::ENFORCE),
+			BasePrepend::writeConsent($this->dir, self::ENFORCE, 1600000000),
+		];
+		$untouched = BasePrepend::consent($this->dir) === $marked;
+		$newer = BasePrepend::writeConsent($this->dir, [BasePrepend::OFF_AT => 1700000100] + $off);
+		$cleared = BasePrepend::writeConsent($this->dir, self::ENFORCE, 1700000100) && BasePrepend::consent($this->dir) === self::ENFORCE;
+		// the mark it checked is gone already (the activation took it out): nothing holds the write
+		$gone = BasePrepend::writeConsent($this->dir, ['prefix' => 'later:'] + self::ENFORCE, 1700000100);
+		BasePrepend::writeConsent($this->dir, $off);
+		$failed = BasePrepend::writeConsent($this->dir, self::ENFORCE, null) && BasePrepend::consent($this->dir) === self::ENFORCE;
+		
+		return $refused === [false, false, false] && $untouched && ($marked[BasePrepend::OFF_AT] ?? 0) === 1700000000 && $newer && $cleared && $gone && $failed;
+	}
+	
+	/**
+	 * RULE: the activation's writer takes a deactivation's mark out and
+	 * keeps every other field; with no mark, or no consent at all, it
+	 * writes nothing and never throws. Falsify: rewrite the consent from
+	 * defaults — the REST prefix and the login cookies init wrote are lost;
+	 * call the writer with no consent — the activation hook throws.
+	 */
+	public function theActivationsWriterTakesOnlyTheMarkOut(): bool
+	{
+		$none = BasePrepend::clearOffMark($this->dir);
+		$off = ['detect' => false, 'enforce' => false, 'rest_prefix' => 'api', 'login_cookie' => 'wordpress_logged_in_0123', BasePrepend::OFF_AT => 1700000000]
+			+ self::ENFORCE;
+		BasePrepend::writeConsent($this->dir, $off);
+		$expected = BasePrepend::consent($this->dir);
+		unset($expected[BasePrepend::OFF_AT]);
+		$cleared = BasePrepend::clearOffMark($this->dir);
+		$again = BasePrepend::clearOffMark($this->dir);
+		
+		return $none === false && $cleared && BasePrepend::consent($this->dir) === $expected && $again === false;
+	}
+	
+	/**
+	 * RULE: the early layers never read a deactivation's mark: they judge by
+	 * the consent's boxes, which the deactivation writes off, so a marked
+	 * consent judges, guards and records nothing — and one whose boxes are
+	 * on judges as any other. Falsify: let the layers read the mark — a
+	 * field the early layers need not know decides what they refuse.
+	 */
+	public function theEarlyLayersJudgeAMarkedConsentByItsBoxes(): bool
+	{
+		$root = $this->site();
+		$script = $this->stage($root, 'wp-content/uploads/2026/x.php');
+		$marked = static fn(array $consent): string => BasePrepend::GUARD . (string)json_encode(['off_at' => 1700000000] + $consent);
+		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		$layers = function() use ($root, $script): array
+		{
+			$consent = (array)BasePrepend::consent($this->dir);
+			$server = ['SCRIPT_FILENAME' => $script, 'REQUEST_URI' => '/wp-content/uploads/2026/x.php'] + $this->server(self::BOT);
+			
+			return [BasePrepend::judge($this->dir, $this->server(self::BOT)) !== null, BasePrepend::guard($server, $consent) !== null,
+				BasePrepend::entry($this->dir, $server, $consent) !== null];
+		};
+		BasePrepend::writeKnown($this->dir, '6.8', '1.0.3', []);
+		$on = ['content' => $root . '/wp-content', 'plugins' => $root . '/wp-content/plugins', 'root' => $root, 'entries' => true] + self::ENFORCE;
+		file_put_contents($path, $marked(['detect' => false, 'enforce' => false, 'entries' => false] + $on));
+		$off = $layers();
+		file_put_contents($path, $marked($on));
+		$boxes = $layers();
+		
+		return $off === [false, false, false] && $boxes === [true, true, true];
 	}
 	
 	// ---- the guard: WordPress's update working directories -------------------

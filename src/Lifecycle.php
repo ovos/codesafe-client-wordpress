@@ -122,9 +122,13 @@ final class Lifecycle
 	 * register_deactivation_hook: the plugin's cached update offer withdrawn,
 	 * since a deactivated plugin verifies no update (Updater::withdraw()); the
 	 * goodbye, while the sender still speaks for a live site; then every box
-	 * of the consent off — unless this is one site of a network deactivating
-	 * its own copy, whose word never drove the shared store
-	 * (Config::ownsSharedStore)
+	 * of the consent off, with the deactivation's mark (Prepend::OFF_AT), and
+	 * the must-use file removed — unless this is one site of a network
+	 * deactivating its own copy, whose word never drove the shared store
+	 * (Config::ownsSharedStore). WordPress runs this hook before it saves its
+	 * active plugins, and the requests in between still run the plugin: the
+	 * mark keeps them from switching the early layers on again
+	 * (Adapter::syncPrepend())
 	 *
 	 * @param ?Sender $sender the plugin's, unless a test hands its own
 	 * @param string $dir the store directory, unless a test hands its own
@@ -144,13 +148,19 @@ final class Lifecycle
 			{
 				return;
 			}
-			self::removeMuPlugin();
-			$dir = $dir !== '' ? $dir : Adapter::storeDir();
-			if($dir === '')
+			try
 			{
-				return;
+				$dir = $dir !== '' ? $dir : Adapter::storeDir();
+				// the consent before the must-use file: a request that finds the mark never writes that file back
+				if($dir !== '')
+				{
+					self::disable($dir, time());
+				}
 			}
-			self::disable($dir);
+			finally
+			{
+				self::removeMuPlugin();
+			}
 		}
 		catch(Throwable)
 		{
@@ -182,23 +192,46 @@ final class Lifecycle
 	/**
 	 * register_activation_hook: the hello's record forgotten, so a
 	 * reactivated plugin says hello at once — the word that ends the goodbye's
-	 * case — instead of a day later
+	 * case — instead of a day later; and a deactivation's mark taken out of
+	 * the consent, so the plugin's next request switches the early layers on
+	 * as its settings say
+	 *
+	 * @param mixed $networkWide what WordPress hands the hook; any activation takes the mark out
+	 * @param string $dir the store directory, unless a test hands its own
 	 */
-	public static function activate(): void
+	public static function activate(
+		mixed $networkWide = false,
+		string $dir = '',
+	): void
 	{
 		delete_option(Hello::OPTION);
+		try
+		{
+			$dir = $dir !== '' ? $dir : Adapter::storePaths()['store'];
+			if($dir !== '')
+			{
+				Prepend::clearOffMark($dir);
+			}
+		}
+		catch(Throwable)
+		{
+			// an activation never fails on our account: the mark then goes with the plugin's first request after it holds
+		}
 	}
 	
 	/**
 	 * The consent with everything off: the layer reads it, judges nothing and
 	 * records nothing. The ruleset's name is kept, so a reactivation finds its
-	 * rules again
+	 * rules again; so is a deactivation's mark the consent carries, and
+	 * $offAt, a time above 0, writes a new one
 	 */
 	public static function disable(
 		string $dir,
+		int $offAt = 0,
 	): bool
 	{
 		$current = Prepend::consent($dir);
+		$mark = $offAt > 0 ? $offAt : $current[Prepend::OFF_AT] ?? 0;
 		
 		return Prepend::writeConsent($dir, [
 			'detect' => false,
@@ -207,6 +240,8 @@ final class Lifecycle
 			'prefix' => (string)($current['prefix'] ?? ''),
 			'root' => (string)($current['root'] ?? ''),
 			'entries' => false,
+			// 0, no mark, is left out as any value that is no time
+			Prepend::OFF_AT => $mark,
 		]);
 	}
 	

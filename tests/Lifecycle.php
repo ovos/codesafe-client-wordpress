@@ -387,6 +387,84 @@ class Lifecycle extends Test
 	}
 	
 	/**
+	 * RULE: a deactivation writes every box off with its mark, the time of
+	 * that write, keeping the ruleset's name and the prefix. Falsify: write
+	 * the off consent without the mark — a request that loaded the plugin
+	 * before WordPress saved its active plugins switches the early layers
+	 * on again.
+	 */
+	public function aDeactivationMarksTheOffConsentWithItsTime(): bool
+	{
+		$before = time();
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$after = time();
+		$consent = Prepend::consent($this->dir);
+		$mark = $consent[Prepend::OFF_AT] ?? 0;
+		
+		return $mark >= $before && $mark <= $after
+			&& $consent['detect'] === false && $consent['enforce'] === false && $consent['entries'] === false
+			&& $consent['rules'] === self::RULES && $consent['prefix'] === 'p:';
+	}
+	
+	/**
+	 * RULE: the activation hook takes the deactivation's mark out of the
+	 * consent and keeps every other field, so the plugin's next request
+	 * writes the consent as its settings say; a consent without a mark is
+	 * not rewritten. Falsify: leave the mark — a reactivation through the
+	 * hook keeps the early layers off for ten seconds more.
+	 */
+	public function theActivationTakesTheMarkOutAndKeepsEveryOtherField(): bool
+	{
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$marked = Prepend::consent($this->dir);
+		BaseLifecycle::activate(false, $this->dir);
+		$cleared = Prepend::consent($this->dir);
+		$path = $this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
+		$written = (string)file_get_contents($path);
+		BaseLifecycle::activate(false, $this->dir);
+		$expected = $marked;
+		unset($expected[Prepend::OFF_AT]);
+		
+		return isset($marked[Prepend::OFF_AT]) && $cleared === $expected && (string)file_get_contents($path) === $written;
+	}
+	
+	/**
+	 * RULE: the off consent keeps a deactivation's mark the consent carries,
+	 * and a new time writes a new one. Falsify: write the off consent
+	 * without the mark it read — the write is refused over the mark, and the
+	 * boxes another writer switched meanwhile stay as they are.
+	 */
+	public function disableKeepsTheMarkTheConsentCarries(): bool
+	{
+		$first = BaseLifecycle::disable($this->dir, 1700000000);
+		$mark = Prepend::consent($this->dir)[Prepend::OFF_AT] ?? 0;
+		// a writer that kept the mark switched the watch on meanwhile
+		Prepend::writeConsent($this->dir, ['entries' => true] + (array)Prepend::consent($this->dir));
+		$kept = BaseLifecycle::disable($this->dir);
+		$consent = Prepend::consent($this->dir);
+		
+		return $first && $mark === 1700000000 && $kept && ($consent[Prepend::OFF_AT] ?? 0) === 1700000000
+			&& $consent['entries'] === false && $consent['detect'] === false;
+	}
+	
+	/**
+	 * RULE: one site of a network deactivating its own copy leaves the
+	 * shared consent exactly as it was: no box, no mark. Falsify: write the
+	 * mark there too — a subsite's deactivation holds the main site's early
+	 * layers off.
+	 */
+	public function aNetworkSiteDeactivatingItsOwnCopyLeavesTheConsentAsItWas(): bool
+	{
+		$GLOBALS['wp']['multisite'] = true;
+		$GLOBALS['wp']['main_site'] = false;
+		$path = $this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
+		$before = (string)file_get_contents($path);
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		
+		return (string)file_get_contents($path) === $before;
+	}
+	
+	/**
 	 * RULE: a deactivation withdraws the plugin's cached update offer, on a
 	 * network's site as on a single site: deactivated, the plugin verifies no
 	 * update and keeps no folder. Falsify: leave Updater::withdraw() out of

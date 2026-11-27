@@ -263,6 +263,28 @@ final class Prepend
 	/** the consent the plugin writes for this layer */
 	public const CONSENT = 'shield-consent.php';
 	
+	/**
+	 * The consent's field a deactivation writes with every box off
+	 * (Lifecycle::deactivate()): the time of that write. While it is there
+	 * nothing switches the layers on but a request that finds the plugin
+	 * active in the database (Adapter::offMark()). The layers never read it
+	 */
+	public const OFF_AT = 'off_at';
+	
+	/**
+	 * Seconds after a deactivation's mark in which the plugin's requests
+	 * switch nothing on, the database not asked: WordPress saves its list of
+	 * active plugins after the deactivation hook, so the requests between
+	 * the two still load the plugin
+	 */
+	public const OFF_HOLD = 10;
+	
+	/** the file writeConsent() holds an exclusive lock on around its read, check and write of the consent; empty */
+	public const CONSENT_LOCK = 'shield-consent.lock';
+	
+	/** how long a consent write waits for that lock, ms, once a request: past it the write goes on without it */
+	public const CONSENT_WAIT_MS = 200;
+	
 	/** the blocks this layer refused before the plugin could report them */
 	public const QUEUE = 'shield-reports.php';
 	
@@ -334,6 +356,9 @@ final class Prepend
 	
 	/** whether this request waited for the seen list's lock past SEEN_WAIT_MS: once a request */
 	protected static bool $seenWaited = false;
+	
+	/** whether this request waited for the consent's lock past CONSENT_WAIT_MS: once a request */
+	protected static bool $consentWaited = false;
 	
 	/** @var array<string, true> the store files read unusable this request, by path: their retries are paid once */
 	protected static array $unusable = [];
@@ -850,10 +875,11 @@ final class Prepend
 	 * as it always did), and on a network only `network_mu`, the must-use
 	 * directory the plugin keeps its must-use file in (adapterRuns()); not
 	 * there on a single site, nor in a consent an older version wrote, which
-	 * reads as no network. A file that is there but does not decode is read
-	 * again (read()): a writer of another version may be in the middle of it
+	 * reads as no network. `off_at` (OFF_AT) only while a deactivation's mark
+	 * is there. A file that is there but does not decode is read again
+	 * (read()): a writer of another version may be in the middle of it
 	 *
-	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string, network_mu?: string}
+	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string, network_mu?: string, off_at?: int}
 	 */
 	public static function consent(
 		string $dir,
@@ -887,7 +913,7 @@ final class Prepend
 			'rest_prefix' => self::restPrefixKnown($decoded['rest_prefix'] ?? null),
 			'seal' => self::sealOf($decoded['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($decoded['login_cookie'] ?? null),
-		] + self::networkMuOf($decoded['network_mu'] ?? null);
+		] + self::networkMuOf($decoded['network_mu'] ?? null) + self::offAtOf($decoded[self::OFF_AT] ?? null);
 	}
 	
 	/**
@@ -906,6 +932,40 @@ final class Prepend
 	}
 	
 	/**
+	 * The consent's OFF_AT as it is kept: a time above 0, which only a
+	 * deactivation writes; anything else means no mark and leaves the field
+	 * out. Reading and writing both use this, so a file reads back exactly
+	 * as it was written
+	 *
+	 * @return array{off_at?: int}
+	 */
+	protected static function offAtOf(
+		mixed $at,
+	): array
+	{
+		return is_int($at) && $at > 0 ? [self::OFF_AT => $at] : [];
+	}
+	
+	/**
+	 * Whether $consent carries a deactivation's mark a writer may not take
+	 * out: any mark but the one $clears names, the mark that writer found
+	 * old enough and checked against the database; none where $clears is
+	 * null, the writer whose check failed and who writes as the site's
+	 * settings say
+	 *
+	 * @param ?array<string, mixed> $consent
+	 */
+	public static function holds(
+		?array $consent,
+		?int $clears,
+	): bool
+	{
+		$mark = $consent[self::OFF_AT] ?? 0;
+		
+		return $mark !== 0 && $clears !== null && $mark !== $clears;
+	}
+	
+	/**
 	 * The plugin's half: the consent written when it differs from what is
 	 * there (one small read per request, one write per change). The ruleset's
 	 * name is drawn once and kept: the one there, else the one given, else
@@ -917,46 +977,57 @@ final class Prepend
 	 * writeUploads()). The seal key is the given one, '' when none: a writer
 	 * without the API key leaves the layer no ruleset to read. The network's
 	 * must-use directory too, written only where one is given: a single
-	 * site's file keeps the fields it always had. A rewrite leaves the store
-	 * the one ruleset it names (prune())
+	 * site's file keeps the fields it always had; and a deactivation's mark
+	 * the same way. A consent that drops the mark the file carries is not
+	 * written unless $clears names that mark (holds()). The file is read
+	 * again and written under CONSENT_LOCK, so a writer that read it before
+	 * another wrote it never writes over that one's mark. $current is the
+	 * consent read already this request, or null to read it. A rewrite
+	 * leaves the store the one ruleset it names (prune())
 	 *
-	 * @param array{detect: bool, enforce: bool, kill: bool, prefix: string, root?: string, content?: string, plugins?: string, uploads?: list<string>, uploads_guard?: bool, entries?: bool, rules?: string, proxy_header?: string, proxies?: list<string>, rest_prefix?: string, seal?: string, login_cookie?: string, network_mu?: string} $consent
+	 * @param array{detect: bool, enforce: bool, kill: bool, prefix: string, root?: string, content?: string, plugins?: string, uploads?: list<string>, uploads_guard?: bool, entries?: bool, rules?: string, proxy_header?: string, proxies?: list<string>, rest_prefix?: string, seal?: string, login_cookie?: string, network_mu?: string, off_at?: int} $consent
+	 * @param ?array<string, mixed> $current
 	 * @return bool whether the file was (re)written
 	 */
 	public static function writeConsent(
 		string $dir,
 		array $consent,
+		?int $clears = 0,
+		?array $current = null,
+	): bool
+	{
+		$current ??= self::consent($dir);
+		// a file that says what is wanted needs neither the lock nor another read: every request asks
+		if($current === self::wantedConsent($dir, $consent, $current))
+		{
+			return false;
+		}
+		
+		return self::consentLocked($dir, static fn(): bool => self::consentWritten($dir, $consent, $clears)) === true;
+	}
+	
+	/**
+	 * writeConsent()'s work under the lock: the file read again, left as it
+	 * is where it says what is wanted or keeps a mark the wanted consent
+	 * drops, else written. A write that fails and turns off a switch the
+	 * file has on removes the file, else empties it
+	 *
+	 * @param array<string, mixed> $consent
+	 */
+	protected static function consentWritten(
+		string $dir,
+		array $consent,
+		?int $clears,
 	): bool
 	{
 		$current = self::consent($dir);
-		$held = '';
-		$rules = match(true)
-		{
-			($current['rules'] ?? '') !== '' => $current['rules'],
-			is_string($consent['rules'] ?? null) && preg_match(self::RULES_PATTERN, $consent['rules']) === 1 => $consent['rules'],
-			($held = self::rulesetIn($dir)) !== '' => $held,
-			default => self::newRulesetName(),
-		};
-		$wanted = [
-			'detect' => $consent['detect'] === true,
-			'enforce' => $consent['enforce'] === true,
-			'kill' => $consent['kill'] === true,
-			'prefix' => (string)$consent['prefix'],
-			'root' => (string)($consent['root'] ?? ''),
-			'content' => (string)($consent['content'] ?? ''),
-			'plugins' => (string)($consent['plugins'] ?? ''),
-			// sorted and deduplicated as consent() reads them: the comparison below is order-sensitive
-			'uploads' => self::uploadsOf($consent['uploads'] ?? $current['uploads'] ?? null),
-			'uploads_guard' => ($consent['uploads_guard'] ?? true) !== false,
-			'entries' => ($consent['entries'] ?? false) === true,
-			'rules' => $rules,
-			'proxy_header' => (string)($consent['proxy_header'] ?? ''),
-			'proxies' => array_values(array_filter((array)($consent['proxies'] ?? []), 'is_string')),
-			'rest_prefix' => self::restPrefixKnown($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
-			'seal' => self::sealOf($consent['seal'] ?? null),
-			'login_cookie' => self::loginCookiesOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
-		] + self::networkMuOf($consent['network_mu'] ?? null);
+		$wanted = self::wantedConsent($dir, $consent, $current);
 		if($current === $wanted)
+		{
+			return false;
+		}
+		// a writer that read the consent before a deactivation wrote it never switches the layers on again
+		if(isset($wanted[self::OFF_AT]) === false && self::holds($current, $clears))
 		{
 			return false;
 		}
@@ -975,9 +1046,84 @@ final class Prepend
 			
 			return false;
 		}
-		self::prune($dir, $rules);
+		self::prune($dir, $wanted['rules']);
 		
 		return true;
+	}
+	
+	/**
+	 * $work under the consent's lock (CONSENT_LOCK): waited for
+	 * CONSENT_WAIT_MS once a request, asked once after; past the wait, or on
+	 * a store that cannot lock, run without it
+	 *
+	 * @template T
+	 * @param callable(): T $work
+	 * @return ?T
+	 */
+	protected static function consentLocked(
+		string $dir,
+		callable $work,
+	): mixed
+	{
+		$wait = self::$consentWaited ? 0 : self::CONSENT_WAIT_MS;
+		$done = false;
+		$answer = self::lockedQueue($dir, static function() use ($work, &$done): mixed
+		{
+			$done = true;
+			
+			return $work();
+		}, $wait, self::CONSENT_LOCK);
+		if($done)
+		{
+			return $answer;
+		}
+		self::$consentWaited = true;
+		
+		return $work();
+	}
+	
+	/**
+	 * The consent writeConsent() wants on disk for $consent, beside the
+	 * consent there ($current, null for none)
+	 *
+	 * @param array<string, mixed> $consent
+	 * @param ?array<string, mixed> $current
+	 * @return array<string, mixed>
+	 */
+	protected static function wantedConsent(
+		string $dir,
+		array $consent,
+		?array $current,
+	): array
+	{
+		$held = '';
+		$rules = match(true)
+		{
+			($current['rules'] ?? '') !== '' => $current['rules'],
+			is_string($consent['rules'] ?? null) && preg_match(self::RULES_PATTERN, $consent['rules']) === 1 => $consent['rules'],
+			($held = self::rulesetIn($dir)) !== '' => $held,
+			default => self::newRulesetName(),
+		};
+		
+		return [
+			'detect' => $consent['detect'] === true,
+			'enforce' => $consent['enforce'] === true,
+			'kill' => $consent['kill'] === true,
+			'prefix' => (string)$consent['prefix'],
+			'root' => (string)($consent['root'] ?? ''),
+			'content' => (string)($consent['content'] ?? ''),
+			'plugins' => (string)($consent['plugins'] ?? ''),
+			// sorted and deduplicated as consent() reads them: the comparison with the file is order-sensitive
+			'uploads' => self::uploadsOf($consent['uploads'] ?? $current['uploads'] ?? null),
+			'uploads_guard' => ($consent['uploads_guard'] ?? true) !== false,
+			'entries' => ($consent['entries'] ?? false) === true,
+			'rules' => $rules,
+			'proxy_header' => (string)($consent['proxy_header'] ?? ''),
+			'proxies' => array_values(array_filter((array)($consent['proxies'] ?? []), 'is_string')),
+			'rest_prefix' => self::restPrefixKnown($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
+			'seal' => self::sealOf($consent['seal'] ?? null),
+			'login_cookie' => self::loginCookiesOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
+		] + self::networkMuOf($consent['network_mu'] ?? null) + self::offAtOf($consent[self::OFF_AT] ?? null);
 	}
 	
 	/**
@@ -1184,6 +1330,27 @@ final class Prepend
 		}
 		
 		return self::writeConsent($dir, ['uploads' => $wanted] + $current);
+	}
+	
+	/**
+	 * The plugin's half at its activation: a deactivation's mark taken out
+	 * of the consent, every other field kept, so the plugin's next request
+	 * writes the consent as the site's settings say. False when there is no
+	 * consent or no mark, or the file could not be written
+	 */
+	public static function clearOffMark(
+		string $dir,
+	): bool
+	{
+		$current = self::consent($dir);
+		$mark = $current[self::OFF_AT] ?? 0;
+		if($mark === 0)
+		{
+			return false;
+		}
+		unset($current[self::OFF_AT]);
+		
+		return self::writeConsent($dir, $current, $mark);
 	}
 	
 	/**
@@ -2777,12 +2944,16 @@ final class Prepend
 	 * Written only when it is not the
 	 * current one, never over a file by that name it did not write; '' when
 	 * it is not there (the plugins_loaded judge then stands alone)
+	 *
+	 * @param ?bool $written set: whether this call wrote the file
 	 */
 	public static function ensureMuPlugin(
 		string $dir,
 		string $muDir,
+		?bool &$written = null,
 	): string
 	{
+		$written = false;
 		$path = rtrim($muDir, '/\\') . DIRECTORY_SEPARATOR . self::MU_PLUGIN;
 		$source = self::source();
 		$text = self::muPluginText($source, var_export($dir, true));
@@ -2803,8 +2974,9 @@ final class Prepend
 		{
 			return '';
 		}
+		$written = self::replaceFile($path, $text);
 		
-		return self::replaceFile($path, $text) ? $path : '';
+		return $written ? $path : '';
 	}
 	
 	/**

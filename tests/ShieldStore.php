@@ -45,6 +45,7 @@ use function is_file;
 use function is_resource;
 use function json_decode;
 use function json_encode;
+use function microtime;
 use function mkdir;
 use function preg_match;
 use function preg_match_all;
@@ -122,7 +123,7 @@ class ShieldStore extends Test
 		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
 		unset($GLOBALS[BasePrepend::STASH]);
 		// what the layer keeps for one request starts over with each test, as with each request
-		foreach(['queueWaited' => false, 'seenWaited' => false, 'unusable' => []] as $name => $value)
+		foreach(['queueWaited' => false, 'seenWaited' => false, 'consentWaited' => false, 'unusable' => []] as $name => $value)
 		{
 			if(property_exists(BasePrepend::class, $name))
 			{
@@ -811,6 +812,116 @@ class ShieldStore extends Test
 	}
 	
 	/**
+	 * RULE: a deactivation's mark reads as one only as a whole number above
+	 * 0: a string, zero, a negative number, a fraction or true reads as no
+	 * mark, so a consent of another shape never holds the layers off; a mark
+	 * reads back as written, and the same consent written again is no
+	 * rewrite. Falsify: read any value as a mark — a stray field keeps a
+	 * reactivated plugin's early layers off until the database is asked;
+	 * read the mark back unlike it was written — every request rewrites the
+	 * file.
+	 */
+	public function a6TheDeactivationMarkReadsOnlyAsATime(): bool
+	{
+		$path = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		$read = [];
+		foreach(['1700000000', 0, -5, 1.5, true] as $odd)
+		{
+			file_put_contents($path, BasePrepend::GUARD . (string)json_encode([BasePrepend::OFF_AT => $odd] + self::ENFORCE));
+			$consent = (array)BasePrepend::consent($this->dir);
+			$read[] = isset($consent[BasePrepend::OFF_AT]);
+		}
+		$marked = [BasePrepend::OFF_AT => 1700000000] + self::ENFORCE;
+		$written = BasePrepend::writeConsent($this->dir, $marked);
+		$again = BasePrepend::writeConsent($this->dir, $marked);
+		
+		return $read === [false, false, false, false, false] && $written && $again === false
+			&& BasePrepend::consent($this->dir) === self::ENFORCE + [BasePrepend::OFF_AT => 1700000000];
+	}
+	
+	/**
+	 * RULE: a consent write decides on the file as it reads it under the
+	 * consent's lock: a deactivation's mark written after the writer's first
+	 * read and before its write is kept, and a consent another writer wrote
+	 * as wanted meanwhile is not written again. A write with nothing to
+	 * change takes no lock and reads the file once, or not at all where the
+	 * caller hands the consent it read. Falsify: decide on the first read —
+	 * the request that read the consent before the deactivation switches the
+	 * layers on again; lock and read again on every call — every request
+	 * pays for both.
+	 */
+	public function a10AConsentWriteDecidesOnItsReadUnderTheLock(): bool
+	{
+		return $this->probed(function(string $dir): bool
+		{
+			$real = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+			$lock = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT_LOCK;
+			BasePrepend::writeConsent($dir, self::ENFORCE);
+			$wanted = ['prefix' => 'other:'] + self::ENFORCE;
+			// the first read hands the next read of the file another process's write: the one the writer makes under the lock
+			$meanwhile = static function(array $written) use ($real): void
+			{
+				StoreProbe::$onRead[$real] = static function() use ($real, $written): void
+				{
+					StoreProbe::$onRead[$real] = static fn(): bool => BasePrepend::write($real, $written + ['written_at' => time()]);
+				};
+			};
+			$meanwhile(['detect' => false, 'enforce' => false, BasePrepend::OFF_AT => 1700000000] + self::ENFORCE);
+			$late = BasePrepend::writeConsent($dir, $wanted);
+			$marked = BasePrepend::consent($dir);
+			BasePrepend::writeConsent($dir, self::ENFORCE, null);
+			$meanwhile($wanted);
+			$same = BasePrepend::writeConsent($dir, $wanted);
+			@unlink($lock);
+			StoreProbe::$reads = [];
+			$unchanged = BasePrepend::writeConsent($dir, $wanted);
+			$once = StoreProbe::$reads[$real] ?? 0;
+			// the consent read once more, as the sync reads it before it writes
+			$given = BasePrepend::writeConsent($dir, $wanted, 0, BasePrepend::consent($dir));
+			$twice = StoreProbe::$reads[$real] ?? 0;
+			
+			return $late === false && ($marked[BasePrepend::OFF_AT] ?? 0) === 1700000000 && $marked['detect'] === false
+				&& $same === false && BasePrepend::consent($dir)['prefix'] === 'other:'
+				&& $unchanged === false && $once === 1 && $given === false && $twice === 2 && is_file($lock) === false;
+		});
+	}
+	
+	/**
+	 * RULE: while another holds the consent's lock a write waits for it
+	 * CONSENT_WAIT_MS once a request and writes past the wait without the
+	 * lock; a later write of the same request asks once. Falsify: give the
+	 * write up past the wait — a frozen writer's lock keeps a deactivation's
+	 * off switch out of the file; never ask for the lock — two writers
+	 * interleave their reads and writes; wait on every write — a request
+	 * pays the wait once for each.
+	 */
+	public function a10AConsentWriteWaitsOnceForItsLockAndWritesPastIt(): bool
+	{
+		$waited = new ReflectionProperty(BasePrepend::class, 'consentWaited');
+		$lock = fopen($this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT_LOCK, 'c');
+		flock($lock, LOCK_EX);
+		try
+		{
+			$started = microtime(true);
+			$first = BasePrepend::writeConsent($this->dir, self::ENFORCE);
+			$firstTook = microtime(true) - $started;
+			$afterFirst = $waited->getValue();
+			$started = microtime(true);
+			$second = BasePrepend::writeConsent($this->dir, ['prefix' => 'other:'] + self::ENFORCE);
+			$secondTook = microtime(true) - $started;
+		}
+		finally
+		{
+			flock($lock, LOCK_UN);
+			fclose($lock);
+		}
+		$wait = BasePrepend::CONSENT_WAIT_MS / 1000;
+		
+		return $first && $second && $afterFirst === true && BasePrepend::consent($this->dir)['prefix'] === 'other:'
+			&& $firstTook >= $wait * 0.9 && $secondTook < $wait * 0.75;
+	}
+	
+	/**
 	 * RULE: a ruleset that is not there, or is sealed under another key,
 	 * reads as none: the early layers leave the request to the adapter.
 	 * Falsify: judge by a record the seal does not hold — a ruleset another
@@ -1068,6 +1179,48 @@ class ShieldStore extends Test
 			&& ($read['detect'] ?? null) === true && ($read['prefix'] ?? null) === 'ovos:codesafe:shield:same:' && ($read['seal'] ?? null) === str_repeat('a', 64)
 			&& isset($read['network_mu']) === false
 			&& $apart($network) === [1, 1, 1, 1] && $apart([]) === [1, 1, 1, 1];
+	}
+	
+	/**
+	 * RULE: a deactivation's mark in this version's consent, which v1.0.3
+	 * neither reads nor writes, adds no rewrite while the two write in turn:
+	 * under one prefix v1.0.3's first write and this version's first are the
+	 * only rewrites, and the mark stays; v1.0.3's reader takes the file as
+	 * before, the field unseen. Under each version's own prefix every turn
+	 * is a rewrite with the mark as without it. Each write a process of its
+	 * own, v1.0.3 from its git tag. Falsify: read the mark back unlike it
+	 * was written — this version rewrites the file on every request.
+	 */
+	public function a13TheDeactivationMarkAddsNoRewriteWhileV103AndThisVersionWriteInTurn(): bool
+	{
+		$old = $this->released('v1.0.3', 'src/Shield/Prepend.php');
+		$marked = ['off_at' => 1700000000];
+		// one write in a process of its own: whether it rewrote the file, 2 where the process failed
+		$write = fn(string $prefix, array $writer): int => count($this->race([['role' => 'writer', 'prefix' => $prefix] + $writer], 1)[0]['rewrites'] ?? [0, 0]);
+		$turns = [];
+		for($turn = 0; $turn < 3; $turn++)
+		{
+			$turns[] = $write('ovos:codesafe:shield:same:', ['prepend' => $old]);
+			$turns[] = $write('ovos:codesafe:shield:same:', $marked);
+		}
+		$kept = BasePrepend::consent($this->dir);
+		$read = $this->race([['role' => 'reader', 'prepend' => $old]], 1)[0]['read'] ?? [];
+		// each version's own prefix, this version with the mark and without it
+		$apart = static function(array $field) use ($write, $old): array
+		{
+			$counts = [];
+			for($turn = 0; $turn < 2; $turn++)
+			{
+				$counts[] = $write('ovos:codesafe:shield:old:', ['prepend' => $old]);
+				$counts[] = $write('ovos:codesafe:shield:new:', $field);
+			}
+			
+			return $counts;
+		};
+		
+		return $turns === [1, 1, 0, 0, 0, 0] && ($kept[BasePrepend::OFF_AT] ?? 0) === 1700000000
+			&& ($read['detect'] ?? null) === true && ($read['prefix'] ?? null) === 'ovos:codesafe:shield:same:' && isset($read['off_at']) === false
+			&& $apart($marked) === [1, 1, 1, 1] && $apart([]) === [1, 1, 1, 1];
 	}
 	
 	/**

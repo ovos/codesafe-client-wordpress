@@ -731,9 +731,29 @@ the floor as they are. The form saves the rest and says why, and a range
 from `CODESAFE_TRUSTED_PROXIES` or an option written past the form is never
 read, which the settings page says under the field. Deactivating the plugin says goodbye to
 codesafe (`sensor_goodbye`, see *Security events*), then rewrites the consent
-with every box off, so the layer stops on the next request; on a multisite
+with every box off and the time of the deactivation (`off_at`), and removes the
+must-use file, so the layers stop on the next request. WordPress runs the
+deactivation before it saves its list of active plugins, and the requests in
+between still run the plugin: while `off_at` is in the consent none of them
+writes the consent on again or the must-use file back. From 10 seconds after
+the deactivation a request that runs the plugin asks the database (never its
+own cached options or an object cache) whether the plugin is active, and only
+then switches the layers on and takes `off_at` out; the activation hook takes
+it out at once, so a reactivation is on from its next request. The layers
+before WordPress never read `off_at`; v1.0.3 reads and rewrites such a consent
+as any other. Every write of the consent reads the file again under a lock
+(`shield-consent.lock`), so a writer that read it before the deactivation
+never writes the boxes back on. Two moments remain: a request that read the
+consent just before the deactivation wrote it is still judged by the layers
+before WordPress (that one request; nothing is written back), and a plugin
+activated again without its activation hook within 10 seconds of a
+deactivation keeps those layers off until the 10 seconds have passed, while
+the adapter at `plugins_loaded` judges every request; the settings line says
+so meanwhile. An update is no deactivation: WordPress switches the plugin off
+and on without the hooks, and no `off_at` is written. On a multisite
 network the store is one for every site, and only the main site — set by a
-super admin — drives it. An observe
+super admin — drives it; one site deactivating its own copy leaves the
+consent as it is. An observe
 verdict is handed to the plugin to report with the request's full context
 (one count and one report for each rule that observed it, four at most); a block's report — and an
 observe verdict on a request WordPress never loads for, such as a direct hit

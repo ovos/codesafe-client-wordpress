@@ -35,6 +35,7 @@ use function _n;
 use function add_action;
 use function add_filter;
 use function array_filter;
+use function array_keys;
 use function array_map;
 use function array_slice;
 use function array_values;
@@ -94,6 +95,7 @@ use function sanitize_text_field;
 use function sprintf;
 use function status_header;
 use function str_contains;
+use function str_ends_with;
 use function str_replace;
 use function str_starts_with;
 use function strlen;
@@ -105,6 +107,7 @@ use function substr;
 use function sys_get_temp_dir;
 use function time;
 use function trim;
+use function unserialize;
 use function user_can;
 use function var_export;
 use function wp_check_password;
@@ -1369,6 +1372,7 @@ final class Adapter
 			'settings' => $line . ' ' . sprintf(
 				/* translators: %s: the consent file's path */
 				__('WARNING: the layers before WordPress (the auto_prepend_file stub, the must-use plugin) judge by switches this page no longer shows: their consent file %s could not be rewritten. Check that the web server can write that file and its directory.', 'ovos-codesafe'), $consent),
+			'off' => $line . ' ' . __('The layers before WordPress (the auto_prepend_file stub, the must-use plugin) are off: the plugin was deactivated less than 10 seconds ago, and its first request after those 10 seconds switches them on again.', 'ovos-codesafe'),
 			default => $line,
 		};
 		
@@ -1640,8 +1644,10 @@ final class Adapter
 	 * a file the plugin could not write (its owner, its permissions, a
 	 * read-only filesystem): 'seal' when it holds another key's seal, so
 	 * those layers read no rules; 'settings' when another field differs;
-	 * 'unreadable' when the file is there and does not read; '' when it is
-	 * current, or there is none
+	 * 'unreadable' when the file is there and does not read; 'off' while a
+	 * deactivation's mark younger than Prepend::OFF_HOLD keeps every box
+	 * off, which nothing could rewrite yet; '' when it is current, or there
+	 * is none
 	 */
 	protected static function staleConsent(
 		Config $config,
@@ -1655,6 +1661,11 @@ final class Adapter
 			{
 				// there and unusable: the early layers judge nothing by it
 				return $dir !== '' && is_file($dir . DIRECTORY_SEPARATOR . Prepend::CONSENT) ? 'unreadable' : '';
+			}
+			// the plugin runs, so only a mark too young to clear holds; an older one still there is a file that could not be rewritten
+			if(self::offMark($written, static fn(): bool => true) === -1)
+			{
+				return 'off';
 			}
 			$wanted = self::consentOf($config);
 			if($written['seal'] !== $wanted['seal'])
@@ -1883,7 +1894,10 @@ final class Adapter
 	 * the layer too. Beside a kernel too old for this adapter (tooOld()) the
 	 * must-use stage is kept all the same, since it loads this plugin's
 	 * kernel first from the next request on, and the rest only for a site
-	 * not connected yet, whose consent needs no seal. Never throws
+	 * not connected yet, whose consent needs no seal. While a deactivation's
+	 * mark holds (offMark()) nothing here switches the early layers on: the
+	 * consent is not written, the must-use file only removed, no writer
+	 * hooked at init. Never throws
 	 */
 	public static function syncPrepend(
 		Config $config,
@@ -1906,16 +1920,20 @@ final class Adapter
 			$stubDir = self::stubDir();
 			if($dir === '' || $stubDir === '')
 			{
-				// no store to write: the must-use stage still goes while the Shield is off
-				if($judges === false && defined('WPMU_PLUGIN_DIR'))
+				// the consent the early layers still read there: a switch turned off removes or empties it where it can
+				$there = self::storePaths()['store'];
+				$kept = $there !== '' && is_file($there . DIRECTORY_SEPARATOR . Prepend::CONSENT);
+				$found = $kept ? self::step(static fn(): ?array => Prepend::consent($there)) : null;
+				// a check that throws reads as no mark
+				$mark = self::step(static fn(): int => self::offMark($found, self::activeInDatabase(...)));
+				// no store to write: the must-use stage still goes while the Shield is off, or a deactivation's mark holds
+				if(($judges === false || $mark === -1) && defined('WPMU_PLUGIN_DIR'))
 				{
 					Prepend::removeMuPlugin((string)constant('WPMU_PLUGIN_DIR'));
 				}
-				// the consent the early layers still read there: a switch turned off removes or empties it where it can
-				$there = self::storePaths()['store'];
-				if($there !== '' && is_file($there . DIRECTORY_SEPARATOR . Prepend::CONSENT))
+				if($kept && $mark !== -1)
 				{
-					Prepend::writeConsent($there, self::consentOf($config));
+					Prepend::writeConsent($there, self::consentOf($config), $mark, $found);
 				}
 				
 				return;
@@ -1926,19 +1944,17 @@ final class Adapter
 			// the layer then judges on what it last had, or nothing
 			return;
 		}
+		// the consent read once: its mark decides what this request may switch on, and its writer compares against it
+		$found = self::step(static fn(): ?array => Prepend::consent($dir));
+		// a check that throws reads as no mark: the layers then follow this request's configuration
+		$mark = self::step(static fn(): int => self::offMark($found, self::activeInDatabase(...)));
+		$held = $mark === -1;
 		// each step fails alone: a must-use file that cannot be written never keeps the consent from being written
-		self::step(static function() use ($dir, $judges): void
+		self::step(static function() use ($dir, $judges, $mark): void
 		{
 			if(defined('WPMU_PLUGIN_DIR'))
 			{
-				if($judges)
-				{
-					Prepend::ensureMuPlugin($dir, (string)constant('WPMU_PLUGIN_DIR'));
-				}
-				else
-				{
-					Prepend::removeMuPlugin((string)constant('WPMU_PLUGIN_DIR'));
-				}
+				self::syncMuPlugin($dir, (string)constant('WPMU_PLUGIN_DIR'), $judges, $mark);
 			}
 		});
 		// a connected site's consent is sealed by Kernel::sealKey(), which another plugin's older kernel lacks:
@@ -1947,7 +1963,10 @@ final class Adapter
 		{
 			return;
 		}
-		self::step(static fn(): bool => Prepend::writeConsent($dir, self::consentOf($config)));
+		if($held === false)
+		{
+			self::step(static fn(): bool => Prepend::writeConsent($dir, self::consentOf($config), $mark, $found));
+		}
 		// 1.0.2's plain-JSON files, or a store CODESAFE_STORE_DIR has moved since
 		self::step(static function() use ($dir, $stubDir): void
 		{
@@ -1970,7 +1989,7 @@ final class Adapter
 		// cookie the must-use stage checks and the uploads directories the
 		// guard refuses scripts under: known only once the other plugins and
 		// the theme have added their filters and pluggable functions
-		if($judges)
+		if($judges && $held === false)
 		{
 			self::step(static function(): void
 			{
@@ -1993,6 +2012,101 @@ final class Adapter
 		catch(Throwable)
 		{
 			return null;
+		}
+	}
+	
+	/**
+	 * What a deactivation's mark in the consent (Prepend::OFF_AT) lets this
+	 * request do. 0: there is none. -1: it holds, and the request switches
+	 * nothing on: the mark is younger than Prepend::OFF_HOLD seconds, or
+	 * $active says the plugin is not active. The mark itself: it is that old
+	 * or older, or set ahead of the clock, and $active says the plugin is
+	 * active; the request may switch the layers on and clear that mark.
+	 * $active is asked only then
+	 *
+	 * @param ?array<string, mixed> $consent the consent as Prepend::consent() read it, null for none
+	 * @param callable(): bool $active whether the database lists the plugin as active (activeInDatabase())
+	 */
+	public static function offMark(
+		?array $consent,
+		callable $active,
+		?int $now = null,
+	): int
+	{
+		$mark = $consent[Prepend::OFF_AT] ?? 0;
+		if($mark === 0)
+		{
+			return 0;
+		}
+		$age = ($now ?? time()) - $mark;
+		// WordPress saves its active plugins after the deactivation hook: the requests until then still load the plugin.
+		// A mark ahead of the clock (a clock set back) waits for nothing: the database decides
+		if($age >= 0 && $age < Prepend::OFF_HOLD)
+		{
+			return -1;
+		}
+		
+		return $active() ? $mark : -1;
+	}
+	
+	/**
+	 * Whether the database lists this plugin as active: the site's
+	 * active_plugins, on a network also the network's
+	 * active_sitewide_plugins, each read from its table, never from this
+	 * request's options or an object cache: the request loaded them before
+	 * a deactivation saved its own. An entry is told by the plugin's main
+	 * file, as Prepend::adapterRuns() tells it. Throws where there is no
+	 * database to ask
+	 */
+	public static function activeInDatabase(): bool
+	{
+		global $wpdb;
+		$named = static fn(mixed $entry): bool => is_string($entry) && str_ends_with('/' . $entry, '/' . Prepend::MAIN_FILE);
+		// each list as WordPress stores it, serialized; an object in it is never built
+		$list = static fn(mixed $stored): array => is_string($stored) && is_array($read = @unserialize($stored, ['allowed_classes' => false])) ? $read : [];
+		$plugins = $list($wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", 'active_plugins')));
+		if(array_filter($plugins, $named) !== [])
+		{
+			return true;
+		}
+		if(is_multisite() === false)
+		{
+			return false;
+		}
+		$sitewide = $list($wpdb->get_var($wpdb->prepare("SELECT meta_value FROM {$wpdb->sitemeta} WHERE meta_key = %s AND site_id = %d LIMIT 1",
+			'active_sitewide_plugins', $wpdb->siteid)));
+		
+		return array_filter(array_keys($sitewide), $named) !== [];
+	}
+	
+	/**
+	 * The must-use stage as syncPrepend() keeps it in $muDir: written while
+	 * the Shield judges and no deactivation's mark holds ($mark as
+	 * offMark() answered, null where its check threw), else removed. A file
+	 * this call wrote goes again where the consent carries a mark by then
+	 * that this request may not clear (Prepend::holds()): a deactivation
+	 * wrote it and removed the file after this request's check, and no
+	 * request that runs the plugin follows to remove it
+	 */
+	public static function syncMuPlugin(
+		string $dir,
+		string $muDir,
+		bool $judges,
+		?int $mark,
+	): void
+	{
+		if($judges === false || $mark === -1)
+		{
+			Prepend::removeMuPlugin($muDir);
+			
+			return;
+		}
+		$written = false;
+		Prepend::ensureMuPlugin($dir, $muDir, $written);
+		// read again only after a write: a file found in place costs nothing more
+		if($written && Prepend::holds(Prepend::consent($dir), $mark))
+		{
+			Prepend::removeMuPlugin($muDir);
 		}
 	}
 	
