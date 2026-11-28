@@ -81,14 +81,32 @@ declare(strict_types=1);
  *   a switch-off, and a switch-on after a deactivation, the database
  *   listing the plugin or not: the reads of the consent, the database's
  *   answers, whether the consent's lock was taken, whether the file changed;
+ *   then the three one-field writers of init with nothing to change, and
+ *   with no consent at all;
+ * - `mu-cost` (php-cgi): one request's syncPrepend() with the consent on
+ *   and no must-use file, the must-use directory reached through the probe:
+ *   one the web server cannot write, then one it can, the database listing
+ *   the plugin or not: the database's answers, whether the consent's lock
+ *   was taken, whether the must-use file is there, whether a temp was left;
  * - `deactivate`: Lifecycle::deactivate() over the Shield on and its
  *   must-use file, then the end of its request after a request switched
  *   both on again, the database listing the plugin or not, then while
  *   another process holds the consent's lock and writes the must-use file,
- *   then both over a store whose consent throws at every read;
+ *   then with the consent removed while that process writes it on too,
+ *   then both over a store whose consent throws at every read, the second
+ *   time while that process holds the lock and writes the must-use file;
  * - `deactivate-readonly`: Lifecycle::deactivate() and the end of its
  *   request where the web server cannot write the store directory, its files
- *   still the web server's: the consent the early layers read.
+ *   still the web server's: the consent the early layers read;
+ * - `deactivate-uninstall`: what `wp plugin uninstall --deactivate` runs in
+ *   one process, in its order: the deactivation's hook, WordPress's save,
+ *   the uninstall, a must-use file a request wrote meanwhile, then the end
+ *   of the request: the files left in the store, whether the stub is the
+ *   inert one, whether the must-use file is there;
+ * - `deactivate-nostore`: Lifecycle::deactivate() where no store directory
+ *   can be named (no content directory, no CODESAFE_STORE_DIR) and an
+ *   earlier sync's must-use file is there: whether it goes, and whether the
+ *   end of the request was hooked.
  *
  * Prints what reached the Sender, or the kernel's reporter, as JSON.
  *
@@ -135,6 +153,7 @@ use function filesize;
 use function get_included_files;
 use function getenv;
 use function getmypid;
+use function glob;
 use function implode;
 use function in_array;
 use function intdiv;
@@ -144,6 +163,7 @@ use function is_dir;
 use function is_file;
 use function json_decode;
 use function json_encode;
+use function md5;
 use function method_exists;
 use function mkdir;
 use function preg_replace;
@@ -197,16 +217,28 @@ if($given['mode'] === 'older-prepend')
 // a released kernel loaded first, as another plugin's copy, and its own module where the test took one too
 $released = in_array($given['mode'], ['real-older', 'real-older-sync', 'real-older-cured'], true);
 if(in_array($given['mode'], ['real-older-sync', 'mu-switches', 'mu-line', 'sync-steps', 'unwritable', 'network-consent', 'switch-on', 'switch-on-unwritable', 'sync-cost',
-	'deactivate'], true))
+	'deactivate', 'deactivate-uninstall'], true))
 {
 	$content = $given['site'] . DIRECTORY_SEPARATOR . 'wp-content';
 	define('WP_CONTENT_DIR', $content);
 	define('WPMU_PLUGIN_DIR', $content . DIRECTORY_SEPARATOR . 'mu-plugins');
 }
-if(in_array($given['mode'], ['sync-cost', 'deactivate', 'deactivate-readonly'], true))
+if(in_array($given['mode'], ['sync-cost', 'mu-cost', 'deactivate', 'deactivate-readonly'], true))
 {
 	require_once __DIR__ . DIRECTORY_SEPARATOR . 'store-probe.file.php';
 	stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+}
+if($given['mode'] === 'mu-cost')
+{
+	// the store where the plugin keeps it, the must-use directory behind the probe, which can make it read as one the web server
+	// cannot write
+	define('WP_CONTENT_DIR', $given['site'] . DIRECTORY_SEPARATOR . 'wp-content');
+	define('WPMU_PLUGIN_DIR', StoreProbe::SCHEME . '://' . $given['site'] . DIRECTORY_SEPARATOR . 'wp-content' . DIRECTORY_SEPARATOR . 'mu-plugins');
+}
+if($given['mode'] === 'deactivate-nostore')
+{
+	// a must-use directory, and no content directory to name a store by
+	define('WPMU_PLUGIN_DIR', $given['site'] . DIRECTORY_SEPARATOR . 'mu-plugins');
 }
 if($given['mode'] === 'sync-cost')
 {
@@ -711,7 +743,8 @@ elseif($given['mode'] === 'network-consent')
 	Adapter::syncPrepend($config);
 	echo json_encode(['single' => $single, 'network' => $network, 'back' => [$named(), $again()]]);
 }
-elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost', 'deactivate', 'deactivate-readonly'], true))
+elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost', 'mu-cost', 'deactivate', 'deactivate-readonly', 'deactivate-uninstall',
+	'deactivate-nostore'], true))
 {
 	require_once __DIR__ . DIRECTORY_SEPARATOR . 'object-cache.file.php';
 	// a class whose revival leaves a trace: an object in a stored list of plugins is never built
@@ -758,6 +791,21 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 			$this->last_error = $this->fails ? 'MySQL server has gone away' : '';
 			
 			return $this->fails ? null : $this->rows[explode("\n", $query, 2)[1] ?? ''] ?? null;
+		}
+		
+		/** the uninstall's removal of the suffixed transients, which changes nothing here */
+		public function esc_like(
+			string $text,
+		): string
+		{
+			return $text;
+		}
+		
+		public function query(
+			string $query,
+		): int
+		{
+			return 0;
 		}
 	};
 	[$config->detects, $config->kills, $config->key] = [true, false, 'stage-key'];
@@ -827,6 +875,10 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 			'persistent-saved' => $request($loaded($listed), [], $loaded([])),
 			'persistent-unreadable' => $request($loaded($listed), [], []),
 			'no-persistent-cache' => $request($loaded($listed), [], false),
+			// the list not autoloaded, which the persistent cache keeps apart from the autoloaded options: its own copy was saved
+			// without the plugin
+			'persistent-not-autoloaded' => $request(['options' => ['alloptions' => [], 'active_plugins' => serialize($listed)]], [],
+				['options' => ['alloptions' => [], 'active_plugins' => serialize([])]]),
 			// the layers on already, as through an update: no write switches them on
 			'already-on' => $request($loaded($listed), [], null, true, false, false),
 		];
@@ -889,7 +941,84 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 			$seen[$case] = [StoreProbe::$reads[$real] ?? 0, $database->asked - $asked, is_file($lock), (string)file_get_contents($real) !== $before];
 			$config->detects = true;
 		}
+		// the three writers at init, each with the value it wrote already, then with no consent to carry it: the reads of the
+		// consent, whether the lock was taken, whether the file changed or was made, what each answered
+		$cookie = 'wordpress_logged_in_' . md5('stage');
+		$uploads = [$given['site'] . DIRECTORY_SEPARATOR . 'wp-content' . DIRECTORY_SEPARATOR . 'uploads'];
+		$writers = static fn(): array => [Prepend::writeRestPrefix($dir, 'api'), Prepend::writeLoginCookie($dir, $cookie), Prepend::writeUploads($dir, $uploads)];
+		Prepend::writeConsent($dir, Adapter::consentOf($config));
+		$writers();
+		foreach(['writers' => true, 'writers-no-consent' => false] as $case => $consent)
+		{
+			if($consent === false)
+			{
+				unlink($real);
+			}
+			if(is_file($lock))
+			{
+				unlink($lock);
+			}
+			$before = is_file($real) ? (string)file_get_contents($real) : null;
+			StoreProbe::$reads = [];
+			$wrote = $writers();
+			$seen[$case] = [StoreProbe::$reads[$real] ?? 0, is_file($lock), (is_file($real) ? (string)file_get_contents($real) : null) !== $before, $wrote];
+		}
 		echo json_encode($seen);
+	}
+	elseif($given['mode'] === 'mu-cost')
+	{
+		// one request's sync over the consent on, no must-use file: the database's answers, whether the consent's lock was taken,
+		// whether the must-use file is there after, whether a temp was left beside it
+		$muReal = StoreProbe::real(WPMU_PLUGIN_DIR);
+		$lock = $dir . DIRECTORY_SEPARATOR . Prepend::CONSENT_LOCK;
+		mkdir($muReal, 0700, true);
+		$seen = [];
+		// the must-use directory one the web server cannot write, then one it can, the database listing the plugin or not
+		foreach(['unwritable' => [true, [$own]], 'writable' => [false, [$own]], 'saved' => [false, []]] as $case => [$readOnly, $listed])
+		{
+			Prepend::writeConsent($dir, Adapter::consentOf($config));
+			Prepend::removeMuPlugin(WPMU_PLUGIN_DIR);
+			$fresh();
+			$GLOBALS['wp']['cache'] = $loaded([$own]);
+			$database->rows = ['active_plugins' => serialize($listed)];
+			$GLOBALS['wpdb'] = $database;
+			if(is_file($lock))
+			{
+				unlink($lock);
+			}
+			$asked = $database->asked;
+			StoreProbe::$readOnly = $readOnly;
+			Adapter::syncPrepend($config);
+			StoreProbe::$readOnly = false;
+			$seen[$case] = [$database->asked - $asked, is_file($lock), is_file($muReal . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN),
+				glob($muReal . DIRECTORY_SEPARATOR . '*.tmp') !== []];
+		}
+		echo json_encode($seen);
+	}
+	elseif($given['mode'] === 'deactivate-uninstall')
+	{
+		// the Shield on, as a site runs it: the consent and its lock, the stub, the must-use file
+		$GLOBALS['wpdb'] = $database;
+		Prepend::writeConsent($dir, Adapter::consentOf($config));
+		Prepend::ensureStub($dir);
+		Prepend::ensureMuPlugin($dir, WPMU_PLUGIN_DIR);
+		// the hook, WordPress's save, uninstall.php's call, a request that checked the database before the save writing the
+		// must-use file again, then the end of the deactivating request
+		Lifecycle::deactivate(true);
+		$database->rows = ['active_plugins' => serialize([])];
+		Lifecycle::uninstall();
+		Prepend::ensureMuPlugin($dir, WPMU_PLUGIN_DIR);
+		$atEnd()[0][1]();
+		echo json_encode(['store' => array_values(array_diff((array)scandir($dir), ['.', '..'])),
+			'inert' => (string)file_get_contents($dir . DIRECTORY_SEPARATOR . Prepend::STUB) === Lifecycle::INERT_STUB, 'mu' => is_file($mu)]);
+	}
+	elseif($given['mode'] === 'deactivate-nostore')
+	{
+		// the must-use file an earlier sync wrote, for a store this site can no longer name
+		Prepend::ensureMuPlugin($given['dir'], WPMU_PLUGIN_DIR);
+		$before = is_file($mu);
+		Lifecycle::deactivate(true);
+		echo json_encode(['store' => [Adapter::storeDir(), Adapter::storePaths()['store']], 'mu' => [$before, is_file($mu)], 'hooked' => count($atEnd())]);
 	}
 	elseif($given['mode'] === 'deactivate')
 	{
@@ -925,19 +1054,31 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 		// it writes the must-use file: the end of the deactivating request removes that file only after it
 		Lifecycle::disable($dir);
 		Prepend::removeMuPlugin(WPMU_PLUGIN_DIR);
-		$out = $given['dir'] . DIRECTORY_SEPARATOR . 'holder.out';
-		$holder = proc_open([PHP_BINARY, '-d', 'opcache.enable_cli=0', __DIR__ . DIRECTORY_SEPARATOR . 'consent-race.file.php'], [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'],
-			1 => ['file', $out, 'w'], 2 => ['file', $out . '.err', 'w']], $pipes, $dir, ['OVOS_CONSENT_RACE' => (string)json_encode(['dir' => $dir, 'mu' => WPMU_PLUGIN_DIR,
-			'role' => 'holder', 'hold_ms' => 400, 'write_mu' => true])] + (getenv('SYSTEMROOT') === false ? [] : ['SYSTEMROOT' => (string)getenv('SYSTEMROOT')]));
-		touch($dir . DIRECTORY_SEPARATOR . 'barrier');
-		for($waited = 0; is_file($dir . DIRECTORY_SEPARATOR . 'ready') === false && $waited < 30000; $waited++)
+		// the end of the deactivating request while another process holds the lock, then writes what $writes names
+		$held = static function(string $name, array $writes) use ($given, $dir, $database, $atEnd): void
 		{
-			usleep(1000);
-		}
-		$database->rows = ['active_plugins' => serialize([])];
-		$atEnd()[0][1]();
-		proc_close($holder);
+			$out = $given['dir'] . DIRECTORY_SEPARATOR . $name . '.out';
+			$holder = proc_open([PHP_BINARY, '-d', 'opcache.enable_cli=0', __DIR__ . DIRECTORY_SEPARATOR . 'consent-race.file.php'], [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'],
+				1 => ['file', $out, 'w'], 2 => ['file', $out . '.err', 'w']], $pipes, $dir, ['OVOS_CONSENT_RACE' => (string)json_encode(['dir' => $dir, 'mu' => WPMU_PLUGIN_DIR,
+				'role' => 'holder', 'hold_ms' => 400] + $writes)] + (getenv('SYSTEMROOT') === false ? [] : ['SYSTEMROOT' => (string)getenv('SYSTEMROOT')]));
+			touch($dir . DIRECTORY_SEPARATOR . 'barrier');
+			for($waited = 0; is_file($dir . DIRECTORY_SEPARATOR . 'ready') === false && $waited < 30000; $waited++)
+			{
+				usleep(1000);
+			}
+			$database->rows = ['active_plugins' => serialize([])];
+			$atEnd()[0][1]();
+			proc_close($holder);
+			unlink($dir . DIRECTORY_SEPARATOR . 'ready');
+		};
+		$held('holder', ['write_mu' => true]);
 		$seen['held'] = [Prepend::consent($dir)['detect'] ?? null, is_file($mu)];
+		// the consent removed after the hook, its lock file still there, and the request that holds the lock writing the consent on
+		// as well: the end of the deactivating request looks for the consent again once that request lets go
+		Prepend::removeMuPlugin(WPMU_PLUGIN_DIR);
+		unlink($real);
+		$held('holder-consent', ['write_mu' => true, 'consent' => true]);
+		$seen['held-no-consent'] = [Prepend::consent($dir)['detect'] ?? null, is_file($mu)];
 		// a store whose consent throws at every read: the off consent cannot be written, the must-use file still goes, nothing throws
 		Prepend::writeConsent($dir, Adapter::consentOf($config));
 		Prepend::ensureMuPlugin($dir, WPMU_PLUGIN_DIR);
@@ -957,6 +1098,13 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 		}
 		StoreProbe::$throws = '';
 		$seen['throwing'] = [$afterHook ?? null, is_file($mu), $threw];
+		// the same store while a request that checked the database before WordPress saved holds the lock and writes the must-use
+		// file: the end's removal waits for it, though the consent cannot be read
+		Prepend::removeMuPlugin(WPMU_PLUGIN_DIR);
+		StoreProbe::$throws = Prepend::CONSENT;
+		$held('holder-throwing', ['write_mu' => true]);
+		StoreProbe::$throws = '';
+		$seen['throwing-held'] = is_file($mu);
 		echo json_encode($seen);
 	}
 	else

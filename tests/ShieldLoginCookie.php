@@ -1094,7 +1094,9 @@ class ShieldLoginCookie extends Test
 		{
 			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
 		}
-		$command = [$cgi, '-n', '-d', 'cgi.force_redirect=0'];
+		// no OPcache: on Windows a php-cgi runs the code another php-cgi alive at that moment cached, and code cached while other functions
+		// were disabled calls the wrong ones
+		$command = [$cgi, '-n', '-d', 'cgi.force_redirect=0', '-d', 'opcache.enable=0'];
 		if($stub !== '')
 		{
 			$command[] = '-d';

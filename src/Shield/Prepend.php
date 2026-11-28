@@ -974,9 +974,10 @@ final class Prepend
 	/**
 	 * writeConsent()'s work under the lock: the file read again, and the
 	 * consent $of answers for that read written where it differs, unless it
-	 * switches the early layers on and $stale answers true. A write that
-	 * fails and turns off a switch the file has on removes the file, else
-	 * empties it
+	 * switches the early layers on and $stale answers true. $stale is asked
+	 * only once the new file is written beside the old one (write()). A
+	 * write that fails and turns off a switch the file has on removes the
+	 * file, else empties it
 	 *
 	 * @param Closure(?array<string, mixed>): ?array<string, mixed> $of
 	 * @param ?callable(): bool $stale
@@ -998,16 +999,24 @@ final class Prepend
 		{
 			return false;
 		}
-		// a request that loaded its active plugins before WordPress saved a deactivation switches nothing on
-		if($stale !== null && self::switchesOn($current, $wanted) && $stale() === true)
+		$refused = false;
+		$gate = null;
+		if($stale !== null && self::switchesOn($current, $wanted))
 		{
-			return false;
+			// a request that loaded its active plugins before WordPress saved a deactivation switches nothing on. Asked once the
+			// new file is written beside the old one, so a store that cannot be written costs no query
+			$gate = static function() use ($stale, &$refused): bool
+			{
+				$refused = $stale() === true;
+				
+				return $refused === false;
+			};
 		}
 		$path = $dir . DIRECTORY_SEPARATOR . self::CONSENT;
-		if(self::write($path, $wanted + ['written_at' => time()]) === false)
+		if(self::write($path, $wanted + ['written_at' => time()], $gate) === false)
 		{
-			// a switch the owner turned off must not keep refusing: no consent judges nothing
-			if($current !== null && self::switchesOff($current, $wanted))
+			// a switch the owner turned off must not keep refusing: no consent judges nothing. A refused write keeps the file
+			if($refused === false && $current !== null && self::switchesOff($current, $wanted))
 			{
 				self::unlinked($path);
 				if(is_file($path))
@@ -2048,11 +2057,17 @@ final class Prepend
 	 * reads the old file or the new one, never a part. Where the rename keeps
 	 * failing (Windows, while another process holds the file open) the file is
 	 * written in place under LOCK_EX and the temp file removed: read() then
-	 * reads a file caught mid-write again
+	 * reads a file caught mid-write again. $gate, where given, is asked once
+	 * the temp is written: answered false, the temp goes and nothing is
+	 * written. So a write that must be allowed first asks only where it can
+	 * be made at all
+	 *
+	 * @param ?Closure(): bool $gate
 	 */
 	public static function write(
 		string $path,
 		mixed $data,
+		?Closure $gate = null,
 	): bool
 	{
 		$json = json_encode($data);
@@ -2064,6 +2079,12 @@ final class Prepend
 		$temp = self::tempName($path, '.tmp.php');
 		// a temp that cannot be made or written whole leaves the target as it is: written in place it could be cut
 		if($temp === '' || self::writeWhole($temp, $body, basename($path) === self::CONSENT) === false)
+		{
+			self::unlinked($temp);
+			
+			return false;
+		}
+		if($gate !== null && $gate() === false)
 		{
 			self::unlinked($temp);
 			
@@ -2807,11 +2828,17 @@ final class Prepend
 	 * stub) replaced whole: $text into a temp beside it that is no `.php`
 	 * (STUB_TEMP_PATTERN), checked whole and synced, then renamed over it.
 	 * On any failure the old file stays and the temp goes: written in place a
-	 * cut file would fail every request. Never throws
+	 * cut file would fail every request. $gate, where given, is handed the
+	 * rename once the temp is written, and answers whether it ran: a write
+	 * that must be allowed first asks only where it can be made at all.
+	 * Never throws, unless $gate does
+	 *
+	 * @param ?Closure(Closure(): bool): bool $gate
 	 */
 	public static function replaceFile(
 		string $path,
 		string $text,
+		?Closure $gate = null,
 	): bool
 	{
 		$temp = self::tempName(dirname($path) . DIRECTORY_SEPARATOR . self::stemOf(basename($path)), '.tmp');
@@ -2821,20 +2848,36 @@ final class Prepend
 			
 			return false;
 		}
-		for($try = 1; $try <= self::RENAME_TRIES; $try++)
+		$move = static function() use ($temp, $path): bool
 		{
-			if(self::moved($temp, $path))
+			for($try = 1; $try <= self::RENAME_TRIES; $try++)
 			{
-				return true;
+				if(self::moved($temp, $path))
+				{
+					return true;
+				}
+				if(self::pause($try * 1000) === false)
+				{
+					break;
+				}
 			}
-			if(self::pause($try * 1000) === false)
-			{
-				break;
-			}
+			self::unlinked($temp);
+			
+			return false;
+		};
+		if($gate === null)
+		{
+			return $move();
 		}
-		self::unlinked($temp);
-		
-		return false;
+		try
+		{
+			return $gate($move) === true;
+		}
+		finally
+		{
+			// a temp the gate kept from its place goes
+			self::unlinked($temp);
+		}
 	}
 	
 	/** a file's name without its `.php`: what its temp is named after, so the temp never reads as PHP */
@@ -2922,7 +2965,9 @@ final class Prepend
 	 * it is not there (the plugins_loaded judge then stands alone). Where
 	 * there is none, writing one switches that stage on: decided under the
 	 * consent's lock, as the deactivation's last removal is, and not made
-	 * where $stale answers true (writeConsent())
+	 * where $stale answers true (writeConsent()). Both are asked only once
+	 * the new file is written beside its place (replaceFile()), so a
+	 * directory that cannot be written costs neither
 	 *
 	 * @param ?callable(): bool $stale
 	 */
@@ -2953,14 +2998,14 @@ final class Prepend
 		{
 			return '';
 		}
-		$write = static fn(): string => self::replaceFile($path, $text) ? $path : '';
+		$gate = null;
 		if($there === false && $stale !== null)
 		{
 			// a request that loaded its active plugins before WordPress saved a deactivation switches nothing on
-			return self::consentLocked($dir, static fn(): string => $stale() === true ? '' : $write());
+			$gate = static fn(Closure $move): bool => self::consentLocked($dir, static fn(): bool => $stale() !== true && $move());
 		}
 		
-		return $write();
+		return self::replaceFile($path, $text, $gate) ? $path : '';
 	}
 	
 	/**
@@ -3153,13 +3198,14 @@ final class Prepend
 	}
 	
 	/**
-	 * $work run under the exclusive lock on the queue's QUEUE_LOCK file, its
-	 * answer; null when another process held the lock past $waitMs (0: asked
-	 * once), or the file opened: the caller goes on without. Where the store
-	 * cannot lock at all (flock() fails with no one holding it, as on some
-	 * network file systems) $work runs without the lock, at once. Every
-	 * queue() and drain() of this version reads and writes the queue only in
-	 * here
+	 * $work run under the exclusive lock on the lock file $name in $dir, its
+	 * answer: the queue's QUEUE_LOCK, unless another is named, as the
+	 * consent's CONSENT_LOCK (consentLocked()). Null when another process
+	 * held the lock past $waitMs (0: asked once): the caller goes on
+	 * without. Where the store cannot lock at all (the lock file cannot be
+	 * opened, or flock() fails with no one holding it, as on some network
+	 * file systems) $work runs without the lock, at once. Every queue() and
+	 * drain() of this version reads and writes the queue only in here
 	 *
 	 * @template T
 	 * @param callable(): T $work
@@ -3225,7 +3271,8 @@ final class Prepend
 	}
 	
 	/**
-	 * The queue's lock file, open; false where it cannot be opened. One
+	 * The lock file $lock (the queue's, the seen list's or the consent's),
+	 * open, made where it is not there; false where it cannot be opened. One
 	 * another user made (PHP under a second account, a CLI run) still locks
 	 * read-only
 	 *

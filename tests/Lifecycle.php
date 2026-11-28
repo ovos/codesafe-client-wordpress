@@ -496,6 +496,52 @@ class Lifecycle extends Test
 	}
 	
 	/**
+	 * RULE: where the consent file is gone by the end of the deactivating
+	 * request, the end writes none: with no consent the early layers judge
+	 * nothing, and the hook wrote one wherever the store can be written, so
+	 * something removed it since (an uninstall in the same process). It takes
+	 * the consent's lock only where the lock file is there, and makes none.
+	 * Falsify: write the consent off whatever is there — a removed consent
+	 * comes back; take the lock for the must-use file all the same — a
+	 * removed lock file comes back.
+	 */
+	public function theEndOfTheDeactivatingRequestBringsBackNoFileThatWasRemoved(): bool
+	{
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$atEnd = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'shutdown'))[0][1];
+		$consent = $this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
+		$lock = $this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT_LOCK;
+		$hooked = [is_file($consent), is_file($lock)];
+		// the consent removed after the hook, its lock file still there; no database to ask, which the end reads as not listing
+		unlink($consent);
+		$atEnd();
+		$consentGone = [is_file($consent), is_file($lock)];
+		// both removed, as an uninstall removes them
+		unlink($lock);
+		$atEnd();
+		
+		return $hooked === [true, true] && $consentGone === [false, true] && is_file($consent) === false && is_file($lock) === false;
+	}
+	
+	/**
+	 * RULE: a network-wide deactivation switches the shared consent off from
+	 * whichever site it runs on, one that is not the main site included (as
+	 * WP-CLI runs it for another site's address), and hooks the end of its
+	 * request. Falsify: ask only whether this site drives the store — a
+	 * network-wide deactivation run from another site leaves the early
+	 * layers on for every site.
+	 */
+	public function aNetworkWideDeactivationFromAnotherSiteSwitchesTheConsentOff(): bool
+	{
+		$GLOBALS['wp']['multisite'] = true;
+		$GLOBALS['wp']['main_site'] = false;
+		BaseLifecycle::deactivate(true, $this->recorder(), $this->dir);
+		
+		return Prepend::consent($this->dir)['detect'] === false
+			&& count(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'shutdown')) === 1;
+	}
+	
+	/**
 	 * RULE: the activation hook leaves the consent as it is, byte for byte,
 	 * on a running site as after a deactivation: the plugin's first request
 	 * switches the layers on as its settings say. Falsify: write the

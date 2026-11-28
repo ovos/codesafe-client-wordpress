@@ -1702,7 +1702,9 @@ class ShieldStore extends Test
 		{
 			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
 		}
-		$command = [$cgi, '-n', '-d', 'cgi.force_redirect=0', '-d', 'auto_prepend_file=' . $stub, '-d', 'display_errors=1'];
+		// no OPcache: on Windows a php-cgi runs the code another php-cgi alive at that moment cached, and code cached while other functions
+		// were disabled calls the wrong ones
+		$command = [$cgi, '-n', '-d', 'cgi.force_redirect=0', '-d', 'opcache.enable=0', '-d', 'auto_prepend_file=' . $stub, '-d', 'display_errors=1'];
 		foreach($ini as $setting)
 		{
 			$command[] = '-d';

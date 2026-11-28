@@ -828,9 +828,10 @@ class Shield extends Test
 	 * network the network's list too, of its own network; on a single site
 	 * never the network's). Behind a persistent object cache (where WordPress
 	 * says there is one; without a drop-in it says nothing), also only
-	 * where that cache's own copy does not name it, and the lists the
-	 * request loaded are the ones it read first, though the cache keeps its
-	 * fresh copy in their place. Wherever it cannot tell, the request writes
+	 * where that cache's own copy does not name it, a list that is not
+	 * autoloaded included, and the lists the request loaded are the ones it
+	 * read first, though the cache keeps its fresh copy in their place.
+	 * Wherever it cannot tell, the request writes
 	 * as its settings say: lists that name no such plugin (a filter, a
 	 * loader among the must-use plugins), lists or a database that cannot be
 	 * read. The database is asked once for each write that would switch the
@@ -839,10 +840,10 @@ class Shield extends Test
 	 * Falsify: switch on as the settings say — the requests that loaded the
 	 * plugin before WordPress saved its deactivation switch the layers on
 	 * again; ask the request's own lists alone, or a persistent cache's copy
-	 * read after its fresh one — the same; hold the layers off where the
-	 * lists cannot be read — a site that loads the plugin another way keeps
-	 * them off; ask the database on every request — every request pays a
-	 * query.
+	 * read after its fresh one, or that cache's copy of the autoloaded
+	 * options alone — the same; hold the layers off where the lists cannot
+	 * be read — a site that loads the plugin another way keeps them off; ask
+	 * the database on every request — every request pays a query.
 	 */
 	public function aRequestWhoseViewOfTheActivePluginsIsOutOfDateSwitchesNothingOn(): bool
 	{
@@ -854,7 +855,7 @@ class Shield extends Test
 		return $answer === ['listed' => $on, 'saved' => $off, 'filter' => [true, true, 0], 'unreadable' => [true, true, 0], 'not-autoloaded' => $off,
 			'failed' => $on, 'no-database' => [true, true, 0], 'not-a-list' => $on, 'objects' => $off, 'renamed' => $on, 'lookalike' => $off,
 			'persistent-current' => [true, true, 0], 'persistent-saved' => $off, 'persistent-unreadable' => [true, true, 0], 'no-persistent-cache' => $off,
-			'already-on' => [true, true, 0],
+			'persistent-not-autoloaded' => $off, 'already-on' => [true, true, 0],
 			'network' => [false, false, 4], 'network-listed' => [true, true, 4], 'network-site-list' => [false, false, 4], 'other-network' => [false, false, 4],
 			'single-site' => $off,
 			'single-site-cache' => [true, true, 0], 'woken' => false];
@@ -881,18 +882,44 @@ class Shield extends Test
 	 * two consents that are on, and a switch-off, read the file once more
 	 * and take the lock to write it, the database still not asked; only a
 	 * write that switches the layers on asks it, once for the must-use file
-	 * and once for the consent. Through php-cgi, the store behind a wrapper
-	 * that counts reads. Falsify: ask the database for every write — every
+	 * and once for the consent. The three writers at init with nothing to
+	 * change, or no consent to carry their field, read the file once each
+	 * and take no lock. Through php-cgi, the store behind a wrapper that
+	 * counts reads. Falsify: ask the database for every write — every
 	 * settings change pays a query; take the lock or read again with nothing
-	 * to write — every request pays for both.
+	 * to write — every request pays for both, its writers at init too.
 	 */
 	public function aSyncPaysNothingMoreUnlessItSwitchesTheLayersOn(): bool
 	{
 		$answer = json_decode($this->stage('sync-cost', $this->cgiBinary()), true);
+		// the writers: the consent's reads, the lock taken, the file changed or made, what the three answered
+		$writers = static fn(int $reads): array => [$reads, false, false, [false, false, false]];
 		
 		// the consent's reads, the database's reads, the lock taken, the file changed
 		return $answer === ['none' => [1, 0, false, false], 'settings' => [2, 0, true, true], 'off' => [2, 0, true, true], 'on' => [2, 2, true, true],
-			'saved' => [2, 2, true, false]];
+			'saved' => [2, 2, true, false], 'writers' => $writers(3), 'writers-no-consent' => $writers(0)];
+	}
+	
+	/**
+	 * RULE: where the must-use directory is there but the web server cannot
+	 * write it, a request with the Shield on and no must-use file costs what
+	 * it costs without the check of whether its view of the active plugins
+	 * is out of date: the write fails as it always did, with no lock taken
+	 * and no database query; where the directory can be written, the same
+	 * request asks once under the lock and writes the file, or writes
+	 * nothing where the database no longer lists the plugin, and leaves no
+	 * temp file either way. Through php-cgi, the must-use directory behind a
+	 * wrapper that can make it read-only. Falsify: ask before the file can
+	 * be written — every request on such a site takes the lock and pays a
+	 * query; drop the check — a request that loaded the plugin before a
+	 * deactivation was saved writes the file back.
+	 */
+	public function aMustUseDirectoryThatCannotBeWrittenCostsNoLockAndNoQuery(): bool
+	{
+		$answer = json_decode($this->stage('mu-cost', $this->cgiBinary()), true);
+		
+		// the database's reads, the lock taken, the must-use file there, a temp left
+		return $answer === ['unwritable' => [0, false, false, false], 'writable' => [1, true, true, false], 'saved' => [1, true, false, false]];
 	}
 	
 	/**
@@ -901,14 +928,18 @@ class Shield extends Test
 	 * end of its request, where the database does not list the plugin, it
 	 * switches both off once more after a request switched them on, and the
 	 * must-use file goes only once a request that holds the consent's lock
-	 * has written it; where the database still lists the plugin, both stay.
-	 * Over a store whose consent throws at every read the must-use file goes
-	 * all the same and nothing throws. Falsify: remove the must-use file
-	 * first — a request between the two writes the file back over the
-	 * consent still on; remove it at the end without the lock — the file a
-	 * request was writing comes back after the removal; remove it only once
-	 * the consent is written — a store that throws keeps the must-use stage
-	 * judging after the deactivation.
+	 * has written it; where the consent was removed and that request writes
+	 * it on, the end writes it off once the request lets go; where the
+	 * database still lists the plugin, both stay. Over a store whose
+	 * consent throws at every read the must-use file goes all the same, only
+	 * once a request that holds the lock has written it, and nothing throws.
+	 * Falsify: remove the must-use file first — a request between the two
+	 * writes the file back over the consent still on; remove it at the end
+	 * without the lock — the file a request was writing comes back after
+	 * the removal; look for a removed consent without the lock — the one a
+	 * request was writing stays on; remove it only once the consent is
+	 * written — a store that throws keeps the must-use stage judging after
+	 * the deactivation.
 	 */
 	public function aDeactivationSwitchesTheLayersOffAndTheEndOfItsRequestAgain(): bool
 	{
@@ -916,7 +947,7 @@ class Shield extends Test
 		
 		// the hook: the consent on, the must-use file there, the file still there whenever the consent was read, the end hooked
 		return $answer === ['hook' => [false, false, true, 1], 'saved' => [false, false], 'listed' => [true, true], 'held' => [false, false],
-			'throwing' => [false, false, false]];
+			'held-no-consent' => [false, false], 'throwing' => [false, false, false], 'throwing-held' => false];
 	}
 	
 	/**
@@ -932,6 +963,38 @@ class Shield extends Test
 		$answer = json_decode($this->stage('deactivate-readonly', PHP_BINARY), true);
 		
 		return $answer === ['store' => '', 'unreadable' => true, 'size' => 0, 'mu' => false];
+	}
+	
+	/**
+	 * RULE: where the deactivation and the uninstall run in one process, as
+	 * `wp plugin uninstall --deactivate` runs them (the hook, WordPress's
+	 * save, uninstall.php, then the end of the request), the store keeps
+	 * the inert stub alone: the end of the request writes no consent and
+	 * makes no lock file where the uninstall removed them, and still removes
+	 * a must-use file a request wrote meanwhile. Falsify: write the consent
+	 * off at the end whatever is there — a consent file comes back; take the
+	 * lock for the must-use file all the same — its lock file comes back;
+	 * skip the must-use file where the store is gone — it stays.
+	 */
+	public function aDeactivationAndAnUninstallInOneProcessLeaveTheInertStubAlone(): bool
+	{
+		$answer = json_decode($this->stage('deactivate-uninstall', PHP_BINARY), true);
+		
+		return $answer === ['store' => [Prepend::STUB], 'inert' => true, 'mu' => false];
+	}
+	
+	/**
+	 * RULE: where no store directory can be named (no content directory, no
+	 * CODESAFE_STORE_DIR), a deactivation still removes the must-use file an
+	 * earlier sync wrote, and hooks nothing at the end of its request.
+	 * Falsify: return before the must-use file where there is no store — the
+	 * must-use stage keeps judging after the deactivation.
+	 */
+	public function aDeactivationWithNoStoreStillRemovesTheMustUseFile(): bool
+	{
+		$answer = json_decode($this->stage('deactivate-nostore', PHP_BINARY), true);
+		
+		return $answer === ['store' => ['', ''], 'mu' => [true, false], 'hooked' => 0];
 	}
 	
 	/**
@@ -1201,7 +1264,9 @@ class Shield extends Test
 		{
 			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
 		}
-		$command = $cgi ? [$binary, '-n', '-d', 'cgi.force_redirect=0'] : [$binary, '-d', 'opcache.enable_cli=0', $file];
+		// no OPcache: on Windows a php-cgi runs the code another php-cgi alive at that moment cached, and code cached while other functions
+		// were disabled calls the wrong ones
+		$command = $cgi ? [$binary, '-n', '-d', 'cgi.force_redirect=0', '-d', 'opcache.enable=0'] : [$binary, '-d', 'opcache.enable_cli=0', $file];
 		foreach($ini as $setting)
 		{
 			array_splice($command, 2, 0, ['-d', $setting]);

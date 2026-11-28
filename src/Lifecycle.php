@@ -16,7 +16,6 @@ use function delete_site_option;
 use function delete_transient;
 use function dirname;
 use function file_get_contents;
-use function file_put_contents;
 use function function_exists;
 use function get_option;
 use function get_sites;
@@ -185,7 +184,13 @@ final class Lifecycle
 	 * and the must-use file removed, each under the consent's lock, so a
 	 * request that ran the plugin after the hook and switched them on goes
 	 * first and is undone. Where it still lists it, the deactivation did not
-	 * happen and nothing changes. Never throws
+	 * happen and nothing changes. Where the consent file is gone, nothing is
+	 * written unless a request that held the lock wrote one meanwhile:
+	 * without it the early layers judge nothing, and an uninstall in the
+	 * same process (`wp plugin uninstall --deactivate`) removed the store.
+	 * Where the lock file is gone too, no request holds the lock: nothing is
+	 * waited for, and the must-use file goes without the lock, since taking
+	 * it would make the lock file again. Never throws
 	 */
 	public static function deactivated(
 		string $dir,
@@ -206,14 +211,30 @@ final class Lifecycle
 			{
 				return;
 			}
+			$there = static fn(string $name): bool => is_file($dir . DIRECTORY_SEPARATOR . $name);
 			try
 			{
-				self::disable($dir);
+				// the hook wrote the consent wherever the store can be written; if it is gone now, something removed it since (an
+				// uninstall). A request that checked the database before WordPress saved may hold the lock while it writes one: the
+				// file is looked for again once that request lets go
+				if($there(Prepend::CONSENT)
+					|| ($there(Prepend::CONSENT_LOCK) && Prepend::consentLocked($dir, static fn(): bool => $there(Prepend::CONSENT), Prepend::CONSENT_OFF_WAIT_MS)))
+				{
+					self::disable($dir);
+				}
 			}
 			finally
 			{
-				// a request that checked the database before WordPress saved and holds the lock writes the file first
-				Prepend::consentLocked($dir, self::removeMuPlugin(...), Prepend::CONSENT_OFF_WAIT_MS);
+				// a request that checked the database before WordPress saved and holds the lock writes the file first; without the
+				// lock file no request holds the lock
+				if($there(Prepend::CONSENT_LOCK))
+				{
+					Prepend::consentLocked($dir, self::removeMuPlugin(...), Prepend::CONSENT_OFF_WAIT_MS);
+				}
+				else
+				{
+					self::removeMuPlugin();
+				}
 			}
 		}
 		catch(Throwable)

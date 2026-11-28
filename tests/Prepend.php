@@ -2350,6 +2350,83 @@ class Prepend extends Test
 	}
 	
 	/**
+	 * RULE: a write that would switch the early layers on asks whether the
+	 * request's view of the active plugins is out of date only once its new
+	 * file is written beside the old one. Where the store or the must-use
+	 * directory cannot be written it asks nothing, and the must-use file
+	 * takes no lock: the write fails and the consent stays as it was. Where
+	 * they can be written it asks once for each. A refused write leaves no
+	 * temp file behind, and the consent as it was, also where the write
+	 * would have switched something off besides. Falsify: ask before the
+	 * temp is written — a store or a must-use directory that cannot be
+	 * written costs a query on every request, the must-use file a lock too;
+	 * keep the temp of a refused write — every refused request leaves a
+	 * file; treat a refused write as a failed one — the consent it would
+	 * have switched off is removed or emptied.
+	 */
+	public function aSwitchOnIsAskedAboutOnlyOnceItsFileIsWritten(): bool
+	{
+		$muDir = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		$consent = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		$lock = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT_LOCK;
+		$probe = StoreProbe::SCHEME . '://';
+		mkdir($muDir);
+		[$stale, $asked] = $this->staleAnswer();
+		// the temps left in the store and in the must-use directory
+		$temps = fn(): array => [...(glob($this->dir . DIRECTORY_SEPARATOR . '*.tmp*') ?: []), ...(glob($muDir . DIRECTORY_SEPARATOR . '*.tmp') ?: [])];
+		$registered = @stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		try
+		{
+			// the consent emptied in place, as a deactivation leaves it where the store cannot be written; both directories read-only
+			file_put_contents($consent, '');
+			if(is_file($lock))
+			{
+				unlink($lock);
+			}
+			StoreProbe::$readOnly = true;
+			$before = $asked();
+			$readOnly = [
+				BasePrepend::writeConsent($probe . $this->dir, self::ENFORCE, $stale(false)),
+				BasePrepend::ensureMuPlugin($this->dir, $probe . $muDir, $stale(false)),
+				$asked() - $before,
+				is_file($lock),
+				(string)file_get_contents($consent),
+			];
+			StoreProbe::$readOnly = false;
+			// the same where both can be written: asked once each, both written
+			$before = $asked();
+			$writable = [
+				BasePrepend::writeConsent($probe . $this->dir, self::ENFORCE, $stale(false)),
+				BasePrepend::ensureMuPlugin($this->dir, $probe . $muDir, $stale(false)) === $probe . $muDir . DIRECTORY_SEPARATOR . BasePrepend::MU_PLUGIN,
+				$asked() - $before,
+			];
+			// refused: a consent with blocking on and both boxes off, the write turning the watch on and blocking off; no must-use file
+			BasePrepend::writeConsent($this->dir, ['detect' => false, 'entries' => false] + self::ENFORCE);
+			BasePrepend::removeMuPlugin($muDir);
+			$kept = (string)file_get_contents($consent);
+			$before = $asked();
+			$refused = [
+				BasePrepend::writeConsent($this->dir, ['detect' => false, 'entries' => true, 'enforce' => false] + self::ENFORCE, $stale(true)),
+				BasePrepend::ensureMuPlugin($this->dir, $muDir, $stale(true)),
+				$asked() - $before,
+				(string)file_get_contents($consent) === $kept,
+				is_file($muDir . DIRECTORY_SEPARATOR . BasePrepend::MU_PLUGIN),
+				$temps(),
+			];
+		}
+		finally
+		{
+			StoreProbe::$readOnly = false;
+			if($registered)
+			{
+				stream_wrapper_unregister(StoreProbe::SCHEME);
+			}
+		}
+		
+		return $readOnly === [false, '', 0, false, ''] && $writable === [true, true, 2] && $refused === [false, '', 2, true, false, []];
+	}
+	
+	/**
 	 * A gate for writeConsent() and ensureMuPlugin(): a closure that answers
 	 * the given answer to whether the request is stale, how often one was
 	 * asked, and whether every one was asked while another could not take
@@ -3281,7 +3358,9 @@ class Prepend extends Test
 		{
 			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
 		}
-		$command = [$cgi, '-n', '-d', 'cgi.force_redirect=0', '-d', 'auto_prepend_file=' . $stub];
+		// no OPcache: on Windows a php-cgi runs the code another php-cgi alive at that moment cached, and code cached while other functions
+		// were disabled calls the wrong ones
+		$command = [$cgi, '-n', '-d', 'cgi.force_redirect=0', '-d', 'opcache.enable=0', '-d', 'auto_prepend_file=' . $stub];
 		foreach($ini as $setting)
 		{
 			$command[] = '-d';
