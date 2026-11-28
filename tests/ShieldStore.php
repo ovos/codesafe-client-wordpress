@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use Closure;
 use ErrorException;
 use Ovos\Codesafe\Lifecycle;
 use Ovos\Codesafe\Shield\Adapter;
@@ -20,8 +21,10 @@ use RuntimeException;
 use Tests\Files\StoreProbe;
 use Throwable;
 
+use function array_diff_key;
 use function array_fill;
 use function array_filter;
+use function array_map;
 use function array_pop;
 use function array_unique;
 use function array_values;
@@ -52,6 +55,7 @@ use function microtime;
 use function mkdir;
 use function preg_match;
 use function preg_match_all;
+use function preg_replace;
 use function proc_close;
 use function proc_open;
 use function property_exists;
@@ -80,6 +84,7 @@ use function var_export;
 
 use const DIRECTORY_SEPARATOR;
 use const LOCK_EX;
+use const LOCK_NB;
 use const LOCK_UN;
 use const PHP_BINARY;
 use const PHP_OS_FAMILY;
@@ -363,8 +368,9 @@ class ShieldStore extends Test
 	/**
 	 * RULE: where the rename fails every try, the temp goes first and the
 	 * body is written in place; on a store that cannot lock, in place
-	 * without the lock. Falsify: write in place under LOCK_EX alone — the
-	 * lockless store keeps the old consent.
+	 * without the lock. The same for the store's other files. Falsify: write
+	 * in place under LOCK_EX alone — the lockless store keeps the old
+	 * consent; keep the temp — every such write leaves a file behind.
 	 */
 	public function a8WhereTheRenameFailsTheBodyGoesInPlace(): bool
 	{
@@ -377,10 +383,12 @@ class ShieldStore extends Test
 			StoreProbe::$locks = false;
 			$unlocked = BasePrepend::writeConsent($dir, ['prefix' => 'two:'] + self::ENFORCE);
 			StoreProbe::$locks = true;
+			$seen = BasePrepend::write($dir . DIRECTORY_SEPARATOR . BasePrepend::SEEN, ['paths' => ['a.php' => ['n' => 1]], 'dropped' => 2]);
 			StoreProbe::$renames = true;
 			
-			return $locked && $unlocked
+			return $locked && $unlocked && $seen
 				&& (BasePrepend::consent($dir)['prefix'] ?? null) === 'two:'
+				&& (BasePrepend::read($real . DIRECTORY_SEPARATOR . BasePrepend::SEEN)['dropped'] ?? null) === 2
 				&& glob($real . DIRECTORY_SEPARATOR . '*.tmp.php') === [];
 		});
 	}
@@ -940,6 +948,228 @@ class ShieldStore extends Test
 		
 		return $written && $consent['detect'] === false && $consent['enforce'] === false && $took >= 1.0
 			&& $took < BasePrepend::CONSENT_OFF_WAIT_MS / 1000 && $again && $after['detect'] === false && $after['enforce'] === false;
+	}
+	
+	/**
+	 * RULE: a consent write holds the consent's lock only to read the file
+	 * again, ask whether the request is out of date and rename its new file
+	 * into place. The new file is written before the lock is taken; a refused
+	 * one is removed, and the store pruned (its ruleset looked for), after
+	 * the lock is let go. Only where another request changed the file after
+	 * the first read is the new file written again under the lock, for the
+	 * file as it reads then. Falsify: write the new file under the lock —
+	 * every request that wants to switch the layers on holds the lock while
+	 * its file is written and synced, and the end of a deactivation waits for
+	 * all of them; remove a refused one, or prune, under the lock — the same;
+	 * keep the first new file where the file changed — what the other request
+	 * wrote is lost.
+	 */
+	public function a10AConsentWriteHoldsItsLockOnlyToReadAgainAskAndRename(): bool
+	{
+		return $this->probed(function(string $dir): bool
+		{
+			$real = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+			$off = ['detect' => false, 'enforce' => false] + self::ENFORCE;
+			// the question, answered as given, written into the events where it is asked
+			$asked = static fn(bool $answer): Closure => static function() use ($answer): bool
+			{
+				StoreProbe::$events[] = 'asked';
+				
+				return $answer;
+			};
+			// what one write does to the store's files, in order, a temp named by its target's name
+			$events = static function(callable $write): array
+			{
+				StoreProbe::$events = [];
+				$write();
+				$seen = array_map(static fn(string $event): string => (string)preg_replace('~\.[0-9a-f]{16}\.tmp\.php~', '.tmp', $event), StoreProbe::$events);
+				StoreProbe::$events = null;
+				
+				return $seen;
+			};
+			BasePrepend::writeConsent($dir, $off);
+			// prune() looks for the ruleset the consent names before it removes any other
+			StoreProbe::$stats = self::RULES_NAME;
+			$on = $events(static fn(): bool => BasePrepend::writeConsent($dir, self::ENFORCE, $asked(false)));
+			$change = $events(static fn(): bool => BasePrepend::writeConsent($dir, ['prefix' => 'other:'] + self::ENFORCE, $asked(false)));
+			BasePrepend::writeConsent($dir, $off);
+			$refused = $events(static fn(): bool => BasePrepend::writeConsent($dir, self::ENFORCE, $asked(true)));
+			// another request names a login cookie after the first read
+			StoreProbe::$onRead[$real] = static function() use ($real, $off): void
+			{
+				StoreProbe::$onRead[$real] = static fn(): bool => BasePrepend::write($real, ['login_cookie' => 'wordpress_logged_in_x'] + $off + ['written_at' => time()]);
+			};
+			$again = $events(static fn(): bool => BasePrepend::writeConsent($dir, array_diff_key(self::ENFORCE, ['login_cookie' => true]), $asked(false)));
+			$consent = BasePrepend::consent($dir);
+			[$temp, $file, $lock, $rules] = ['shield-consent.php.tmp', BasePrepend::CONSENT, BasePrepend::CONSENT_LOCK, self::RULES_NAME];
+			
+			return $on === ["made $temp", "lock $lock", 'asked', "rename $temp $file", "unlock $lock", "stat $rules"]
+				&& $change === ["made $temp", "lock $lock", "rename $temp $file", "unlock $lock", "stat $rules"]
+				&& $refused === ["made $temp", "lock $lock", 'asked', "unlock $lock", "remove $temp"]
+				&& $again === ["made $temp", "lock $lock", "made $temp", 'asked', "rename $temp $file", "unlock $lock", "remove $temp", "stat $rules"]
+				&& $consent['detect'] === true && $consent['login_cookie'] === 'wordpress_logged_in_x' && glob($this->dir . DIRECTORY_SEPARATOR . '*.tmp*') === [];
+		});
+	}
+	
+	/**
+	 * RULE: where the store cannot be written, a request's consent write
+	 * takes no lock and asks nothing: its new file cannot be made, so the
+	 * write ends there, and a switch turned off still empties the consent. A
+	 * deactivation's write waits for the lock all the same: another process
+	 * that holds it and writes the boxes on before it lets go is waited for,
+	 * and the consent ends emptied. Falsify: take the lock before the new file
+	 * is written — every request on such a store takes the lock and waits
+	 * for whoever holds it; let the deactivation skip the lock too — the
+	 * other process's write lands after the deactivation's, and the layers
+	 * stay on.
+	 */
+	public function a10AStoreThatCannotBeWrittenCostsARequestNoLock(): bool
+	{
+		return $this->probed(function(string $dir): bool
+		{
+			$real = StoreProbe::real($dir);
+			$path = $real . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+			$asked = 0;
+			$stale = static function() use (&$asked): bool
+			{
+				$asked++;
+				
+				return false;
+			};
+			touch($real . DIRECTORY_SEPARATOR . BasePrepend::CONSENT_LOCK);
+			// the consent emptied, as a deactivation leaves it where the store cannot be written
+			file_put_contents($path, '');
+			StoreProbe::$readOnly = true;
+			StoreProbe::$events = [];
+			$on = BasePrepend::writeConsent($dir, self::ENFORCE, $stale);
+			$stillEmpty = (string)file_get_contents($path);
+			// detection switched off over a consent that is on: emptied in place
+			BasePrepend::writeConsent($real, self::ENFORCE);
+			$off = BasePrepend::writeConsent($dir, ['detect' => false] + self::ENFORCE, $stale);
+			$emptied = (string)file_get_contents($path);
+			$requests = StoreProbe::$events;
+			// the store can be written at the first read; under the lock the file has changed and the store cannot be written
+			StoreProbe::$readOnly = false;
+			BasePrepend::writeConsent($real, ['detect' => false] + self::ENFORCE);
+			StoreProbe::$onRead[$path] = static function() use ($path): void
+			{
+				StoreProbe::$onRead[$path] = static function() use ($path): void
+				{
+					BasePrepend::write($path, ['detect' => false, 'prefix' => 'other:'] + self::ENFORCE + ['written_at' => time()]);
+					StoreProbe::$readOnly = true;
+				};
+			};
+			$late = BasePrepend::writeConsent($dir, self::ENFORCE, $stale);
+			$lateKept = BasePrepend::consent($real)['prefix'] ?? null;
+			StoreProbe::$readOnly = false;
+			array_map('unlink', glob($real . DIRECTORY_SEPARATOR . '*.tmp*') ?: []);
+			StoreProbe::$readOnly = true;
+			// the deactivation, while another process holds the lock 300 ms and writes the boxes on before it lets go
+			BasePrepend::writeConsent($real, self::ENFORCE);
+			StoreProbe::$events = [];
+			$running = $this->consentRace([['role' => 'holder', 'hold_ms' => 300, 'consent' => true]]);
+			$this->heldElsewhere();
+			$disabled = Lifecycle::disable($dir);
+			$this->finished($running);
+			
+			return $on === false && $stillEmpty === '' && $off === false && $emptied === '' && $requests === [] && $asked === 0
+				&& $late === false && $lateKept === 'other:' && $disabled === false && in_array('lock ' . BasePrepend::CONSENT_LOCK, StoreProbe::$events, true)
+				&& (string)file_get_contents($path) === '';
+		});
+	}
+	
+	/**
+	 * RULE: a consent write that is allowed and then fails is a failed write,
+	 * not a refused one: where it turns off a switch the file has on, the
+	 * file goes. Here the write turns the watch on and blocking off, the
+	 * request is not out of date, and then the file can be neither replaced
+	 * nor written in place. Refused, the same write leaves the file as it
+	 * was. Falsify: count a write that asked the question as refused — a
+	 * failed write keeps on a switch the owner turned off.
+	 */
+	public function a10AWriteAllowedAndThenFailedIsAFailedWrite(): bool
+	{
+		return $this->probed(function(string $dir): bool
+		{
+			$path = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+			$blocking = ['detect' => false, 'entries' => false] + self::ENFORCE;
+			$wanted = ['entries' => true, 'enforce' => false] + $blocking;
+			BasePrepend::writeConsent($dir, $blocking);
+			$kept = (string)file_get_contents($path);
+			$refused = BasePrepend::writeConsent($dir, $wanted, static fn(): bool => true);
+			$same = (string)file_get_contents($path) === $kept;
+			$failed = BasePrepend::writeConsent($dir, $wanted, static function(): bool
+			{
+				// allowed, and from here on the file can be neither replaced nor written in place
+				StoreProbe::$renames = false;
+				StoreProbe::$rewrites = false;
+				
+				return false;
+			});
+			
+			return $refused === false && $same && $failed === false && is_file($path) === false && glob($this->dir . DIRECTORY_SEPARATOR . '*.tmp*') === [];
+		});
+	}
+	
+	/**
+	 * RULE: a write whose question throws leaves no temp file and the lock
+	 * free, and the throw goes on to the caller with the files as they were:
+	 * the consent's new file, written before the lock or again under it where
+	 * another request changed the file meanwhile, and the must-use file's;
+	 * replaceFile()'s temp also where its own gate throws. Falsify: remove the
+	 * temp only where the question answered — every request whose question
+	 * throws leaves a file behind until the store's sweep.
+	 */
+	public function a10AWriteWhoseQuestionThrowsLeavesNoTemp(): bool
+	{
+		return $this->probed(function(string $dir): bool
+		{
+			$real = StoreProbe::real($dir);
+			$path = $real . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+			$mu = $real . DIRECTORY_SEPARATOR . 'mu';
+			mkdir($mu);
+			$throws = static function(): bool
+			{
+				throw new RuntimeException('the question threw');
+			};
+			// the message of what the write threw
+			$threw = static function(callable $write): string
+			{
+				try
+				{
+					$write();
+				}
+				catch(RuntimeException $error)
+				{
+					return $error->getMessage();
+				}
+				
+				return 'no throw';
+			};
+			$off = ['detect' => false, 'entries' => false] + self::ENFORCE;
+			BasePrepend::writeConsent($dir, $off);
+			$kept = (string)file_get_contents($path);
+			$consent = $threw(static fn(): bool => BasePrepend::writeConsent($dir, self::ENFORCE, $throws));
+			$consentKept = (string)file_get_contents($path) === $kept;
+			// another request writes the file after the first read: a second new file is written under the lock
+			StoreProbe::$onRead[$path] = static function() use ($path, $off): void
+			{
+				StoreProbe::$onRead[$path] = static fn(): bool => BasePrepend::write($path, ['prefix' => 'other:'] + $off + ['written_at' => time()]);
+			};
+			$again = $threw(static fn(): bool => BasePrepend::writeConsent($dir, self::ENFORCE, $throws));
+			$mustUse = $threw(static fn(): string => BasePrepend::ensureMuPlugin($dir, $mu, $throws));
+			$file = $mu . DIRECTORY_SEPARATOR . 'kept.php';
+			file_put_contents($file, '<?php // kept');
+			$replaced = $threw(static fn(): bool => BasePrepend::replaceFile($file, '<?php // new', $throws));
+			$handle = fopen($real . DIRECTORY_SEPARATOR . BasePrepend::CONSENT_LOCK, 'c');
+			$free = flock($handle, LOCK_EX | LOCK_NB);
+			fclose($handle);
+			
+			return $consent === 'the question threw' && $consentKept && $again === 'the question threw' && BasePrepend::consent($dir)['prefix'] === 'other:'
+				&& $mustUse === 'the question threw' && is_file($mu . DIRECTORY_SEPARATOR . BasePrepend::MU_PLUGIN) === false
+				&& $replaced === 'the question threw' && (string)file_get_contents($file) === '<?php // kept'
+				&& [...(glob($real . DIRECTORY_SEPARATOR . '*.tmp*') ?: []), ...(glob($mu . DIRECTORY_SEPARATOR . '*.tmp') ?: [])] === [] && $free;
+		});
 	}
 	
 	/**
@@ -1583,6 +1813,10 @@ class ShieldStore extends Test
 			StoreProbe::$reads = [];
 			StoreProbe::$throws = '';
 			StoreProbe::$onRead = [];
+			StoreProbe::$readOnly = false;
+			StoreProbe::$rewrites = true;
+			StoreProbe::$events = null;
+			StoreProbe::$stats = '';
 		}
 	}
 	

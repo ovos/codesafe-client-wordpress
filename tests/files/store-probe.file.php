@@ -5,6 +5,7 @@ namespace Tests\Files;
 
 use RuntimeException;
 
+use function basename;
 use function fclose;
 use function feof;
 use function fflush;
@@ -30,6 +31,8 @@ use function substr;
 use function unlink;
 
 use const DIRECTORY_SEPARATOR;
+use const LOCK_NB;
+use const LOCK_UN;
 
 /**
  * A store directory reached through `ovos-probe://<path>`, for the store tests:
@@ -42,6 +45,10 @@ use const DIRECTORY_SEPARATOR;
  * process's work when a file is next opened to be read. Where $readOnly is
  * true the directories read as ones the web server cannot write: no file is
  * made, renamed or removed there, and one that is there is written in place.
+ * Where $rewrites is false a file that is there cannot be opened to be
+ * written. Where $events is a list, what happens to the files here is
+ * added to it in order, by file name: a file made, a lock taken or let go,
+ * a rename, a removal, and each stat of a file $stats names.
  *
  * Under tests/files/, so the runner never takes it for a test.
  */
@@ -72,6 +79,15 @@ class StoreProbe
 	
 	/** whether the directories here read as ones the web server cannot write, their files still its own */
 	public static bool $readOnly = false;
+	
+	/** whether a file that is there may be opened to be written */
+	public static bool $rewrites = true;
+	
+	/** @var ?list<string> where a list, `made <name>`, `lock <name>`, `unlock <name>`, `rename <from> <to>` and `remove <name>` in order */
+	public static ?array $events = null;
+	
+	/** part of a file name whose stats are added to $events too, as `stat <name>`; '' for none */
+	public static string $stats = '';
 	
 	/** @var resource|null set by PHP */
 	public $context;
@@ -120,12 +136,17 @@ class StoreProbe
 				$meanwhile();
 			}
 		}
+		$there = file_exists($this->real);
 		// a directory that cannot be written takes no new file
-		if(self::$readOnly && $reads === false && file_exists($this->real) === false)
+		if(self::$readOnly && $reads === false && $there === false)
 		{
 			return false;
 		}
-		if($reads && self::$torn > 0 && file_exists($this->real))
+		if(self::$rewrites === false && $reads === false && $there)
+		{
+			return false;
+		}
+		if($reads && self::$torn > 0 && $there)
 		{
 			self::$torn--;
 			$whole = (string)file_get_contents($this->real);
@@ -139,6 +160,10 @@ class StoreProbe
 			return false;
 		}
 		$this->handle = $handle;
+		if($there === false)
+		{
+			self::event('made ' . basename($this->real));
+		}
 		
 		return true;
 	}
@@ -229,7 +254,13 @@ class StoreProbe
 		if(self::$locks)
 		{
 			// PHP asks with no operation whether the stream locks at all
-			return $this->handle !== null && ($operation === 0 || flock($this->handle, $operation));
+			$locked = $this->handle !== null && ($operation === 0 || flock($this->handle, $operation));
+			if($locked && $operation !== 0)
+			{
+				self::event((($operation & ~LOCK_NB) === LOCK_UN ? 'unlock ' : 'lock ') . basename($this->real));
+			}
+			
+			return $locked;
 		}
 		// fails as a file system without locks fails it: a missing file's error, never "held by another" (EWOULDBLOCK)
 		@fopen($this->real . '.absent' . DIRECTORY_SEPARATOR . 'none', 'r');
@@ -247,6 +278,10 @@ class StoreProbe
 		{
 			throw new RuntimeException('the store threw on ' . $path);
 		}
+		if(self::$stats !== '' && str_contains($real, self::$stats))
+		{
+			self::event('stat ' . basename($real));
+		}
 		
 		$stat = file_exists($real) ? stat($real) : false;
 		if(self::$readOnly && is_dir($real))
@@ -262,7 +297,13 @@ class StoreProbe
 		string $path,
 	): bool
 	{
-		return self::$readOnly === false && @unlink(self::real($path));
+		$removed = self::$readOnly === false && @unlink(self::real($path));
+		if($removed)
+		{
+			self::event('remove ' . basename(self::real($path)));
+		}
+		
+		return $removed;
 	}
 	
 	public function rename(
@@ -270,6 +311,23 @@ class StoreProbe
 		string $to,
 	): bool
 	{
-		return self::$renames && self::$readOnly === false && @rename(self::real($from), self::real($to));
+		$renamed = self::$renames && self::$readOnly === false && @rename(self::real($from), self::real($to));
+		if($renamed)
+		{
+			self::event('rename ' . basename(self::real($from)) . ' ' . basename(self::real($to)));
+		}
+		
+		return $renamed;
+	}
+	
+	/** $what added to $events where that is a list */
+	protected static function event(
+		string $what,
+	): void
+	{
+		if(self::$events !== null)
+		{
+			self::$events[] = $what;
+		}
 	}
 }

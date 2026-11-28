@@ -759,14 +759,16 @@ nothing. Where it cannot tell (lists that name no plugin of this name, as when
 a filter or a must-use loader runs the plugin, or a list or the database that
 cannot be read) it writes as its settings say. It asks only once the new file
 is written beside the old one, so where the store or the must-use directory
-cannot be written a request asks nothing, and the must-use file takes no
-lock. A request with nothing to switch on asks nothing and reads the consent
-once. Each write of the consent, and a must-use file written where there is
-none, is decided under a lock
-(`shield-consent.lock`) on the file as read again: one request's waits for it
-add up to 0.2 seconds at most, each of the deactivation's writes waits up to
-2 seconds, and past the wait, or on a store that cannot lock, the write goes
-on without it. The writers at `init` that change one field add it to the
+cannot be written a request asks nothing and takes no lock. A request with
+nothing to switch on asks nothing and reads the consent once. Each write of
+the consent, and a must-use file written where there is none, is decided
+under a lock (`shield-consent.lock`), the consent on the file as read again.
+The new file is written before the lock is taken, so the lock is held only to
+read the consent again, ask and rename; where the consent changed in between,
+its new file is written again under the lock. One request's waits for the
+lock add up to 0.2 seconds at most, each of the deactivation's writes waits
+up to 2 seconds, also where the store cannot be written, and past the wait,
+or on a store that cannot lock, the write goes on without it. The writers at `init` that change one field add it to the
 consent as read under the lock. The consent has the fields it has in v1.0.3.
 What remains: until the end of the deactivating request, a request that still
 runs the plugin may switch the layers on again, and the end switches them off.
@@ -811,7 +813,12 @@ long as it is there — another directory's `php.ini` or `.user.ini` may still
 name it. The uninstall removes the stubs only when PHP's configuration
 names neither and can be read; while it names either, or cannot be read
 (WP-CLI), both stay, inert — another directory's configuration may name the
-other one.
+other one. Under traffic, requests that loaded the plugin before WordPress
+saved the deactivation and still run while the uninstall empties the store
+can write some of its files again: the directory with its `.htaccess` and
+`index.php`, the stub, a ruleset and the consent's lock file. Apart from the
+cases named above, such a request writes no consent and no must-use file, so
+the layers before WordPress judge nothing and these files do nothing.
 
 **The login cookie, checked before the other plugins.** Before WordPress the
 cookie cannot be checked: there is no database and no salt yet. The must-use
