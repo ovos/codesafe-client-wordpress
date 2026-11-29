@@ -336,8 +336,9 @@ class ShieldRest extends Test
 	
 	/**
 	 * RULE: every request the adapter settles tallies its evidence once, as
-	 * Kernel::handle() does — the counting's heartbeat (rule 0's entry) and
-	 * each vpatch's entry, match and authed — a held one only when it is
+	 * Kernel::handle() does — the counting's heartbeat (rule 0's entry, its
+	 * spared the same count) and each vpatch's entry, match, authed and
+	 * spared — a held one only when it is
 	 * settled, for the caller WordPress settled; a request an earlier layer
 	 * judged is tallied too, judged nothing and reported nothing. Falsify:
 	 * count and report by hand without tally() — no WordPress site sends a
@@ -371,13 +372,14 @@ class ShieldRest extends Test
 		$adapter->tallyRequest($request, $admin, '203.0.113.9', 'wp-json');
 		$early = $this->taken($store);
 		
+		// rules 21 and 22 test nothing beyond their route: neither ever counts a request spared
 		$entered = $this->counts(entry: 1);
 		
-		return $served === [0 => $entered, 21 => $entered, 22 => $entered]
+		return $served === [0 => $this->heartbeat(), 21 => $entered, 22 => $entered]
 			&& $whileHeld === []
-			&& $settled[0] === $entered && $settled[21] === $this->counts(block: 1, entry: 1, match: 1)
+			&& $settled[0] === $this->heartbeat() && $settled[21] === $this->counts(block: 1, entry: 1, match: 1)
 			&& $settled[22] === $this->counts(entry: 1, match: 1)
-			&& $early === [0 => $entered, 21 => $entered, 22 => $entered] && $reports === [];
+			&& $early === [0 => $this->heartbeat(), 21 => $entered, 22 => $entered] && $reports === [];
 	}
 	
 	/**
@@ -422,7 +424,7 @@ class ShieldRest extends Test
 			&& $atPluginsLoaded === [[], []] && $early === 'early' && $beforeServing === [[], []]
 			&& count($observed) === 1 && $observed[0][0] === Verdict::KIND_OBSERVE && $observed[0][2]['rule'] === 31
 			&& $observed[0][2]['authed'] === false
-			&& $observedHits === [0 => $this->counts(entry: 1), 31 => $this->counts(observe: 1, entry: 1, match: 1)]
+			&& $observedHits === [0 => $this->heartbeat(), 31 => $this->counts(observe: 1, entry: 1, match: 1)]
 			&& count($refusals) === 1 && $refusals[0][0] === Verdict::KIND_BLOCK && $refusals[0][2]['rule'] === 21
 			&& $refusals[0][2]['authed'] === false
 			&& $refusedHits[21] === $this->counts(block: 1, entry: 1, match: 1);
@@ -458,7 +460,7 @@ class ShieldRest extends Test
 		return $caller['known'] === false && $atPluginsLoaded === [[], []]
 			&& count($reports) === 1 && $reports[0][0] === Verdict::KIND_OBSERVE && $reports[0][2]['rule'] === 33
 			&& $reports[0][2]['authed'] === true
-			&& $hits === [0 => $this->counts(entry: 1), 31 => $this->counts(entry: 1), 33 => $this->counts(observe: 1, entry: 1, match: 1, authed: 1)];
+			&& $hits === [0 => $this->heartbeat(), 31 => $this->counts(entry: 1), 33 => $this->counts(observe: 1, entry: 1, match: 1, authed: 1)];
 	}
 	
 	/**
@@ -528,9 +530,9 @@ class ShieldRest extends Test
 		return $unknown['known'] === false && $atPluginsLoaded === [[], []]
 			&& count($guess) === 2 && $guess[0][0] === Verdict::KIND_OBSERVE && $guess[0][2]['rule'] === 37 && $guess[0][2]['authed'] === false
 			&& $guess[1][0] === Verdict::KIND_OBSERVE && $guess[1][2]['rule'] === 36 && $guess[1][2]['authed'] === false
-			&& $guessHits === [0 => $this->counts(entry: 1), 36 => $this->counts(observe: 1, entry: 1, match: 1), 37 => $this->counts(observe: 1, entry: 1, match: 1)]
+			&& $guessHits === [0 => $this->heartbeat(), 36 => $this->counts(observe: 1, entry: 1, match: 1), 37 => $this->counts(observe: 1, entry: 1, match: 1)]
 			&& count($signedIn) === 1 && $signedIn[0][2]['rule'] === 36 && $signedIn[0][2]['authed'] === true
-			&& $signedHits === [0 => $this->counts(entry: 1), 36 => $this->counts(observe: 1, entry: 1, match: 1, authed: 1), 37 => $this->counts(entry: 1)];
+			&& $signedHits === [0 => $this->heartbeat(), 36 => $this->counts(observe: 1, entry: 1, match: 1, authed: 1), 37 => $this->counts(entry: 1)];
 	}
 	
 	/**
@@ -623,7 +625,60 @@ class ShieldRest extends Test
 		$hits = $this->taken($store);
 		
 		return $atPluginsLoaded === [] && $reports === []
-			&& $hits === [0 => $this->counts(entry: 1), 31 => $this->counts(entry: 1, match: 1)];
+			&& $hits === [0 => $this->heartbeat(), 31 => $this->counts(entry: 1, match: 1)];
+	}
+	
+	/**
+	 * RULE: a held request a vpatch lets pass counts as spared as the rest of
+	 * its evidence counts: once, where WordPress has settled the caller, and
+	 * only for a rule that is for that caller — a token that signs no one in
+	 * is spared by the rules for anonymous callers, for those lacking
+	 * manage_options and for anyone; an administrator's token by the rule
+	 * for anyone alone, the other two reached and nothing more; an earlier
+	 * layer's request alike. Falsify: tally the held request at
+	 * plugins_loaded — its caller is unknown there, every rule counts it
+	 * spared then and once more when it is settled; or settle it for the
+	 * current user over the caller WordPress settled — the administrator's
+	 * request counts as spared by the rules not for them.
+	 */
+	public function aHeldRequestIsSparedOnceForTheCallerWordPressSettled(): bool
+	{
+		$request = [['HTTP_AUTHORIZATION' => 'Bearer x'] + $this->server(), [], ['x' => 'plain'], [], []];
+		$unknown = Adapter::caller($request[0], [], $request[2], false, true);
+		$anonymous = ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true];
+		$admin = ['authed' => true, 'user' => 'user:7', 'can' => static fn(string $capability): bool => true, 'nonce' => null, 'known' => true];
+		// what each rule tests beyond its route, which the honest body gives a value
+		$tested = [['target' => 'body:x', 'test' => 'contains', 'value' => 'evil']];
+		$reports = [];
+		$store = $this->store([$this->vpatch(61, 'observe', 'anonymous', tested: $tested), $this->vpatch(62, 'observe', 'lacks:manage_options', tested: $tested),
+			$this->vpatch(63, 'observe', 'anyone', tested: $tested)]);
+		$this->taken($store);
+		
+		// a token that signs no one in: settled as anonymous, the filter applied twice
+		$noOne = $this->adapter($reports, $store);
+		$noOne->judgeRequest($request, $unknown, '203.0.113.9', 'wp-json');
+		$atPluginsLoaded = $this->taken($store);
+		$noOne->judgeAgain(null, $anonymous);
+		$noOne->judgeAgain(null, $anonymous);
+		$noOneHits = $this->taken($store);
+		// an administrator's token
+		$signed = $this->adapter($reports, $store);
+		$signed->judgeRequest($request, $unknown, '203.0.113.9', 'wp-json');
+		$signed->judgeAgain(null, $admin);
+		$signedHits = $this->taken($store);
+		// an earlier layer judged it: its tally waits as well
+		$early = $this->adapter($reports, $store);
+		$early->tallyRequest($request, $unknown, '203.0.113.9', 'wp-json');
+		$earlyAtPluginsLoaded = $this->taken($store);
+		$early->judgeAgain(null, $admin);
+		$earlyHits = $this->taken($store);
+		
+		$spared = $this->counts(entry: 1, spared: 1);
+		
+		return $unknown['known'] === false && $atPluginsLoaded === [] && $earlyAtPluginsLoaded === [] && $reports === []
+			&& $noOneHits === [0 => $this->heartbeat(), 61 => $spared, 62 => $spared, 63 => $spared]
+			&& $signedHits === [0 => $this->heartbeat(), 61 => $this->counts(entry: 1), 62 => $this->counts(entry: 1), 63 => $spared]
+			&& $earlyHits === $signedHits;
 	}
 	
 	/**
@@ -731,16 +786,20 @@ class ShieldRest extends Test
 		return new Adapter($config, new Sender(new Config), $kernel);
 	}
 	
-	/** a virtual patch on the paths under $path, as the door serves one */
+	/**
+	 * a virtual patch on the paths under $path, as the door serves one, testing $tested beyond that entry point: one that tests
+	 * nothing more never counts a request spared
+	 */
 	protected function vpatch(
 		int $id,
 		string $mode,
 		string $who,
 		string $path = '/wp-json/fx/v1/',
+		array $tested = [],
 	): array
 	{
 		return ['id' => $id, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => $mode, 'expires_at' => null,
-			'who' => $who, 'conditions' => [['target' => 'path', 'test' => 'prefix', 'value' => $path]]];
+			'who' => $who, 'conditions' => [['target' => 'path', 'test' => 'prefix', 'value' => $path], ...$tested]];
 	}
 	
 	/** a store holding these rules and this threat section sealed, counting in APCu under a prefix of its own */
@@ -760,7 +819,7 @@ class ShieldRest extends Test
 	 * What the store counted since the last call, by rule — the minute the
 	 * tally ran in, and the one either side should the clock turn
 	 *
-	 * @return array<int, array{observe: int, block: int, entry: int, match: int, authed: int}>
+	 * @return array<int, array{observe: int, block: int, entry: int, match: int, authed: int, spared: int}>
 	 */
 	protected function taken(
 		Store $store,
@@ -802,9 +861,16 @@ class ShieldRest extends Test
 		int $entry = 0,
 		int $match = 0,
 		int $authed = 0,
+		int $spared = 0,
 	): array
 	{
-		return ['observe' => $observe, 'block' => $block, 'entry' => $entry, 'match' => $match, 'authed' => $authed];
+		return ['observe' => $observe, 'block' => $block, 'entry' => $entry, 'match' => $match, 'authed' => $authed, 'spared' => $spared];
+	}
+	
+	/** rule 0's counts for one request the counting ran on: its entry, and its spared, which the store copies off the entry to say the kernel counts spared requests (Store::takeHits()) */
+	protected function heartbeat(): array
+	{
+		return $this->counts(entry: 1, spared: 1);
 	}
 	
 	/** the request with Basic credentials as WordPress leaves them by plugins_loaded */

@@ -271,8 +271,13 @@ final class Adapter
 	
 	public const HEADER_RULE = 'X-Shield-Rule';
 	
-	/** the rollup field prefix of each outcome the kernel store counts: the verdicts, then a vpatch's evidence (Kernel::tallied()) */
-	public const HIT_FIELDS = ['so:' => 'observe', 'sb:' => 'block', 'se:' => 'entry', 'sm:' => 'match', 'sa:' => 'authed'];
+	/**
+	 * The rollup field prefix of each outcome the kernel store counts: the
+	 * verdicts, then a vpatch's evidence (Kernel::tallied()). Closed: an
+	 * outcome it does not name is not sent, and one the kernel does not count
+	 * sends nothing
+	 */
+	public const HIT_FIELDS = ['so:' => 'observe', 'sb:' => 'block', 'se:' => 'entry', 'sm:' => 'match', 'sa:' => 'authed', 'sp:' => 'spared'];
 	
 	/** what checking an application password needs of WordPress — all of it loaded by plugins_loaded */
 	protected const APPLICATION_PASSWORD_FUNCTIONS = ['wp_is_application_passwords_available',
@@ -1301,9 +1306,12 @@ final class Adapter
 	
 	/**
 	 * The rules' hits of one minute as rollup fields — `so:<id>` observed,
-	 * `sb:<id>` blocked — taken from the kernel store once, for the Rollup's
-	 * flush hook; nothing while the shield is not enabled, nor beside a
-	 * kernel too old for this adapter (tooOld())
+	 * `sb:<id>` blocked, and a vpatch's evidence: `se:<id>` reached,
+	 * `sm:<id>` matched, `sa:<id>` matched signed in, `sp:<id>` let through
+	 * by its test with the fields it tests sent (`sp:0` beside `se:0` says
+	 * the kernel counts them) — taken from the kernel store once, for the
+	 * Rollup's flush hook; nothing while the shield is not enabled, nor
+	 * beside a kernel too old for this adapter (tooOld())
 	 *
 	 * @return array<string, int>
 	 */
@@ -1315,8 +1323,24 @@ final class Adapter
 		{
 			return [];
 		}
+		
+		return self::hitFields($this->kernel()->store()->takeHits($minute));
+	}
+	
+	/**
+	 * The kernel store's taken hits ({rule id: {outcome: count}}) as rollup
+	 * fields by HIT_FIELDS: a zero, an outcome the row lacks and one the map
+	 * does not name send nothing
+	 *
+	 * @param array<int, array<string, int>> $hits
+	 * @return array<string, int>
+	 */
+	public static function hitFields(
+		array $hits,
+	): array
+	{
 		$fields = [];
-		foreach($this->kernel()->store()->takeHits($minute) as $id => $counts)
+		foreach($hits as $id => $counts)
 		{
 			foreach(self::HIT_FIELDS as $prefix => $outcome)
 			{

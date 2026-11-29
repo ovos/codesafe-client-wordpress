@@ -228,8 +228,9 @@ class Rollup
 	
 	/**
 	 * The Shield's per-minute hook (Shield\Adapter::hits): `so:<rule>` /
-	 * `sb:<rule>` fields the flush merges into the minute's counters before
-	 * the fragment is assembled; null = no shield
+	 * `sb:<rule>` fields, and a vpatch's evidence `se:` / `sm:` / `sa:` /
+	 * `sp:`, the flush merges into the minute's counters before the fragment
+	 * is assembled; null = no shield
 	 *
 	 * @var ?callable(int): array<string, int>
 	 */
@@ -814,7 +815,7 @@ class Rollup
 				$payload['authed'][substr($field, 2)] = $count;
 			}
 			// the Shield's per-rule hits (the kernel store's counters, merged in
-			// by the flush hook): two optional sections the console folds beside
+			// by the flush hook): optional sections the console folds beside
 			// the request counters — absent when no rule fired
 			elseif(substr($field, 0, 3) === 'so:')
 			{
@@ -836,6 +837,11 @@ class Rollup
 			elseif(substr($field, 0, 3) === 'sa:')
 			{
 				$payload['shield_authed'][substr($field, 3)] = $count;
+			}
+			// the requests its test let through with the fields it tests sent; `sp:0` beside `se:0` says the kernel counts them
+			elseif(substr($field, 0, 3) === 'sp:')
+			{
+				$payload['shield_spared'][substr($field, 3)] = $count;
 			}
 		}
 		

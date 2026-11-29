@@ -48,6 +48,7 @@ use function is_string;
 use function is_writable;
 use function json_decode;
 use function json_encode;
+use function ksort;
 use function md5;
 use function mkdir;
 use function preg_quote;
@@ -1099,6 +1100,55 @@ class Shield extends Test
 			&& ($assembled['shield_block'] ?? null) === ['203' => 1]
 			&& ($assembled['shield_entry'] ?? null) === ['203' => 9] && ($assembled['shield_match'] ?? null) === ['203' => 5]
 			&& ($assembled['shield_authed'] ?? null) === ['203' => 2];
+	}
+	
+	/**
+	 * RULE: the hook's `sp:<id>` fields ride as the shield_spared section,
+	 * the heartbeat's twin `sp:0` with them, and land in no other section; a
+	 * hook without them (a kernel that does not count it) ships no
+	 * shield_spared. Falsify: drop the `sp:` branch — the count goes nowhere
+	 * and codesafe reads the site as one that does not count.
+	 */
+	public function rollupCarriesTheSparedCountAsItsOwnSection(): bool
+	{
+		$assembled = Rollup::assemble(29833333, Rollup::withExtra(['requests' => 3], static fn(int $minute): array => ['se:0' => 3, 'sp:0' => 3,
+			'se:203' => 9, 'sm:203' => 2, 'sp:203' => 4], 29833333));
+		$older = Rollup::assemble(29833333, Rollup::withExtra(['requests' => 3], static fn(int $minute): array => ['se:0' => 3,
+			'se:203' => 9, 'sm:203' => 2], 29833333));
+		
+		return ($assembled['shield_spared'] ?? null) === [0 => 3, 203 => 4]
+			&& ($assembled['shield_entry'] ?? null) === [0 => 3, 203 => 9] && ($assembled['shield_match'] ?? null) === [203 => 2]
+			&& $assembled['status'] === [] && $assembled['routes'] === [] && $assembled['authed'] === [] && $assembled['requests'] === 3
+			&& isset($older['shield_spared']) === false && ($older['shield_entry'] ?? null) === [0 => 3, 203 => 9];
+	}
+	
+	/**
+	 * RULE: a rule's spared requests leave as `sp:<id>`, the heartbeat's
+	 * twin as `sp:0` beside `se:0`; a row without `spared` (an older kernel,
+	 * another plugin's copy loaded first) sends no such field and raises no
+	 * notice, and an outcome HIT_FIELDS does not name (a newer kernel's) is
+	 * dropped. Falsify: leave `sp:` out of HIT_FIELDS — the site never sends
+	 * the count and no rule earns its block by evidence.
+	 */
+	public function theSparedCountLeavesAsItsFieldAndAKernelWithoutItSendsNone(): bool
+	{
+		$counting = Adapter::hitFields([
+			0 => ['observe' => 0, 'block' => 0, 'entry' => 7, 'match' => 0, 'authed' => 0, 'spared' => 7],
+			6 => ['observe' => 0, 'block' => 0, 'entry' => 5, 'match' => 1, 'authed' => 0, 'spared' => 3],
+			8 => ['observe' => 1, 'block' => 0, 'entry' => 2, 'match' => 0, 'authed' => 0, 'spared' => 0],
+		]);
+		ksort($counting);
+		$older = Adapter::hitFields([
+			0 => ['observe' => 0, 'block' => 0, 'entry' => 7, 'match' => 0, 'authed' => 0],
+			6 => ['observe' => 0, 'block' => 0, 'entry' => 5, 'match' => 1, 'authed' => 0],
+		]);
+		ksort($older);
+		$newer = Adapter::hitFields([6 => ['entry' => 5, 'spared' => 3, 'later' => 9]]);
+		
+		return $counting === ['se:0' => 7, 'se:6' => 5, 'se:8' => 2, 'sm:6' => 1, 'so:8' => 1, 'sp:0' => 7, 'sp:6' => 3]
+			&& $older === ['se:0' => 7, 'se:6' => 5, 'sm:6' => 1]
+			&& $newer === ['se:6' => 5, 'sp:6' => 3]
+			&& Adapter::hitFields([]) === [];
 	}
 	
 	/**

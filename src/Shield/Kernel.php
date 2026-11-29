@@ -115,12 +115,16 @@ declare(strict_types=1);
  * its own count regardless.
  * Every vpatch a request reaches is counted per minute beside the hits,
  * whether or not it decided the verdict: `entry` (its selecting entries
- * held, Ruleset::selects()), `match` (it held, who included) and `authed`
- * (a match by a caller signed in or one the host cannot tell) — the
- * evidence codesafe reads an observing rule by. Every request the counting
- * ran on is also an `entry` of rule 0 (HEARTBEAT): against the site's
- * request count it tells codesafe this site counts, so a vpatch's zero is
- * a zero and not a site that cannot say.
+ * held, Ruleset::selects()), `match` (it held, who included), `authed`
+ * (a match by a caller signed in or one the host cannot tell) and `spared`
+ * (it let the request pass, the request read whole, from a caller it is
+ * for, every condition it tests beyond its entry point given a value that
+ * is not empty: Kernel::tallied()) — the evidence codesafe reads an
+ * observing rule by. Every request the counting ran on is also an `entry`
+ * of rule 0 (HEARTBEAT): against the site's request count it tells
+ * codesafe this site counts, so a vpatch's zero is a zero and not a site
+ * that cannot say; its `spared` is its `entry` (Store::takeHits()), which
+ * tells codesafe this kernel counts `spared`.
  *
  * Threat addresses (kind `threat`, served to a kernel that names it): a
  * `threats` section beside the rules — `{mode, pass, pass_exact,
@@ -600,6 +604,20 @@ final class Facts
 	/** what a value the host's filter judges (unsafe_html) costs the budget: wp_kses_post() takes 2 to 33 µs where a literal test takes one */
 	public const HOST_TEST_WEIGHT = 32;
 	
+	/**
+	 * what the count of a spared request may decode of its own over the
+	 * request, in what the steps read (spendSpared()): judging decoded no
+	 * more of a field than the conditions it reached, and the count reads
+	 * what that kept for free (Kernel::decodedCounted()). A raw value past it
+	 * is never decoded for the count, and what the count decodes on a request
+	 * costs about 0.25 ms at most, in either twin: a WordPress shortcode step
+	 * over 1 KB of markup
+	 */
+	public const SPARED_DECODE_BUDGET = 1024;
+	
+	/** what each value a step reads costs SPARED_DECODE_BUDGET beside its bytes: the Node twin's JSON step takes up to about 11 µs to refuse one */
+	public const SPARED_STEP_COST = 64;
+	
 	/** the budget spent so far (spend()); a sub-request's and a copy's is its request's */
 	protected int $spent = 0;
 	
@@ -611,6 +629,9 @@ final class Facts
 	
 	/** the same, spent by the spellings and path readings beyond the URI decoded whole (spendRegex()'s $extra) */
 	protected int $regexExtraSpent = 0;
+	
+	/** what the count decoded of its own so far (spendSpared()); a sub-request's and a copy's is its request's */
+	protected int $sparedSpent = 0;
 	
 	/** @var array<string, mixed> what was computed once for this request (kept()): what judge() read, tally() reads again for free */
 	protected array $kept = [];
@@ -856,6 +877,27 @@ final class Facts
 		return self::FILE_BUDGET - ($this->root ?? $this)->fileSpent;
 	}
 	
+	/** whether what the count may decode of its own still covers this cost, which is spent only then (SPARED_DECODE_BUDGET) */
+	public function spendSpared(
+		int $cost,
+	): bool
+	{
+		$root = $this->root ?? $this;
+		if($cost > self::SPARED_DECODE_BUDGET - $root->sparedSpent)
+		{
+			return false;
+		}
+		$root->sparedSpent+= $cost;
+		
+		return true;
+	}
+	
+	/** what the count may still decode of its own (spendSpared()) */
+	public function sparedRemaining(): int
+	{
+		return self::SPARED_DECODE_BUDGET - ($this->root ?? $this)->sparedSpent;
+	}
+	
 	/**
 	 * Whether a quantified regex may read a value of these weighted bytes
 	 * whole without the JIT, which are spent only then: against
@@ -944,6 +986,14 @@ final class Facts
 	): mixed
 	{
 		return ($this->root ?? $this)->kept($key, $compute);
+	}
+	
+	/** whether keptShared() holds a value under a key, never computing one */
+	public function hasShared(
+		string $key,
+	): bool
+	{
+		return array_key_exists($key, ($this->root ?? $this)->kept);
 	}
 	
 	/** this request's JSON body as a copy's reader hands it over (withPlatforms()): past the cap it is unread there too */
@@ -1783,8 +1833,12 @@ final class Facts
 	 */
 	public function path(): string
 	{
-		// a raw `?` or `#` ends it, as nginx ends it: decodeUri() keeps an encoded one as `%3F` or `%23`, a character of its segment
-		return self::normalPath(substr($this->uri, 0, strcspn($this->uri, '?#')));
+		// read once per request: every path condition of every rule reads it, and a long URI costs its length each time
+		return $this->kept('path', function(): string
+		{
+			// a raw `?` or `#` ends it, as nginx ends it: decodeUri() keeps an encoded one as `%3F` or `%23`, a character of its segment
+			return self::normalPath(substr($this->uri, 0, strcspn($this->uri, '?#')));
+		});
 	}
 	
 	/**
@@ -1799,10 +1853,13 @@ final class Facts
 	 */
 	public function paths(): array
 	{
-		$first = $this->pathResolvedFirst();
-		
-		// the first `?` of the URI as read is the raw one: decodeUri() keeps an encoded one as `%3F`
-		return array_values(array_unique([$this->path(), self::normalPath(explode('?', $this->uri, 2)[0]), ...($first === '' ? [] : [$first])]));
+		return $this->kept('paths', function(): array
+		{
+			$first = $this->pathResolvedFirst();
+			
+			// the first `?` of the URI as read is the raw one: decodeUri() keeps an encoded one as `%3F`
+			return array_values(array_unique([$this->path(), self::normalPath(explode('?', $this->uri, 2)[0]), ...($first === '' ? [] : [$first])]));
+		});
 	}
 	
 	/**
@@ -1816,19 +1873,24 @@ final class Facts
 	 */
 	public function pathResolvedFirst(): string
 	{
-		if($this->sentUri === null)
+		$sent = $this->sentUri;
+		if($sent === null)
 		{
 			return '';
 		}
-		$raw = self::originForm($this->sentUri);
-		// the path ends at the raw `?`; Apache refuses a raw `#`
-		$path = substr($raw, 0, strcspn($raw, '?#'));
-		// letters, digits, `-`, `.`, `_` and `~`: Apache decodes these alone before it resolves the dot segments
-		$path = (string)preg_replace_callback('~%(?:2[DEde]|3[0-9]|4[1-9A-Fa-f]|5[0-9Aa]|5[Ff]|6[1-9A-Fa-f]|7[0-9Aa]|7[Ee])~',
-			static fn(array $match): string => rawurldecode($match[0]), $path);
 		
-		// escaped once more, an encoded `?` or `#` decodes back to `%3F` or `%23`, as decodeUri() keeps it
-		return self::decodeOnce(str_ireplace(['%3F', '%23'], ['%253F', '%2523'], self::normalPath($path)));
+		return $this->kept('pathResolvedFirst', static function() use ($sent): string
+		{
+			$raw = self::originForm($sent);
+			// the path ends at the raw `?`; Apache refuses a raw `#`
+			$path = substr($raw, 0, strcspn($raw, '?#'));
+			// letters, digits, `-`, `.`, `_` and `~`: Apache decodes these alone before it resolves the dot segments
+			$path = (string)preg_replace_callback('~%(?:2[DEde]|3[0-9]|4[1-9A-Fa-f]|5[0-9Aa]|5[Ff]|6[1-9A-Fa-f]|7[0-9Aa]|7[Ee])~',
+				static fn(array $match): string => rawurldecode($match[0]), $path);
+			
+			// escaped once more, an encoded `?` or `#` decodes back to `%3F` or `%23`, as decodeUri() keeps it
+			return self::decodeOnce(str_ireplace(['%3F', '%23'], ['%253F', '%2523'], self::normalPath($path)));
+		});
 	}
 	
 	/** whether a raw `#` stands in the path, before the query: an honest client never sends one, and servers read it apart */
@@ -1871,7 +1933,7 @@ final class Facts
 	 */
 	public function wholePaths(): array
 	{
-		return array_values(array_unique([...$this->cutPaths(), self::normalPath($this->wholeReadings()[1])]));
+		return $this->kept('wholePaths', fn(): array => array_values(array_unique([...$this->cutPaths(), self::normalPath($this->wholeReadings()[1])])));
 	}
 	
 	/**
@@ -1884,9 +1946,12 @@ final class Facts
 	 */
 	public function cutPaths(): array
 	{
-		$cut = self::normalPath(explode('?', $this->wholeReadings()[0], 2)[0]);
-		
-		return array_values(array_unique([$cut, self::scriptOf($cut)]));
+		return $this->kept('cutPaths', function(): array
+		{
+			$cut = self::normalPath(explode('?', $this->wholeReadings()[0], 2)[0]);
+			
+			return array_values(array_unique([$cut, self::scriptOf($cut)]));
+		});
 	}
 	
 	/**
@@ -1898,14 +1963,17 @@ final class Facts
 	 */
 	protected function wholeReadings(): array
 	{
-		if($this->sentUri !== null)
+		return $this->kept('wholeReadings', function(): array
 		{
-			return [self::decodeOnce($this->sentUri), self::decodeOnce(explode('?', self::originForm($this->sentUri), 2)[0])];
-		}
-		// the path up to the raw `?`: the first `?` of the URI as read is the raw one
-		$info = str_replace(['%3F', '%23'], ['?', '#'], explode('?', $this->uri, 2)[0]);
-		
-		return [$info, $info];
+			if($this->sentUri !== null)
+			{
+				return [self::decodeOnce($this->sentUri), self::decodeOnce(explode('?', self::originForm($this->sentUri), 2)[0])];
+			}
+			// the path up to the raw `?`: the first `?` of the URI as read is the raw one
+			$info = str_replace(['%3F', '%23'], ['?', '#'], explode('?', $this->uri, 2)[0]);
+			
+			return [$info, $info];
+		});
 	}
 	
 	/**
@@ -5944,9 +6012,12 @@ final class Store
 	/**
 	 * A minute's counters, taken (fetched and deleted) for the fragment that
 	 * ships them: [rule id => [outcome => n]], the verdicts (observe, block)
-	 * and a vpatch's evidence (entry, match, authed — Kernel::tallied())
+	 * and a vpatch's evidence (entry, match, authed, spared —
+	 * Kernel::tallied()); the heartbeat's `spared` is its `entry`, so a
+	 * kernel that counts `spared` says so with the count its zeros are
+	 * weighed against
 	 *
-	 * @return array<int, array{observe: int, block: int, entry: int, match: int, authed: int}>
+	 * @return array<int, array{observe: int, block: int, entry: int, match: int, authed: int, spared: int}>
 	 */
 	public function takeHits(
 		int $minute,
@@ -5964,12 +6035,17 @@ final class Store
 			// the key's tail is `<rule id>:<outcome>`
 			[$ruleId, $outcome] = explode(':', substr($key, strlen($head)), 2) + [1 => ''];
 			$id = (int)$ruleId;
-			$hits[$id] ??= ['observe' => 0, 'block' => 0, 'entry' => 0, 'match' => 0, 'authed' => 0];
+			$hits[$id] ??= ['observe' => 0, 'block' => 0, 'entry' => 0, 'match' => 0, 'authed' => 0, 'spared' => 0];
 			if(isset($hits[$id][$outcome]))
 			{
 				$hits[$id][$outcome] += (int)$entry['value'];
 			}
 			apcu_delete($key);
+		}
+		// copied here, not counted per request: one more field a minute, no work a request
+		if(isset($hits[Kernel::HEARTBEAT]))
+		{
+			$hits[Kernel::HEARTBEAT]['spared'] = $hits[Kernel::HEARTBEAT]['entry'];
 		}
 		
 		return $hits;
@@ -6953,9 +7029,9 @@ final class Kernel
 	 * With $counted — what an earlier reading of the same request counted,
 	 * rule id => outcomes — only the vpatches naming a module's handler
 	 * (Ruleset::framed()) are tallied, for a handler the host's app matched
-	 * (routed()), each outcome not counted already, and the heartbeat is not
-	 * counted again: one request is one count. What was counted, by rule id;
-	 * never fails the request
+	 * (routed()), each outcome not counted already, `spared` not for a rule
+	 * it matched, and the heartbeat is not counted again: one request is one
+	 * count. What was counted, by rule id; never fails the request
 	 *
 	 * @param ?array<int, list<string>> $counted
 	 * @return array<int, list<string>>
@@ -7000,6 +7076,8 @@ final class Kernel
 			}
 			foreach(self::tallied($rules, $facts) as $id => $counts)
 			{
+				// a request an earlier reading matched is no request its rule let pass
+				$counts['spared'] = $counts['spared'] && in_array('match', $counted[$id] ?? [], true) === false;
 				foreach($counts as $outcome => $on)
 				{
 					if($on && in_array($outcome, $counted[$id] ?? [], true) === false)
@@ -7022,14 +7100,16 @@ final class Kernel
 	 * What a request did to each vpatch, whether or not it decided the
 	 * verdict: rule id => entry (every selecting entry held, Ruleset::selects();
 	 * never for a rule with none), match (the rule held, who included,
-	 * answered or not) and authed (a match by a caller signed in or one the
+	 * answered or not), authed (a match by a caller signed in or one the
 	 * host cannot tell, who may be: the caller the rule was judged as,
-	 * callerOf()) — for the rules it reached or matched. A
-	 * request counts once with its sub-requests (a batch's); sub-requests the
-	 * kernel could not read match what they may have reached (reaches()),
-	 * never as an entry
+	 * callerOf()) and spared (no match, no hold on what was not read whole,
+	 * and the request or a sub-request met the entry point read whole and
+	 * passed with what the rule tests in it: spared()) — for the rules it
+	 * reached, matched or spared. A request counts once with its
+	 * sub-requests (a batch's); sub-requests the kernel could not read match
+	 * what they may have reached (reaches()), never as an entry
 	 *
-	 * @return array<int, array{entry: bool, match: bool, authed: bool}>
+	 * @return array<int, array{entry: bool, match: bool, authed: bool, spared: bool}>
 	 */
 	public static function tallied(
 		array $rules,
@@ -7045,44 +7125,195 @@ final class Kernel
 			{
 				continue;
 			}
-			$selecting = array_filter((array)($rule['conditions'] ?? []), static fn(mixed $entry): bool => Ruleset::selects((array)$entry, $facts->platforms));
+			$conditions = (array)($rule['conditions'] ?? []);
+			$selecting = array_filter($conditions, static fn(mixed $entry): bool => Ruleset::selects((array)$entry, $facts->platforms));
+			// what the rule tests beyond its entry point: a rule without any is never spared
+			$tested = array_values(array_diff_key($conditions, $selecting));
 			// a method condition reads as patched() reads it for this rule
 			$handled = self::namesHandler($rule, $facts);
 			$entry = false;
 			$matched = null;
+			$spared = false;
+			// whether the rule held a request on what was not read whole: a verdict, so nothing it let pass
+			$heldUnread = false;
 			foreach($requests as $request)
 			{
 				// the entry point first: a request that misses it cannot match
+				$whole = true;
 				foreach($selecting as $condition)
 				{
-					if(self::held((array)$condition, $request, $handled) === null)
+					$met = self::held((array)$condition, $request, $handled);
+					if($met === null)
 					{
 						continue 2;
 					}
+					// met only by what the kernel did not read: no request the rule is known to have passed at its entry point
+					$whole = $whole && ($met['unread'] ?? false) === false;
 				}
 				$hit = self::patched($rule, $request);
 				// held on what was not read whole: neither honest traffic at the entry point nor a match as far as anyone knows
 				if($hit !== null && ($hit['unread'] ?? false))
 				{
+					$heldUnread = true;
+					
 					continue;
 				}
 				$entry = $entry || $selecting !== [];
 				// the caller the rule was judged as says whether it was signed in
 				$matched ??= $hit === null ? null : self::callerOf($rule, $request);
+				// asked once a request passed: one spared request or sub-request is the HTTP request's one count
+				$spared = $spared || ($hit === null && $whole && $tested !== [] && self::spared($rule, $tested, $request, $handled));
 			}
 			// held as judge() holds it: whose request it is says whether it was signed in
 			if($matched === null && self::reaches($rule, $facts, $unread))
 			{
 				$matched = self::callerOf($rule, $facts);
 			}
-			if($entry || $matched !== null)
+			// a request the rule matched or held anywhere in it is no request it let pass
+			$spared = $spared && $matched === null && $heldUnread === false;
+			if($entry || $matched !== null || $spared)
 			{
 				$tally[(int)$rule['id']] = ['entry' => $entry, 'match' => $matched !== null,
-					'authed' => $matched !== null && ($matched->authed || $matched->callerKnown === false)];
+					'authed' => $matched !== null && ($matched->authed || $matched->callerKnown === false), 'spared' => $spared];
 			}
 		}
 		
 		return $tally;
+	}
+	
+	/**
+	 * Whether a request a vpatch let pass speaks for what it tests (tallied()):
+	 * the rule is for the caller it was judged as (callerOf()) — a caller its
+	 * `who` lets pass says nothing of what it does to those it is for — and
+	 * every entry it tests beyond its entry point ($tested) was given a value
+	 * to judge (given()). It runs no test and no host check (its who is the
+	 * answer patched() had), spends none of the budgets judging reads and
+	 * reads no upload's bytes, so no verdict judged after it can differ
+	 *
+	 * @param list<mixed> $tested
+	 */
+	protected static function spared(
+		array $rule,
+		array $tested,
+		Facts $facts,
+		bool $handled,
+	): bool
+	{
+		$caller = self::callerOf($rule, $facts);
+		if(self::whoAnswer((string)($rule['who'] ?? ''), $caller) === null)
+		{
+			return false;
+		}
+		$stepped = [];
+		foreach($tested as $entry)
+		{
+			$entry = (array)$entry;
+			// an entry that decodes is asked last: one not given before it ends the count without decoding
+			if(self::stepped($entry))
+			{
+				$stepped[] = $entry;
+			}
+			else if(self::given($entry, $caller, $handled) === false)
+			{
+				return false;
+			}
+		}
+		foreach($stepped as $entry)
+		{
+			if(self::given($entry, $caller, $handled) === false)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/** whether an entry has decode steps: a plain condition its own, a group any member's */
+	protected static function stepped(
+		array $entry,
+	): bool
+	{
+		foreach(isset($entry[Ruleset::GROUP_ANY]) ? (array)$entry[Ruleset::GROUP_ANY] : [$entry] as $member)
+		{
+			if((((array)$member)['decode'] ?? []) !== [])
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * Whether a tested entry was given something to judge (spared()): a plain
+	 * condition a value that is not '', after its decode steps — the values
+	 * patched() decoded, else decoded within the count's own bound
+	 * (decodedCounted()) — an upload test a file that is there (uploaded()),
+	 * its bytes never read; a group one member that does not select, as it
+	 * names one payload in two places. A target the kernel did not read
+	 * whole — a JSON body past Facts::JSON_CAP, a form past Facts::FORM_CAP,
+	 * a module's target past its bounds, a value a decode step cut or the
+	 * count could not decode — gives nothing
+	 */
+	protected static function given(
+		array $entry,
+		Facts $facts,
+		bool $handled,
+	): bool
+	{
+		if(isset($entry[Ruleset::GROUP_ANY]))
+		{
+			foreach((array)$entry[Ruleset::GROUP_ANY] as $member)
+			{
+				// a member that selects names where a request goes, not what it carries
+				if(Ruleset::selects((array)$member, $facts->platforms) === false && self::given((array)$member, $facts, $handled))
+				{
+					return true;
+				}
+			}
+			
+			return false;
+		}
+		$target = (string)($entry['target'] ?? '');
+		if(str_starts_with($target, 'file-content:'))
+		{
+			return self::uploaded($facts, substr($target, strlen('file-content:')));
+		}
+		try
+		{
+			if((str_starts_with($target, 'json:') && $facts->jsonUnread()) || (self::readsForm($target) && $facts->formUnread()) || self::moduleUnread($target, $facts))
+			{
+				return false;
+			}
+			$steps = (array)($entry['decode'] ?? []);
+			$given = false;
+			// read once per request for the count, as the Node twin does: several rules may test one field
+			foreach($facts->kept('given:' . ($handled ? 1 : 0) . "\0" . $target, static fn(): array => self::values($target, $facts, $handled)) as $value)
+			{
+				[$decoded, $cut] = $steps === [] ? [[$value], false] : self::decodedCounted($value, $steps, $facts);
+				// a value a step read only part of may hold what the rest would have been judged by
+				if($cut)
+				{
+					return false;
+				}
+				foreach($given ? [] : $decoded as $one)
+				{
+					$given = $one !== '';
+					if($given)
+					{
+						break;
+					}
+				}
+			}
+			
+			return $given;
+		}
+		catch(Throwable)
+		{
+			// a module that throws reading a target gives nothing, and costs the request none of its other counts
+			return false;
+		}
 	}
 	
 	/**
@@ -8338,7 +8569,8 @@ final class Kernel
 		$platform = Ruleset::targetOf($target, $facts->platforms);
 		if($platform !== null)
 		{
-			return $platform->values($target, $facts);
+			// read once per request: WordPress's routes are read off every spelling of the URI, for each rule that names one
+			return $facts->kept('values:' . $platform->name() . "\0" . $target, static fn(): array => $platform->values($target, $facts));
 		}
 		[$prefix, $name] = explode(':', $target, 2) + [1 => ''];
 		// Facts::$headers is keyed by lowercase name
@@ -8380,17 +8612,21 @@ final class Kernel
 		bool $server,
 	): array
 	{
-		// a script reached with PATH_INFO behind it is that script too; every reading a server may run counts, path() first
-		$paths = [];
-		foreach($facts->paths() as $path)
+		// read once per request: each path condition of each rule asks again
+		return $facts->kept($server ? 'pathValues:server' : 'pathValues', static function() use ($facts, $server): array
 		{
-			$paths[] = $path;
-			$paths[] = Facts::scriptOf($path);
-		}
-		$ran = $server ? self::ranScript($facts) : '';
-		
-		// a payload in the path is read in the spelling PHP hands the app too
-		return array_values(array_unique([...$paths, ...($ran === '' ? [] : [$ran]), ...$facts->wholePaths()]));
+			// a script reached with PATH_INFO behind it is that script too; every reading a server may run counts, path() first
+			$paths = [];
+			foreach($facts->paths() as $path)
+			{
+				$paths[] = $path;
+				$paths[] = Facts::scriptOf($path);
+			}
+			$ran = $server ? self::ranScript($facts) : '';
+			
+			// a payload in the path is read in the spelling PHP hands the app too
+			return array_values(array_unique([...$paths, ...($ran === '' ? [] : [$ran]), ...$facts->wholePaths()]));
+		});
 	}
 	
 	/**
@@ -8696,35 +8932,99 @@ final class Kernel
 	 * reads them — a batch's thousand sub-requests carrying one value decode
 	 * it once — built no further than the budget left, and no more of it
 	 * handed over than the condition may test: the one value built past the
-	 * limit is the sign of the cut, never a value read
+	 * limit is the sign of the cut, never a value read. A decode kept marks
+	 * its value's length too (decodedLength()), which the count asks before
+	 * it hashes a long value. $meter is decoded()'s, the count's
 	 *
+	 * @param ?Closure(string): void $meter
 	 * @return array{list<string>, bool}
 	 */
 	protected static function decodedOnce(
 		string $value,
 		array $steps,
 		Facts $facts,
+		?Closure $meter = null,
 	): array
 	{
-		$names = implode(',', array_map(static fn(Platform $platform): string => $platform->name(), $facts->platforms));
-		$key = 'decoded:' . hash('xxh3', $names . "\0" . implode("\0", $steps) . "\0" . $value);
+		$key = 'decoded:' . hash('xxh3', self::decodedBy($steps, $facts) . "\0" . $value);
 		
-		return $facts->keptShared($key, static function() use ($value, $steps, $facts): array
+		return $facts->keptShared($key, static function() use ($value, $steps, $facts, $meter): array
 		{
 			$limit = min(Ruleset::DECODED_MAX, $facts->remaining());
-			[$values, $cut] = self::decoded($value, $steps, $facts->platforms, $limit);
+			[$values, $cut] = self::decoded($value, $steps, $facts->platforms, $limit, $meter);
+			// once a decode of this length is kept, the count looks for this one by its hash
+			$facts->keptShared(self::decodedLength($value, $steps, $facts), static fn(): bool => true);
 			
 			return [array_slice($values, 0, $limit), $cut];
 		});
 	}
 	
 	/**
+	 * decodedOnce() for the count (given()): what judging kept costs nothing,
+	 * anything else is decoded within what the count may still decode
+	 * (Facts::spendSpared()), each value a step reads costing its length and
+	 * Facts::SPARED_STEP_COST. A decode past that keeps nothing and reads as
+	 * cut, as a value not read whole; a value too long for what is left is
+	 * hashed only where a decode of its length was kept, so a long field
+	 * judging never decoded costs the count nothing
+	 *
+	 * @return array{list<string>, bool}
+	 */
+	protected static function decodedCounted(
+		string $value,
+		array $steps,
+		Facts $facts,
+	): array
+	{
+		if(strlen($value) + Facts::SPARED_STEP_COST > $facts->sparedRemaining() && $facts->hasShared(self::decodedLength($value, $steps, $facts)) === false)
+		{
+			return [[], true];
+		}
+		try
+		{
+			return self::decodedOnce($value, $steps, $facts, static function(string $one) use ($facts): void
+			{
+				if($facts->spendSpared(strlen($one) + Facts::SPARED_STEP_COST) === false)
+				{
+					throw new LengthException('past what the count may decode');
+				}
+			});
+		}
+		catch(LengthException)
+		{
+			return [[], true];
+		}
+	}
+	
+	/** the modules and the steps a decode is kept under (decodedOnce()) */
+	protected static function decodedBy(
+		array $steps,
+		Facts $facts,
+	): string
+	{
+		return implode(',', array_map(static fn(Platform $platform): string => $platform->name(), $facts->platforms)) . "\0" . implode("\0", $steps);
+	}
+	
+	/** the key that says a decode of a value this long was kept, with these steps and modules: asked without hashing the value */
+	protected static function decodedLength(
+		string $value,
+		array $steps,
+		Facts $facts,
+	): string
+	{
+		return 'decodedLength:' . strlen($value) . "\0" . self::decodedBy($steps, $facts);
+	}
+	
+	/**
 	 * A value through the decode steps: every value the last step yields,
 	 * and whether a step read only part of what it was given. url and
 	 * base64 yield one or none; a step's values past $limit are not built
-	 * — one past it is, so the condition still sees there were more
+	 * — one past it is, so the condition still sees there were more.
+	 * $meter is told each value before a step reads it, and throws to stop
+	 * the decode (Kernel::decodedCounted())
 	 *
 	 * @param list<Platform> $platforms the modules whose steps are read
+	 * @param ?Closure(string): void $meter
 	 * @return array{list<string>, bool}
 	 */
 	public static function decoded(
@@ -8732,6 +9032,7 @@ final class Kernel
 		array $steps,
 		array $platforms = [],
 		int $limit = Ruleset::DECODED_MAX,
+		?Closure $meter = null,
 	): array
 	{
 		$values = [$value];
@@ -8744,6 +9045,10 @@ final class Kernel
 			$next = [];
 			foreach($values as $one)
 			{
+				if($meter !== null)
+				{
+					$meter($one);
+				}
 				$room = $limit + 1 - count($next);
 				[$out, $short] = self::step($step, $one, $platform, $room);
 				$cut = $cut || $short || count($out) > $room;

@@ -275,7 +275,7 @@ class ShieldRoute extends Test
 		$second = $adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/other', ['x' => 'evil']));
 		$blocked = $this->taken($store);
 		
-		return $early === [[[Verdict::KIND_OBSERVE, 51]], [0 => $this->counts(entry: 1), 51 => $this->counts(observe: 1, entry: 1, match: 1)]]
+		return $early === [[[Verdict::KIND_OBSERVE, 51]], [0 => $this->heartbeat(), 51 => $this->counts(observe: 1, entry: 1, match: 1)]]
 			&& $again === [[[Verdict::KIND_OBSERVE, 51]], []]
 			&& self::refused($first) && self::refused($second)
 			&& $this->reported($reports) === [[Verdict::KIND_BLOCK, 53]]
@@ -1304,10 +1304,48 @@ class ShieldRoute extends Test
 		$adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
 		$this->taken($store);
 		$adapter->judgeRequest([$this->server('GET', '/'), [], [], [], []], self::anonymous(), self::IP, 'wp-json');
+		// matched every time: a request the rule matched is none it spared
 		$once = $this->counts(observe: 1, entry: 1, match: 1);
 		
 		return $held === [null, null, null] && $counted === [$once, $once, $once]
 			&& isset($this->taken($store)[57]) === false;
+	}
+	
+	/**
+	 * RULE: a request a vpatch on a REST handler lets pass counts as spared
+	 * once, whichever reading found it: the URL's and then the handler's, a
+	 * batch's call and a second dispatch of the handler; the handler's alone
+	 * where the URL hides the route; and a handler dispatched while the
+	 * request waits for its caller, after the request's own tally. Falsify:
+	 * keep no spared among what the request counted — every dispatch counts
+	 * the request spared once more; or tally a waiting handler as it is
+	 * dispatched — the request's own tally counts it a second time.
+	 */
+	public function aSparedRequestIsTalliedOnceWhicheverReadingFoundIt(): bool
+	{
+		$reports = [];
+		$store = $this->store([$this->vpatch(59, 'observe', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()])]);
+		$this->taken($store);
+		$handler = ['methods' => ['POST' => true]];
+		$batch = (string)json_encode(['requests' => [['path' => '/fx/v1/save', 'body' => ['x' => 'plain']]]]);
+		$counted = [];
+		// the URL names the route, or a NUL Caddy cuts at hides it from the URL; each again with a token, which holds the request
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer fx-token'];
+		$requests = [['/wp-json/fx/v1/save', []], ['/index.php/wp-json/fx/v1/save%00x', []], ['/wp-json/fx/v1/save', $token], ['/index.php/wp-json/fx/v1/save%00y', $token]];
+		foreach($requests as [$uri, $extra])
+		{
+			$adapter = $this->adapter($reports, $store);
+			$server = $this->server('POST', $uri, $extra);
+			$adapter->judgeRequest([$server, [], ['x' => 'plain'], [], []], Adapter::caller($server, [], ['x' => 'plain'], false, true), self::IP, 'wp-json');
+			$adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', ['x' => 'plain']));
+			$adapter->judgeRoute(null, $handler, $this->route('POST', '/batch/v1', [], ['Content-Type' => 'application/json'], $batch));
+			$adapter->judgeRoute(null, $handler, $this->route('POST', '/fx/v1/save', ['x' => 'plain']));
+			$adapter->judgeAgain(null, self::anonymous());
+			$counted[] = $this->taken($store)[59] ?? [];
+		}
+		$once = $this->counts(entry: 1, spared: 1);
+		
+		return $counted === [$once, $once, $once, $once] && $reports === [];
 	}
 	
 	/**
@@ -1489,7 +1527,7 @@ class ShieldRoute extends Test
 		$counted = $this->taken($store);
 		
 		return $held === null && array_map(static fn(array $report): array => [$report[0], $report[2]['rule'], $report[2]['authed']], $reports) === [[Verdict::KIND_OBSERVE, 73, false]]
-			&& ($counted[73] ?? null) === $this->counts(observe: 1, entry: 1, match: 1) && ($counted[0]['entry'] ?? 0) === 1;
+			&& ($counted[73] ?? null) === $this->counts(observe: 1, entry: 1, match: 1) && ($counted[0] ?? null) === $this->heartbeat();
 	}
 	
 	/**
@@ -1710,14 +1748,19 @@ class ShieldRoute extends Test
 	 * settled its caller, as the caller each rule's code runs as: a rule for
 	 * anonymous callers that names no handler counts its match for an
 	 * XML-RPC call whose method then signs an editor in, as init ran as no
-	 * one. Falsify: hold the tally without the standing caller — the rule is
-	 * judged as the editor and its match never counted.
+	 * one, and another such rule the call passes with a value for what it
+	 * tests counts it spared. Falsify: hold the tally without the standing
+	 * caller — the rules are judged as the editor, the match never counted
+	 * and the call never spared.
 	 */
 	public function aTallyHeldForItsCallerKeepsTheStandingOne(): bool
 	{
 		$reports = [];
-		$store = $this->store([$this->vpatch(82, 'observe', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']], 'anonymous')]);
-		$xmlrpc = [$this->server('POST', '/xmlrpc.php?fx_hook=evil'), ['fx_hook' => 'evil'], [], [], [], ['fx_hook' => 'evil']];
+		$store = $this->store([$this->vpatch(82, 'observe', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil']], 'anonymous'),
+			$this->vpatch(83, 'observe', [['target' => 'request:fx_hook', 'test' => 'equals', 'value' => 'evil'], ['target' => 'request:fx_data', 'test' => 'contains', 'value' => '<script']],
+				'anonymous')]);
+		$xmlrpc = [$this->server('POST', '/xmlrpc.php?fx_hook=evil&fx_data=plain'), ['fx_hook' => 'evil', 'fx_data' => 'plain'], [], [], [],
+			['fx_hook' => 'evil', 'fx_data' => 'plain']];
 		$adapter = $this->adapter($reports, $store);
 		$this->taken($store);
 		$adapter->tallyRequest($xmlrpc, Adapter::caller($xmlrpc[0], [], [], false, false, true), self::IP, 'wp-json', true, Adapter::standing(false));
@@ -1728,7 +1771,8 @@ class ShieldRoute extends Test
 		$adapter->judgeSignedIn();
 		$counted = $this->taken($store);
 		
-		return ($counted[82] ?? null) === $this->counts(entry: 1, match: 1) && $reports === [];
+		// rule 82 tests nothing beyond its entry point and matched: it spares nothing
+		return ($counted[82] ?? null) === $this->counts(entry: 1, match: 1) && ($counted[83] ?? null) === $this->counts(entry: 1, spared: 1) && $reports === [];
 	}
 	
 	/**
@@ -2109,7 +2153,7 @@ class ShieldRoute extends Test
 	 * What the store counted since the last call, by rule — the minute the
 	 * tally ran in, and the one either side should the clock turn
 	 *
-	 * @return array<int, array{observe: int, block: int, entry: int, match: int, authed: int}>
+	 * @return array<int, array{observe: int, block: int, entry: int, match: int, authed: int, spared: int}>
 	 */
 	protected function taken(
 		Store $store,
@@ -2151,8 +2195,15 @@ class ShieldRoute extends Test
 		int $entry = 0,
 		int $match = 0,
 		int $authed = 0,
+		int $spared = 0,
 	): array
 	{
-		return ['observe' => $observe, 'block' => $block, 'entry' => $entry, 'match' => $match, 'authed' => $authed];
+		return ['observe' => $observe, 'block' => $block, 'entry' => $entry, 'match' => $match, 'authed' => $authed, 'spared' => $spared];
+	}
+	
+	/** rule 0's counts for one request the counting ran on: its entry, and its spared, which the store copies off the entry to say the kernel counts spared requests (Store::takeHits()) */
+	protected function heartbeat(): array
+	{
+		return $this->counts(entry: 1, spared: 1);
 	}
 }
