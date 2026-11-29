@@ -7287,11 +7287,16 @@ final class Kernel
 				return false;
 			}
 			$steps = (array)($entry['decode'] ?? []);
+			if($steps === [])
+			{
+				// answered once per request and target, as the Node twin does: several rules may test one field
+				return $facts->kept('filled:' . ($handled ? 1 : 0) . "\0" . $target, static fn(): bool => self::filled($target, $facts, $handled));
+			}
 			$given = false;
 			// read once per request for the count, as the Node twin does: several rules may test one field
 			foreach($facts->kept('given:' . ($handled ? 1 : 0) . "\0" . $target, static fn(): array => self::values($target, $facts, $handled)) as $value)
 			{
-				[$decoded, $cut] = $steps === [] ? [[$value], false] : self::decodedCounted($value, $steps, $facts);
+				[$decoded, $cut] = self::decodedCounted($value, $steps, $facts);
 				// a value a step read only part of may hold what the rest would have been judged by
 				if($cut)
 				{
@@ -7314,6 +7319,134 @@ final class Kernel
 			// a module that throws reading a target gives nothing, and costs the request none of its other counts
 			return false;
 		}
+	}
+	
+	/**
+	 * Whether a target holds a value that is not '' (given(), for an entry
+	 * with no decode step): values() read no further than the first such
+	 * value. A bag or a JSON body is walked until one, so a wildcard over a
+	 * hundred thousand values costs the count one; a module's target, the
+	 * path, the method and a header are read as values() hands them over
+	 */
+	protected static function filled(
+		string $target,
+		Facts $facts,
+		bool $handled,
+	): bool
+	{
+		[$prefix, $name] = explode(':', $target, 2) + [1 => ''];
+		// a module reads its own targets first, as values() asks it first
+		$own = match(Ruleset::targetOf($target, $facts->platforms) === null ? $prefix : '')
+		{
+			'query' => self::walksTo($facts->query, self::segments($name), self::filledLeaf(...)),
+			// the query's and the form's, then the request bag's: a value the bag shares with them is one of theirs already
+			'request' => self::walksTo($facts->query, self::segments($name), self::filledLeaf(...))
+				|| self::walksTo($facts->form(), self::segments($name), self::filledLeaf(...))
+				|| ($facts->request !== null && self::walksTo($facts->request, self::segments($name), self::filledLeaf(...))),
+			'body' => self::walksTo($facts->form(), self::segments($name), self::filledLeaf(...)),
+			'json' => $name !== '' && is_array($json = $facts->json()) && self::walksTo($json, explode('.', $name), self::filledLeaf(...)),
+			'cookie' => self::walksTo($facts->cookies, self::segments($name), self::filledLeaf(...)),
+			'file' => self::walksTo($facts->files, self::segments($name), self::filledLeaf(...)),
+			'query-keys' => self::walksTo($facts->query, self::segments($name), self::keyed(...)),
+			'body-keys' => self::walksTo($facts->form(), self::segments($name), self::keyed(...)),
+			default => null,
+		};
+		if($own === null)
+		{
+			foreach(self::values($target, $facts, $handled) as $value)
+			{
+				if($value !== '')
+				{
+					return true;
+				}
+			}
+			
+			return false;
+		}
+		$outer = $facts->outer();
+		
+		// a sub-request's handler reads its batch's bags too, never the batch's JSON
+		return $own || ($outer !== null && $prefix !== 'json' && self::filled($target, $outer, $handled));
+	}
+	
+	/**
+	 * Whether a node the segments reach from $node answers $found (walk()),
+	 * walked until the first that does: a segment ending in `*`, or empty,
+	 * takes every key with that prefix
+	 *
+	 * @param list<string> $segments
+	 * @param Closure(mixed): bool $found
+	 */
+	protected static function walksTo(
+		mixed $node,
+		array $segments,
+		Closure $found,
+		int $at = 0,
+	): bool
+	{
+		if($at === count($segments))
+		{
+			return $found($node);
+		}
+		if(is_array($node) === false)
+		{
+			return false;
+		}
+		$segment = (string)$segments[$at];
+		if($segment !== '' && str_ends_with($segment, '*') === false)
+		{
+			return array_key_exists($segment, $node) && self::walksTo($node[$segment], $segments, $found, $at + 1);
+		}
+		$prefix = rtrim($segment, '*');
+		foreach($node as $key => $child)
+		{
+			if(str_starts_with((string)$key, $prefix) && self::walksTo($child, $segments, $found, $at + 1))
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/** whether a node holds a scalar that reads as a value that is not '' (leaves(): true reads '1', false and null ''), looked for until the first */
+	protected static function filledLeaf(
+		mixed $node,
+	): bool
+	{
+		if(is_array($node) === false)
+		{
+			return is_scalar($node) && (string)$node !== '';
+		}
+		foreach($node as $child)
+		{
+			if(self::filledLeaf($child))
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/** whether a node is an array with a key that is not '' (keys()), looked for until the first */
+	protected static function keyed(
+		mixed $node,
+	): bool
+	{
+		if(is_array($node) === false)
+		{
+			return false;
+		}
+		foreach($node as $key => $child)
+		{
+			if((string)$key !== '')
+			{
+				return true;
+			}
+		}
+		
+		return false;
 	}
 	
 	/**
