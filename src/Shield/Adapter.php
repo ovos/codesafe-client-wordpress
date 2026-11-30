@@ -88,6 +88,7 @@ use function method_exists;
 use function mkdir;
 use function parse_str;
 use function parse_url;
+use function preg_match;
 use function preg_replace;
 use function realpath;
 use function register_shutdown_function;
@@ -329,6 +330,9 @@ final class Adapter
 	
 	/** the layer whose reports the kernel sends now, said in each (`route` at a REST handler); null for none */
 	protected ?string $layer = null;
+	
+	/** the Sender's per-event context of the reports the kernel sends now (reportAs()): the user they were judged for; [] for none */
+	protected array $judgedFor = [];
 	
 	/** @var array<string, true> the store directories this request has made sure of */
 	protected static array $made = [];
@@ -954,7 +958,7 @@ final class Adapter
 		if($new !== null)
 		{
 			$kernel->count($new);
-			$kernel->report($new, $facts);
+			$this->reportAs($kernel, $new, $facts);
 		}
 		// before the refusal: wp_die() ends the request
 		$consent = $this->consent();
@@ -964,6 +968,49 @@ final class Adapter
 		{
 			$this->refuse((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
 		}
+	}
+	
+	/**
+	 * A verdict's reports through the kernel, each naming the user the
+	 * request was judged as (reportedUser()) in its per-event context: the
+	 * Sender's flush would name the user WordPress holds at shutdown, no one
+	 * for an application password refused at plugins_loaded, and the
+	 * cookie's user for a REST request WordPress runs as no one
+	 */
+	protected function reportAs(
+		Kernel $kernel,
+		Verdict $verdict,
+		Facts $facts,
+	): void
+	{
+		// null takes the flush's user off the report
+		$this->judgedFor = ['userId' => self::reportedUser($facts)];
+		try
+		{
+			$kernel->report($verdict, $facts);
+		}
+		finally
+		{
+			$this->judgedFor = [];
+		}
+	}
+	
+	/**
+	 * The id of the user a request was judged as, as the Sender sends one:
+	 * signed in, told (Facts::$callerKnown) and keyed by caller() as
+	 * `user:<id>`; null for anyone else — no one, a caller not told yet, a
+	 * login name a sign-in form tries
+	 */
+	public static function reportedUser(
+		Facts $facts,
+	): ?string
+	{
+		if($facts->authed === false || $facts->callerKnown === false || preg_match('~^user:([1-9][0-9]{0,18})$~D', $facts->user, $found) !== 1)
+		{
+			return null;
+		}
+		
+		return $found[1];
 	}
 	
 	/**
@@ -1743,8 +1790,9 @@ final class Adapter
 			$this->config->apiKey(),
 			new Store($this->file(), $this->prefix()),
 			[$this, 'transport'],
-			// a report found at a REST handler says so (judgeRoute())
-			fn(string $kind, string $message, array $extra) => $this->sender->reportRefusal($kind, $message, $this->layer === null ? $extra : $extra + ['layer' => $this->layer]),
+			// a report found at a REST handler says so (judgeRoute()), one settle() makes names the user it was judged for (reportAs())
+			fn(string $kind, string $message, array $extra) => $this->sender->reportRefusal($kind, $message, $this->layer === null ? $extra : $extra + ['layer' => $this->layer],
+				$this->judgedFor),
 			// WordPress's module: without it the pull would leave every REST, shortcode and block rule out
 			platforms: Prepend::platforms(),
 		);
@@ -2421,8 +2469,9 @@ final class Adapter
 	 * and the request section rebuilt from the refused URI's query and the
 	 * refused request's Fetch Metadata — the Sender would otherwise attach
 	 * the DRAINING request's GET and headers (the body is not kept: the
-	 * kernel's report says whether one was read). Nothing else from the file
-	 * reaches the payload
+	 * kernel's report says whether one was read), and the id of the user its
+	 * proven login cookie signs in. Nothing else from the file reaches the
+	 * payload
 	 *
 	 * @param array<string, mixed> $context
 	 * @return array<string, mixed>
@@ -2477,6 +2526,12 @@ final class Adapter
 			{
 				$clean[$number] = $context[$number];
 			}
+		}
+		// the user the must-use stage proved the refused request's login cookie signs in (Prepend::queueRefused()), as the
+		// Sender sends an id: a positive integer alone, else no one. The Sender keeps it, and takes no user of the sending request
+		if(is_int($context['userId'] ?? null) && $context['userId'] > 0)
+		{
+			$clean['userId'] = (string)$context['userId'];
 		}
 		
 		return array_filter($clean, static fn(mixed $value): bool => $value !== '');

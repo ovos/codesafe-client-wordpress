@@ -19,6 +19,7 @@ use function array_key_exists;
 use function array_keys;
 use function array_map;
 use function array_pop;
+use function array_replace;
 use function array_reverse;
 use function array_shift;
 use function array_slice;
@@ -169,7 +170,9 @@ catch(Throwable)
  *   rule, a vpatch for anyone — is refused here. The must-use stage, inside
  *   WordPress, checks the cookie as WordPress will (loginCookieSignsIn()):
  *   one that signs no one in leaves the caller anonymous, and the request
- *   is judged there whole. Anywhere else — a direct hit on a plugin's
+ *   is judged there whole. A refusal names the user the must-use stage
+ *   proved the cookie signs in, and else says its caller could not be told
+ *   (told()). Anywhere else — a direct hit on a plugin's
  *   file — no adapter will ever run, so this layer judges the request whole
  *   (loadsWordPress()); a REST request carrying Basic credentials is judged
  *   the same way — an application password, which WordPress checks only
@@ -686,7 +689,7 @@ final class Prepend
 		if($verdict->isBlock() && $verdict->rule !== null)
 		{
 			// a refusal is the request's one report, none where a rate rule reported its window already
-			self::queueRefused($dir, $judged['reports'], $_SERVER, $verdict->status(), $ip);
+			self::queueRefused($dir, $judged['reports'], $_SERVER, $verdict->status(), $ip, $judged['user']);
 			self::refuse((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
 		}
 		// an observe verdict: the adapter claims it at plugins_loaded — unless
@@ -702,7 +705,9 @@ final class Prepend
 	 * login cookie that may sign its caller in or a REST request with Basic
 	 * credentials); otherwise the verdict and the reports the kernel would
 	 * have sent, `report` the first of them — the adapter sends them, or the
-	 * queue holds them
+	 * queue holds them — and `user`, the id of the user a refused request's
+	 * login cookie signs in where this stage proved it (runsAs()), else null.
+	 * A refusal's reports say what this stage proved of the caller (told())
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $post
@@ -723,7 +728,7 @@ final class Prepend
 	 *     one here; null asks adapterRuns(), only for a request with a token, inside WordPress where $wordpress is true,
 	 *     else before it, with the consent's must-use directory on a network
 	 * @param ?bool $waits set: whether a token left the request to the adapter, judged here by the rules for anyone alone
-	 * @return ?array{verdict: Verdict, report: ?array{0: string, 1: string, 2: array}, reports: list<array{0: string, 1: string, 2: array}>}
+	 * @return ?array{verdict: Verdict, report: ?array{0: string, 1: string, 2: array}, reports: list<array{0: string, 1: string, 2: array}>, user: ?int}
 	 */
 	public static function judge(
 		string $dir,
@@ -778,11 +783,13 @@ final class Prepend
 			return null;
 		}
 		$cookie = self::carriesLoginCookie($cookies);
+		// the user the login cookie signs in, where this stage checked it and it does
+		$cookieUser = null;
 		// inside WordPress the cookie is checked as WordPress will check it: a database read, made only now that
 		// the request has rules to be judged by
 		if($cookie && $signedIn === null && $wordpress === true)
 		{
-			$signedIn = self::loginCookieSignsIn($cookies, $server, $consent, $now);
+			$signedIn = self::loginCookieSignsIn($cookies, $server, $consent, $now, userId: $cookieUser);
 		}
 		// a login cookie, or Basic credentials on a REST request (an application password, which WordPress
 		// checks only after this layer), signs a caller in where WordPress runs: the adapter names that user.
@@ -841,8 +848,68 @@ final class Prepend
 		// a verdict reached stands: its count and its reports fail alone
 		self::attempt(static fn() => $counting->count($verdict, $now));
 		self::attempt(static fn() => $counting->report($verdict, $facts));
+		// the kernel's reports never name a user: a refusal's say what this stage proved of the caller, for codesafe's alarm
+		$user = $verdict->isBlock() ? self::runsAs($cookieUser, $server, $query, $post, $restPrefix, $xmlrpc) : null;
+		$told = $verdict->isBlock() ? self::told($user, $known) : [];
+		foreach($reports as $at => $report)
+		{
+			$reports[$at][2] = array_replace($report[2], $told);
+		}
 		
-		return ['verdict' => $verdict, 'report' => $reports[0] ?? null, 'reports' => $reports];
+		return ['verdict' => $verdict, 'report' => $reports[0] ?? null, 'reports' => $reports, 'user' => $user];
+	}
+	
+	/**
+	 * The user WordPress runs a request as whose login cookie this stage
+	 * proved ($user, loginCookieSignsIn()): that user, but not on an XML-RPC
+	 * call, where WordPress signs no cookie in, nor on a REST request without
+	 * a wp_rest nonce, which it runs as no one (rest_cookie_check_errors());
+	 * null there and without a proven cookie
+	 *
+	 * @param array<string, mixed> $server
+	 * @param array<string, mixed> $get
+	 * @param array<string, mixed> $post
+	 */
+	protected static function runsAs(
+		?int $user,
+		array $server,
+		array $get,
+		array $post,
+		string $restPrefix,
+		bool $xmlrpc,
+	): ?int
+	{
+		if($user === null || $xmlrpc)
+		{
+			return null;
+		}
+		// _wpnonce in the request, else X-WP-Nonce, where WordPress reads them; whether it is valid only WordPress can tell
+		$nonce = isset($post['_wpnonce']) || isset($get['_wpnonce']) || isset($server['HTTP_X_WP_NONCE']);
+		
+		return $nonce || self::isRest($server, $get, $post, $restPrefix) === false ? $user : null;
+	}
+	
+	/**
+	 * What a refusal's reports say of its caller beside the kernel's word:
+	 * signed in (`authed`) where this stage proved the user WordPress runs it
+	 * as ($user), `known` false where the kernel judged a caller it could not
+	 * tell ($known false: a login cookie not proven, Basic credentials, a
+	 * token, an XML-RPC call), so codesafe reads that row as neither
+	 * anonymous nor signed in; nothing for a caller it told
+	 *
+	 * @return array{authed?: true, known?: false}
+	 */
+	protected static function told(
+		?int $user,
+		bool $known,
+	): array
+	{
+		return match(true)
+		{
+			$user !== null => ['authed' => true],
+			$known === false => ['known' => false],
+			default => [],
+		};
 	}
 	
 	/**
@@ -1724,6 +1791,7 @@ final class Prepend
 	 * @param array<string, mixed> $server
 	 * @param array{login_cookie?: string} $consent
 	 * @param ?array<string, mixed> $constants wp-config's constants (COOKIE_CONSTANTS) by name; null reads this request's
+	 * @param ?int $userId set: the id of the user the cookie signs in where the answer is true, else null
 	 */
 	public static function loginCookieSignsIn(
 		array $cookies,
@@ -1731,8 +1799,10 @@ final class Prepend
 		array $consent,
 		?int $now = null,
 		?array $constants = null,
+		?int &$userId = null,
 	): ?bool
 	{
+		$userId = null;
 		try
 		{
 			$names = self::loginCookieNames($consent['login_cookie'] ?? null);
@@ -1798,7 +1868,14 @@ final class Prepend
 			}
 			
 			// a session destroyed or expired ends the cookie before its own expiration
-			return WP_Session_Tokens::get_instance((int)($user->ID ?? 0))->verify($token);
+			$live = WP_Session_Tokens::get_instance((int)($user->ID ?? 0))->verify($token);
+			// the account the hmac binds the login to, by the id its row holds
+			if($live === true && (int)($user->ID ?? 0) > 0)
+			{
+				$userId = (int)$user->ID;
+			}
+			
+			return $live;
 		}
 		catch(Throwable)
 		{
@@ -3185,8 +3262,10 @@ final class Prepend
 	
 	/**
 	 * A refusal's reports queued in one write, each with the refused
-	 * request's facts (contextOf()), before refuse() sends it: whatever fails
-	 * here costs the reports, never the refusal. Never throws
+	 * request's facts (contextOf()) and, as `userId`, the id of the user its
+	 * login cookie signs in where the must-use stage proved it ($userId,
+	 * judge()'s `user`), before refuse() sends it: whatever fails here costs
+	 * the reports, never the refusal. Never throws
 	 *
 	 * @param list<array{0: string, 1: string, 2: array}> $reports
 	 * @param array<string, mixed> $server
@@ -3197,11 +3276,17 @@ final class Prepend
 		array $server,
 		int $status,
 		string $ip,
+		?int $userId = null,
 	): void
 	{
 		try
 		{
 			$context = self::contextOf($server, $status, $ip);
+			// the id alone: nothing else of the session, neither the cookie nor the login, enters the file
+			if($userId !== null && $userId > 0)
+			{
+				$context['userId'] = $userId;
+			}
 			$entries = [];
 			foreach($reports as $report)
 			{

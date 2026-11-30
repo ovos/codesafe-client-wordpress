@@ -798,6 +798,15 @@ observe verdict on a request WordPress never loads for, such as a direct hit
 on a plugin file — is queued with that request's own URI, address, user agent,
 status and time, and sent on the site's next request wearing them and nothing
 of the next request's — not its status, session, signed-in account or trace.
+A block the must-use stage makes of a request whose login cookie it proved
+names that cookie's user — on a REST request only with a REST nonce, never on
+an XML-RPC call, as WordPress runs them — and the queue keeps the user's id
+alone, never the cookie or the login. A block of a caller these layers cannot
+tell — a login cookie before WordPress, Basic credentials, a token, an XML-RPC
+call — says so (`known: false`), so codesafe counts it neither anonymous nor
+signed in. A block at `plugins_loaded` names the user it was judged as, an
+application password's user included, and no one where WordPress runs the
+request as no one, whoever is signed in by the time the report is sent.
 The stub lives outside the plugin
 directory and includes the plugin only if it is still there, so removing the
 plugin never leaves PHP with a missing prepend file — a fatal on every
@@ -839,7 +848,8 @@ caller is anonymous, and the request is judged there whole, counted and
 reported as anonymous — a virtual patch for anonymous callers refuses it
 before any plugin's own code runs, and a forged cookie name walks no exploit
 past both early layers. A cookie that passes leaves the request to
-`plugins_loaded`, as above. Where the check could differ from WordPress's, the
+`plugins_loaded`, as above, but for a block that refuses whoever asks, which
+refuses it there and names the cookie's user. Where the check could differ from WordPress's, the
 cookie defers the request to `plugins_loaded`, as the prepend layer's does: a
 plugin or the theme replaces one of the functions WordPress checks the cookie
 with (`wp_validate_auth_cookie()`, `wp_parse_auth_cookie()`, `get_user_by()`,

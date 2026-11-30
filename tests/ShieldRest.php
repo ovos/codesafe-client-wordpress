@@ -23,6 +23,7 @@ use function implode;
 use function intdiv;
 use function ksort;
 use function is_dir;
+use function is_file;
 use function is_user_logged_in;
 use function mkdir;
 use function rmdir;
@@ -66,6 +67,9 @@ class ShieldRest extends Test
 	
 	protected Kernel $kernel;
 	
+	/** store files an adapter with a kernel of its own wrote */
+	protected array $files = [];
+	
 	#[Internal]
 	public function prepare(): void
 	{
@@ -105,6 +109,13 @@ class ShieldRest extends Test
 	public function finalize(): void
 	{
 		wp_shim_reset();
+		foreach($this->files as $file)
+		{
+			if(is_file($file))
+			{
+				unlink($file);
+			}
+		}
 		$this->remove($this->dir);
 	}
 	
@@ -731,7 +742,134 @@ class ShieldRest extends Test
 			&& Prepend::consent($this->dir)['rest_prefix'] === 'api';
 	}
 	
+	/**
+	 * RULE: a refusal at plugins_loaded names the user the request was
+	 * judged as, whom the Sender's flush cannot know: an application
+	 * password's user — WordPress signs it in only once it serves REST, so
+	 * the flush of a request refused before that names no one — and the
+	 * cookie's user with a wp_rest nonce. A REST request whose login cookie
+	 * comes without a nonce is no one, as WordPress runs it, though the flush
+	 * would name the cookie's user. Falsify: send the kernel's report without
+	 * the user it was judged for — the editor's refused integration reaches
+	 * codesafe as anonymous, and a nonce-less request that WordPress runs as
+	 * no one as the editor's.
+	 */
+	public function aRefusalNamesTheUserItWasJudgedAs(): bool
+	{
+		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
+		$sent = [];
+		// by application password: WordPress holds no user yet
+		$password = $this->recordingSender();
+		$this->ownAdapter($password)->judgeRequest([$this->basic('editor', self::PASSWORD), [], [], [], []],
+			Adapter::caller($this->basic('editor', self::PASSWORD), [], [], false, true), '203.0.113.9', 'wp-json');
+		$sent['password'] = $password->sentContexts();
+		// by login cookie, which WordPress holds from plugins_loaded on
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 8;
+		$GLOBALS['wp_rest_auth_cookie'] = true;
+		foreach(['nonce' => ['HTTP_X_WP_NONCE' => self::NONCE], 'bare' => []] as $case => $header)
+		{
+			$sender = $this->recordingSender();
+			$this->ownAdapter($sender)->judgeRequest([$header + $this->server(), [], [], [], []], Adapter::caller($header + $this->server(), [], [], true, true),
+				'203.0.113.9', 'wp-json');
+			$sent[$case] = $sender->sentContexts();
+		}
+		unset($GLOBALS['wp_rest_auth_cookie']);
+		
+		return $sent === [
+			'password' => [[22, false, '8']],
+			'nonce' => [[22, true, '8']],
+			'bare' => [[21, true, null]],
+		];
+	}
+	
+	/**
+	 * RULE: a report names a user only where the request was judged as one:
+	 * signed in, told, and keyed by that user's id, as caller() keys them; a
+	 * login name typed into a sign-in form — `user:1` too — a caller still to
+	 * be told, no one and a malformed key name no one. Falsify: read the id
+	 * off any `user:` key — a refused sign-in typed as `user:1` reaches
+	 * codesafe as the administrator's own refused request.
+	 */
+	public function aReportNamesOnlyAUserItWasJudgedAs(): bool
+	{
+		$named = fn(bool $authed, string $user, bool $known = true): ?string => Adapter::reportedUser($this->facts(['authed' => $authed, 'user' => $user,
+			'can' => null, 'nonce' => null, 'known' => $known]));
+			
+		return $named(true, 'user:8') === '8'
+			&& $named(true, 'user:9223372036854775807') === '9223372036854775807'
+			&& $named(false, 'user:1') === null
+			&& $named(true, 'user:8', false) === null
+			&& $named(false, '') === null
+			&& $named(true, 'user:0') === null
+			&& $named(true, 'user:08') === null
+			&& $named(true, 'user:8 ') === null
+			&& $named(true, 'editor') === null;
+	}
+	
 	// ---- helpers --------------------------------------------------------------
+	
+	/**
+	 * A Sender that keeps each security event it is handed and answers the
+	 * context it would send each with, over the base its flush would build
+	 * now (sentContexts())
+	 */
+	protected function recordingSender(): Sender
+	{
+		return new class(new Config()) extends Sender
+		{
+			/** @var list<array{0: string, 1: string, 2: array, 3: array}> */
+			public array $handed = [];
+			
+			public function reportRefusal(
+				string $kind,
+				string $message = '',
+				array $extra = [],
+				array $context = [],
+				?int $priority = null,
+			): void
+			{
+				$this->handed[] = [$kind, $message, $extra, $context];
+			}
+			
+			/**
+			 * Each event's rule, whether the flush's base named a user, and the user it sends, null for none
+			 *
+			 * @return list<array{0: int, 1: bool, 2: ?string}>
+			 */
+			public function sentContexts(): array
+			{
+				$base = $this->buildContext();
+				
+				return array_map(fn(array $handed): array => [(int)($handed[2]['rule'] ?? 0), isset($base['context']['userId']),
+					$this->decorate($this->securityPayload($handed[0], $handed[1], $handed[2], $handed[3], null), $base)['context']['userId'] ?? null],
+					$this->handed);
+			}
+			
+			protected function isCli(): bool
+			{
+				return false;
+			}
+		};
+	}
+	
+	/** an adapter with a kernel of its own, as the plugin makes it — its reports reach $sender — holding rules 21 and 22 */
+	protected function ownAdapter(
+		Sender $sender,
+	): Adapter
+	{
+		$GLOBALS['wp']['options']['home'] = 'https://rest-' . uniqid() . '.invalid';
+		$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://codesafe.invalid', 'api_key' => self::KEY,
+			'shield_detect' => true, 'shield_enforce' => true];
+		$adapter = new Adapter(new Config(), $sender);
+		$this->files[] = $adapter->file();
+		$adapter->kernel()->store()->write(Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => [
+			$this->vpatch(21, 'block', 'anonymous'),
+			$this->vpatch(22, 'block', 'lacks:manage_options'),
+		]], time(), platforms: Prepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		
+		return $adapter;
+	}
 	
 	/** the REST request rules 21 and 22 watch */
 	protected function server(): array

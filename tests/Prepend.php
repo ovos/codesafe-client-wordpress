@@ -25,6 +25,7 @@ use Throwable;
 
 use function apcu_enabled;
 use function array_diff_key;
+use function array_key_exists;
 use function array_keys;
 use function array_map;
 use function array_slice;
@@ -1054,6 +1055,100 @@ class Prepend extends Test
 			&& ($context['status'] ?? 0) === 403
 			&& is_int($context['at'] ?? null)
 			&& $context['at'] > time() - 60;
+	}
+	
+	/**
+	 * RULE: a refusal here of a caller this layer cannot tell — a login
+	 * cookie (before WordPress never proven), Basic credentials on a REST
+	 * request, a token another plugin may read — says so beside the kernel's
+	 * word (`known` false, `authed` false) and names no user; a refusal of a
+	 * caller it told says neither, and what a rule only observes keeps the
+	 * kernel's extras as they are. Falsify: leave the reports as the kernel
+	 * made them — codesafe reads a signed-in editor's refused request as an
+	 * anonymous one; or say `known` false on an observe too — the evidence a
+	 * rule's promotion is weighed on changes.
+	 */
+	public function aRefusalHereSaysWhetherItsCallerCouldBeTold(): bool
+	{
+		$root = $this->site();
+		BasePrepend::writeConsent($this->dir, ['root' => $root] + self::ENFORCE);
+		$cookie = ['wordpress_logged_in_x' => '1'];
+		$basic = ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('x:y')];
+		$bearer = ['HTTP_AUTHORIZATION' => 'Bearer eyJhbGciOiJIUzI1NiJ9.e30.x'];
+		$bot = fn(string $uri = '/'): array => $this->server(self::BOT, $uri, $root . '/index.php');
+		$ran = null;
+		$cases = [
+			'cookie' => BasePrepend::judge($this->dir, $bot(), [], $cookie),
+			'basic' => BasePrepend::judge($this->dir, $basic + $bot('/wp-json/fx/v1/save')),
+			'token' => BasePrepend::judge($this->dir, $bearer + $bot(), adapter: true),
+			'plain' => BasePrepend::judge($this->dir, $bot()),
+			'observed' => BasePrepend::judge($this->dir, $bearer + $this->server('Mozilla/5.0', '/?include=../../etc/passwd', $root . '/index.php'), adapter: true,
+				judged: $ran),
+		];
+		$said = array_map(static fn(?array $judged): array => [$judged['verdict']->outcome ?? '', array_key_exists('user', (array)$judged) ? $judged['user'] : 'none',
+			$judged['report'][2]['authed'] ?? 'none', $judged['report'][2]['known'] ?? 'none'], $cases);
+			
+		return $ran === true && $said === [
+			'cookie' => [Verdict::BLOCK, null, false, false],
+			'basic' => [Verdict::BLOCK, null, false, false],
+			'token' => [Verdict::BLOCK, null, false, false],
+			'plain' => [Verdict::BLOCK, null, false, 'none'],
+			'observed' => [Verdict::OBSERVE, null, false, 'none'],
+		];
+	}
+	
+	/**
+	 * RULE: the queue names a user only by a positive whole id, and the drain
+	 * hands the Sender only such an id, as the string the Sender sends: the
+	 * queue file is read back, never trusted — a string, 0, a negative id, a
+	 * float, a list, a boolean name no one. Falsify: hand on whatever
+	 * `userId` the file holds — an edited queue names any account, or a list
+	 * lands in the event's context.
+	 */
+	public function theQueueAndTheDrainNameAUserOnlyByAPositiveId(): bool
+	{
+		$server = $this->server(self::BOT);
+		foreach([8, 0, -3, null] as $userId)
+		{
+			BasePrepend::queueRefused($this->dir, [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET /x', ['rule' => 7]]], $server, 403, '203.0.113.9', $userId);
+		}
+		$named = [];
+		BasePrepend::drain($this->dir, static function(string $kind, string $message, array $extra, array $context) use (&$named): void
+		{
+			$named[] = $context['userId'] ?? 'none';
+		});
+		$drained = array_map(static fn(mixed $userId): mixed => Adapter::drained(['uri' => '/x', 'userId' => $userId])['userId'] ?? 'none',
+			[8, 4294967296, '8', 0, -3, 8.0, [8], true, null]);
+			
+		return $named === [8, 'none', 'none', 'none']
+			&& $drained === ['8', '4294967296', 'none', 'none', 'none', 'none', 'none', 'none', 'none'];
+	}
+	
+	/**
+	 * RULE: a queue an earlier release wrote — its entries carry no `userId`
+	 * — drains as it did: each report handed on with its own facts and the
+	 * layer named, and the Sender's context names no one. Falsify: name a
+	 * user for every drained report (an entry without one as user 0) — a
+	 * refusal queued before the upgrade reaches codesafe as signed in.
+	 */
+	public function aQueueAnEarlierReleaseWroteDrainsAsBefore(): bool
+	{
+		$context = ['uri' => '/wp-content/plugins/some-plugin/file.php', 'method' => 'GET', 'ip' => '203.0.113.9', 'ua' => self::BOT, 'host' => 'site.test',
+			'at' => 1789390120, 'status' => 403];
+		BasePrepend::write($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE, [['kind' => Verdict::KIND_BLOCK,
+			'message' => 'shield rule 7 refused GET /wp-content/plugins/some-plugin/file.php', 'extra' => ['rule' => 7, 'authed' => false],
+			'context' => $context, 'at' => 1789390120]]);
+		$handed = [];
+		$count = BasePrepend::drain($this->dir, static function(string $kind, string $message, array $extra, array $context) use (&$handed): void
+		{
+			$handed[] = [$kind, $extra, $context];
+		});
+		$clean = Adapter::drained($handed[0][2] ?? []);
+		
+		return $count === 1
+			&& ($handed[0][1] ?? null) === ['rule' => 7, 'authed' => false, 'layer' => 'prepend'] && ($handed[0][2] ?? null) === $context
+			&& $clean === ['uri' => '/wp-content/plugins/some-plugin/file.php', 'method' => 'GET', 'ip' => '203.0.113.9', 'ua' => self::BOT,
+				'host' => 'site.test', 'request' => [], 'status' => 403, 'at' => 1789390120];
 	}
 	
 	public function contextOfLeavesStatusOutWhenNoneDecided(): bool

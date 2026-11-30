@@ -1391,6 +1391,47 @@ class ShieldRoute extends Test
 	}
 	
 	/**
+	 * RULE: the user a report at plugins_loaded was judged for rides that
+	 * report alone; a report found at a REST handler carries no word on the
+	 * user, and the Sender's flush names whom WordPress runs the request as
+	 * by then. Falsify: keep the plugins_loaded report's user after it — a
+	 * route's refusal of a request WordPress signed in later carries the
+	 * word for no one, which takes the user off it.
+	 */
+	public function aRouteReportLeavesTheUserToTheFlush(): bool
+	{
+		$GLOBALS['wp']['options']['home'] = 'https://route-' . uniqid() . '.invalid';
+		$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://codesafe.invalid', 'api_key' => self::KEY,
+			'shield_detect' => true, 'shield_enforce' => true];
+		$sender = new class(new Config()) extends Sender
+		{
+			/** @var list<array{0: int, 1: array}> each report's rule and per-event context */
+			public array $sent = [];
+			
+			public function reportRefusal(
+				string $kind,
+				string $message = '',
+				array $extra = [],
+				array $context = [],
+				?int $priority = null,
+			): void
+			{
+				$this->sent[] = [(int)($extra['rule'] ?? 0), $context];
+			}
+		};
+		$adapter = new Adapter(new Config(), $sender);
+		$this->files[] = $adapter->file();
+		$adapter->kernel()->store()->write(Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => [
+			$this->vpatch(81, 'observe', [['target' => 'path', 'test' => 'suffix', 'value' => '/fx/v1/save'], self::evil()]),
+			$this->vpatch(82, 'block', [['target' => 'rest', 'test' => 'equals', 'value' => '/fx/v1/save'], self::evil()]),
+		]], time(), platforms: [new Wordpress])->toRecord(Kernel::sealKey(self::KEY)));
+		$adapter->judgeRequest([$this->server('POST', '/x/fx/v1/save'), [], ['x' => 'evil'], [], []], self::anonymous(), self::IP, 'wp-json');
+		$refused = $adapter->judgeRoute(null, ['methods' => ['POST' => true]], $this->route('POST', '/fx/v1/save', ['x' => 'evil']));
+		
+		return self::refused($refused) && $sender->sent === [[81, ['userId' => null]], [82, []]];
+	}
+	
+	/**
 	 * RULE: honest REST traffic runs: the block editor's save, a PUT sent as
 	 * a POST and dispatched as a PUT, meets no vpatch on the route's POST; an
 	 * honest batch runs every item; a HEAD run as the GET handler with an

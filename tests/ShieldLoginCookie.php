@@ -16,6 +16,8 @@ use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 
 use function array_intersect_key;
+use function array_key_exists;
+use function array_map;
 use function base64_encode;
 use function basename;
 use function bin2hex;
@@ -26,6 +28,7 @@ use function escapeshellarg;
 use function exec;
 use function explode;
 use function fclose;
+use function file_get_contents;
 use function file_put_contents;
 use function getenv;
 use function hash;
@@ -115,6 +118,10 @@ class ShieldLoginCookie extends Test
 	/** the logged_in salt the site options hold, where the constants do not give it */
 	protected const array OPTIONS = ['logged_in_key' => 'lko-Rt6!Yu7#Io8$Pa9&Sd0*Fg1^Hj2@Kl3%', 'logged_in_salt' => 'lso-Zx4!Cv5#Bn6$Mq7&Wl8*Ek9^Rj0@Th1%'];
 	
+	/** a virtual patch for anyone on ?action=fx_sweep: it refuses whoever asks, as every sweep guard does */
+	protected const array SWEEP_GUARD = ['id' => 43, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven',
+		'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_sweep']]];
+		
 	/** the users table the check reads: login => [ID, user_pass] */
 	protected const array USERS = [
 		'editor' => [8, self::PHPASS],
@@ -140,17 +147,7 @@ class ShieldLoginCookie extends Test
 		$GLOBALS['wp']['user_meta'] = [8 => ['session_tokens' => $live], 9 => ['session_tokens' => $live], 10 => ['session_tokens' => $live],
 			11 => ['session_tokens' => $live]];
 		$GLOBALS['wpdb'] = $this->users(self::USERS);
-		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
-			'contract' => 1,
-			'dialect' => 're2-2026',
-			'project' => 'harness',
-			'rules' => [
-				['id' => 41, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null,
-					'who' => 'anonymous', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_save']]],
-				['id' => 8, 'origin' => 'finding', 'finding' => 'f', 'cve' => 'CVE-2099-0001', 'field' => 'uri', 'op' => 'regex', 'value' => '[?&]include=[^&]*\.\./',
-					'ci' => true, 'mode' => 'observe', 'expires_at' => null],
-			],
-		], time(), platforms: Prepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		$this->ruleset();
 		Prepend::writeConsent($this->dir, $this->consent());
 		unset($GLOBALS[Prepend::STASH]);
 	}
@@ -871,6 +868,160 @@ class ShieldLoginCookie extends Test
 		return $placed === $all && $unplaced === $all && $throwing === [true, true] && $unnamed === [true, true];
 	}
 	
+	/**
+	 * RULE: where the must-use stage proves the login cookie and a rule that
+	 * refuses whoever asks (rule 43, as every sweep guard) refuses the
+	 * request, the refusal names its user: the check hands back the id of the
+	 * user it signs in, the reports say signed in, and the queue keeps the id
+	 * beside the refused request's facts — the id alone, neither the cookie
+	 * nor the login — which the drain hands the Sender as that request's
+	 * `userId`. Falsify: hand back the check's answer alone, or leave the id
+	 * out of the queue — the refusal reaches codesafe naming no one, and the
+	 * alarm never sees an editor a guard turns away.
+	 */
+	public function aProvenCookiesRefusalNamesItsUser(): bool
+	{
+		$this->ruleset(self::SWEEP_GUARD);
+		$valid = [self::name() => $this->signedIn(time() + 3600)];
+		$server = $this->server('action=fx_sweep');
+		$userId = null;
+		$says = Prepend::loginCookieSignsIn($valid, $server, (array)Prepend::consent($this->dir), null, [], $userId);
+		$judged = $this->judged($valid, null, server: $server);
+		Prepend::queueRefused($this->dir, $judged['reports'] ?? [], $server, 403, '203.0.113.9', $judged['user'] ?? null);
+		$file = (string)file_get_contents($this->dir . DIRECTORY_SEPARATOR . Prepend::QUEUE);
+		$queued = $this->drainedQueue();
+		
+		return $says === true && $userId === 8
+			&& ($judged['verdict'] ?? null)?->isBlock() === true && (int)$judged['verdict']->rule['id'] === 43
+			&& $judged['user'] === 8
+			&& ($judged['report'][2]['authed'] ?? null) === true && array_key_exists('known', $judged['report'][2]) === false
+			&& count($queued) === 1 && ($queued[0][2]['userId'] ?? null) === 8 && ($queued[0][1]['authed'] ?? null) === true
+			&& (Adapter::drained($queued[0][2])['userId'] ?? null) === '8'
+			&& str_contains($file, self::TOKEN) === false && str_contains($file, 'editor') === false;
+	}
+	
+	/**
+	 * RULE: only a cookie the must-use stage proves names a user. One that
+	 * signs no one in — forged, expired, its session ended — leaves the
+	 * caller anonymous, judged whole: the refusal names no one and says no
+	 * more than the kernel. One this stage cannot check waits as before, and
+	 * its refusal by a rule for anyone says the caller could not be told
+	 * (`known` false). No cookie names no one. Falsify: take the id of the
+	 * user the cookie's login names before the hmac is checked — a forged
+	 * cookie for any login makes a probe a signed-in refusal on codesafe.
+	 */
+	public function aCookieThatProvesNoOneNamesNoUser(): bool
+	{
+		$this->ruleset(self::SWEEP_GUARD);
+		$server = $this->server('action=fx_sweep');
+		$consent = (array)Prepend::consent($this->dir);
+		$forged = [self::name() => 'editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32))];
+		$expired = [self::name() => $this->signedIn(time() - 7200)];
+		$ended = [self::name() => $this->signedIn(time() + 3600)];
+		// each check starts from a value the caller left: the answer sets it
+		$ids = [];
+		foreach([$forged, $expired] as $cookies)
+		{
+			$userId = 7;
+			Prepend::loginCookieSignsIn($cookies, $server, $consent, null, [], $userId);
+			$ids[] = $userId;
+		}
+		$judgedForged = $this->judged($forged, null, server: $server);
+		$judgedExpired = $this->judged($expired, null, server: $server);
+		$GLOBALS['wp']['user_meta'][8]['session_tokens'] = [hash('sha256', 'another-session') => ['expiration' => time() + 3600]];
+		$userId = 7;
+		$endedSays = Prepend::loginCookieSignsIn($ended, $server, $consent, null, [], $userId);
+		$ids[] = $userId;
+		$judgedEnded = $this->judged($ended, null, server: $server);
+		$none = $this->judged([], null, server: $server);
+		// the adapter named no cookie: this stage cannot check it
+		Prepend::writeConsent($this->dir, ['login_cookie' => ''] + $this->consent());
+		$unchecked = $this->judged($ended, null, server: $server);
+		$anonymous = static fn(?array $judged): bool => ($judged['verdict'] ?? null)?->isBlock() === true && (int)$judged['verdict']->rule['id'] === 43
+			&& $judged['user'] === null && ($judged['report'][2]['authed'] ?? null) === false && array_key_exists('known', $judged['report'][2]) === false;
+			
+		return $ids === [null, null, null] && $endedSays === false
+			&& $anonymous($judgedForged) && $anonymous($judgedExpired) && $anonymous($judgedEnded) && $anonymous($none)
+			&& ($unchecked['verdict'] ?? null)?->isBlock() === true && $unchecked['user'] === null
+			&& ($unchecked['report'][2]['known'] ?? null) === false && ($unchecked['report'][2]['authed'] ?? null) === false;
+	}
+	
+	/**
+	 * RULE: a proven cookie names its user only where WordPress runs the
+	 * request as that user. A REST request needs a wp_rest nonce for it —
+	 * X-WP-Nonce, or _wpnonce in the query or the form — and without one
+	 * WordPress runs it as no one (rest_cookie_check_errors()), whether the
+	 * route is in the path or in rest_route; on an XML-RPC call WordPress
+	 * signs no cookie in at all. There the refusal names no one and says the
+	 * caller could not be told. Falsify: name the cookie's user on every
+	 * request — a front-end script's nonce-less REST call reads as a
+	 * signed-in refusal here and as anonymous at plugins_loaded.
+	 */
+	public function aRequestWordPressRunsAsNoOneNamesNoUser(): bool
+	{
+		$this->ruleset(self::SWEEP_GUARD);
+		$valid = [self::name() => $this->signedIn(time() + 3600)];
+		$rest = ['REQUEST_URI' => '/wp-json/fx/v1/sweep?action=fx_sweep'] + $this->server();
+		$ran = null;
+		$cases = [
+			'bare' => $this->judged($valid, null, server: $rest),
+			'rest_route' => $this->judged($valid, null, server: ['REQUEST_URI' => '/?rest_route=/fx/v1/sweep&action=fx_sweep'] + $this->server()),
+			'header' => $this->judged($valid, null, server: ['HTTP_X_WP_NONCE' => 'a1b2c3d4e5'] + $rest),
+			'query' => $this->judged($valid, null, server: ['REQUEST_URI' => '/wp-json/fx/v1/sweep?action=fx_sweep&_wpnonce=a1b2c3d4e5'] + $rest),
+			'form' => Prepend::judge($this->dir, ['REQUEST_METHOD' => 'POST'] + $rest, ['_wpnonce' => 'a1b2c3d4e5'], $valid, null, null, $ran, null, [], true),
+			'xmlrpc' => $this->judged($valid, null, server: ['REQUEST_URI' => '/xmlrpc.php?action=fx_sweep', 'SCRIPT_FILENAME' => $this->root . '/xmlrpc.php'] + $this->server()),
+		];
+		$said = array_map(static fn(?array $judged): array => [($judged['verdict'] ?? null)?->isBlock() === true ? (int)$judged['verdict']->rule['id'] : 0,
+			$judged['user'] ?? null, $judged['report'][2]['authed'] ?? null, $judged['report'][2]['known'] ?? null], $cases);
+			
+		return $said === [
+			'bare' => [43, null, false, false],
+			'rest_route' => [43, null, false, false],
+			'header' => [43, 8, true, null],
+			'query' => [43, 8, true, null],
+			'form' => [43, 8, true, null],
+			'xmlrpc' => [43, null, false, false],
+		];
+	}
+	
+	/**
+	 * RULE: through php-cgi, as a site runs it. Without the prepend, the
+	 * must-use stage proves the login cookie and refuses the request by rule
+	 * 43 (for anyone), 403: the queued report names the user and says signed
+	 * in; a forged cookie's refusal names no one. With the prepend, the layer
+	 * before WordPress refuses the request first, where no cookie can be
+	 * proven: its report names no one and says the caller could not be told.
+	 * Falsify: queue the must-use stage's refusal without judge()'s user — a
+	 * signed-in editor a guard turns away reaches codesafe as no one.
+	 */
+	public function theMustUseStageQueuesTheUserItProved(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$this->ruleset(self::SWEEP_GUARD);
+		$stub = Prepend::ensureStub($this->dir);
+		$mu = Prepend::ensureMuPlugin($this->dir, $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins');
+		$entry = $this->root . '/index.php';
+		file_put_contents($entry, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'mu-stage.file.php', true) . ";\n");
+		$state = $this->dir . DIRECTORY_SEPARATOR . 'state.json';
+		$live = [hash('sha256', self::TOKEN) => ['expiration' => time() + 3600]];
+		file_put_contents($state, json_encode(['options' => ['siteurl' => self::SITE], 'user_meta' => ['8' => ['session_tokens' => $live]], 'users' => self::USERS,
+			'constants' => self::CONSTANTS, 'root' => $this->root, 'mu_plugin' => $mu]));
+		$valid = self::name() . '=' . rawurlencode($this->editor(time() + 3600));
+		$forged = self::name() . '=' . rawurlencode('editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32)));
+		// each run's queue: the rule, the user, and what the report says of the caller
+		$run = function(string $stub, string $cookie) use ($cgi, $entry, $state): array
+		{
+			$output = $this->runCgi($cgi, $stub, $entry, 'action=fx_sweep', $cookie, $state);
+			
+			return [str_contains($output, 'Status: 403') && str_contains($output, 'X-Shield-Rule: 43'), array_map(static fn(array $one): array => [$one[1]['rule'] ?? 0,
+				$one[2]['userId'] ?? null, $one[1]['authed'] ?? null, $one[1]['known'] ?? null], $this->drainedQueue())];
+		};
+		
+		return $run('', $valid) === [true, [[43, 8, true, null]]]
+			&& $run('', $forged) === [true, [[43, null, false, null]]]
+			&& $run($stub, $valid) === [true, [[43, null, false, false]]];
+	}
+	
 	// ---- helpers --------------------------------------------------------------
 	
 	/**
@@ -932,14 +1083,51 @@ class ShieldLoginCookie extends Test
 		return Prepend::loginCookieSignsIn($cookies, $server + $this->server(), $consent ?? (array)Prepend::consent($this->dir), $now, $constants);
 	}
 	
-	/** the must-use stage's judge of the front-end request, given what the check said */
+	/** the must-use stage's judge of the front-end request, or the one $server names, given what the check said */
 	protected function judged(
 		array $cookies,
 		?bool $signedIn,
 		?bool &$ran = null,
+		?array $server = null,
 	): ?array
 	{
-		return Prepend::judge($this->dir, $this->server(), [], $cookies, null, null, $ran, null, [], true, null, $signedIn);
+		return Prepend::judge($this->dir, $server ?? $this->server(), [], $cookies, null, null, $ran, null, [], true, null, $signedIn);
+	}
+	
+	/** the store sealed with rules 41 and 8, and the rules given beside them */
+	protected function ruleset(
+		array ...$more,
+	): void
+	{
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+			'contract' => 1,
+			'dialect' => 're2-2026',
+			'project' => 'harness',
+			'rules' => [
+				['id' => 41, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null,
+					'who' => 'anonymous', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_save']]],
+				['id' => 8, 'origin' => 'finding', 'finding' => 'f', 'cve' => 'CVE-2099-0001', 'field' => 'uri', 'op' => 'regex', 'value' => '[?&]include=[^&]*\.\./',
+					'ci' => true, 'mode' => 'observe', 'expires_at' => null],
+				...$more,
+			],
+		], time(), platforms: Prepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+	}
+	
+	/**
+	 * The queue drained, oldest first: each report's kind, its extras and the
+	 * refused request's facts as the queue held them
+	 *
+	 * @return list<array{0: string, 1: array, 2: array}>
+	 */
+	protected function drainedQueue(): array
+	{
+		$queued = [];
+		Prepend::drain($this->dir, static function(string $kind, string $message, array $extra, array $context) use (&$queued): void
+		{
+			$queued[] = [$kind, $extra, $context];
+		});
+		
+		return $queued;
 	}
 	
 	/** a login cookie as wp_generate_auth_cookie() makes it, keyed by the salt and the password hash's fragment */
@@ -954,6 +1142,14 @@ class ShieldLoginCookie extends Test
 		$key = hash_hmac('md5', $login . '|' . $fragment . '|' . $expiration . '|' . self::TOKEN, $salt);
 		
 		return $login . '|' . $expiration . '|' . self::TOKEN . '|' . hash_hmac('sha256', $login . '|' . $expiration . '|' . self::TOKEN, $key);
+	}
+	
+	/** the editor's login cookie as this process's own check proves it: no salt constant is defined here, so under the site options' salt */
+	protected function signedIn(
+		int $expiration,
+	): string
+	{
+		return $this->editor($expiration, self::OPTIONS['logged_in_key'] . self::OPTIONS['logged_in_salt']);
 	}
 	
 	/** the editor's login cookie, under the constants' salt unless another is given */

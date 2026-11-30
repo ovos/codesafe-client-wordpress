@@ -251,6 +251,46 @@ class SenderRefusal extends Test
 	}
 	
 	/**
+	 * A queued report that names its own user — the one the must-use stage
+	 * proved the refused request's login cookie signs in — keeps that user
+	 * and still takes nothing else of the sending request; a report whose
+	 * caller names no one (a null userId) loses the sending request's user.
+	 * Falsify: fill every request-bound key over the queued context — the
+	 * proven user is lost; or keep the base's user under a null — a refusal
+	 * judged as no one names whoever is signed in when the queue is sent.
+	 */
+	public function aQueuedReportKeepsItsOwnUserAndNothingElse(): bool
+	{
+		$sender = $this->sender();
+		$sender->reportRefusal('shield_block', 'shield rule 43 blocked GET /?action=fx_sweep', ['rule' => 43, 'authed' => true],
+			['uri' => '/?action=fx_sweep', 'ip' => '203.0.113.9', 'at' => 1789390120, 'userId' => '8']);
+		$sender->reportRefusal('shield_block', 'shield rule 21 blocked POST /wp-json/fx/v1/save', ['rule' => 21, 'authed' => false],
+			['userId' => null]);
+		[$queued, $noOne] = $sender->queued();
+		$base = [
+			'dir' => '/srv/site',
+			'traceId' => 'abc123',
+			'host' => 'site.test',
+			'uri' => '/de/',
+			'method' => 'GET',
+			'referer' => 'https://site.test/',
+			'ip' => '198.51.100.7',
+			'ua' => 'Mozilla/5.0',
+			'status' => 301,
+			'route' => '/front-page',
+			'sessionId' => 's1',
+			'userId' => '1',
+			'request' => ['get' => ['lang' => 'de']],
+		];
+		$foreign = $sender->decorated($queued, $base)['context'];
+		$judged = $sender->decorated($noOne, $base)['context'];
+		unset($foreign['extra']);
+		
+		return $foreign === ['dir' => '/srv/site', 'host' => 'site.test', 'uri' => '/?action=fx_sweep', 'ip' => '203.0.113.9', 'userId' => '8']
+			&& array_key_exists('userId', $judged) === false && $judged['uri'] === '/de/' && $judged['sessionId'] === 's1';
+	}
+	
+	/**
 	 * The Shield's matched fragment is the request's own text: by text it
 	 * loses a password a pattern matched around and keeps the rest; the key
 	 * walk alone sees only the key `matched`. Falsify: scrub the extra bag by
