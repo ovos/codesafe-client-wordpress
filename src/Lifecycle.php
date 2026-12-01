@@ -70,8 +70,8 @@ final class Lifecycle
 	 * Every option the plugin writes — Config::OPTION and the state the
 	 * features keep. Enumerated from the code: Config, Inventory, Plugin,
 	 * ScanRunner, Entries, Hello, Rollup, CoreUpdate and the Shield's
-	 * sessions (site options — on a single site the same row; on a network
-	 * SITE_OPTIONS removes them once)
+	 * sessions and step backs (site options — on a single site the same
+	 * row; on a network SITE_OPTIONS removes them once)
 	 */
 	public const OPTIONS = [
 		Config::OPTION,
@@ -87,8 +87,9 @@ final class Lifecycle
 		Rollup::OPTION_REFUSED,
 		CoreUpdate::OPTION,
 		Inventory::OURS,
-		// Adapter::SESSIONS by its value: an opcode cache may keep an Adapter from before it
+		// Adapter::SESSIONS and Adapter::STEPPED by their values: an opcode cache may keep an Adapter from before them
 		'ovos_codesafe_shield_sessions',
+		'ovos_codesafe_shield_stepped',
 	];
 	
 	/** the network's own options a multisite uninstall removes once, after every site's */
@@ -96,6 +97,7 @@ final class Lifecycle
 		CoreUpdate::OPTION,
 		Inventory::OURS,
 		'ovos_codesafe_shield_sessions',
+		'ovos_codesafe_shield_stepped',
 	];
 	
 	/**

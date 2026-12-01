@@ -251,7 +251,7 @@ class Lifecycle extends Test
 	
 	/**
 	 * RULE: codesafe's kept switch-on of core's minor releases, and the
-	 * Shield's sessions, are site options: a single site forgets them with
+	 * Shield's sessions and step backs, are site options: a single site forgets them with
 	 * its own options, a network's uninstall removes them once, after every
 	 * site's. Falsify: list one with the per-site options only — a network
 	 * keeps it after the plugin is gone.
@@ -259,22 +259,24 @@ class Lifecycle extends Test
 	public function theNetworksOwnOptionGoesOnce(): bool
 	{
 		// core's kept switch-on and the automatic updates codesafe switched on: the network's, removed once
-		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS, Adapter::SESSIONS]
+		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS, Adapter::SESSIONS, Adapter::STEPPED]
 			&& in_array(CoreUpdate::OPTION, BaseLifecycle::OPTIONS, true)
-			&& in_array(Inventory::OURS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true);
+			&& in_array(Inventory::OURS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true)
+			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true);
 	}
 	
 	/**
 	 * RULE: the Shield's option and transient prefixes the uninstall removes
 	 * are written out, never read off the Adapter — an opcode cache may keep
 	 * an Adapter from before an update while this file is new — and are the
-	 * Adapter's own: its sessions, the answer to an offer's button, the vouch
-	 * not taken. Falsify: leave one out or misspell it — the uninstall leaves
-	 * it behind.
+	 * Adapter's own: its sessions, its step backs, the answer to an offer's
+	 * button, the vouch not taken. Falsify: leave one out or misspell it —
+	 * the uninstall leaves it behind.
 	 */
 	public function theShieldsNamesAreTheAdaptersOwn(): bool
 	{
 		return in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::SITE_OPTIONS, true)
+			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::STEPPED, BaseLifecycle::SITE_OPTIONS, true)
 			&& in_array(Adapter::OUTCOME, BaseLifecycle::TRANSIENT_PREFIXES, true) && in_array(Adapter::VOUCH_FAILED, BaseLifecycle::TRANSIENT_PREFIXES, true);
 	}
 	
@@ -292,6 +294,8 @@ class Lifecycle extends Test
 			'ovos_codesafe_connect_start', 'ovos_codesafe_connect',
 			// the two admin-post actions that answer a Shield offer
 			'ovos_codesafe_shield_step_back', 'ovos_codesafe_shield_dismiss',
+			// the nonce fields the settings page's forms and a Shield offer's buttons post under
+			'ovos_codesafe_nonce', 'ovos_codesafe_shield_nonce',
 			// the REST error a refused handler answers with
 			'ovos_codesafe_shield',
 			// the update errors that keep the plugin's folder: a package without the main file, a refused move

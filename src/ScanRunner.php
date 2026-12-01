@@ -220,7 +220,7 @@ class ScanRunner
 			wp_die(esc_html__('Insufficient permissions.', 'ovos-codesafe'));
 		}
 		
-		check_admin_referer(self::ACTION);
+		check_admin_referer(self::ACTION, Settings::NONCE);
 		
 		$outcome = 'busy';
 		

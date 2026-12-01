@@ -40,16 +40,16 @@ use function register_setting;
 use function sanitize_key;
 use function sanitize_text_field;
 use function selected;
-use function settings_fields;
 use function sprintf;
 use function str_starts_with;
 use function strtoupper;
 use function submit_button;
 use function trim;
+use function wp_create_nonce;
 use function wp_date;
 use function wp_die;
-use function wp_nonce_field;
 use function wp_print_inline_script_tag;
+use function wp_referer_field;
 use function wp_safe_redirect;
 use function wp_unslash;
 
@@ -63,6 +63,12 @@ use function wp_unslash;
 class Settings
 {
 	public const PAGE = 'ovos-codesafe';
+	
+	/**
+	 * the name of the nonce field of the plugin's own forms (nonceField()):
+	 * never core's `_wpnonce`, whose id core's own scripts look up on the page
+	 */
+	public const NONCE = 'ovos_codesafe_nonce';
 	
 	protected const LEVELS = [
 		0 => 'emergency',
@@ -313,7 +319,11 @@ class Settings
 		
 		echo '<form method="post" action="' . esc_url(admin_url('options.php')) . '">';
 		
-		settings_fields('ovos_codesafe');
+		// what settings_fields() prints, but without the id `_wpnonce`: options.php asks the nonce under that name
+		echo '<input type="hidden" name="option_page" value="ovos_codesafe">'
+			. '<input type="hidden" name="action" value="update">'
+			. '<input type="hidden" name="_wpnonce" value="' . esc_attr(wp_create_nonce('ovos_codesafe-options')) . '">'
+			. wp_referer_field(false);
 		
 		echo '<h2>' . esc_html__('codesafe connection', 'ovos-codesafe') . '</h2>';
 		echo '<p>' . esc_html__('Filled in by Connect above — or paste a codesafe project\'s keys here. PHP errors use the secret API key; browser errors use the public JS key — allowlist this site\'s origin in the project settings.', 'ovos-codesafe') . '</p>';
@@ -394,7 +404,7 @@ class Settings
 			
 		echo '</table>';
 		
-		submit_button(__('Save changes', 'ovos-codesafe'));
+		self::button(__('Save changes', 'ovos-codesafe'), 'primary', true);
 		
 		echo '</form>';
 		
@@ -404,11 +414,11 @@ class Settings
 		{
 			echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
 			
-			wp_nonce_field('ovos_codesafe_test');
+			echo self::nonceField('ovos_codesafe_test');
 			
 			echo '<input type="hidden" name="action" value="ovos_codesafe_test">';
 			
-			submit_button(__('Send test error', 'ovos-codesafe'), 'secondary', 'submit', false);
+			self::button(__('Send test error', 'ovos-codesafe'), 'secondary');
 			
 			echo '</form>';
 		}
@@ -429,7 +439,7 @@ class Settings
 			wp_die(esc_html__('Insufficient permissions.', 'ovos-codesafe'));
 		}
 		
-		check_admin_referer('ovos_codesafe_test');
+		check_admin_referer('ovos_codesafe_test', self::NONCE);
 		
 		$status = $this->sender->isEnabled() ? $this->sender->sendTest() : -1;
 		
@@ -439,6 +449,32 @@ class Settings
 			admin_url('options-general.php?page=' . self::PAGE)));
 			
 		exit;
+	}
+	
+	/**
+	 * A form's nonce for $action under NONCE, without an id: wp_nonce_field()
+	 * prints the id `_wpnonce`, by which core's scripts find their own field
+	 * (user-profile.js's Log Out Everywhere), and the first on the page wins
+	 */
+	public static function nonceField(
+		string $action,
+	): string
+	{
+		return '<input type="hidden" name="' . self::NONCE . '" value="' . esc_attr(wp_create_nonce($action)) . '">';
+	}
+	
+	/**
+	 * A form's submit button without a name or an id: core's `submit` id is
+	 * core's own, the page holds several forms, and a field named `submit`
+	 * hides the form's submit() a script calls (the scan's Continue)
+	 */
+	protected static function button(
+		string $text,
+		string $type,
+		bool $wrap = false,
+	): void
+	{
+		submit_button($text, $type, '', $wrap);
 	}
 	
 	/**
@@ -462,14 +498,14 @@ class Settings
 		
 		echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
 		
-		wp_nonce_field(Connect::ACTION_START);
+		echo self::nonceField(Connect::ACTION_START);
 		
 		echo '<input type="hidden" name="action" value="' . esc_attr(Connect::ACTION_START) . '">'
 			. '<label class="screen-reader-text" for="ovos-codesafe-connect-url">' . esc_html__('codesafe URL', 'ovos-codesafe') . '</label>'
 			. '<input type="url" class="regular-text" id="ovos-codesafe-connect-url" name="url" required'
 			. ' value="' . esc_attr($this->config->url()) . '" placeholder="https://codesafe.example" autocomplete="url"> ';
 		
-		submit_button(__('Connect', 'ovos-codesafe'), $connected ? 'secondary' : 'primary', 'submit', false);
+		self::button(__('Connect', 'ovos-codesafe'), $connected ? 'secondary' : 'primary');
 		
 		echo '</form>';
 	}
@@ -1049,11 +1085,11 @@ class Settings
 		{
 			echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
 			
-			wp_nonce_field(ScanRunner::ACTION);
+			echo self::nonceField(ScanRunner::ACTION);
 			
 			echo '<input type="hidden" name="action" value="' . esc_attr(ScanRunner::ACTION) . '">';
 			
-			submit_button(__('Scan now', 'ovos-codesafe'), 'secondary', 'submit', false);
+			self::button(__('Scan now', 'ovos-codesafe'), 'secondary');
 			
 			echo '</form>';
 		}
@@ -1087,11 +1123,11 @@ class Settings
 		echo '<form method="post" id="ovos-codesafe-scan-continue" action="'
 			. esc_url(admin_url('admin-post.php')) . '">';
 		
-		wp_nonce_field(ScanRunner::ACTION);
+		echo self::nonceField(ScanRunner::ACTION);
 		
 		echo '<input type="hidden" name="action" value="' . esc_attr(ScanRunner::ACTION) . '">';
 		
-		submit_button(__('Continue', 'ovos-codesafe'), 'secondary', 'submit', false);
+		self::button(__('Continue', 'ovos-codesafe'), 'secondary');
 		
 		echo '</form>';
 		

@@ -895,10 +895,13 @@ class ShieldRest extends Test
 	}
 	
 	/**
-	 * RULE: the adapter hears a sign-out, a user deleted or removed from the
-	 * site, and a role set, added or removed, each by its own callback, which
-	 * takes the session's vouch back. Falsify: leave one unhooked — that
-	 * session's offers stay until its vouch lapses.
+	 * RULE: the adapter hears a sign-out, a change of WordPress's store of
+	 * sessions in the user meta, updated or deleted, with its user and key,
+	 * a user deleted or removed from the site, and a role set, added or
+	 * removed, each by its own callback, which takes the session's vouch
+	 * back. Falsify: leave one unhooked — that session's offers stay until
+	 * its vouch lapses; or hear the meta's change with its first argument
+	 * alone — every sign-in ends in an error.
 	 */
 	public function theAdapterHearsASignOutADeletedUserAndARoleChanged(): bool
 	{
@@ -906,15 +909,20 @@ class ShieldRest extends Test
 		$adapter = $this->adapter($reports);
 		$adapter->register();
 		$heard = [];
-		foreach($GLOBALS['wp']['hooked'] as [$hook, $callback])
+		foreach($GLOBALS['wp']['hooked'] as [$hook, $callback, , $arguments])
 		{
 			if(in_array($hook, ['clear_auth_cookie', 'deleted_user', 'remove_user_from_blog', 'set_user_role', 'add_user_role', 'remove_user_role'], true))
 			{
 				$heard[$hook] = $callback;
 			}
+			if(in_array($hook, ['updated_user_meta', 'deleted_user_meta'], true))
+			{
+				$heard[$hook] = [$callback, $arguments];
+			}
 		}
 		
-		return $heard === ['clear_auth_cookie' => [$adapter, 'signedOut'], 'deleted_user' => [$adapter, 'userGone'],
+		return $heard === ['clear_auth_cookie' => [$adapter, 'signedOut'], 'updated_user_meta' => [[$adapter, 'sessionsChanged'], 3],
+			'deleted_user_meta' => [[$adapter, 'sessionsChanged'], 3], 'deleted_user' => [$adapter, 'userGone'],
 			'remove_user_from_blog' => [$adapter, 'userGone'], 'set_user_role' => [$adapter, 'roleChanged'], 'add_user_role' => [$adapter, 'roleChanged'],
 			'remove_user_role' => [$adapter, 'roleChanged']];
 	}

@@ -148,6 +148,7 @@ use function user_can;
 use function var_export;
 use function wp_cache_get;
 use function wp_check_password;
+use function wp_create_nonce;
 use function wp_date;
 use function wp_die;
 use function wp_doing_ajax;
@@ -162,7 +163,6 @@ use function wp_is_serving_rest_request;
 use function wp_kses_normalize_entities;
 use function wp_kses_post;
 use function wp_load_alloptions;
-use function wp_nonce_field;
 use function wp_remote_get;
 use function wp_remote_retrieve_body;
 use function wp_remote_retrieve_headers;
@@ -324,6 +324,13 @@ final class Adapter
 	/** admin-post's action that drops an offer (confirmOffer(), Kernel::dismiss()) */
 	public const ACTION_DISMISS = 'ovos_codesafe_shield_dismiss';
 	
+	/**
+	 * the name of an offer's nonce field: never core's `_wpnonce`, whose id
+	 * core's own scripts look up on the page (user-profile.js reads
+	 * `#_wpnonce` for Log Out Everywhere)
+	 */
+	public const NONCE = 'ovos_codesafe_shield_nonce';
+	
 	/** the transient, by user id, that keeps what that user's last press of an offer's button did (answered(), outcome()) */
 	public const OUTCOME = 'ovos_codesafe_shield_outcome_';
 	
@@ -355,10 +362,21 @@ final class Adapter
 	 * not say a person pressed. A request that is no button's form at all is
 	 * `ignored`, which is kept for no one
 	 */
-	public const OFFER_OUTCOMES = ['stepped', 'dismissed', 'gone', 'refused', 'unpressed'];
+	public const OFFER_OUTCOMES = ['stepped', 'dismissed', 'gone', 'refused', 'unpressed', 'held', 'unable', 'off'];
 	
 	/** the characters of a refused path, of the page it was sent from, or of a user's display name, an offer's row shows; the kernel keeps more */
 	public const OFFER_PATH_SHOWN = 120;
+	
+	/**
+	 * the bidi controls a display name may hold, left out of a row's name
+	 * (unturned()): the embeddings and overrides U+202A–202E, the isolates
+	 * U+2066–2069 and the marks U+200E, U+200F, U+061C — as their UTF-8
+	 * bytes, so a name that is no valid UTF-8 is read too, and as the
+	 * entities core's own screens print as them (esc_html() leaves an entity
+	 * as it is)
+	 */
+	public const BIDI = '~\xE2\x80[\x8E\x8F\xAA-\xAE]|\xE2\x81[\xA6-\xA9]|\xD8\x9C|&(?:lrm|rlm);'
+		. '|&#(?:[xX]0*(?:202[a-eA-E]|206[6-9]|200[eEfF]|61[cC])(?![0-9a-fA-F])|0*(?:823[4-8]|829[4-7]|820[67]|1564)(?![0-9]));?~';
 	
 	/**
 	 * The site option — the network's on a network — that names the user of
@@ -368,7 +386,17 @@ final class Adapter
 	 */
 	public const SESSIONS = 'ovos_codesafe_shield_sessions';
 	
-	/** the entries the admin notice shows before it points at the settings page, and the rows of one user shown unfolded (offerRows()) */
+	/**
+	 * The site option — the network's on a network — that keeps each block
+	 * an administrator stopped here (confirmOffer()) beside the record: rule
+	 * id => the decision's second it was stopped under. The status line
+	 * reads it to say when such a block refuses again under that very
+	 * decision, its step back gone with a record that was replaced
+	 * (storeLine())
+	 */
+	public const STEPPED = 'ovos_codesafe_shield_stepped';
+	
+	/** the entries the admin notice shows before it points at the settings page (offerRows()) */
 	public const OFFER_ROWS_SHOWN = 3;
 	
 	/**
@@ -433,6 +461,9 @@ final class Adapter
 	/** the Sender's per-event context of the reports the kernel sends now (reportAs()): the user they were judged for; [] for none */
 	protected array $judgedFor = [];
 	
+	/** what a press of an offer's button was refused for (confirmOffer()): the row's reason for `held`, the capability for `unable` */
+	protected string $refusedFor = '';
+	
 	/** @var array<string, true> the store directories this request has made sure of */
 	protected static array $made = [];
 	
@@ -491,9 +522,11 @@ final class Adapter
 		add_action('network_admin_notices', [$this, 'offersNotice']);
 		add_action('admin_post_' . self::ACTION_STEP_BACK, [$this, 'handleStepBack']);
 		add_action('admin_post_' . self::ACTION_DISMISS, [$this, 'handleDismiss']);
-		// a session signed out, a user deleted, removed from the site or left without edit_posts by a role: no longer vouched for
-		// (withdraw()); a capability taken by any other route is found at that user's next page (vouchFor())
+		// a session signed out or destroyed, a user deleted, removed from the site or left without edit_posts by a role: no longer
+		// vouched for (withdraw()); a capability taken by any other route is found at that user's next page (vouchFor())
 		add_action('clear_auth_cookie', [$this, 'signedOut']);
+		add_action('updated_user_meta', [$this, 'sessionsChanged'], 10, 3);
+		add_action('deleted_user_meta', [$this, 'sessionsChanged'], 10, 3);
 		add_action('deleted_user', [$this, 'userGone']);
 		add_action('remove_user_from_blog', [$this, 'userGone']);
 		add_action('set_user_role', [$this, 'roleChanged']);
@@ -1455,7 +1488,12 @@ final class Adapter
 		}
 	}
 	
-	/** shutdown: the conditional GET when the interval is due — off under kill, without detection, or beside a kernel too old for this adapter (tooOld()) */
+	/**
+	 * shutdown: the conditional GET when the interval is due, or at once
+	 * where the record is an older kernel's (olderRecord()) — off under
+	 * kill, without detection, or beside a kernel too old for this adapter
+	 * (tooOld())
+	 */
 	public function tick(): void
 	{
 		try
@@ -1463,6 +1501,11 @@ final class Adapter
 			if(PHP_SAPI === 'cli' || $this->isEnabled() === false || self::tooOld() !== '')
 			{
 				return;
+			}
+			// the kernel's own forced pull: a failure holds the next one off Kernel::RETRY, as any pull's
+			if($this->olderRecord())
+			{
+				$this->kernel()->store()->forcePull();
 			}
 			$pulled = $this->kernel()->pull($this->consent());
 			// once a pull interval, never a listing on every request: the temps a dead writer left
@@ -1475,6 +1518,31 @@ final class Adapter
 		catch(Throwable)
 		{
 			// never break the host site
+		}
+	}
+	
+	/**
+	 * Whether the stored record lacks a field the loaded kernel writes into
+	 * every record (Ruleset::toRecord()): an older kernel wrote it — this
+	 * plugin's 1.0.3 and before, or another plugin's copy — and pulled it
+	 * without the kinds this one names (Kernel::KINDS), so what codesafe
+	 * sends only a kernel that names them (the trials an offer is kept
+	 * under, the sign-in forms' own fields) waits for the next pull. A pull
+	 * this kernel stores, a 304 too, writes every field. False for no record,
+	 * beside a store that cannot force a pull, and on any error
+	 */
+	protected function olderRecord(): bool
+	{
+		try
+		{
+			$store = $this->kernel()->store();
+			$record = $store->read();
+			
+			return is_array($record) && method_exists($store, 'forcePull') && array_diff_key(Ruleset::refused(0, [])->toRecord(''), $record) !== [];
+		}
+		catch(Throwable)
+		{
+			return false;
 		}
 	}
 	
@@ -1807,8 +1875,12 @@ final class Adapter
 	 * many of those an administrator may stop blocking here from the admin
 	 * notice a refusal offers (offersNotice()), which a rule that refuses
 	 * admin-post.php keeps them from confirming; how many were stopped here,
-	 * which only observe; and a record file that does not read while the
-	 * copy in memory does (fileUnusable())
+	 * which only observe, and a block stopped here that refuses again
+	 * because the record that kept its step back was replaced (STEPPED); a
+	 * record file that does not read while the copy in memory does
+	 * (fileUnusable()). Without a usable ruleset, why, and when codesafe is
+	 * asked again: every minute after a pull that failed, nothing blocked
+	 * meanwhile
 	 */
 	protected function storeLine(): string
 	{
@@ -1820,11 +1892,21 @@ final class Adapter
 			// plugin's kernel without sealKey() (this plugin's 1.0.1, php-library's up to v8.5.50) reads its record unsealed
 			$ruleset = method_exists(Kernel::class, 'sealKey') ? Ruleset::fromRecord($record, Kernel::sealKey($this->config->apiKey()),
 				array_map(static fn(Platform $platform): string => $platform->name(), $kernel->platforms())) : Ruleset::fromRecord($record);
+			// a pull that failed: the kernel asks again Kernel::RETRY after it, not after the interval, while it holds no usable ruleset
+			$failed = method_exists($kernel->store(), 'pullFailedAt') ? $kernel->store()->pullFailedAt() : 0;
 		}
 		catch(Throwable)
 		{
 			$record = null;
 			$ruleset = null;
+			$failed = 0;
+		}
+		if(is_array($record) === false && $failed > 0)
+		{
+			return sprintf(
+				/* translators: 1: a time of day, 2: how long ago, such as "3 minutes" (ago()) */
+				__('no ruleset — codesafe has not answered the pull (last asked %1$s, %2$s ago): nothing is blocked now; it is asked again every minute.', 'ovos-codesafe'),
+				wp_date('H:i', $failed), self::ago(time() - $failed));
 		}
 		if(is_array($record) === false)
 		{
@@ -1836,15 +1918,22 @@ final class Adapter
 			return __('no ruleset in use — the stored one is not sealed under this site\'s key (another key, an older plugin version, or not written by this plugin) and is ignored; the ruleset is pulled whole from codesafe at the end of this request.', 'ovos-codesafe');
 		}
 		// what the pull writes in a refused record's place while the console does not answer; a kernel without isRefused() writes none
+		if(method_exists($ruleset, 'isRefused') && $ruleset->isRefused() && $failed > 0)
+		{
+			return __('no ruleset in use — the stored one was not sealed under this site\'s key and codesafe has not answered the pull that replaces it yet: nothing is blocked now; it is asked again every minute.', 'ovos-codesafe');
+		}
+		// the same stand-in written for codesafe's 401 to this key: the interval applies
 		if(method_exists($ruleset, 'isRefused') && $ruleset->isRefused())
 		{
-			return __('no ruleset in use — the stored one was not sealed under this site\'s key and codesafe has not answered the pull that replaces it yet; it is asked again every five minutes.', 'ovos-codesafe');
+			return __('no ruleset in use — codesafe refused this site\'s API key at the last pull (a key rotated, or its project switched off or deleted): nothing is blocked now; it is asked again every five minutes.', 'ovos-codesafe');
 		}
 		// the rules as a request is judged now: none past its expiry, one stepped back here observing; a kernel without current() keeps them as stored
 		$rules = (method_exists($ruleset, 'current') ? $ruleset->current(time()) : $ruleset)->rules;
 		$blocks = 0;
 		$offered = 0;
 		$stepped = 0;
+		$kept = self::stepsKept();
+		$again = [];
 		foreach($rules as $rule)
 		{
 			// `block`, or `proven` from a codesafe before rule modes
@@ -1861,6 +1950,12 @@ final class Adapter
 			if(is_array($rule) && isset($rule['stepped']))
 			{
 				$stepped++;
+			}
+			// a block stopped here that refuses again under the decision it was stopped under: the record holds no step back of it
+			elseif(is_array($rule) && Ruleset::blocks($rule['mode'] ?? '') && is_int($rule['id'] ?? null) && isset($kept[$rule['id']])
+				&& (Ruleset::trialOf($rule)['at'] ?? null) === $kept[$rule['id']])
+			{
+				$again[] = $rule['id'];
 			}
 		}
 		$fetchedAt = $ruleset->fetchedAt;
@@ -1899,6 +1994,17 @@ final class Adapter
 				: _n('%d stopped here by an administrator who confirmed it: it only reports on this site until codesafe sets it again.',
 					'%d stopped here by administrators who confirmed them: they only report on this site until codesafe sets them again.', $stepped, 'ovos-codesafe'),
 				$stepped);
+		}
+		if($again !== [])
+		{
+			$line .= ' ' . sprintf($network
+				/* translators: %s: the numbers of the rules, such as "106, 107" */
+				? _n('Rule %s, which a network administrator stopped, blocks again: the record that kept the step back was replaced (lost, or pulled whole from codesafe) and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.',
+					'Rules %s, which network administrators stopped, block again: the record that kept the step backs was replaced (lost, or pulled whole from codesafe) and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.', count($again), 'ovos-codesafe')
+				/* translators: %s: the numbers of the rules, such as "106, 107" */
+				: _n('Rule %s, which an administrator stopped here, blocks again: the record that kept the step back was replaced (lost, or pulled whole from codesafe) and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.',
+					'Rules %s, which administrators stopped here, block again: the record that kept the step backs was replaced (lost, or pulled whole from codesafe) and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.', count($again), 'ovos-codesafe'),
+				implode(', ', $again));
 		}
 		if($this->fileUnusable($kernel))
 		{
@@ -2012,9 +2118,10 @@ final class Adapter
 	 * between nothing else is read or written. Not asked on the calls a page
 	 * sends by itself and often — REST and XML-RPC ($api), Ajax (the
 	 * heartbeat among them), cron: a page the user opens vouches. Before it
-	 * writes, the oldest of that user's other sessions go where they would
-	 * make more than SESSIONS_PER_USER (crowded()), so one account's many
-	 * sign-ins never crowd out other users' offers. A vouch the store did
+	 * writes, that user's other sessions WordPress ended go, and the oldest
+	 * of the rest where they would make more than SESSIONS_PER_USER
+	 * (crowded()), so one account's many sign-ins never crowd out other
+	 * users' offers. A vouch the store did
 	 * not take is not asked again for Ruleset::VOUCH_AGAIN, kept in a
 	 * transient (VOUCH_FAILED) where no APCu keeps the kernel's word past the
 	 * request (vouchMemo()). Whose session it is is kept beside it
@@ -2096,9 +2203,12 @@ final class Adapter
 	
 	/**
 	 * $sessions (sessions()) once session $key of user $user may be vouched
-	 * for: where the user holds SESSIONS_PER_USER other sessions or more,
-	 * the oldest of them — the soonest to lapse — withdrawn (withdraw()) and
-	 * left out, so that $key makes SESSIONS_PER_USER
+	 * for: the user's other sessions WordPress no longer holds
+	 * (sessionHolds()) withdrawn (withdraw()) and left out — a store of
+	 * sessions that tells no hook (sessionsChanged()) ends them unheard —
+	 * then, where the user holds SESSIONS_PER_USER others or more, the
+	 * oldest of them — the soonest to lapse — alike, so that $key makes
+	 * SESSIONS_PER_USER
 	 *
 	 * @param array<string, array{user: int, verifier: string, until: int}> $sessions
 	 * @return array<string, array{user: int, verifier: string, until: int}>
@@ -2110,16 +2220,17 @@ final class Adapter
 	): array
 	{
 		$others = array_filter($sessions, static fn(array $session, string $held): bool => $session['user'] === $user && $held !== $key, ARRAY_FILTER_USE_BOTH);
-		if(count($others) < self::SESSIONS_PER_USER)
+		$going = array_keys(array_filter($others, static fn(array $session): bool => self::sessionHolds($user, $session['verifier']) === false));
+		$others = array_diff_key($others, array_flip($going));
+		if(count($others) >= self::SESSIONS_PER_USER)
 		{
-			return $sessions;
+			// the soonest to lapse first; of those noted in one second, the one noted first
+			uasort($others, static fn(array $one, array $other): int => $one['until'] <=> $other['until']);
+			$going = [...$going, ...array_keys(array_slice($others, 0, count($others) - self::SESSIONS_PER_USER + 1, true))];
 		}
-		// the soonest to lapse first; of those noted in one second, the one noted first
-		uasort($others, static fn(array $one, array $other): int => $one['until'] <=> $other['until']);
-		$oldest = array_keys(array_slice($others, 0, count($others) - self::SESSIONS_PER_USER + 1, true));
-		$this->withdraw($oldest);
+		$this->withdraw($going);
 		
-		return array_diff_key($sessions, array_flip($oldest));
+		return array_diff_key($sessions, array_flip($going));
 	}
 	
 	/**
@@ -2499,18 +2610,65 @@ final class Adapter
 		self::writeSessions(array_slice($sessions, 0, Ruleset::VOUCHED_MAX, true));
 	}
 	
-	/** the sessions option written: the network's on a network, else the site's, never autoloaded */
+	/** the sessions option written (writeShared()) */
 	protected static function writeSessions(
 		array $sessions,
 	): void
 	{
+		self::writeShared(self::SESSIONS, $sessions);
+	}
+	
+	/** option $name written as the record is shared: the network's on a network, else the site's, never autoloaded */
+	protected static function writeShared(
+		string $name,
+		array $value,
+	): void
+	{
 		if(function_exists('is_multisite') && is_multisite())
 		{
-			update_site_option(self::SESSIONS, $sessions);
+			update_site_option($name, $value);
 			
 			return;
 		}
-		update_option(self::SESSIONS, $sessions, false);
+		update_option($name, $value, false);
+	}
+	
+	/**
+	 * The blocks stopped here (STEPPED): rule id => the decision's second;
+	 * an entry of another shape left out
+	 *
+	 * @return array<int, int>
+	 */
+	protected static function stepsKept(): array
+	{
+		$stored = function_exists('get_site_option') ? get_site_option(self::STEPPED, []) : [];
+		
+		return array_filter(is_array($stored) ? $stored : [], static fn(mixed $at, mixed $rule): bool => is_int($rule) && is_int($at), ARRAY_FILTER_USE_BOTH);
+	}
+	
+	/**
+	 * Rule $rule's step back under decision $at kept beside the record
+	 * (STEPPED), the newest Ruleset::STEPPED_MAX, as the record keeps them;
+	 * an entry of the same rule replaced, as a new decision replaces it in
+	 * the record. Never throws: the step back stands in the record whatever
+	 * this keeps
+	 */
+	protected static function keepStep(
+		int $rule,
+		int $at,
+	): void
+	{
+		try
+		{
+			$kept = self::stepsKept();
+			unset($kept[$rule]);
+			$kept[$rule] = $at;
+			self::writeShared(self::STEPPED, array_slice($kept, -Ruleset::STEPPED_MAX, null, true));
+		}
+		catch(Throwable)
+		{
+			// the status line then cannot tell this block's step back was lost
+		}
 	}
 	
 	/**
@@ -2578,6 +2736,40 @@ final class Adapter
 		}
 	}
 	
+	/**
+	 * updated_user_meta, deleted_user_meta: where WordPress's own store of
+	 * sessions changed ($key `session_tokens`: a session destroyed by a
+	 * sign-out, by Log Out Everywhere, by a new password), user $user's
+	 * sessions noted here that it no longer holds (sessionHolds()) no longer
+	 * vouched for (withdraw()), each with its offers, at once; for $user 0
+	 * (every user's sessions dropped) every user's. Core fires these after
+	 * its cache of the meta is cleared. A store of sessions other than the
+	 * user meta fires none: its ended sessions go at their user's next vouch
+	 * (crowded()). Never throws
+	 */
+	public function sessionsChanged(
+		mixed $meta,
+		mixed $user,
+		mixed $key,
+	): void
+	{
+		try
+		{
+			// any other meta of a user, written far more often, reads nothing
+			if($key !== 'session_tokens' || class_exists(WP_Session_Tokens::class) === false)
+			{
+				return;
+			}
+			$user = (int)$user;
+			$this->withdraw(array_keys(array_filter(self::sessions(time()), static fn(array $session): bool => ($user === 0 || $session['user'] === $user)
+				&& self::sessionHolds($session['user'], $session['verifier']) === false)));
+		}
+		catch(Throwable)
+		{
+			// the row shows no button once its session is gone, and the vouch lapses by itself
+		}
+	}
+	
 	/** the keys of user $user's sessions vouched for (sessions()) */
 	protected static function sessionsOf(
 		int $user,
@@ -2634,7 +2826,7 @@ final class Adapter
 			$shown = $settings ? ['answer' => false, 'offers' => []] : $this->offersShown(wp_unslash($_SERVER), wp_unslash($_COOKIE));
 			$rows = self::offerRows($shown['offers'], $shown['answer'], self::OFFER_ROWS_SHOWN);
 			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by offerResult() and offerRows()
-			echo self::offerResult(self::outcome()) . ($rows === '' ? '' : '<div class="notice notice-warning">' . $rows . '</div>');
+			echo self::offerResult(...self::outcome()) . ($rows === '' ? '' : '<div class="notice notice-warning">' . $rows . '</div>');
 		}
 		catch(Throwable)
 		{
@@ -2644,32 +2836,39 @@ final class Adapter
 	
 	/**
 	 * What this user's last button did (answered()), read once: its
-	 * transient goes as it is read; '' for none and for a word it does not
-	 * know
+	 * transient goes as it is read; the outcome, and the words a refusal
+	 * names (refusedFor), '' for none; ['', ''] for none and for a word it
+	 * does not know
+	 *
+	 * @return array{0: string, 1: string}
 	 */
-	protected static function outcome(): string
+	protected static function outcome(): array
 	{
 		$user = function_exists('get_current_user_id') ? (int)get_current_user_id() : 0;
 		if($user <= 0)
 		{
-			return '';
+			return ['', ''];
 		}
-		$outcome = get_transient(self::OUTCOME . $user);
-		if(is_string($outcome) === false || in_array($outcome, self::OFFER_OUTCOMES, true) === false)
+		$kept = get_transient(self::OUTCOME . $user);
+		[$outcome, $detail] = is_array($kept) ? [$kept[0] ?? null, $kept[1] ?? null] : [$kept, ''];
+		if(is_string($outcome) === false || is_string($detail) === false || in_array($outcome, self::OFFER_OUTCOMES, true) === false)
 		{
-			return '';
+			return ['', ''];
 		}
 		delete_transient(self::OUTCOME . $user);
 		
-		return $outcome;
+		return [$outcome, $detail];
 	}
 	
 	/**
 	 * What an offer's button did, in plain words, as a notice
-	 * (confirmOffer()'s outcome); '' for none or a word it does not know
+	 * (confirmOffer()'s outcome), with the words a refusal names ($detail:
+	 * the row's reason for `held`, the capability for `unable`); '' for none
+	 * or a word it does not know
 	 */
 	public static function offerResult(
 		string $outcome,
+		string $detail = '',
 	): string
 	{
 		$network = function_exists('is_multisite') && is_multisite();
@@ -2682,6 +2881,13 @@ final class Adapter
 			'gone' => ['notice-warning', __('That refusal is no longer offered: it was answered already, it expired after an hour, or codesafe decided on its rule again. The Shield keeps blocking it.', 'ovos-codesafe')],
 			'refused' => ['notice-error', __('Nothing was changed: only an administrator who may switch plugins off here can answer a refusal, signed in, with its button on a page of this site. The Shield keeps blocking it.', 'ovos-codesafe')],
 			'unpressed' => ['notice-warning', __('Nothing was changed: your browser did not say a person pressed the button. To stop that block, press its button yourself. The Shield keeps blocking it.', 'ovos-codesafe')],
+			/* translators: %s: why the refusal is not offered to stop, as its row says it */
+			'held' => ['notice-error', sprintf(__('Nothing was changed. %s The Shield keeps blocking it.', 'ovos-codesafe'), $detail)],
+			/* translators: %s: a WordPress capability, such as edit_posts */
+			'unable' => ['notice-error', sprintf(__('Nothing was changed: stopping this block asks for %s, which you do not hold. The Shield keeps blocking it.', 'ovos-codesafe'), $detail)],
+			'off' => ['notice-error', $network
+				? __('Nothing was changed: on this network the Shield answers a refusal on the main site alone, while it runs there and no other plugin loaded a copy of it too old for this one.', 'ovos-codesafe')
+				: __('Nothing was changed: the Shield answers no refusal on this site now. It is switched off here, or another plugin loaded a copy of it too old for this one.', 'ovos-codesafe')],
 			default => ['', ''],
 		};
 		
@@ -2691,13 +2897,15 @@ final class Adapter
 	/**
 	 * The offers as the admin shows them (offerRow()). For a user who may
 	 * answer ($answer), grouped by the user each was refused for, in the
-	 * order of each one's oldest: a user with more than OFFER_ROWS_SHOWN rows
-	 * gets one line that counts them, the rows folded under it, so a flood
-	 * reads as one; $shown above 0 shows that many entries — a row, or such a
-	 * line — then how many rows more the settings page lists, 0 all of them;
-	 * a closing line says what a press tells codesafe. Anyone else reads the
-	 * rows of their own browser, as many as the kernel keeps for one session
-	 * (Ruleset::OFFERS_PER_SESSION). '' for none
+	 * order of each one's oldest: each user's first row, then one line that
+	 * counts the rest, folded under it, so a flood reads as one row: one
+	 * user holds up to nine (three sessions, three offers each); $shown
+	 * above 0 shows that many entries — a user's row with its fold — then
+	 * how many rows more the settings page lists, 0 all of them; a closing
+	 * line says what a press tells codesafe. Anyone else reads the rows of
+	 * their own browser, as many as the kernel keeps for one session
+	 * (Ruleset::OFFERS_PER_SESSION), the first, then the rest folded alike.
+	 * '' for none
 	 *
 	 * @param list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string, own?: bool, site?: string, user?: int, name?: string, login?: string, roles?: string, held?: string, elsewhere?: bool}> $offers
 	 */
@@ -2722,20 +2930,22 @@ final class Adapter
 		foreach($groups as $group)
 		{
 			$count = count($group);
-			if($count <= self::OFFER_ROWS_SHOWN || $answer === false)
+			$first = self::offerRow($group[0], $answer);
+			if($count === 1)
 			{
-				foreach($group as $offer)
-				{
-					$entries[] = [1, self::offerRow($offer, $answer)];
-				}
+				$entries[] = [1, $first];
 				
 				continue;
 			}
-			/* translators: 1: how many refusals, 2: the user they were refused for */
-			$summary = sprintf(esc_html(_n('%1$d refusal for %2$s in the last hour', '%1$d refusals for %2$s in the last hour', $count, 'ovos-codesafe')), $count,
-				self::named($group[0]));
-			$entries[] = [$count, '<details class="ovos-codesafe-shield-offers"><summary>' . $summary . '</summary>'
-				. implode('', array_map(static fn(array $offer): string => self::offerRow($offer, $answer), $group)) . '</details>'];
+			$summary = $answer
+				/* translators: 1: how many refusals more, 2: the user they were refused for */
+				? sprintf(esc_html(_n('%1$d more refusal for %2$s in the last hour', '%1$d more refusals for %2$s in the last hour', $count - 1, 'ovos-codesafe')),
+					$count - 1, self::named($group[0]))
+				/* translators: %d: how many refusals more */
+				: sprintf(esc_html(_n('%d more refusal from your browser in the last hour', '%d more refusals from your browser in the last hour', $count - 1,
+					'ovos-codesafe')), $count - 1);
+			$entries[] = [$count, $first . '<details class="ovos-codesafe-shield-offers"><summary>' . $summary . '</summary>'
+				. implode('', array_map(static fn(array $offer): string => self::offerRow($offer, $answer), array_slice($group, 1))) . '</details>'];
 		}
 		$left = $shown > 0 ? array_slice($entries, $shown) : [];
 		$html = implode('', array_column($shown > 0 ? array_slice($entries, 0, $shown) : $entries, 1));
@@ -2832,10 +3042,10 @@ final class Adapter
 	
 	/**
 	 * Whom an offer was refused for, as its row names them: their login,
-	 * then their display name — anyone may choose it, so it is escaped as
-	 * written and cut as the request is (offerText(), cut()) — and their
-	 * roles, each isolated from the line's direction; a session WordPress no
-	 * longer knows as such
+	 * then their display name — anyone may choose it, so its bidi controls
+	 * are left out (unturned()), and it is escaped as written and cut as the
+	 * request is (offerText(), cut()) — and their roles, each isolated from
+	 * the line's direction; a session WordPress no longer knows as such
 	 *
 	 * @param array{user?: int, name?: string, login?: string, roles?: string} $offer
 	 */
@@ -2849,8 +3059,20 @@ final class Adapter
 		}
 		$roles = (string)($offer['roles'] ?? '');
 		
-		return '<bdi>' . self::offerText((string)($offer['login'] ?? '')) . '</bdi> (<bdi>' . self::offerText(self::cut((string)($offer['name'] ?? ''))) . '</bdi>'
+		return '<bdi>' . self::offerText((string)($offer['login'] ?? '')) . '</bdi> (<bdi>' . self::offerText(self::cut(self::unturned((string)($offer['name'] ?? '')))) . '</bdi>'
 			. ($roles === '' ? '' : ', ' . esc_html($roles)) . ')';
+	}
+	
+	/**
+	 * A display name without its bidi controls (BIDI): inside its own
+	 * brackets an override still turns the name around, so that it reads
+	 * as another, "…(admin)"
+	 */
+	protected static function unturned(
+		string $name,
+	): string
+	{
+		return (string)preg_replace(self::BIDI, '', $name);
 	}
 	
 	/**
@@ -2878,8 +3100,8 @@ final class Adapter
 	 * One button of an offer's row: a form posted to admin-post.php with the
 	 * action, the offer's rule, decision and session key, and a nonce
 	 * WordPress makes for this user's session, this action and this offer
-	 * (offerNonce()); no referer field, so the post carries nothing of the
-	 * page it was on
+	 * (offerNonce()), under NONCE and without an id; no referer field, so
+	 * the post carries nothing of the page it was on
 	 *
 	 * @param array{rule: int, at: int, key: string} $offer
 	 */
@@ -2895,7 +3117,8 @@ final class Adapter
 			. '<input type="hidden" name="rule" value="' . esc_attr((string)$offer['rule']) . '">'
 			. '<input type="hidden" name="at" value="' . esc_attr((string)$offer['at']) . '">'
 			. '<input type="hidden" name="key" value="' . esc_attr($offer['key']) . '">'
-			. wp_nonce_field(self::offerNonce($action, $offer['rule'], $offer['at'], $offer['key']), '_wpnonce', false, false)
+			// the nonce under NONCE and without an id: a second element with core's id would answer core's scripts
+			. '<input type="hidden" name="' . self::NONCE . '" value="' . esc_attr(wp_create_nonce(self::offerNonce($action, $offer['rule'], $offer['at'], $offer['key']))) . '">'
 			. '<button type="submit" class="button ' . esc_attr($class) . '">' . esc_html($label) . '</button>'
 			. '</form>';
 	}
@@ -2936,10 +3159,10 @@ final class Adapter
 	): never
 	{
 		$user = function_exists('get_current_user_id') ? (int)get_current_user_id() : 0;
-		// `ignored`: a link anyone can make, which no one is told of
+		// `ignored`: a link anyone can make, which no one is told of; a refusal for a reason with the words that name it
 		if($user > 0 && in_array($outcome, self::OFFER_OUTCOMES, true))
 		{
-			set_transient(self::OUTCOME . $user, $outcome, self::OUTCOME_LIFE);
+			set_transient(self::OUTCOME . $user, in_array($outcome, ['held', 'unable'], true) ? [$outcome, $this->refusedFor] : $outcome, self::OUTCOME_LIFE);
 		}
 		wp_safe_redirect(self::backTo(wp_get_referer(), admin_url()));
 		
@@ -2999,7 +3222,11 @@ final class Adapter
 	 * the kernel stopped the rule blocking (Kernel::stepBack()), `dismissed`
 	 * where it dropped the offer (Kernel::dismiss()), `gone` where no such
 	 * offer holds or the kernel would not take it, `refused` for a request
-	 * that may not answer it, `unpressed` for a step back the browser did not
+	 * that may not answer it, `off` where the Shield keeps no offer now
+	 * (switched off, or beside a kernel too old for this adapter), `held` for
+	 * a step back the row shows no button for, `unable` for one whose rule
+	 * asks a capability the user pressing lacks — those two with their words
+	 * in refusedFor — `unpressed` for a step back the browser did not
 	 * say a person pressed (Sec-Fetch-User ?1: a script's form.submit() sends
 	 * none), which changes nothing. What answers is the user: one WordPress
 	 * signed in by the login cookie (cookieSession(): no application
@@ -3040,16 +3267,21 @@ final class Adapter
 		{
 			return 'ignored';
 		}
-		check_admin_referer(self::offerNonce($action, $rule, $at, $key));
+		check_admin_referer(self::offerNonce($action, $rule, $at, $key), self::NONCE);
 		try
 		{
 			$signedIn = function_exists('is_user_logged_in') && is_user_logged_in();
 			// the Fetch headers are a cheap extra, never the protection: a script on a page of the site sends them as a person's press
 			// does; what keeps it from answering is the capability, which only a user who could switch the plugin off holds
-			if(self::offersKept() === false || ($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || ($server['HTTP_SEC_FETCH_MODE'] ?? null) !== 'navigate'
-				|| self::cookieSession($signedIn) === false || $this->isEnabled() === false || self::tooOld() !== '' || self::mayAnswer() === false)
+			if(($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || ($server['HTTP_SEC_FETCH_MODE'] ?? null) !== 'navigate'
+				|| self::cookieSession($signedIn) === false || self::mayAnswer() === false)
 			{
 				return 'refused';
+			}
+			// the Shield keeps no offer here now: switched off, or beside a kernel too old for this adapter
+			if(self::offersKept() === false || $this->isEnabled() === false || self::tooOld() !== '')
+			{
+				return 'off';
 			}
 			$held = null;
 			foreach($this->kernel()->offers() as $offer)
@@ -3071,9 +3303,19 @@ final class Adapter
 			}
 			// the user whose refusal it is, their session and their capability, as the row asks them before it shows the button
 			$standing = self::offerStanding($held, self::sessions(time())[$key] ?? null, $this->pinned(), self::blogOf($held['path'], $server));
-			if($standing['held'] !== '' || current_user_can($held['can']) !== true)
+			// the row's own reason, which the outcome repeats (refusedFor)
+			if($standing['held'] !== '')
 			{
-				return 'refused';
+				$this->refusedFor = $standing['held'];
+				
+				return 'held';
+			}
+			// the user who presses holds the rule's capability too, as the kernel asks again (answering())
+			if(current_user_can($held['can']) !== true)
+			{
+				$this->refusedFor = $held['can'];
+				
+				return 'unable';
 			}
 			// a person's press: a script on a page that submits the form by itself sends no Sec-Fetch-User
 			if(($server['HTTP_SEC_FETCH_USER'] ?? null) !== '?1')
@@ -3084,7 +3326,13 @@ final class Adapter
 			$facts = self::facts($server, [], $post, $cookies, [], self::answering(self::caller($server, [], $post, $signedIn, false)), $this->sender->clientIp(),
 				self::restPrefix());
 			
-			return $this->kernel()->stepBack($rule, $at, $facts, null, $key) ? 'stepped' : 'gone';
+			if($this->kernel()->stepBack($rule, $at, $facts, null, $key) === false)
+			{
+				return 'gone';
+			}
+			self::keepStep($rule, $at);
+			
+			return 'stepped';
 		}
 		catch(Throwable)
 		{

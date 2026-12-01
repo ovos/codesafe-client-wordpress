@@ -119,6 +119,15 @@ declare(strict_types=1);
  *   can be named (no content directory, no CODESAFE_STORE_DIR) and an
  *   earlier sync's must-use file is there: whether it goes, and whether the
  *   end of the request was hooked.
+ * - `released-record`: a released kernel and its WordPress module alone
+ *   (`released`, one folder of files the test took from git) write the
+ *   record of the door's answer (`payload`) to `file` as that version kept
+ *   it, pulled `fetched` seconds ago under the project key `key`: the
+ *   record's fields;
+ * - `older-record` (php-cgi, since tick() does nothing on the CLI): the
+ *   ends of two requests, each with an adapter of its own over the store
+ *   CODESAFE_STORE_DIR names (`store`), codesafe answering a pull `door`
+ *   with `payload`: how often the door was asked after each.
  *
  * Prints what reached the Sender, or the kernel's reporter, as JSON.
  *
@@ -155,8 +164,10 @@ use function array_diff;
 use function array_filter;
 use function array_keys;
 use function array_map;
+use function array_unique;
 use function array_values;
 use function class_exists;
+use function copy;
 use function count;
 use function define;
 use function defined;
@@ -194,6 +205,7 @@ use function realpath;
 use function register_shutdown_function;
 use function restore_error_handler;
 use function rmdir;
+use function rtrim;
 use function scandir;
 use function serialize;
 use function set_error_handler;
@@ -220,6 +232,86 @@ $given = json_decode((string)getenv('OVOS_ADAPTER_STAGE'), true);
 // the site a stage that syncs the early layers writes under, unless the test keeps one of its own
 $given['site'] ??= $given['dir'] . DIRECTORY_SEPARATOR . 'site';
 $src = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
+
+if($given['mode'] === 'missing-class')
+{
+	// the plugin as a request that began on the old files finds it once an update deleted the old folder: its main file and the
+	// classes it loaded first still in memory, the file of `missing` gone
+	$copy = $given['dir'] . DIRECTORY_SEPARATOR . 'plugin';
+	$copied = static function(string $from, string $to) use (&$copied): void
+	{
+		mkdir($to, 0700, true);
+		foreach(array_diff(scandir($from), ['.', '..']) as $name)
+		{
+			is_dir($from . DIRECTORY_SEPARATOR . $name) ? $copied($from . DIRECTORY_SEPARATOR . $name, $to . DIRECTORY_SEPARATOR . $name)
+				: copy($from . DIRECTORY_SEPARATOR . $name, $to . DIRECTORY_SEPARATOR . $name);
+		}
+	};
+	$copied(rtrim($src, '/\\'), $copy . DIRECTORY_SEPARATOR . 'src');
+	copy(dirname($src) . DIRECTORY_SEPARATOR . 'ovos-codesafe.php', $copy . DIRECTORY_SEPARATOR . 'ovos-codesafe.php');
+	unlink($copy . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . $given['missing'] . '.php');
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress-extra.file.php';
+	define('ABSPATH', $given['dir'] . DIRECTORY_SEPARATOR);
+	// a wp-admin request, so the settings page registers after the scan
+	$GLOBALS['wp']['admin'] = true;
+	// PHP's log in a file of its own: on the CLI it would be the output
+	ini_set('error_log', $given['dir'] . DIRECTORY_SEPARATOR . 'php.log');
+	$answer = [];
+	// whatever the request did, its end says how far the plugin came
+	register_shutdown_function(static function() use (&$answer, $given): void
+	{
+		$log = $given['dir'] . DIRECTORY_SEPARATOR . 'php.log';
+		echo json_encode($answer + ['log' => is_file($log) ? (string)file_get_contents($log) : '']);
+	});
+	require $copy . DIRECTORY_SEPARATOR . 'ovos-codesafe.php';
+	$answer = ['finished' => true, 'booted' => Plugin::instance() !== null,
+		'hooked' => array_values(array_unique(array_map(static fn(array $hooked): string => (string)$hooked[0], $GLOBALS['wp']['hooked'] ?? [])))];
+	
+	return;
+}
+
+if($given['mode'] === 'released-record')
+{
+	// the module after the kernel, which declares Platform
+	require $given['released'] . DIRECTORY_SEPARATOR . 'Kernel.php';
+	require $given['released'] . DIRECTORY_SEPARATOR . 'Wordpress.php';
+	$record = Ruleset::fromPayload($given['payload'], time() - $given['fetched'], '', str_repeat('a', 64), [new Wordpress()])
+		->toRecord(Kernel::sealKey($given['key']));
+	echo json_encode((new Store($given['file'], ''))->write($record) ? array_keys($record) : null);
+	
+	return;
+}
+
+if($given['mode'] === 'older-record')
+{
+	spl_autoload_register(static function(string $class) use ($src): void
+	{
+		$file = $src . str_replace('\\', '/', substr($class, 14)) . '.php';
+		if(str_starts_with($class, 'Ovos\\Codesafe\\') && is_file($file))
+		{
+			require $file;
+		}
+	});
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	// the kernel file holds Ruleset and Store beside Kernel: the layer's own require brings it
+	require $src . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php';
+	define('CODESAFE_STORE_DIR', $given['store']);
+	$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => $given['key'], 'shield_detect' => true,
+		'shield_enforce' => true];
+	$GLOBALS['wp']['get_status'] = $given['door'];
+	$GLOBALS['wp']['get_headers'] = [];
+	$GLOBALS['wp']['api'] = $given['payload'];
+	$asked = [];
+	foreach([1, 2] as $request)
+	{
+		(new Adapter(new Config(), new Sender(new Config())))->tick();
+		$asked[] = count($GLOBALS['wp']['got']);
+	}
+	echo json_encode($asked);
+	
+	return;
+}
 
 if($given['mode'] === 'released-prepend')
 {

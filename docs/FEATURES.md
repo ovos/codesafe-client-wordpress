@@ -401,7 +401,11 @@ codesafe accuses no one with such a refusal. On any other handler such a
 rule only observes it.
 
 **Where the rules live:** the kernel pulls `GET /api/v1/shield` from codesafe
-every five minutes as a conditional request (a `304` costs nothing), and caches
+every five minutes as a conditional request (a `304` costs nothing) — at the end
+of the first request after an update when the stored record lacks a field this
+version's kernel writes into every record (an older version pulled it without
+the kinds this one asks for, such as the trials and the sign-in forms' fields),
+a minute after each failure, as any pull — and caches
 the ruleset in APCu and in a file under `wp-content/ovos-codesafe/` behind a
 deny `.htaccess` — the file alone on a host without APCu. The file's name is
 drawn at random and every other file in the directory begins with a PHP
@@ -502,10 +506,14 @@ token — for the vouch's 12 hours, written at most once an hour, and read only
 where an offer is shown or pressed or a session is vouched for anew. One user's
 browser sessions are vouched for three at a time: before a fourth is, the oldest
 of the others is taken back with its offers, so one account's many sign-ins
-never crowd out another user's offer. A sign-out, a deleted user, and a role
-set, added or removed (`set_user_role`, `add_user_role`, `remove_user_role`)
-that leaves no `edit_posts` take the session's vouch back, and every offer it
-kept (the kernel's `unvouch()`); a user who lost `edit_posts` by any other route
+never crowd out another user's offer; a session WordPress no longer holds goes
+first. A sign-out, a session WordPress destroys (its sessions in the user meta
+changed: Log Out Everywhere, a new password), a deleted user, and a role set,
+added or removed (`set_user_role`, `add_user_role`, `remove_user_role`) that
+leaves no `edit_posts` take the session's vouch back at once, and every offer
+it kept (the kernel's `unvouch()`), freeing its places among the record's
+twenty; a session store other than the user meta tells no hook, so its ended
+sessions go at their user's next sign-in. A user who lost `edit_posts` by any other route
 — a capability taken on its own, a role editor — loses every session's vouch at
 the first page they open while one is still vouched for. A vouch the record did
 not take — another process held its lock — is not asked again for an hour;
@@ -553,7 +561,8 @@ a real press, so no header is the protection.
 in by the login cookie. A user who may answer sees every offer that holds, a
 row each, first whose it is — "From your browser", or "Refused for" and the
 user's login, display name (as written, an entity shown as its characters, its
-first 120 characters) and roles, or "a signed-in session WordPress no longer
+direction controls — overrides, isolates, marks, as characters or entities —
+left out, its first 120 characters) and roles, or "a signed-in session WordPress no longer
 knows" —, the time in the site's time zone, the rule's number, its CVE and its
 finding, on a network the site; then what the browser sent, labelled and quoted
 as that, never as the plugin's own words: "Request, as the browser sent it" with
@@ -561,10 +570,12 @@ the method and the path (its first 120 characters), "with a query", "with a form
 body", "the rule read" and the field names, and "Sent from, as the browser sent
 it" with the page (its first 120 characters). Every value is escaped as written:
 an entity in a path or a `Referer` reads as its characters, never as the one it
-names. The rows are grouped by the user each was refused for; a user with more
-than three gets one line, "N refusals for … in the last hour", with the rows
-folded under it. The notice shows three entries, then "and N more: see Settings
-→ ovos codesafe", where the settings page lists them all. A row has its Stop
+names. The rows are grouped by the user each was refused for: each user's
+first row, then one line, "N more refusals for … in the last hour", with the
+rest folded under it, so one user's nine — three sessions, three offers each —
+read as one row; a user's own notice folds the rows of their browser alike. The
+notice shows three users' entries, then "and N more: see Settings → ovos
+codesafe", where the settings page lists them all. A row has its Stop
 button only while the user it was refused for is still there, the WordPress
 session that sent it still holds (`WP_Session_Tokens`) and that user may switch
 the plugin off and holds the rule's capability on the site the path is under,
@@ -600,7 +611,9 @@ browser.
 **What the buttons do.** Each is a plain form posted to
 `wp-admin/admin-post.php` (`ovos_codesafe_shield_step_back`,
 `ovos_codesafe_shield_dismiss`) with the rule, the decision, the session's key
-and a WordPress nonce for that user's session, that button and that offer, and
+and a WordPress nonce for that user's session, that button and that offer, under
+the plugin's own field name (`ovos_codesafe_shield_nonce`) and with no id, so
+core's screens that read `#_wpnonce` (Log Out Everywhere) keep their own, and
 no referer field. What answers is the user: one the login cookie signed in who
 holds the capability above — and, to stop a block, the rule's own, which the
 kernel asks again before it writes. The rest are cheap extras, not the
@@ -622,8 +635,10 @@ offer, and the rule keeps refusing. The browser goes back to the admin page it
 came from (a page of this site on its own host and port; the dashboard
 otherwise), which says once, to that user alone, what happened in plain words:
 stopped, dismissed, no longer offered (answered already, past its hour, or
-decided again by codesafe), nothing changed, or nothing changed until a person
-presses the button. The outcome waits a minute in a transient of that user,
+decided again by codesafe), nothing changed until a person presses the button,
+or nothing changed and why: the row's own reason, the rule's capability the
+user does not hold, the Shield answering no refusal here now, or who may
+answer. The outcome waits a minute in a transient of that user,
 never in the address, where anyone could put it into a link.
 
 **Where the step back cannot happen.** A rule that refuses
@@ -634,7 +649,12 @@ the Shield killed — never steps a block back: only this screen confirms one.
 The Shield status line on the settings page says how many rules set to BLOCK an
 administrator may stop here, and that a rule refusing `admin-post.php` leaves
 its offers unanswered; it counts a stopped rule apart — "1 stopped here by an
-administrator who confirmed it" — never among those set to BLOCK.
+administrator who confirmed it" — never among those set to BLOCK. The plugin
+keeps each step back in an option of its own too (the network's on a network):
+where a block stopped here refuses again under the very decision it was
+stopped under — the record that kept the step back was lost or pulled whole,
+and codesafe still serves the block — the line names the rule and says to stop
+it again from its next refusal, or in codesafe.
 
 **What the must-use stage leaves to the plugin.** A request the must-use stage
 leaves for the plugin's adapter — one whose login cookie it proved, a token a
@@ -664,7 +684,11 @@ translation covers the whole sentence. Where the ruleset is kept in memory
 (APCu) and in a file, and the file does not read under this site's key —
 damaged, written under another key, gone — while the copy in memory does, the
 line says so: that copy judges until the next pull writes the file again,
-within five minutes. Where the must-use file below is not in place (its directory cannot be written, or
+within five minutes. With no ruleset to judge by, it says why: before the
+first pull, that the first request pulls it; after a pull that failed, that
+codesafe has not answered, that nothing is blocked now and that it is asked
+again every minute; after codesafe refused the API key, that it is asked again
+every five minutes. Where the must-use file below is not in place (its directory cannot be written, or
 another file holds its name) and no `auto_prepend_file` runs this plugin's
 stub, it says so with the file's path: WordPress serves `wp-activate.php` and
 its installer's pages without loading a plugin, so nothing judges them then.
@@ -1633,6 +1657,7 @@ and install like any directory plugin, straight from the release zip.
 - The check is fire-and-forget: an offline host, a rate-limited GitHub API or a missing asset just means "no update visible right now", never an error on your dashboard.
 - A successful answer is cached for twelve hours. **Check again** on the updates screen bypasses core's own cache; to also drop the plugin's, `wp transient delete ovos_codesafe_latest_release`.
 - **Updates keep the plugin's folder.** The release zip unpacks into `ovos-codesafe/`; on a site where the plugin sits in another folder (a GitHub source zip, a clone, a renamed folder), the update is moved to that folder's name before WordPress installs it, so the plugin stays active and its auto-update toggle is kept — on the update screen, the Plugins list, bulk updates and auto-updates. A package without `ovos-codesafe.php`, or a move the filesystem refuses, installs nothing. The update offer names that folder as its slug, which is where the auto-updater looks for the version to restore when an update breaks the site.
+- **A request an update catches finishes.** A request that began on the old files and cannot load a class of the plugin any more — an update that deletes the old folder before it moves the new one in — finishes without the plugin's later work (the scan, the settings page), what the plugin registered before staying, and PHP's log says so; any other error of the plugin's start is not hidden.
 - **No update through a link.** While the plugin's folder is a link (a symlink, or a Windows junction) to a folder outside the plugins directory, no update is offered: WordPress moves the folder aside and deletes it after the update, and through the link that empties the folder it points at. Update such a copy where it lives, with git or by hand.
 
 **Every release is signed, and while the plugin is active it verifies the signature before WordPress installs a byte**. The release workflow signs the zip — Ed25519, over the whole file — with a key that lives in a GitHub environment admitting release tags only, and publishes the signature beside the zip (`ovos-codesafe.zip.sig`). On update the plugin downloads both, verifies with `sodium_crypto_sign_verify_detached()` (WordPress bundles it for its own update signing, so it exists on every install) and hands WordPress the verified file. A package that does not verify is refused with a message on the update screen and nothing is installed; a release without a signature is not offered at all. There is no degraded mode. The public key is in the source (`Updater::PUBLIC_KEY`, `0d91f295…919c04`) and in [`RELEASE.md`](RELEASE.md).

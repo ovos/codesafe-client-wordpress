@@ -41,12 +41,17 @@ declare(strict_types=1);
  * - `decide`: codesafe serves rule `rule` under decision `at` now, the
  *   offers kept;
  * - `state`: the rules stepped back in the record, and its offers' rules;
+ *   `kept`: the step backs the plugin keeps beside the record;
  * - `who`: the adapter's token for the request's browser session;
  * - `signout`: the request's session signs out (clear_auth_cookie);
  * - `hold`: the record's lock held, as by another process; `release`: let
  *   go;
  * - `end`: the session of login cookie `cookie` ends without the plugin
  *   told (its token gone from WordPress);
+ * - `destroy`: WordPress's store of sessions changes, then fires the hook
+ *   core fires after it, for user `user` (0: every user) and meta key
+ *   `key` (`session_tokens` unless given): the sessions of login cookies
+ *   `cookies` gone first;
  * - `gone`, `role`: user `user` deleted, or given capabilities `caps`;
  * - `sessions`: the users of the sessions the plugin noted, by key's order;
  *   `noted`: those that hold `at` seconds after the stage began; `reads`:
@@ -184,6 +189,141 @@ namespace
 		return $field;
 	}
 	
+	// as WordPress prints them: settings_fields() with wp_nonce_field()'s id, a submit button whose id is its name unless given one
+	function settings_fields(
+		string $group,
+	): void
+	{
+		echo "<input type='hidden' name='option_page' value='" . esc_attr($group) . "' />" . '<input type="hidden" name="action" value="update" />';
+		wp_nonce_field($group . '-options');
+	}
+	
+	function wp_referer_field(
+		bool $display = true,
+	): string
+	{
+		$field = '<input type="hidden" name="_wp_http_referer" value="' . esc_attr($_SERVER['REQUEST_URI'] ?? '') . '" />';
+		if($display)
+		{
+			echo $field;
+		}
+		
+		return $field;
+	}
+	
+	function get_submit_button(
+		string $text = '',
+		string $type = 'primary large',
+		string $name = 'submit',
+		bool $wrap = true,
+		mixed $other = '',
+	): string
+	{
+		$classes = ['button'];
+		foreach(explode(' ', $type) as $word)
+		{
+			if($word !== 'secondary' && $word !== 'button-secondary')
+			{
+				$classes[] = in_array($word, ['primary', 'small', 'large'], true) ? 'button-' . $word : $word;
+			}
+		}
+		$id = is_array($other) && isset($other['id']) ? (string)$other['id'] : $name;
+		$button = '<input type="submit"' . ($name !== '' ? ' name="' . esc_attr($name) . '"' : '') . ($id !== '' ? ' id="' . esc_attr($id) . '"' : '')
+			. ' class="' . esc_attr(implode(' ', array_unique(array_filter($classes)))) . '" value="' . esc_attr($text !== '' ? $text : 'Save Changes') . '" />';
+		
+		return $wrap ? '<p class="submit">' . $button . '</p>' : $button;
+	}
+	
+	function checked(
+		mixed $value,
+		mixed $current = true,
+		bool $display = true,
+	): string
+	{
+		$said = (string)$value === (string)$current ? " checked='checked'" : '';
+		if($display)
+		{
+			echo $said;
+		}
+		
+		return $said;
+	}
+	
+	function selected(
+		mixed $value,
+		mixed $current = true,
+		bool $display = true,
+	): string
+	{
+		$said = (string)$value === (string)$current ? " selected='selected'" : '';
+		if($display)
+		{
+			echo $said;
+		}
+		
+		return $said;
+	}
+	
+	// both of WordPress's spellings: a key and its value, or an array of them, then the URL
+	function add_query_arg(
+		mixed ...$given,
+	): string
+	{
+		[$pairs, $url] = is_array($given[0]) ? [$given[0], (string)($given[1] ?? '')] : [[$given[0] => $given[1]], (string)($given[2] ?? '')];
+		
+		return $url . (str_contains($url, '?') ? '&' : '?') . http_build_query($pairs);
+	}
+	
+	function home_url(
+		string $path = '',
+	): string
+	{
+		return 'https://site.example' . $path;
+	}
+	
+	function wp_specialchars_decode(
+		string $text,
+		int $quotes = ENT_NOQUOTES,
+	): string
+	{
+		return htmlspecialchars_decode($text, $quotes);
+	}
+	
+	function wp_redirect(
+		string $location,
+		int $status = 302,
+	): bool
+	{
+		throw new StageEnded('redirect', $location);
+	}
+	
+	function number_format_i18n(
+		float|int $number,
+		int $decimals = 0,
+	): string
+	{
+		return number_format($number, $decimals);
+	}
+	
+	function wp_print_inline_script_tag(
+		string $data,
+		array $attributes = [],
+	): void
+	{
+		echo '<script>' . $data . '</script>';
+	}
+	
+	function submit_button(
+		?string $text = null,
+		string $type = 'primary',
+		string $name = 'submit',
+		bool $wrap = true,
+		mixed $other = null,
+	): void
+	{
+		echo get_submit_button((string)$text, $type, $name, $wrap, $other);
+	}
+	
 	// WordPress ends a request whose nonce does not hold for this user and this session (wp_nonce_ays()), as wp_die() does
 	function check_admin_referer(
 		string|int $action = -1,
@@ -267,6 +407,8 @@ namespace
 namespace Tests\Files
 {
 	use Ovos\Codesafe\Config;
+	use Ovos\Codesafe\Connect;
+	use Ovos\Codesafe\Scan;
 	use Ovos\Codesafe\ScanRunner;
 	use Ovos\Codesafe\Sender;
 	use Ovos\Codesafe\Settings;
@@ -577,13 +719,18 @@ namespace Tests\Files
 			{
 				// made in the browser session `nonce_as` names, where given
 				$_COOKIE = isset($step['nonce_as']) ? [LOGGED_IN_COOKIE => $step['nonce_as']] : $_COOKIE;
-				$_POST['_wpnonce'] = wp_nonce_for(...$step['nonce']);
+				$_POST[$step['nonce_field'] ?? Adapter::NONCE] = wp_nonce_for(...$step['nonce']);
 				$_COOKIE = $step['cookies'] ?? [];
 			}
 			else
 			{
-				$_POST['_wpnonce'] = $step['nonce'];
+				$_POST[$step['nonce_field'] ?? Adapter::NONCE] = $step['nonce'];
 			}
+		}
+		// a settings form's nonce, made for its action under the field the step names
+		if(isset($step['form_nonce']))
+		{
+			$_POST[$step['form_nonce'][0]] = wp_create_nonce($step['form_nonce'][1]);
 		}
 		// made for the user and the session of the request's own login cookie
 		if($step['rest_nonce'] ?? false)
@@ -644,6 +791,35 @@ namespace Tests\Files
 					
 					return (string)ob_get_clean();
 				})(),
+				// the whole settings page, its scan section either a pass in progress or none
+				'page' => (static function() use ($step): string
+				{
+					// connected, so the test form shows too
+					$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key'];
+					$GLOBALS['wp']['options'][ScanRunner::OPTION] = $step['scan'] ?? null;
+					$config = new Config();
+					$settings = new Settings($config, new Sender($config), __FILE__, new ScanRunner($config, new Scan($config)));
+					$settings->register();
+					ob_start();
+					$settings->renderPage();
+					
+					return (string)ob_get_clean();
+				})(),
+				// a settings form posted to its handler: the test error, CONNECT, Scan now (the scan's lock held, so it walks nothing)
+				'post' => (static function() use ($step): void
+				{
+					$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key'];
+					$GLOBALS['wp']['options'][ScanRunner::LOCK] = time();
+					$config = new Config();
+					$runner = new ScanRunner($config, new Scan($config));
+					$settings = new Settings($config, new Sender($config), __FILE__, $runner);
+					match($step['form'])
+					{
+						'test' => $settings->handleTest(),
+						'connect' => (new Connect($config, new Sender($config), $settings))->handleStart(),
+						'scan' => $runner->handleManual(),
+					};
+				})(),
 				// the settings page's Shield coverage row
 				'coverage' => (static function() use ($config, $sender, $dir): string
 				{
@@ -683,6 +859,7 @@ namespace Tests\Files
 					
 					return ['stepped' => array_column($record['stepped'] ?? [], 'rule'), 'offers' => array_column($record['offers'] ?? [], 'rule')];
 				})(),
+				'kept' => get_site_option(Adapter::STEPPED, []),
 				'who' => $adapter->who($_SERVER, $_COOKIE),
 				'signout' => $adapter->signedOut(),
 				// the record's lock taken as another process takes it, held to the stage's end
@@ -697,6 +874,15 @@ namespace Tests\Files
 				'end' => (static function() use ($given, $tokenOf, $step): void
 				{
 					unset($GLOBALS['wp']['user_meta'][$given['owners'][$step['cookie']]]['session_tokens'][hash('sha256', $tokenOf($step['cookie']))]);
+				})(),
+				// the sessions' tokens gone from their users' meta, then updated_user_meta or deleted_user_meta as core fires them
+				'destroy' => (static function() use ($adapter, $given, $tokenOf, $step): void
+				{
+					foreach($step['cookies'] ?? [] as $cookie)
+					{
+						unset($GLOBALS['wp']['user_meta'][$given['owners'][$cookie]]['session_tokens'][hash('sha256', $tokenOf($cookie))]);
+					}
+					$adapter->sessionsChanged(1, $step['user'], $step['key'] ?? 'session_tokens');
 				})(),
 				// the account deleted, then the hook WordPress fires after
 				'gone' => (static function() use ($adapter, $step): void

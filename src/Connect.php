@@ -112,7 +112,7 @@ class Connect
 			wp_die(esc_html__('The codesafe connection is set in wp-config.php (CODESAFE_URL / CODESAFE_API_KEY).', 'ovos-codesafe'));
 		}
 		
-		check_admin_referer(self::ACTION_START);
+		check_admin_referer(self::ACTION_START, Settings::NONCE);
 		
 		$url = self::url((string)wp_unslash($_POST['url'] ?? ''));
 		if($url === '')

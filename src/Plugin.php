@@ -4,10 +4,13 @@ declare(strict_types=1);
 namespace Ovos\Codesafe;
 
 use Closure;
+use Error;
 
 use function add_action;
+use function error_log;
 use function get_option;
 use function is_admin;
+use function preg_match;
 use function update_option;
 
 /**
@@ -41,11 +44,36 @@ final class Plugin
 			return;
 		}
 		
-		// a site that ran ovos-console gets its settings copied before anything reads them
-		Legacy::migrate();
-		
-		self::$instance = new self($file);
-		self::$instance->register();
+		try
+		{
+			// a site that ran ovos-console gets its settings copied before anything reads them
+			Legacy::migrate();
+			
+			self::$instance = new self($file);
+			self::$instance->register();
+		}
+		catch(Error $error)
+		{
+			if(self::lostClass($error) === false)
+			{
+				throw $error;
+			}
+			// what registered before the class went missing stays; the rest waits for the next request, which loads the new files whole
+			error_log('ovos codesafe: ' . $error->getMessage() . ': its file went away under this request (an update), the rest waits for the next one');
+		}
+	}
+	
+	/**
+	 * Whether $error is PHP not finding a class of this plugin: a request
+	 * that began on the old files while an update removed them (the old
+	 * folder deleted before the new one is moved in) loads a class it had
+	 * not needed yet, and finds no file
+	 */
+	public static function lostClass(
+		Error $error,
+	): bool
+	{
+		return preg_match('~^(?:Class|Interface|Trait|Enum) "Ovos\\\\Codesafe\\\\[^"]+" not found$~', $error->getMessage()) === 1;
 	}
 	
 	/**

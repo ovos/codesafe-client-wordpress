@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests;
 
 use Ovos\Codesafe\Config;
+use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
@@ -16,6 +17,7 @@ use Ovos\Codesafe\Shield\Wordpress;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
+use Error;
 use RuntimeException;
 use Throwable;
 use WP_Error;
@@ -34,6 +36,8 @@ use function defined;
 use function dirname;
 use function explode;
 use function fclose;
+use function file_get_contents;
+use function file_put_contents;
 use function fwrite;
 use function filesize;
 use function getenv;
@@ -52,6 +56,7 @@ use function mkdir;
 use function parse_url;
 use function proc_close;
 use function proc_open;
+use function realpath;
 use function rename;
 use function rest_send_allow_header;
 use function rmdir;
@@ -1915,6 +1920,104 @@ class ShieldRoute extends Test
 		$answer = $this->callerStage(['mode' => 'door', 'rules' => $rules], $call);
 		
 		return in_array('xmlrpc_methods', $answer['hooks'] ?? [], true);
+	}
+	
+	/**
+	 * RULE: a record an older plugin's kernel wrote — 1.0.3's, pulled
+	 * without `trial` a minute ago — is pulled again at the end of the first
+	 * request this version serves, inside its interval: the sign-in its rule
+	 * refused passes right after, and the rule carries the trial an offer is
+	 * kept under. The record that pull wrote waits its interval. With
+	 * codesafe not answering, the first request asks once and the next waits
+	 * the minute a failed pull waits, the old record judging meanwhile.
+	 * Falsify: leave the record to its interval — the sign-in stays refused
+	 * and no offer is kept for up to five minutes after the update; or force
+	 * every request's pull — the door is asked on every page.
+	 */
+	public function aRecordAnOlderPluginWroteIsPulledAtTheFirstRequest(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-older-record-' . uniqid();
+		mkdir($dir . DIRECTORY_SEPARATOR . 'site', 0700, true);
+		$root = str_replace('\\', '/', (string)realpath($dir . DIRECTORY_SEPARATOR . 'site'));
+		file_put_contents($root . '/wp-login.php', "<?php\n");
+		$key = 'stage-key';
+		$trial = ['at' => 1789990000, 'can' => 'edit_posts'];
+		// the sign-in form's password with a quote in it, which the rule refuses where no sign-in list spares the form's own fields
+		$rules = static fn(bool $trial): array => [['id' => 61, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block',
+			'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'path', 'test' => 'suffix', 'value' => '/wp-login.php'],
+			['target' => 'body:pwd', 'test' => 'has_quote']]] + ($trial ? ['trial' => ['at' => 1789990000, 'can' => 'edit_posts']] : [])];
+		// what the door answers a kernel that names `trial`, and what it answered 1.0.3's
+		$payload = static fn(bool $trial): array => ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'stage', 'rules' => $rules($trial)]
+			+ ($trial ? ['sign_in' => ['pass' => ['/wp-login.php'], 'fields' => ['log', 'pwd']]] : []);
+		$signIn = ['REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'application/x-www-form-urlencoded', 'REQUEST_URI' => '/wp-login.php',
+			'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9', 'SCRIPT_FILENAME' => $root . '/wp-login.php'];
+		$judged = static function(string $store) use ($signIn): array
+		{
+			$verdict = Prepend::judge($store, $signIn, ['log' => 'admin', 'pwd' => "pa'ss"])['verdict'] ?? null;
+			
+			return [(int)($verdict?->rule['id'] ?? 0), $verdict?->isBlock(), $verdict?->reason];
+		};
+		$results = [];
+		try
+		{
+			// the release's kernel and module in one folder of their own
+			$released = $dir . DIRECTORY_SEPARATOR . 'v1.0.3';
+			mkdir($released);
+			foreach(['Kernel', 'Wordpress'] as $name)
+			{
+				rename($this->released('v1.0.3', 'src/Shield/' . $name . '.php', $dir), $released . DIRECTORY_SEPARATOR . $name . '.php');
+			}
+			foreach([200, 503] as $door)
+			{
+				$store = $dir . DIRECTORY_SEPARATOR . 'store-' . $door;
+				mkdir($store, 0700, true);
+				Prepend::writeConsent($store, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => $root, 'content' => '', 'plugins' => '',
+					'uploads' => [], 'uploads_guard' => true, 'entries' => false, 'proxy_header' => '', 'proxies' => [], 'rest_prefix' => 'wp-json',
+					'seal' => Kernel::sealKey($key), 'login_cookie' => '']);
+				$file = Prepend::rules($store);
+				$written = $this->stage('released-record', PHP_BINARY, ['released' => $released, 'payload' => $payload(false), 'file' => $file, 'key' => $key,
+					'fetched' => 60], $dir . DIRECTORY_SEPARATOR . 'written-' . $door);
+				$before = $judged($store);
+				$asked = $this->stage('older-record', $this->cgiBinary(), ['store' => $store, 'key' => $key, 'door' => $door, 'payload' => $payload(true)],
+					$dir . DIRECTORY_SEPARATOR . 'served-' . $door);
+				$record = json_decode((string)file_get_contents($file), true);
+				$results[$door] = [is_array($written) && in_array('offers', $written, true) === false, $before, $asked, $judged($store),
+					$record['rules'][0]['trial'] ?? null, array_key_exists('offers', is_array($record) ? $record : [])];
+			}
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		$refused = [61, true, ''];
+		
+		return $results === [200 => [true, $refused, [1, 1], [61, false, Verdict::REASON_SIGN_IN], $trial, true],
+			503 => [true, $refused, [1, 1], $refused, null, false]];
+	}
+	
+	/**
+	 * RULE: a request that began on the plugin's old files and finds a class
+	 * of it gone — an update deleted the old folder before moving the new
+	 * one in — still finishes: what the plugin registered before the class
+	 * went missing stays, the Shield's hooks among them, the rest (the scan,
+	 * the settings page) waits for the next request, and PHP's log says why.
+	 * Any other error of the plugin's start is still thrown. Falsify: let
+	 * the start throw whatever it meets — the request ends in a fatal error,
+	 * a 500; or keep going past any error — a typo's undefined function is
+	 * swallowed.
+	 */
+	public function aClassAnUpdateTookAwayEndsNoRequest(): bool
+	{
+		$answer = $this->stage('missing-class', PHP_BINARY, ['missing' => 'Database']);
+		$hooked = is_array($answer['hooked'] ?? null) ? $answer['hooked'] : [];
+		
+		return ($answer['finished'] ?? false) === true && $answer['booted'] === true
+			&& in_array('admin_post_' . Adapter::ACTION_STEP_BACK, $hooked, true) && in_array('admin_menu', $hooked, true) === false
+			&& in_array('admin_post_ovos_codesafe_scan', $hooked, true) === false
+			&& str_contains((string)$answer['log'], 'ovos codesafe: Class "Ovos\Codesafe\Database" not found: its file went away under this request')
+			&& Plugin::lostClass(new Error('Class "Ovos\Codesafe\Database" not found'))
+			&& Plugin::lostClass(new Error('Call to undefined function Ovos\Codesafe\wp_missing()')) === false
+			&& Plugin::lostClass(new Error('Class "Other\Database" not found')) === false;
 	}
 	
 	/** a value a test's vpatch reads as the exploit */

@@ -189,3 +189,23 @@ if(function_exists('post_type_exists') === false)
 		return in_array($postType, $GLOBALS['wp']['query']['post_types'] ?? ['post', 'page', 'attachment'], true);
 	}
 }
+
+if(function_exists('register_activation_hook') === false)
+{
+	/** the plugin main file's activation and deactivation hooks, recorded under `lifecycle` */
+	function register_activation_hook(
+		string $file,
+		mixed $callback,
+	): void
+	{
+		$GLOBALS['wp']['lifecycle'][] = ['activate', $callback];
+	}
+	
+	function register_deactivation_hook(
+		string $file,
+		mixed $callback,
+	): void
+	{
+		$GLOBALS['wp']['lifecycle'][] = ['deactivate', $callback];
+	}
+}

@@ -480,6 +480,95 @@ class ShieldSeal extends Test
 	}
 	
 	/**
+	 * RULE: without a usable ruleset the Shield line says why and when
+	 * codesafe is asked again: before any pull, that the first request
+	 * pulls it; once a pull failed — no record, or the stand-in for a record
+	 * not sealed under the key — that codesafe has not answered, that
+	 * nothing is blocked now and that it is asked again every minute, as
+	 * the kernel retries; the stand-in codesafe's refusal of the key leaves,
+	 * every five minutes, as the interval applies. Falsify: say the interval
+	 * while a pull failed — the administrator waits five minutes for what
+	 * comes in one, unaware that nothing is blocked.
+	 */
+	public function statusSaysWhenCodesafeIsAskedAgainWhileNoRulesetIsHeld(): bool
+	{
+		$empty = $this->adapter()->status();
+		$GLOBALS['wp']['get_status'] = 503;
+		$adapter = $this->adapter();
+		$down = $adapter->kernel()->pull($adapter->consent());
+		$waiting = $this->adapter()->status();
+		// a record sealed under another key: the stand-in the pull writes in its place while codesafe does not answer
+		$store = $this->adapter()->kernel()->store();
+		$store->pullFailed(0);
+		$store->write($this->ruleset([self::RULE])->toRecord(Kernel::sealKey(self::OTHER_KEY)));
+		$adapter = $this->adapter();
+		$replacing = $adapter->kernel()->pull($adapter->consent());
+		$standIn = $this->adapter()->status();
+		// the same stand-in without a pull that failed, as codesafe's 401 to this key leaves it; a store that remembers no failure of its own
+		$this->adapter()->kernel()->store()->pullFailed(0);
+		$refused = $this->adapter()->status();
+		$minute = ': nothing is blocked now; it is asked again every minute.';
+		
+		return str_contains($empty, 'no ruleset yet — the first request after saving pulls it from codesafe (then every five minutes).')
+			&& $down === Kernel::PULL_FAILED && str_contains($waiting, 'no ruleset — codesafe has not answered the pull (last asked ')
+			&& str_contains($waiting, ' ago)' . $minute) && str_contains($waiting, 'five minutes') === false
+			&& $replacing === Kernel::PULL_FAILED && str_contains($standIn, 'not sealed under this site')
+			&& str_contains($standIn, 'has not answered the pull that replaces it yet' . $minute) && str_contains($standIn, 'five minutes') === false
+			&& str_contains($refused, 'API key at the last pull (a key rotated, or its project switched off or deleted): nothing is blocked now; it is asked again every five minutes.');
+	}
+	
+	/**
+	 * RULE: a block an administrator stopped here that refuses again under
+	 * the very decision it was stopped under — the record that kept the step
+	 * back replaced, lost or pulled whole, and codesafe still serving the
+	 * block — is named on the Shield line, with what to do; not while the
+	 * record keeps the step back, nor once codesafe serves the rule to
+	 * observe or decides on it again. On a network, a network administrator
+	 * stopped it. Falsify: read the record alone — the block the
+	 * administrator stopped refuses again and the settings page says
+	 * nothing; or name every block stopped once — a new decision of
+	 * codesafe reads as a lost step back.
+	 */
+	public function statusSaysABlockStoppedHereRefusesAgainOnceItsRecordWasReplaced(): bool
+	{
+		$trial = ['at' => 1789990000, 'can' => 'edit_posts'];
+		$other = ['id' => 8, 'value' => 'zz-other-bot'] + self::RULE;
+		$write = function(array $rules, array $stepped = []): void
+		{
+			$record = $this->ruleset($rules)->toRecord(Kernel::sealKey(self::KEY));
+			$record['stepped'] = $stepped;
+			$record['seal'] = Ruleset::seal($record, Kernel::sealKey(self::KEY));
+			$this->adapter()->kernel()->store()->write($record);
+		};
+		$GLOBALS['wp']['options'][Adapter::STEPPED] = [7 => $trial['at'], 8 => $trial['at']];
+		// pulled anew after the record was lost: both blocks as codesafe serves them, no step back
+		$write([self::RULE + ['trial' => $trial], $other + ['trial' => $trial]]);
+		$lost = $this->adapter()->status();
+		$write([self::RULE + ['trial' => $trial], $other + ['trial' => $trial]], [['rule' => 7, 'at' => $trial['at'], 'since' => time()],
+			['rule' => 8, 'at' => $trial['at'], 'since' => time()]]);
+		$kept = $this->adapter()->status();
+		// codesafe, told at the press, serves rule 7 to observe; rule 8 under a new decision
+		$write([['mode' => 'observe', 'trial' => $trial] + self::RULE, $other + ['trial' => ['at' => $trial['at'] + 60] + $trial]]);
+		$served = $this->adapter()->status();
+		$GLOBALS['wp']['multisite'] = true;
+		try
+		{
+			$GLOBALS['wp']['site_options'][Adapter::STEPPED] = [7 => $trial['at']];
+			$write([self::RULE + ['trial' => $trial], $other + ['trial' => $trial]]);
+			$network = $this->adapter()->status();
+		}
+		finally
+		{
+			$GLOBALS['wp']['multisite'] = false;
+		}
+		
+		return str_contains($lost, 'Rules 7, 8, which administrators stopped here, block again: the record that kept the step backs was replaced (lost, or pulled whole from codesafe) and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.')
+			&& str_contains($kept, '2 stopped here by administrators who confirmed them') && str_contains($kept, 'again:') === false
+			&& str_contains($served, 'again:') === false
+			&& str_contains($network, 'Rule 7, which a network administrator stopped, blocks again: the record that kept the step back was replaced (lost, or pulled whole from codesafe) and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.');
+	}
+	
+	/**
 	 * RULE: the Shield line says how long ago the ruleset was pulled in the
 	 * plugin's own words — whole seconds, minutes, hours or days, one or
 	 * many — so a site's language translates the sentence whole, never a
