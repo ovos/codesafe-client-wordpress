@@ -94,8 +94,9 @@ final class Lifecycle
 	
 	/**
 	 * The transients with a fixed name: the Updater's release cache and the
-	 * two report budgets. The ones with a suffix — Checksums' `_sums_<version>`
-	 * and Security's `_authfail_<scope>_<md5>` — go by PREFIX (TRANSIENT_PREFIXES)
+	 * two report budgets. The ones with a suffix — Checksums' `_sums_<version>`,
+	 * Security's `_authfail_<scope>_<md5>`, Connect's and the Shield's answer to
+	 * an offer's button, by user id — go by PREFIX (TRANSIENT_PREFIXES)
 	 */
 	public const TRANSIENTS = [
 		'ovos_codesafe_latest_release',
@@ -107,6 +108,7 @@ final class Lifecycle
 		'ovos_codesafe_sums_',
 		'ovos_codesafe_authfail_',
 		Connect::TRANSIENT_PREFIX,
+		Adapter::OUTCOME,
 	];
 	
 	/**

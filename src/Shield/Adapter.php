@@ -36,7 +36,6 @@ use function __;
 use function _n;
 use function add_action;
 use function add_filter;
-use function add_query_arg;
 use function admin_url;
 use function array_filter;
 use function array_key_exists;
@@ -52,7 +51,10 @@ use function constant;
 use function count;
 use function ctype_digit;
 use function current_user_can;
+use function define;
 use function defined;
+use function delete_transient;
+use function did_action;
 use function dirname;
 use function esc_attr;
 use function esc_html;
@@ -61,20 +63,20 @@ use function esc_url;
 use function file_get_contents;
 use function file_put_contents;
 use function function_exists;
-use function get_current_blog_id;
 use function get_current_user_id;
 use function get_option;
 use function get_site_by_path;
 use function get_site_option;
+use function get_transient;
 use function get_user_by;
 use function has_filter;
 use function hash;
 use function hash_equals;
 use function header;
 use function headers_sent;
-use function human_time_diff;
 use function implode;
 use function in_array;
+use function intdiv;
 use function interface_exists;
 use function is_admin;
 use function is_array;
@@ -83,6 +85,7 @@ use function is_dir;
 use function is_email;
 use function is_file;
 use function is_int;
+use function is_link;
 use function is_main_network;
 use function is_main_site;
 use function is_multisite;
@@ -92,6 +95,7 @@ use function is_string;
 use function is_user_logged_in;
 use function is_wp_error;
 use function is_writable;
+use function json_decode;
 use function max;
 use function md5;
 use function method_exists;
@@ -105,6 +109,7 @@ use function register_shutdown_function;
 use function rest_get_url_prefix;
 use function rtrim;
 use function sanitize_text_field;
+use function set_transient;
 use function sprintf;
 use function status_header;
 use function str_contains;
@@ -297,8 +302,20 @@ final class Adapter
 	/** admin-post's action that drops an offer (confirmOffer(), Kernel::dismiss()) */
 	public const ACTION_DISMISS = 'ovos_codesafe_shield_dismiss';
 	
-	/** the query argument the redirect after either action names its outcome in (offerResult()) */
-	public const OFFER_RESULT = 'ovos-codesafe-shield';
+	/** the transient, by user id, that keeps what that user's last press of an offer's button did (answered(), outcome()) */
+	public const OUTCOME = 'ovos_codesafe_shield_outcome_';
+	
+	/** the seconds an outcome waits for the page after the press */
+	public const OUTCOME_LIFE = 60;
+	
+	/** what a user must hold to answer an offer on a single site (answerCapability()) */
+	public const ANSWER_CAPABILITY = 'activate_plugins';
+	
+	/** what a user must hold to answer an offer on a network, where one record judges every site */
+	public const ANSWER_NETWORK_CAPABILITY = 'manage_network_plugins';
+	
+	/** what the user of a proven browser session must hold for the session to be vouched for (vouchFor()) */
+	public const VOUCH_CAPABILITY = 'edit_posts';
 	
 	/** what confirmOffer() answers: stopped, dismissed, no longer offered, refused */
 	public const OFFER_OUTCOMES = ['stepped', 'dismissed', 'gone', 'refused'];
@@ -408,14 +425,19 @@ final class Adapter
 	
 	public function register(): void
 	{
+		// the must-use stage leaves to this adapter what it may: told here that one will judge it (Prepend::orphan())
+		if(defined(Prepend::ADAPTER) === false)
+		{
+			define(Prepend::ADAPTER, true);
+		}
 		add_action('plugins_loaded', [$this, 'judge'], self::HOOK_PRIORITY);
 		// every REST handler WordPress dispatches, on the route its server matched
 		add_filter('rest_request_before_callbacks', [$this, 'judgeRoute'], self::ROUTE_PRIORITY, 3);
 		add_filter('rest_request_before_callbacks', [$this, 'holdRoute'], self::ROUTE_HOLD_PRIORITY, 3);
 		add_filter('rest_post_dispatch', [$this, 'closeRoute'], self::ROUTE_CLOSE_PRIORITY, 3);
 		register_shutdown_function([$this, 'tick']);
-		// a refusal of a signed-in user's own request, offered to that user alone in the admin; admin-post fires these for a signed-in
-		// user only
+		// a refusal of a signed-in user's request, offered in the admin to those who may switch the plugin off (answerCapability());
+		// admin-post fires these for a signed-in user only
 		add_action('admin_notices', [$this, 'offersNotice']);
 		add_action('network_admin_notices', [$this, 'offersNotice']);
 		add_action('admin_post_' . self::ACTION_STEP_BACK, [$this, 'handleStepBack']);
@@ -476,6 +498,8 @@ final class Adapter
 			$rest = self::servesRest($_SERVER, $_GET, $_POST, $restPrefix);
 			// plugins_loaded runs before wp_magic_quotes(): the superglobals are still unslashed
 			$caller = self::caller($_SERVER, $_GET, $_POST, $signedIn, $rest, $xmlrpc);
+			// a proven browser session of a user who writes on this site: a later refusal of its requests keeps an offer
+			$this->vouchFor($caller, $_SERVER, $_COOKIE, $rest || $xmlrpc);
 			// whom code outside a REST or XML-RPC handler runs as: the user WordPress holds now, until a handler signs one in
 			$standing = $rest || $xmlrpc ? self::standing($signedIn) : null;
 			// $_REQUEST as PHP built it: WordPress rebuilds it from the query and the form only after plugins_loaded
@@ -1703,10 +1727,11 @@ final class Adapter
 	/**
 	 * What the store holds, as the kernel judges by it: the rules live, how
 	 * many may block, when they were pulled, whether this site blocks; how
-	 * many of those a signed-in user may stop blocking here from the admin
-	 * notice a refusal of their own request offers them (offersNotice()),
-	 * which a rule that refuses admin-post.php keeps them from confirming;
-	 * and how many a signed-in user stopped here, which only observe
+	 * many of those an administrator may stop blocking here from the admin
+	 * notice a refusal offers (offersNotice()), which a rule that refuses
+	 * admin-post.php keeps them from confirming; how many were stopped here,
+	 * which only observe; and a record file that does not read while the
+	 * copy in memory does (fileUnusable())
 	 */
 	protected function storeLine(): string
 	{
@@ -1764,9 +1789,10 @@ final class Adapter
 		$fetchedAt = $ruleset->fetchedAt;
 		$pulled = $fetchedAt > 0
 			? sprintf(
-				/* translators: 1: a time of day, 2: a human duration such as "3 mins" */
-				__('pulled %1$s (%2$s ago)', 'ovos-codesafe'), wp_date('H:i', $fetchedAt), human_time_diff($fetchedAt, time()))
+				/* translators: 1: a time of day, 2: how long ago, such as "3 minutes" (ago()) */
+				__('pulled %1$s (%2$s ago)', 'ovos-codesafe'), wp_date('H:i', $fetchedAt), self::ago(time() - $fetchedAt))
 			: __('never pulled', 'ovos-codesafe');
+		$network = function_exists('is_multisite') && is_multisite();
 		$blocking = $this->config->shieldEnforce()
 			? __('blocking ON — a request a rule set to BLOCK matches is answered 403', 'ovos-codesafe')
 			: __('blocking off — every match is reported, nothing is refused', 'ovos-codesafe');
@@ -1777,19 +1803,29 @@ final class Adapter
 			count($rules), $blocks, $pulled, $blocking) . '.';
 		if($offered > 0)
 		{
-			$line .= ' ' . sprintf(
-				/* translators: %d: number of rules set to block that a signed-in user may stop blocking on this site */
-				_n('%d of them a signed-in user may stop blocking here: when it refuses a request from that user\'s own browser, an admin notice offers it to them alone, its buttons posting to wp-admin/admin-post.php — a rule that refuses that page leaves the offer unconfirmed.',
-					'%d of them a signed-in user may stop blocking here: when one refuses a request from that user\'s own browser, an admin notice offers it to them alone, its buttons posting to wp-admin/admin-post.php — a rule that refuses that page leaves the offer unconfirmed.', $offered, 'ovos-codesafe'),
+			$line .= ' ' . sprintf($network
+				/* translators: %d: number of rules set to block that a network administrator may stop blocking on every site of the network */
+				? _n('%d of them a network administrator may stop blocking on every site of this network: when it refuses a request from the browser of a user who writes here, an admin notice shows it to those who may switch plugins off on the network, its buttons posting to wp-admin/admin-post.php — a rule that refuses that page leaves the offer unanswered.',
+					'%d of them a network administrator may stop blocking on every site of this network: when one refuses a request from the browser of a user who writes here, an admin notice shows it to those who may switch plugins off on the network, its buttons posting to wp-admin/admin-post.php — a rule that refuses that page leaves the offer unanswered.', $offered, 'ovos-codesafe')
+				/* translators: %d: number of rules set to block that an administrator may stop blocking on this site */
+				: _n('%d of them an administrator may stop blocking here: when it refuses a request from the browser of a user who writes here, an admin notice shows it to those who may switch plugins off, its buttons posting to wp-admin/admin-post.php — a rule that refuses that page leaves the offer unanswered.',
+					'%d of them an administrator may stop blocking here: when one refuses a request from the browser of a user who writes here, an admin notice shows it to those who may switch plugins off, its buttons posting to wp-admin/admin-post.php — a rule that refuses that page leaves the offer unanswered.', $offered, 'ovos-codesafe'),
 				$offered);
 		}
 		if($stepped > 0)
 		{
-			$line .= ' ' . sprintf(
-				/* translators: %d: number of rules a signed-in user stopped blocking on this site */
-				_n('%d stopped here by a signed-in user who confirmed it: it only reports on this site until codesafe sets it again.',
-					'%d stopped here by signed-in users who confirmed them: they only report on this site until codesafe sets them again.', $stepped, 'ovos-codesafe'),
+			$line .= ' ' . sprintf($network
+				/* translators: %d: number of rules an administrator stopped blocking on the sites of the network */
+				? _n('%d stopped by an administrator who confirmed it: it only reports on the sites of this network until codesafe sets it again.',
+					'%d stopped by administrators who confirmed them: they only report on the sites of this network until codesafe sets them again.', $stepped, 'ovos-codesafe')
+				/* translators: %d: number of rules an administrator stopped blocking on this site */
+				: _n('%d stopped here by an administrator who confirmed it: it only reports on this site until codesafe sets it again.',
+					'%d stopped here by administrators who confirmed them: they only report on this site until codesafe sets them again.', $stepped, 'ovos-codesafe'),
 				$stepped);
+		}
+		if($this->fileUnusable($kernel))
+		{
+			$line .= ' ' . __('The record file on disk does not read under this site\'s key: the copy in memory judges until the next pull writes the file again, within five minutes; if it does not, the folder is not writable.', 'ovos-codesafe');
 		}
 		if($ruleset->usable === false)
 		{
@@ -1800,13 +1836,71 @@ final class Adapter
 	}
 	
 	/**
+	 * Whether the store keeps its record in memory (APCu) and in a file, and
+	 * the file's record does not read sealed under this site's key — gone,
+	 * damaged, planted — while the status line read a good copy from memory:
+	 * the kernel judges by that copy, and a process without it reads the
+	 * file. The next pull writes both again. False on any error
+	 */
+	protected function fileUnusable(
+		Kernel $kernel,
+	): bool
+	{
+		try
+		{
+			$store = $kernel->store();
+			if($store->hasApcu() === false || $store->file === '' || method_exists(Kernel::class, 'sealKey') === false)
+			{
+				return false;
+			}
+			$record = is_link($store->file) || is_file($store->file) === false ? null : json_decode((string)file_get_contents($store->file), true);
+			$ruleset = is_array($record) ? Ruleset::fromRecord($record, Kernel::sealKey($this->config->apiKey()),
+				array_map(static fn(Platform $platform): string => $platform->name(), $kernel->platforms())) : null;
+			
+			// a stand-in the kernel sealed for a key codesafe refused reads: memory holds the same
+			return $ruleset === null;
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+	}
+	
+	/**
+	 * $seconds as the status line says how long ago, in the plugin's own
+	 * words: seconds, minutes, hours or days, the whole ones
+	 */
+	public static function ago(
+		int $seconds,
+	): string
+	{
+		$seconds = max(0, $seconds);
+		[$count, $words] = match(true)
+		{
+			/* translators: %d: a number of seconds */
+			$seconds < 60 => [$seconds, _n('%d second', '%d seconds', $seconds, 'ovos-codesafe')],
+			/* translators: %d: a number of minutes */
+			$seconds < 3600 => [intdiv($seconds, 60), _n('%d minute', '%d minutes', intdiv($seconds, 60), 'ovos-codesafe')],
+			/* translators: %d: a number of hours */
+			$seconds < 86400 => [intdiv($seconds, 3600), _n('%d hour', '%d hours', intdiv($seconds, 3600), 'ovos-codesafe')],
+			/* translators: %d: a number of days */
+			default => [intdiv($seconds, 86400), _n('%d day', '%d days', intdiv($seconds, 86400), 'ovos-codesafe')],
+		};
+		
+		return sprintf($words, $count);
+	}
+	
+	/**
 	 * The token of the browser session that sent the request, as the layers
 	 * before WordPress make it (Prepend::whoOf()): the login cookie by the
 	 * name WordPress gives it (LOGGED_IN_COOKIE), under the seal key the
-	 * store is sealed with. Unchecked here: a refusal keeps an offer for it,
-	 * and only a session WordPress proved shows or confirms one
-	 * (offersHere()). Null without that cookie, without a key, and beside a
-	 * kernel that keeps no offers
+	 * store is sealed with. $server and $cookies as the browser sent them:
+	 * WordPress slashes the superglobals after plugins_loaded
+	 * (wp_magic_quotes()), and a slashed value gives another token than the
+	 * early layers'. Unchecked here: only a session WordPress proved is
+	 * vouched for (vouchFor()) or shown an offer (offersShown()). Null
+	 * without that cookie, without a key, and beside a kernel that keeps no
+	 * offers
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $cookies
@@ -1832,82 +1926,155 @@ final class Adapter
 	}
 	
 	/**
-	 * The offers this request's user is shown and may confirm: those the
-	 * kernel keeps for the browser session the request came from (who(),
-	 * Kernel::offersFor()), only where WordPress proved that session by the
-	 * login cookie (cookieSession(): an application password or a token
-	 * shows none), each naming a capability the user holds here and refused
-	 * on this site (offerHere()). [] for anything else, while the Shield is
-	 * off, beside a kernel too old for this adapter, and on any error
+	 * The browser session that sent this request vouched for
+	 * (Kernel::vouch()): the kernel keeps an offer only for a vouched
+	 * session's refusal, so a login cookie anyone can make up never fills
+	 * the record. A session WordPress proved by the login cookie ($caller's
+	 * `session`, cookieSession()) of a user who holds VOUCH_CAPABILITY on
+	 * this site; the kernel writes once an hour per session. Not asked on
+	 * the calls a page sends by itself and often — REST and XML-RPC ($api),
+	 * Ajax (the heartbeat among them), cron: a page the user opens vouches.
+	 * Never throws
 	 *
+	 * @param array{session?: bool} $caller
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $cookies
-	 * @return list<array{rule: int, at: int, method: string, path: string, ts: int, can: string, cve: string, finding: string}>
 	 */
-	public function offersHere(
+	public function vouchFor(
+		array $caller,
+		array $server,
+		array $cookies,
+		bool $api,
+	): bool
+	{
+		try
+		{
+			if($api || ($caller['session'] ?? false) !== true || Prepend::offers() === false || (function_exists('wp_doing_ajax') && wp_doing_ajax())
+				|| (function_exists('wp_doing_cron') && wp_doing_cron()) || current_user_can(self::VOUCH_CAPABILITY) !== true)
+			{
+				return false;
+			}
+			$who = $this->who($server, $cookies);
+			
+			return $who !== null && $this->kernel()->vouch($who);
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+	}
+	
+	/**
+	 * The capability a user must hold to answer an offer, and to see every
+	 * open one: activate_plugins, or on a network, where one record judges
+	 * every site, manage_network_plugins. Such a user could switch the
+	 * plugin off anyway: a script running in their browser gains nothing
+	 * from the buttons it could not take already. Whatever capability the
+	 * rule names
+	 */
+	public static function answerCapability(): string
+	{
+		return function_exists('is_multisite') && is_multisite() ? self::ANSWER_NETWORK_CAPABILITY : self::ANSWER_CAPABILITY;
+	}
+	
+	/** whether this request's user holds answerCapability() */
+	protected static function mayAnswer(): bool
+	{
+		return function_exists('current_user_can') && current_user_can(self::answerCapability()) === true;
+	}
+	
+	/**
+	 * $caller as caller() tells it, as the kernel checks a step back for it
+	 * (Kernel::stepBack()): the capability the rule names counts only for a
+	 * user who also holds answerCapability()
+	 *
+	 * @param array{can: ?Closure(string): bool} $caller
+	 * @return array{can: Closure(string): bool}
+	 */
+	public static function answering(
+		array $caller,
+	): array
+	{
+		$can = $caller['can'];
+		$caller['can'] = static fn(string $capability): bool => $can !== null && self::mayAnswer() && $can($capability) === true;
+		
+		return $caller;
+	}
+	
+	/**
+	 * The Shield's offers as this request's user is shown them, only where
+	 * WordPress signed that user in by the login cookie (cookieSession(): an
+	 * application password or a token is shown none). A user who may answer
+	 * them (answerCapability(), `answer` true) sees every offer that holds
+	 * (Kernel::offers()), from whichever browser it came, each `own` where it
+	 * came from this one; any other such user sees the offers of their own
+	 * browser session alone (Kernel::offersFor()), to read. On a network each
+	 * names the site its path is under (siteOf()). Nothing while the Shield
+	 * is off, beside a kernel too old for this adapter, and on any error
+	 *
+	 * @param array<string, mixed> $server as the browser sent it: unslashed (who())
+	 * @param array<string, mixed> $cookies as the browser sent them: unslashed
+	 * @return array{answer: bool, offers: list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string, own: bool, site: string}>}
+	 */
+	public function offersShown(
 		array $server,
 		array $cookies,
 	): array
 	{
+		$none = ['answer' => false, 'offers' => []];
 		try
 		{
-			if($this->isEnabled() === false || self::tooOld() !== '' || self::cookieSession(function_exists('is_user_logged_in') && is_user_logged_in()) === false)
+			if($this->isEnabled() === false || self::tooOld() !== '' || Prepend::offers() === false
+				|| self::cookieSession(function_exists('is_user_logged_in') && is_user_logged_in()) === false)
 			{
-				return [];
+				return $none;
 			}
 			$who = $this->who($server, $cookies);
-			$here = [];
-			foreach($who === null ? [] : $this->kernel()->offersFor($who) as $offer)
+			$mine = $who === null ? [] : $this->kernel()->offersFor($who);
+			// the record's own key of this browser session, where it has an offer: what tells this browser's offers from others'
+			$keys = array_map(static fn(array $offer): string => $offer['key'], $mine);
+			$answer = self::mayAnswer();
+			$offers = [];
+			foreach($answer ? $this->kernel()->offers() : $mine as $offer)
 			{
-				if($offer['can'] !== '' && current_user_can($offer['can']) === true && self::offerHere($offer, $server))
-				{
-					$here[] = $offer;
-				}
+				$offers[] = $offer + ['own' => in_array($offer['key'], $keys, true), 'site' => self::siteOf($offer['path'], $server)];
 			}
 			
-			return $here;
+			return ['answer' => $answer, 'offers' => $offers];
 		}
 		catch(Throwable)
 		{
-			return [];
+			return $none;
 		}
 	}
 	
 	/**
-	 * Whether an offer is this site's: on a network, the site WordPress
-	 * routes the refused request's path to on this request's host
-	 * (get_site_by_path(), as ms-settings.php reads the host) is the one this
-	 * request runs on, so the capability asked is the user's where the
-	 * refusal was — the token ties the offer to that host
-	 * (Prepend::whoOf()). Every offer on a single site; none on a network
-	 * where WordPress cannot say
+	 * On a network, the site an offer's path is under as its row names it:
+	 * the one WordPress routes that path to on this request's host
+	 * (get_site_by_path(), as ms-settings.php reads the host), its domain and
+	 * path. '' on a single site and where WordPress finds none
 	 *
-	 * @param array{path: string} $offer
 	 * @param array<string, mixed> $server
 	 */
-	protected static function offerHere(
-		array $offer,
+	protected static function siteOf(
+		string $path,
 		array $server,
-	): bool
+	): string
 	{
-		if(function_exists('is_multisite') === false || is_multisite() === false)
+		if(function_exists('is_multisite') === false || is_multisite() === false || function_exists('get_site_by_path') === false)
 		{
-			return true;
-		}
-		if(function_exists('get_site_by_path') === false || function_exists('get_current_blog_id') === false)
-		{
-			return false;
+			return '';
 		}
 		$host = (string)preg_replace('~:(?:80|443)$~D', '', strtolower(is_string($server['HTTP_HOST'] ?? null) ? $server['HTTP_HOST'] : ''));
-		$site = get_site_by_path($host, $offer['path']);
+		$site = get_site_by_path($host, $path);
 		
-		return is_object($site) && (int)($site->blog_id ?? 0) === (int)get_current_blog_id();
+		return is_object($site) ? (string)($site->domain ?? '') . (string)($site->path ?? '') : '';
 	}
 	
 	/**
-	 * admin_notices, and the network admin's: what an offer's button did,
-	 * read back from the redirect (offerResult()), then one notice with this
-	 * user's offers (offersHere(), offerRows()). The plugin's settings page
+	 * admin_notices, and the network admin's: what this user's last button
+	 * did (outcome(), offerResult()), then one notice with the offers this
+	 * user is shown (offersShown(), offerRows()). The plugin's settings page
 	 * shows them in its own section instead (Settings::renderShieldOffers()).
 	 * Never throws
 	 */
@@ -1915,18 +2082,39 @@ final class Adapter
 	{
 		try
 		{
-			// phpcs:disable WordPress.Security.NonceVerification.Recommended -- an outcome word our own redirect set, and which admin page this is: compared with fixed words, display only
-			$outcome = $_GET[self::OFFER_RESULT] ?? '';
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- which admin page this is, compared with fixed words
 			$settings = ($GLOBALS['pagenow'] ?? '') === 'options-general.php' && ($_GET['page'] ?? null) === Settings::PAGE;
-			// phpcs:enable WordPress.Security.NonceVerification.Recommended
-			$rows = $settings ? '' : self::offerRows($this->offersHere($_SERVER, $_COOKIE));
+			$shown = $settings ? ['answer' => false, 'offers' => []] : $this->offersShown(wp_unslash($_SERVER), wp_unslash($_COOKIE));
+			$rows = self::offerRows($shown['offers'], $shown['answer']);
 			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by offerResult() and offerRows()
-			echo self::offerResult(is_string($outcome) ? $outcome : '') . ($rows === '' ? '' : '<div class="notice notice-warning">' . $rows . '</div>');
+			echo self::offerResult(self::outcome()) . ($rows === '' ? '' : '<div class="notice notice-warning">' . $rows . '</div>');
 		}
 		catch(Throwable)
 		{
 			// fail open: the admin page renders without the notice
 		}
+	}
+	
+	/**
+	 * What this user's last button did (answered()), read once: its
+	 * transient goes as it is read; '' for none and for a word it does not
+	 * know
+	 */
+	protected static function outcome(): string
+	{
+		$user = function_exists('get_current_user_id') ? (int)get_current_user_id() : 0;
+		if($user <= 0)
+		{
+			return '';
+		}
+		$outcome = get_transient(self::OUTCOME . $user);
+		if(is_string($outcome) === false || in_array($outcome, self::OFFER_OUTCOMES, true) === false)
+		{
+			return '';
+		}
+		delete_transient(self::OUTCOME . $user);
+		
+		return $outcome;
 	}
 	
 	/**
@@ -1937,12 +2125,15 @@ final class Adapter
 		string $outcome,
 	): string
 	{
+		$network = function_exists('is_multisite') && is_multisite();
 		[$class, $message] = match($outcome)
 		{
-			'stepped' => ['notice-success', __('The Shield no longer blocks that request on this site, for anyone. codesafe is told, and the block returns when codesafe sets the rule again.', 'ovos-codesafe')],
+			'stepped' => ['notice-success', $network
+				? __('The Shield no longer blocks that request on any site of this network, for anyone, visitors who are not signed in included. codesafe is told, and the block returns when codesafe sets the rule again.', 'ovos-codesafe')
+				: __('The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns when codesafe sets the rule again.', 'ovos-codesafe')],
 			'dismissed' => ['notice-info', __('Dismissed. The Shield keeps blocking that request.', 'ovos-codesafe')],
 			'gone' => ['notice-warning', __('That refusal is no longer offered: it was answered already, it expired after an hour, or codesafe decided on its rule again. The Shield keeps blocking it.', 'ovos-codesafe')],
-			'refused' => ['notice-error', __('Nothing was changed: only you can answer a refusal of your own browser, from a page of this site, signed in, and with the right to override that rule here. The Shield keeps blocking it.', 'ovos-codesafe')],
+			'refused' => ['notice-error', __('Nothing was changed: only an administrator who may switch plugins off here can answer a refusal, signed in, with its button on a page of this site. The Shield keeps blocking it.', 'ovos-codesafe')],
 			default => ['', ''],
 		};
 		
@@ -1951,53 +2142,91 @@ final class Adapter
 	
 	/**
 	 * The offers as the admin shows them, a row each: what the Shield
-	 * refused — the method and the path as the offer keeps them, the path
-	 * cut at OFFER_PATH_SHOWN; when, in the site's time zone; the rule, its
-	 * CVE and its finding as codesafe names them — the sentence that says
-	 * what it means and what to do, and two forms (offerForm()): stop the
-	 * rule blocking here, or dismiss. The small print says what a stop does
-	 * and how it ends. '' for none. Every value from the request or from
-	 * codesafe is escaped
+	 * refused — the method and the path as the offer keeps them, the path cut
+	 * at OFFER_PATH_SHOWN, whether it carried a query or a form body, the
+	 * names of the fields the rule read, the page of the site it was sent
+	 * from — then when, in the site's time zone, the rule, its CVE and its
+	 * finding as codesafe names them, on a network the site, and for a user
+	 * who may answer ($answer) whose browser sent it. For that user the
+	 * sentence says what stopping does — the request goes through for
+	 * everyone, visitors who are not signed in included — and when to
+	 * dismiss, and two forms follow (offerForm()), Dismiss first; anyone else
+	 * reads that an administrator can stop it. '' for none. Every value from
+	 * the request or from codesafe is escaped
 	 *
-	 * @param list<array{rule: int, at: int, method: string, path: string, ts: int, can: string, cve: string, finding: string}> $offers
+	 * @param list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string, own?: bool, site?: string}> $offers
 	 */
 	public static function offerRows(
 		array $offers,
+		bool $answer,
 	): string
 	{
 		if($offers === [])
 		{
 			return '';
 		}
+		$network = function_exists('is_multisite') && is_multisite();
 		$html = '';
 		foreach($offers as $offer)
 		{
 			$path = strlen($offer['path']) > self::OFFER_PATH_SHOWN ? substr($offer['path'], 0, self::OFFER_PATH_SHOWN) . '…' : $offer['path'];
+			// what the request carried, by kind and by name alone: the kernel keeps no value
+			$carried = array_filter([
+				$offer['query'] ? __('with a query', 'ovos-codesafe') : '',
+				$offer['body'] ? __('with a form body', 'ovos-codesafe') : '',
+				$offer['matched'] === [] ? '' : sprintf(
+					/* translators: %s: the names of the request's fields the rule read, such as "query:action, body:content" */
+					__('the rule read %s', 'ovos-codesafe'), implode(', ', $offer['matched'])),
+				$offer['from'] === null ? '' : sprintf(
+					/* translators: %s: the path of the site's page the request was sent from, such as /wp-admin/edit-comments.php */
+					__('sent from %s', 'ovos-codesafe'), $offer['from']),
+			], static fn(string $part): bool => $part !== '');
 			$named = array_filter([
+				wp_date('Y-m-d H:i', $offer['ts']),
 				sprintf(
 					/* translators: %d: the Shield rule's number in codesafe */
 					__('rule %d', 'ovos-codesafe'), $offer['rule']),
 				$offer['cve'],
 				$offer['finding'],
+				($offer['site'] ?? '') === '' ? '' : sprintf(
+					/* translators: %s: a site of the network, its domain and path, such as example.com/shop/ */
+					__('on %s', 'ovos-codesafe'), $offer['site']),
+				match(true)
+				{
+					$answer === false => '',
+					($offer['own'] ?? false) === true => __('from your browser', 'ovos-codesafe'),
+					default => __('from another signed-in user\'s browser', 'ovos-codesafe'),
+				},
 			], static fn(string $part): bool => $part !== '');
 			$html .= '<div class="ovos-codesafe-shield-offer">'
-				. '<p><code>' . esc_html($offer['method'] . ' ' . $path) . '</code> — ' . esc_html(wp_date('Y-m-d H:i', $offer['ts'])) . ' · ' . esc_html(implode(' · ', $named)) . '</p>'
-				. '<p>' . esc_html__('codesafe\'s Shield refused this request from your browser. If this was your own work on this site, you can stop the Shield blocking it here. If you did not do this, dismiss it: someone may have made your browser send it.', 'ovos-codesafe') . '</p>'
-				. '<div>' . self::offerForm($offer, self::ACTION_STEP_BACK, __('Stop blocking this here', 'ovos-codesafe'), 'button-primary')
-				. self::offerForm($offer, self::ACTION_DISMISS, __('Dismiss', 'ovos-codesafe'), 'button-secondary') . '</div>'
-				. '</div>';
+				. '<p><code>' . esc_html($offer['method'] . ' ' . $path) . '</code>' . ($carried === [] ? '' : ' ' . esc_html(implode(' · ', $carried))) . '</p>'
+				. '<p>' . esc_html(implode(' · ', $named)) . '</p>';
+			if($answer === false)
+			{
+				$html .= '<p>' . esc_html__('codesafe\'s Shield refused this request from your browser. An administrator of this site can stop this block if it was your own work.', 'ovos-codesafe') . '</p></div>';
+				
+				continue;
+			}
+			$html .= '<p>' . esc_html($network
+					? __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on every site of this network for everyone, visitors who are not signed in included, and the rule only reports it. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe')
+					: __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on this site for everyone, visitors who are not signed in included, and the rule only reports it. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe'))
+				. '</p>'
+				. '<div>' . self::offerForm($offer, self::ACTION_DISMISS, __('Dismiss', 'ovos-codesafe'), 'button-primary')
+				. self::offerForm($offer, self::ACTION_STEP_BACK, $network ? __('Stop blocking this on every site', 'ovos-codesafe') : __('Stop blocking this here', 'ovos-codesafe'), 'button-secondary')
+				. '</div></div>';
 		}
 		
-		return $html . '<p class="description">' . esc_html__('Stopping a block lets that request through on this site for everyone, the rule only reporting it. codesafe is told who stopped it, and the block returns when codesafe sets the rule again; there is no undo here. A request you did not send is a reason to dismiss, not to stop.', 'ovos-codesafe') . '</p>';
+		return $html . ($answer ? '<p class="description">' . esc_html__('codesafe is told who stopped a block, and the block returns when codesafe sets the rule again; there is no undo here.', 'ovos-codesafe') . '</p>' : '');
 	}
 	
 	/**
 	 * One button of an offer's row: a form posted to admin-post.php with the
-	 * action, the offer's rule and decision, and a nonce WordPress makes for
-	 * this user, this action and this offer (offerNonce()); no referer field,
-	 * so the post carries nothing of the page it was on
+	 * action, the offer's rule, decision and session key, and a nonce
+	 * WordPress makes for this user's session, this action and this offer
+	 * (offerNonce()); no referer field, so the post carries nothing of the
+	 * page it was on
 	 *
-	 * @param array{rule: int, at: int} $offer
+	 * @param array{rule: int, at: int, key: string} $offer
 	 */
 	protected static function offerForm(
 		array $offer,
@@ -2010,66 +2239,128 @@ final class Adapter
 			. '<input type="hidden" name="action" value="' . esc_attr($action) . '">'
 			. '<input type="hidden" name="rule" value="' . esc_attr((string)$offer['rule']) . '">'
 			. '<input type="hidden" name="at" value="' . esc_attr((string)$offer['at']) . '">'
-			. wp_nonce_field(self::offerNonce($action, $offer['rule'], $offer['at']), '_wpnonce', false, false)
+			. '<input type="hidden" name="key" value="' . esc_attr($offer['key']) . '">'
+			. wp_nonce_field(self::offerNonce($action, $offer['rule'], $offer['at'], $offer['key']), '_wpnonce', false, false)
 			. '<button type="submit" class="button ' . esc_attr($class) . '">' . esc_html($label) . '</button>'
 			. '</form>';
 	}
 	
-	/** the action an offer's nonce is made for: the button's action, the rule and the decision it was offered under */
+	/** the action an offer's nonce is made for: the button's action, the rule, the decision it was offered under and its session's key */
 	public static function offerNonce(
 		string $action,
 		int $rule,
 		int $at,
+		string $key,
 	): string
 	{
-		return $action . ':' . $rule . ':' . $at;
+		return $action . ':' . $rule . ':' . $at . ':' . $key;
 	}
 	
-	/** admin-post: the rule of the offer the form names stopped from blocking here (confirmOffer()), then back */
+	/** admin-post: the rule of the offer the form names stopped from blocking (confirmOffer()), then back */
 	public function handleStepBack(): void
 	{
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- confirmOffer() checks the offer's own nonce first
-		$this->answered($this->confirmOffer(true, $_SERVER, $_POST, $_COOKIE));
+		$this->answered($this->confirmOffer(true, wp_unslash($_SERVER), wp_unslash($_POST), wp_unslash($_COOKIE)));
 	}
 	
 	/** admin-post: the offer the form names dismissed (confirmOffer()), then back */
 	public function handleDismiss(): void
 	{
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- confirmOffer() checks the offer's own nonce first
-		$this->answered($this->confirmOffer(false, $_SERVER, $_POST, $_COOKIE));
+		$this->answered($this->confirmOffer(false, wp_unslash($_SERVER), wp_unslash($_POST), wp_unslash($_COOKIE)));
 	}
 	
-	/** back to the admin page the button was on, its outcome in the query (offerResult()) */
+	/**
+	 * Back to the admin page the button was on (backTo()), the outcome kept
+	 * for this user for OUTCOME_LIFE seconds, which the next admin page reads
+	 * once (outcome()): never in the query, where anyone could put it into a
+	 * link
+	 */
 	protected function answered(
 		string $outcome,
 	): never
 	{
-		$back = wp_get_referer();
-		wp_safe_redirect(add_query_arg(self::OFFER_RESULT, $outcome, is_string($back) && $back !== '' ? $back : admin_url()));
+		$user = function_exists('get_current_user_id') ? (int)get_current_user_id() : 0;
+		if($user > 0)
+		{
+			set_transient(self::OUTCOME . $user, $outcome, self::OUTCOME_LIFE);
+		}
+		wp_safe_redirect(self::backTo(wp_get_referer(), admin_url()));
 		
 		exit;
 	}
 	
 	/**
-	 * What a press of an offer's button did (offerRows()): `stepped` where
-	 * the kernel stopped the rule blocking on this site (Kernel::stepBack()),
-	 * `dismissed` where it dropped the offer (Kernel::dismiss()), `gone`
-	 * where no such offer holds for this browser session or the kernel would
-	 * not take it, `refused` for a request that may not answer it. Only a
-	 * form post — never a link — that carries the nonce WordPress made for
-	 * this user, this action and this offer (offerNonce(), checked by
-	 * check_admin_referer(), which ends any other request as WordPress
-	 * does), sent from this site's own page (Sec-Fetch-Site same-origin), by
-	 * a user the login cookie signed in (cookieSession(): no application
-	 * password, no token), whose browser session the offer was kept for
-	 * (who()), who holds the capability the rule names on the site that
-	 * refused the request (offerHere()). The kernel checks the offer, the
-	 * session and the capability again before it writes. Never throws, but
-	 * for WordPress ending a request whose nonce does not hold
+	 * Where a button's post goes back to: $back, the page it was on as
+	 * WordPress read it (wp_get_referer(), which compares the host alone),
+	 * where it is a path of this site or names the host and the port of
+	 * $admin, this site's admin; $admin otherwise
+	 */
+	public static function backTo(
+		mixed $back,
+		string $admin,
+	): string
+	{
+		if(is_string($back) === false || $back === '')
+		{
+			return $admin;
+		}
+		// a path of this site: what wp_get_referer() answers for a form's own referer field
+		if(str_starts_with($back, '/') && str_starts_with($back, '//') === false && str_contains($back, '\\') === false)
+		{
+			return $back;
+		}
+		$there = parse_url($back);
+		$here = parse_url($admin);
+		$origin = is_array($there) ? self::origin($there) : null;
+		
+		return $origin !== null && is_array($here) && $origin === self::origin($here) ? $back : $admin;
+	}
+	
+	/**
+	 * A URL's host in lower case and its port, the scheme's own where it
+	 * names none; null without a host, or with a scheme other than http and
+	 * https
 	 *
-	 * @param array<string, mixed> $server
-	 * @param array<string, mixed> $post
-	 * @param array<string, mixed> $cookies
+	 * @param array{scheme?: string, host?: string, port?: int} $parts parse_url()'s answer
+	 */
+	protected static function origin(
+		array $parts,
+	): ?string
+	{
+		$port = $parts['port'] ?? match(strtolower($parts['scheme'] ?? ''))
+		{
+			'http' => 80,
+			'https' => 443,
+			default => null,
+		};
+		
+		return isset($parts['host']) && $port !== null ? strtolower($parts['host']) . ':' . $port : null;
+	}
+	
+	/**
+	 * What a press of an offer's button did (offerRows()): `stepped` where
+	 * the kernel stopped the rule blocking (Kernel::stepBack()), `dismissed`
+	 * where it dropped the offer (Kernel::dismiss()), `gone` where no such
+	 * offer holds or the kernel would not take it, `refused` for a request
+	 * that may not answer it. What answers is the user: one WordPress signed
+	 * in by the login cookie (cookieSession(): no application password, no
+	 * token) who holds answerCapability() — and, to stop a block, the
+	 * capability the rule names, which the kernel asks again
+	 * (answering()). The rest are cheap extras, not the protection: a script
+	 * on a page of the site sends them as a person's press does, and only
+	 * that capability keeps it from answering — a form post (never a link)
+	 * to admin-post.php alone (postedToAdmin()), with the nonce WordPress
+	 * made for this session, this action and this offer (offerNonce(),
+	 * checked by check_admin_referer(), which ends any other request as
+	 * WordPress does), Sec-Fetch-Site same-origin, Sec-Fetch-Mode navigate.
+	 * The offer is the one of the session the form names by its key, as
+	 * Kernel::offers() lists it. Never throws, but for WordPress ending a
+	 * request whose nonce does not hold
+	 *
+	 * @param array<string, mixed> $server unslashed
+	 * @param array<string, mixed> $post unslashed
+	 * @param array<string, mixed> $cookies unslashed
 	 */
 	public function confirmOffer(
 		bool $stepBack,
@@ -2081,25 +2372,27 @@ final class Adapter
 		$action = $stepBack ? self::ACTION_STEP_BACK : self::ACTION_DISMISS;
 		$rule = self::digits($post['rule'] ?? null);
 		$at = self::digits($post['at'] ?? null);
+		$key = self::keyOf($post['key'] ?? null);
 		// the form's own fields, posted to admin-post.php: a link or a query names nothing, and no other door answers an offer
-		if($rule === null || $at === null || ($server['REQUEST_METHOD'] ?? null) !== 'POST' || self::postedToAdmin() === false)
+		if($rule === null || $at === null || $key === null || ($server['REQUEST_METHOD'] ?? null) !== 'POST' || self::postedToAdmin() === false)
 		{
 			return 'refused';
 		}
-		check_admin_referer(self::offerNonce($action, $rule, $at));
+		check_admin_referer(self::offerNonce($action, $rule, $at, $key));
 		try
 		{
 			$signedIn = function_exists('is_user_logged_in') && is_user_logged_in();
-			if(Prepend::offers() === false || ($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || self::cookieSession($signedIn) === false
-				|| $this->isEnabled() === false || self::tooOld() !== '')
+			// the Fetch headers are a cheap extra, never the protection: a script on a page of the site sends them as a person's press
+			// does; what keeps it from answering is the capability, which only a user who could switch the plugin off holds
+			if(Prepend::offers() === false || ($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || ($server['HTTP_SEC_FETCH_MODE'] ?? null) !== 'navigate'
+				|| self::cookieSession($signedIn) === false || $this->isEnabled() === false || self::tooOld() !== '' || self::mayAnswer() === false)
 			{
 				return 'refused';
 			}
-			$who = $this->who($server, $cookies);
 			$held = null;
-			foreach($who === null ? [] : $this->kernel()->offersFor($who) as $offer)
+			foreach($this->kernel()->offers() as $offer)
 			{
-				if($offer['rule'] === $rule && $offer['at'] === $at)
+				if($offer['rule'] === $rule && $offer['at'] === $at && $offer['key'] === $key)
 				{
 					$held = $offer;
 					
@@ -2110,19 +2403,19 @@ final class Adapter
 			{
 				return 'gone';
 			}
-			if($held['can'] === '' || current_user_can($held['can']) !== true || self::offerHere($held, $server) === false)
+			if($stepBack === false)
+			{
+				return $this->kernel()->dismiss($rule, key: $key) ? 'dismissed' : 'gone';
+			}
+			if(current_user_can($held['can']) !== true)
 			{
 				return 'refused';
 			}
-			if($stepBack === false)
-			{
-				return $this->kernel()->dismiss($rule, (string)$who) ? 'dismissed' : 'gone';
-			}
-			// the confirming request as the kernel checks it again: its user, that user's capability, the session and its token
-			$facts = self::facts($server, [], $post, $cookies, [], self::caller($server, [], $post, $signedIn, false), $this->sender->clientIp(), self::restPrefix(),
-				who: $who);
+			// the confirming request as the kernel checks it again: its user, the session, both capabilities
+			$facts = self::facts($server, [], $post, $cookies, [], self::answering(self::caller($server, [], $post, $signedIn, false)), $this->sender->clientIp(),
+				self::restPrefix());
 			
-			return $this->kernel()->stepBack($rule, $at, $facts) ? 'stepped' : 'gone';
+			return $this->kernel()->stepBack($rule, $at, $facts, null, $key) ? 'stepped' : 'gone';
 		}
 		catch(Throwable)
 		{
@@ -2148,6 +2441,14 @@ final class Adapter
 	): ?int
 	{
 		return is_string($value) && preg_match('~^[0-9]{1,18}\z~', $value) === 1 ? (int)$value : null;
+	}
+	
+	/** a form field that holds an offer's session key as Kernel::offers() lists it — a sha256 in lowercase hex — else null */
+	protected static function keyOf(
+		mixed $value,
+	): ?string
+	{
+		return is_string($value) && preg_match('~^[0-9a-f]{64}\z~', $value) === 1 ? $value : null;
 	}
 	
 	/**
@@ -3632,7 +3933,16 @@ final class Adapter
 				status_header($limited ? 429 : 403);
 			}
 		}
-		$words = $limited ? esc_html__('Too Many Requests', 'ovos-codesafe') : esc_html__('Forbidden', 'ovos-codesafe');
+		// the plugin's words load only from init on: asked for at plugins_loaded, WordPress warns that they load too early
+		$translated = function_exists('did_action') && did_action('init') > 0;
+		$words = match(true)
+		{
+			$translated && $limited => esc_html__('Too Many Requests', 'ovos-codesafe'),
+			$translated => esc_html__('Forbidden', 'ovos-codesafe'),
+			// fixed words, nothing to escape
+			$limited => 'Too Many Requests',
+			default => 'Forbidden',
+		};
 		wp_die($words, $words, ['response' => $limited ? 429 : 403]);
 	}
 }

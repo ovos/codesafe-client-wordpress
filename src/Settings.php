@@ -696,19 +696,22 @@ class Settings
 	}
 	
 	/**
-	 * The Shield's refusals of this user's own requests that they may stop
-	 * blocking here (Shield\Adapter::offersHere()), first on the page and
-	 * outside the settings form: each row's buttons are forms of their own.
-	 * The admin notice leaves them to this section on this page
+	 * The Shield's refusals this user is shown (Shield\Adapter::offersShown()):
+	 * every open one with its buttons for a user who may answer them, else
+	 * those of this user's own browser to read; first on the page and outside
+	 * the settings form, each row's buttons being forms of their own. The
+	 * admin notice leaves them to this section on this page. The superglobals
+	 * as the browser sent them: WordPress slashed them by now
 	 */
 	protected function renderShieldOffers(): void
 	{
-		$rows = Shield\Adapter::offerRows((new Shield\Adapter($this->config, $this->sender))->offersHere($_SERVER, $_COOKIE));
+		$shown = (new Shield\Adapter($this->config, $this->sender))->offersShown(wp_unslash($_SERVER), wp_unslash($_COOKIE));
+		$rows = Shield\Adapter::offerRows($shown['offers'], $shown['answer']);
 		if($rows === '')
 		{
 			return;
 		}
-		echo '<h2>' . esc_html__('Shield: refused requests from your browser', 'ovos-codesafe') . '</h2>';
+		echo '<h2>' . esc_html($shown['answer'] ? __('Shield: refused requests of signed-in users', 'ovos-codesafe') : __('Shield: refused requests from your browser', 'ovos-codesafe')) . '</h2>';
 		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by Shield\Adapter::offerRows()
 		echo '<div class="notice notice-warning inline">' . $rows . '</div>';
 	}

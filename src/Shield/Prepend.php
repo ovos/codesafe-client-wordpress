@@ -14,6 +14,7 @@ use stdClass;
 use Throwable;
 use WP_Session_Tokens;
 
+use function add_action;
 use function array_filter;
 use function array_key_exists;
 use function array_keys;
@@ -32,6 +33,7 @@ use function class_exists;
 use function clearstatcache;
 use function constant;
 use function count;
+use function current_user_can;
 use function define;
 use function defined;
 use function dirname;
@@ -48,6 +50,7 @@ use function fsync;
 use function ftruncate;
 use function function_exists;
 use function fwrite;
+use function get_current_user_id;
 use function get_option;
 use function get_site_option;
 use function glob;
@@ -71,6 +74,7 @@ use function is_multisite;
 use function is_object;
 use function is_scalar;
 use function is_string;
+use function is_user_logged_in;
 use function json_decode;
 use function json_encode;
 use function max;
@@ -114,11 +118,13 @@ use function usleep;
 use function var_export;
 use function wp_doing_ajax;
 use function wp_installing;
+use function wp_verify_nonce;
 
 use const DIRECTORY_SEPARATOR;
 use const LOCK_EX;
 use const LOCK_NB;
 use const LOCK_UN;
+use const PHP_INT_MIN;
 use const PHP_SAPI;
 use const SORT_STRING;
 
@@ -383,6 +389,9 @@ final class Prepend
 	/** defined by run() when it judged the request and passed it: judged again at plugins_loaded, a rate rule would count it twice */
 	public const JUDGED = 'CODESAFE_SHIELD_JUDGED';
 	
+	/** defined by the plugin's adapter as it hooks plugins_loaded (Adapter::register()): it judges what this layer left (orphan()) */
+	public const ADAPTER = 'CODESAFE_SHIELD_ADAPTER';
+	
 	/** the mu-plugin the plugin keeps in WPMU_PLUGIN_DIR (ovos/codesafe docs/plans/shield-auto-deploy.md P7.g) */
 	public const MU_PLUGIN = 'ovos-codesafe-shield.php';
 	
@@ -628,12 +637,25 @@ final class Prepend
 		$token = $deferred === false && defined(self::TOKEN_LEFT) && self::attempt(static fn(): bool => self::adapterRuns(true)) === false;
 		if($deferred === false && $token === false)
 		{
+			// a token left for the adapter this stage expects: judged at plugins_loaded where none hooked itself
+			if(defined(self::TOKEN_LEFT))
+			{
+				self::leaveTo($dir);
+			}
+			
 			return;
 		}
 		$consent = self::consent($dir);
 		// the switches read again before the database: one may have changed after the prepend read them
-		if($consent === null || $consent['kill'] || $consent['detect'] === false || ($deferred && self::loginCookieSignsIn($_COOKIE, $_SERVER, $consent) !== false))
+		if($consent === null || $consent['kill'] || $consent['detect'] === false)
 		{
+			return;
+		}
+		// a cookie that signs its user in: the adapter judges the request as that user, or orphan() where none hooked itself
+		if($deferred && self::loginCookieSignsIn($_COOKIE, $_SERVER, $consent) !== false)
+		{
+			self::leaveTo($dir);
+			
 			return;
 		}
 		self::decide($dir, $consent, self::clientIp($_SERVER, $consent['proxy_header'], $consent['proxies']), $deferred ? false : null, $token ? false : null);
@@ -645,10 +667,13 @@ final class Prepend
 	 * queued at shutdown), a pass marked judged. $signedIn is the login cookie's check
 	 * made already; inside WordPress the judge makes it otherwise, and before
 	 * WordPress a request left to WordPress for its login cookie, or for a
-	 * token, is marked for the must-use stage. $adapter is whether the
-	 * plugin's adapter will judge the request, asked already (judge())
+	 * token, is marked for the must-use stage, and inside WordPress hooked
+	 * for plugins_loaded (leaveTo()). $adapter is whether the plugin's
+	 * adapter will judge the request, asked already (judge()); $holder the
+	 * caller orphan() judges it for, leaving nothing
 	 *
 	 * @param array{proxy_header: string, proxies: list<string>, login_cookie: string} $consent
+	 * @param ?array{authed: bool, id: ?int, can: Closure(string): bool, nonce: ?Closure(string, string): bool} $holder
 	 */
 	protected static function decide(
 		string $dir,
@@ -656,6 +681,7 @@ final class Prepend
 		string $ip,
 		?bool $signedIn = null,
 		?bool $adapter = null,
+		?array $holder = null,
 	): void
 	{
 		// the mu-plugin stage runs inside WordPress, which defined ABSPATH; the prepend layer runs before it
@@ -666,7 +692,7 @@ final class Prepend
 		$ran = false;
 		$left = false;
 		$waits = false;
-		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $loads, $_REQUEST, $signedIn, $left, $adapter, $waits);
+		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $loads, $_REQUEST, $signedIn, $left, $adapter, $waits, $holder);
 		if($judged === null)
 		{
 			if($ran)
@@ -682,6 +708,11 @@ final class Prepend
 			if($waits && $wordpress === false)
 			{
 				self::attempt(static fn(): bool => defined(self::TOKEN_LEFT) || define(self::TOKEN_LEFT, true));
+			}
+			// inside WordPress, what this stage leaves for the adapter is judged at plugins_loaded where none hooked itself
+			if(($left || $waits) && $wordpress && $holder === null)
+			{
+				self::leaveTo($dir);
 			}
 			
 			return;
@@ -731,6 +762,8 @@ final class Prepend
 	 *     one here; null asks adapterRuns(), only for a request with a token, inside WordPress where $wordpress is true,
 	 *     else before it, with the consent's must-use directory on a network
 	 * @param ?bool $waits set: whether a token left the request to the adapter, judged here by the rules for anyone alone
+	 * @param ?array{authed: bool, id: ?int, can: Closure(string): bool, nonce: ?Closure(string, string): bool} $holder the caller WordPress
+	 *     holds at plugins_loaded (holder()), for a request no adapter judges (orphan()): judged whole for that caller, nothing left
 	 * @return ?array{verdict: Verdict, report: ?array{0: string, 1: string, 2: array}, reports: list<array{0: string, 1: string, 2: array}>, user: ?int}
 	 */
 	public static function judge(
@@ -749,6 +782,7 @@ final class Prepend
 		?bool &$left = null,
 		?bool $adapter = null,
 		?bool &$waits = null,
+		?array $holder = null,
 	): ?array
 	{
 		$judged = false;
@@ -790,7 +824,7 @@ final class Prepend
 		$cookieUser = null;
 		// inside WordPress the cookie is checked as WordPress will check it: a database read, made only now that
 		// the request has rules to be judged by
-		if($cookie && $signedIn === null && $wordpress === true)
+		if($cookie && $signedIn === null && $wordpress === true && $holder === null)
 		{
 			$signedIn = self::loginCookieSignsIn($cookies, $server, $consent, $now, userId: $cookieUser);
 		}
@@ -814,22 +848,32 @@ final class Prepend
 		// token; a check that throws reads as an adapter that runs
 		$runs = static fn(): bool => self::adapterRuns($wordpress === true, '', is_string($consent['network_mu'] ?? null) ? $consent['network_mu'] : '');
 		$token = $loads && $deferred === false && $xmlrpc === false && self::carriesToken($server) && ($adapter ?? self::attempt($runs)) !== false;
-		$known = ($deferred || $xmlrpc || $token) === false;
+		// judged for the caller WordPress holds at plugins_loaded where no adapter will: nothing waits, and a caller is known
+		if($holder !== null)
+		{
+			$deferred = false;
+			$token = false;
+			$cookieUser = $holder['id'];
+		}
+		$known = $holder !== null || ($deferred || $xmlrpc || $token) === false;
 		// an XML-RPC call is no one until a method signs its caller in, a cookie or Basic credentials included: what runs
 		// before the method — every plugin's init hook — runs as no one, and a rule naming no XML-RPC method is judged so here
 		$standing = $xmlrpc && self::stands() ? ['standing' => ['authed' => false, 'can' => static fn(string $capability): bool => false]] : [];
 		// the browser session a refusal keeps an offer for, by the login cookie's value whether or not it signs anyone in: the
-		// offer is shown only to the user whose proven cookie gives the same token (Adapter::offers())
-		$who = self::offers()
+		// kernel keeps one only for a session the adapter vouched for, and shows it only where the cookie is proven
+		// (Adapter::offersShown()). Inside WordPress a network's site other than the main one hands none: no adapter runs there
+		// to vouch for a session or show an offer (Config::ownsSharedStore())
+		$who = self::offers() && ($wordpress !== true || self::attempt(static fn(): bool => is_multisite() === false || is_main_site()) !== false)
 			? self::attempt(static fn(): ?string => self::whoOf($cookies, $server, $seal, self::loginCookieNames($consent['login_cookie'] ?? null)))
 			: null;
 		// before WordPress: no user (the request is anonymous here) and no nonce check — a
-		// virtual patch that needs one only observes
-		$facts = Facts::fromServer($server, $post, static fn(): string => (string)file_get_contents('php://input'), false, ...$standing,
+		// virtual patch that needs one only observes; at plugins_loaded the caller WordPress holds (orphan())
+		$facts = Facts::fromServer($server, $post, static fn(): string => (string)file_get_contents('php://input'), $holder['authed'] ?? false, ...$standing,
 			...($who === null ? [] : ['who' => $who]),
+			...($holder === null ? [] : ['can' => $holder['can'], 'nonce' => $holder['nonce']]),
 			ip: self::clientIp($server, (string)($consent['proxy_header'] ?? ''), (array)($consent['proxies'] ?? [])),
-			user: self::loginName($server, $post), get: $get, cookies: $cookies, files: $files, callerKnown: $known, platforms: $counting->platforms(),
-			options: [Wordpress::OPTION_REST_PREFIX => $restPrefix], request: $request);
+			user: $holder !== null && $holder['id'] !== null ? 'user:' . $holder['id'] : self::loginName($server, $post), get: $get, cookies: $cookies,
+			files: $files, callerKnown: $known, platforms: $counting->platforms(), options: [Wordpress::OPTION_REST_PREFIX => $restPrefix], request: $request);
 		// a deferred request the adapter judges again whole: judged here on the file tier alone, which counts no rate rule
 		$verdict = ($deferred ? $kernel(new Store($store->file, '', false)) : $counting)->judge($facts, new Consent(true, $consent['enforce'], false), $now);
 		// a deferred request is refused here, or left to the adapter whole: counted and reported there, with its user
@@ -842,7 +886,7 @@ final class Prepend
 		// a blocking vpatch this layer could not answer (a nonce it cannot check): where
 		// WordPress loads, the adapter judges it with wp_verify_nonce — left to it, counted
 		// nowhere yet; a junk nonce must not turn a block into an observe here
-		if($verdict->reason === Verdict::REASON_UNANSWERED && $loads)
+		if($verdict->reason === Verdict::REASON_UNANSWERED && $loads && $holder === null)
 		{
 			// left for a token: the must-use stage asks again whether an adapter will run (recheck())
 			$waits = $token;
@@ -1666,15 +1710,17 @@ final class Prepend
 	
 	/**
 	 * Whether the kernel loaded keeps a refusal's offer for the browser
-	 * session that sent it (Facts::$who, Kernel::offersFor()): a copy older
-	 * than this file, mid-upgrade or another plugin's, takes no `who`, and
-	 * named to it the call would throw. $kernel stands in for the class loaded
+	 * session that sent it (Facts::$who, Kernel::offersFor()), once the
+	 * adapter vouched for that session (Kernel::vouch()), and lists them all
+	 * (Kernel::offers()): a copy older than this file, mid-upgrade or another
+	 * plugin's, takes no `who`, and named to it the call would throw.
+	 * $kernel stands in for the class loaded
 	 */
 	public static function offers(
 		string $kernel = Kernel::class,
 	): bool
 	{
-		return method_exists($kernel, 'offersFor') && method_exists($kernel, 'stepBack');
+		return method_exists($kernel, 'offersFor') && method_exists($kernel, 'stepBack') && method_exists($kernel, 'vouch') && method_exists($kernel, 'offers');
 	}
 	
 	/**
@@ -4068,6 +4114,104 @@ final class Prepend
 			'ini' => 'auto_prepend_file = "' . $stub . '"',
 			'htaccess' => 'php_value auto_prepend_file "' . $stub . '"',
 		];
+	}
+	
+	/**
+	 * What this stage leaves for the plugin's adapter, judged at
+	 * plugins_loaded where no adapter hooked itself (orphan()), as the first
+	 * callback there: a must-use plugin that loads after this one may filter
+	 * the plugin out of the active ones for some URLs, and a network's site
+	 * other than the main one builds no adapter
+	 */
+	protected static function leaveTo(
+		string $dir,
+	): void
+	{
+		if(function_exists('add_action'))
+		{
+			add_action('plugins_loaded', static fn() => self::orphan($dir), PHP_INT_MIN);
+		}
+	}
+	
+	/**
+	 * plugins_loaded, the first callback (leaveTo()): a request the stages
+	 * before it left for the plugin's adapter — a login cookie the must-use
+	 * stage proved, or a token — judged here, whole, where no adapter hooked
+	 * itself (ADAPTER) and no stage judged it, for the caller WordPress holds
+	 * now (holder()): a token no plugin signed anyone in with is no one. A
+	 * refusal ends the request here, its report queued as the must-use
+	 * stage's. Nothing where the adapter runs next. Never throws
+	 */
+	public static function orphan(
+		string $dir,
+	): void
+	{
+		if(self::attempt(static fn(): bool => defined(self::MARK) || defined(self::JUDGED) || defined(self::ADAPTER)) !== false)
+		{
+			return;
+		}
+		$consent = self::attempt(static fn(): ?array => self::consent($dir));
+		if($consent === null || $consent['kill'] || $consent['detect'] === false)
+		{
+			return;
+		}
+		$holder = self::attempt(static fn(): array => self::holder($_SERVER, $_GET, $_POST, self::restPrefixOf($consent['rest_prefix'] ?? null))) ?? self::nobody();
+		self::attempt(static fn() => self::decide($dir, $consent, self::clientIp($_SERVER, $consent['proxy_header'], $consent['proxies']), holder: $holder));
+	}
+	
+	/**
+	 * Whom WordPress runs a request as at plugins_loaded, for orphan(): the
+	 * user it holds — signed in by the login cookie, or by a token another
+	 * plugin reads at determine_current_user — with that user's capabilities
+	 * and nonces; no one where it holds none, for an XML-RPC call, whose
+	 * method signs its caller in later, and for a REST request the login
+	 * cookie signed in without a valid wp_rest nonce, which WordPress runs as
+	 * no one (rest_cookie_check_errors()). Basic credentials WordPress has not
+	 * read yet are no one
+	 *
+	 * @param array<string, mixed> $server
+	 * @param array<string, mixed> $get
+	 * @param array<string, mixed> $post
+	 * @return array{authed: bool, id: ?int, can: Closure(string): bool, nonce: ?Closure(string, string): bool}
+	 */
+	public static function holder(
+		array $server,
+		array $get,
+		array $post,
+		string $restPrefix,
+	): array
+	{
+		$id = function_exists('is_user_logged_in') && is_user_logged_in() ? (int)get_current_user_id() : 0;
+		if($id <= 0 || self::isXmlRpc($server))
+		{
+			return self::nobody();
+		}
+		// the login cookie's word, kept as is_user_logged_in() checked it (rest_cookie_collect_status())
+		if(($GLOBALS['wp_rest_auth_cookie'] ?? null) === true && self::isRest($server, $get, $post, $restPrefix))
+		{
+			$nonce = $post['_wpnonce'] ?? $get['_wpnonce'] ?? $server['HTTP_X_WP_NONCE'] ?? null;
+			if(is_string($nonce) === false || wp_verify_nonce($nonce, 'wp_rest') === false)
+			{
+				return self::nobody();
+			}
+		}
+		
+		return [
+			'authed' => true,
+			'id' => $id,
+			'can' => static fn(string $capability): bool => current_user_can($capability) === true,
+			'nonce' => static fn(string $action, string $value): bool => wp_verify_nonce($value, $action) !== false,
+		];
+	}
+	
+	/**
+	 * No one: every capability lacking, no nonce answered
+	 *
+	 * @return array{authed: bool, id: ?int, can: Closure(string): bool, nonce: null}
+	 */
+	protected static function nobody(): array
+	{
+		return ['authed' => false, 'id' => null, 'can' => static fn(string $capability): bool => false, 'nonce' => null];
 	}
 	
 	/**

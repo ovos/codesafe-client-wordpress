@@ -1622,7 +1622,8 @@ class ShieldStore extends Test
 	/**
 	 * RULE: the layer before WordPress refuses the machine's block (rule 71)
 	 * for the editor's browser as for anyone, and keeps an offer for that
-	 * browser session in the record on disk, never a step back; the step
+	 * browser session, which the adapter's kernel vouched for at a page
+	 * WordPress proved, in the record on disk, never a step back; the step
 	 * back the editor confirms through the adapter's kernel lands in the
 	 * record on disk as well as in APCu, and the layer honours it from the
 	 * file: the rule only observes for anyone after, the layer reading the
@@ -1640,7 +1641,7 @@ class ShieldStore extends Test
 			'trial' => ['at' => $at, 'can' => 'edit_posts'], 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
 		// a form posted from the site's own page, as an offer needs
 		$server = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9',
-			'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin'];
+			'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate'];
 		$apcu = function_exists('apcu_enabled') && apcu_enabled();
 		$results = [];
 		foreach($apcu ? [true, false] : [false] as $tiered)
@@ -1661,12 +1662,14 @@ class ShieldStore extends Test
 				// the editor's browser session, as every stage tells it by the login cookie's value
 				$cookies = ['wordpress_logged_in_' . md5('x') => 'editor|1999999999|token|hmac'];
 				$who = (string)BasePrepend::whoOf($cookies, $server, Kernel::sealKey(self::KEY));
+				$kernel = new Kernel('', '', new Store($file, $prefix, $tiered), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''], null,
+					platforms: BasePrepend::platforms(), sealKey: Kernel::sealKey(self::KEY));
+				// the adapter's word on a page WordPress proved that session at
+				$kernel->vouch($who);
 				$before = [$layer($prefix, $cookies), $layer($prefix)];
 				$kept = (new Store($file, '', false))->read();
 				$layerKept = [array_column($kept['offers'] ?? [], 'rule'), array_column($kept['stepped'] ?? [], 'rule')];
-				// the editor's confirmation at admin-post.php: signed in by the login cookie, who may edit posts, in that browser session
-				$kernel = new Kernel('', '', new Store($file, $prefix, $tiered), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''], null,
-					platforms: BasePrepend::platforms(), sealKey: Kernel::sealKey(self::KEY));
+				// the confirmation at admin-post.php: signed in by the login cookie, who may edit posts, in that browser session
 				$editor = Facts::fromServer($server, [], null, true, '203.0.113.9', 'user:8', ['action' => 'fx_trial'],
 					can: static fn(string $capability): ?bool => $capability === 'edit_posts', platforms: BasePrepend::platforms(), session: true, who: $who);
 				$stepped = $kernel->stepBack(71, $at, $editor);

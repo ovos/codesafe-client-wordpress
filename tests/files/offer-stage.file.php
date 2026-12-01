@@ -6,21 +6,34 @@ declare(strict_types=1);
  * them: a refusal that keeps one, the admin notice that shows it, the
  * settings page's section, and admin-post.php's two buttons — under
  * php-cgi, or the CLI where the test says so. It defines LOGGED_IN_COOKIE,
- * and the escaping and nonce functions, which the harness's one process
- * must never see. OVOS_OFFER_STAGE carries a JSON of the scratch directory,
- * the rules, the offers to seed (`seed`: rule, the login cookie's value,
- * its age in seconds, path) and the steps, each one `op` with its request:
+ * and the escaping, nonce and referer functions, which the harness's one
+ * process must never see. OVOS_OFFER_STAGE names a JSON file (an
+ * environment variable holds too few bytes for many steps) of the scratch
+ * directory, the rules, the browser sessions vouched for (`vouched`: the
+ * login cookie's value, how many seconds ago), the offers to seed (`seed`:
+ * rule, the login cookie's value, its age in seconds, and where given its
+ * method, path, query, body, matched and from; each session vouched for as
+ * its offer is kept), the admin's URL (`admin`) and the steps, each one `op`
+ * with its request:
  *
  * - `prepend`: the layer before WordPress, or the must-use stage
  *   (`wordpress`), judges the request: the rule and whether it refused;
  * - `judge`: the adapter judges it at plugins_loaded: the same, a refusal
  *   as wp_die() ends the request;
- * - `offers`: the rules offersHere() lists for the request's user;
+ * - `load`: the adapter's whole plugins_loaded (Adapter::judge()), which
+ *   vouches for the session: null, or how the request ended;
+ * - `vouched`: how many sessions the record vouches for, and whether the
+ *   request's is one;
+ * - `shown`: what offersShown() gives the request's user: whether they may
+ *   answer, then each offer's rule, `own` and `site`;
+ * - `answering`: whether the caller as the kernel checks a step back holds
+ *   `capability` (Adapter::answering());
  * - `notice`: what admin_notices prints; `settings`: the settings page's
  *   offers section;
  * - `confirm`: confirmOffer() for the button `step` names, its form posted
- *   with the nonce `nonce` names ([action, rule, at] made by WordPress for
- *   that action, or the literal value): its outcome, or how it ended;
+ *   with the nonce `nonce` names ([action, rule, at, key] made by WordPress
+ *   for that action, in the browser session `nonce_as` names where given,
+ *   or the literal value): its outcome, or how it ended;
  * - `handle`: the button's admin-post handler: where it redirects;
  * - `decide`: codesafe serves rule `rule` under decision `at` now, the
  *   offers kept;
@@ -29,9 +42,12 @@ declare(strict_types=1);
  *
  * Each step's `wp` is merged into the shim's state; `auth_cookie` is what
  * WordPress's sign-in left in $wp_rest_auth_cookie (null: unset);
- * `token_user` a user another plugin signs in by a token; `define` the
- * constants the request has (XMLRPC_REQUEST). Under tests/files/, so the
- * runner never takes it for a test.
+ * `token_user` a user another plugin signs in by a token; `rest_nonce` a
+ * wp_rest nonce WordPress made for the request's user and session, sent in
+ * X-WP-Nonce as a page of the site sends it; `define` the
+ * constants the request has (XMLRPC_REQUEST); `slashed` the superglobals as
+ * WordPress slashes them after plugins_loaded (wp_magic_quotes()). Under
+ * tests/files/, so the runner never takes it for a test.
  */
 
 namespace
@@ -71,18 +87,23 @@ namespace
 		string $path = '',
 	): string
 	{
-		return 'https://site.example/wp-admin/' . $path;
+		return ($GLOBALS['stage']['admin'] ?? 'https://site.example/wp-admin/') . $path;
 	}
 	
-	// WordPress's nonce for the current user and the action; wp_verify_nonce() takes it for that action from now on
+	// the session token of the login cookie, as wp_get_session_token() reads it: its third part
+	function stage_session_token(): string
+	{
+		$cookie = $_COOKIE[(string)constant('LOGGED_IN_COOKIE')] ?? '';
+		
+		return is_string($cookie) ? (explode('|', $cookie)[2] ?? '') : '';
+	}
+	
+	// WordPress's nonce: the action, the current user and the session token of the login cookie (wp_create_nonce())
 	function wp_create_nonce(
 		string|int $action = -1,
 	): string
 	{
-		$nonce = substr(md5('stage|' . $action . '|' . get_current_user_id()), 0, 10);
-		$GLOBALS['wp']['nonces'][$action] = $nonce;
-		
-		return $nonce;
+		return substr(md5('stage|' . $action . '|' . get_current_user_id() . '|' . stage_session_token()), 0, 10);
 	}
 	
 	function wp_nonce_field(
@@ -102,20 +123,20 @@ namespace
 		return $field;
 	}
 	
-	// WordPress ends a request whose nonce does not hold (wp_nonce_ays()), as wp_die() does
+	// WordPress ends a request whose nonce does not hold for this user and this session (wp_nonce_ays()), as wp_die() does
 	function check_admin_referer(
 		string|int $action = -1,
 		string $query_arg = '_wpnonce',
 	): int
 	{
 		$GLOBALS['stage']['checked'][] = $action;
-		$result = isset($_REQUEST[$query_arg]) ? wp_verify_nonce($_REQUEST[$query_arg], $action) : false;
-		if($result === false)
+		$given = $_REQUEST[$query_arg] ?? null;
+		if(is_string($given) === false || $given === '' || hash_equals(wp_create_nonce($action), $given) === false)
 		{
 			throw new StageEnded('nonce');
 		}
 		
-		return $result;
+		return 1;
 	}
 	
 	function wp_die(
@@ -124,21 +145,32 @@ namespace
 		mixed $args = [],
 	): void
 	{
+		$GLOBALS['stage']['died'][] = (string)$message;
 		throw new StageEnded('died', (string)(is_array($args) ? ($args['response'] ?? '') : ''));
 	}
 	
+	// as WordPress's: the form's _wp_http_referer, else the Referer header, unless it is this very URI, kept where
+	// wp_validate_redirect() takes it — a path, or an http(s) URL whose host (never its port) is the site's
 	function wp_get_referer(): string|false
 	{
-		return $_SERVER['HTTP_REFERER'] ?? false;
-	}
-	
-	function add_query_arg(
-		string $key,
-		mixed $value,
-		string $url,
-	): string
-	{
-		return $url . (str_contains($url, '?') ? '&' : '?') . rawurlencode($key) . '=' . rawurlencode((string)$value);
+		$raw = $_REQUEST['_wp_http_referer'] ?? $_SERVER['HTTP_REFERER'] ?? '';
+		$uri = (string)($_SERVER['REQUEST_URI'] ?? '');
+		if(is_string($raw) === false || $raw === '' || $raw === $uri || $raw === 'https://site.example' . $uri)
+		{
+			return false;
+		}
+		$parts = parse_url($raw);
+		if(is_array($parts) === false)
+		{
+			return false;
+		}
+		if(isset($parts['host']) === false)
+		{
+			return isset($parts['scheme']) ? false : $raw;
+		}
+		$site = (string)parse_url(admin_url(), PHP_URL_HOST);
+		
+		return in_array(strtolower($parts['scheme'] ?? ''), ['http', 'https'], true) && strtolower($parts['host']) === strtolower($site) ? $raw : false;
 	}
 	
 	function wp_safe_redirect(
@@ -149,7 +181,8 @@ namespace
 		throw new StageEnded('redirect', $location);
 	}
 	
-	// the network's site a path is under, by the longest of the test's path prefixes (`site_paths`)
+	// the network's site WordPress routes a path on a host to: of the test's sites (`network_sites`: domain, path, id) on that
+	// domain, the one with the longest path the path starts with
 	function get_site_by_path(
 		string $domain,
 		string $path,
@@ -157,12 +190,12 @@ namespace
 	{
 		$found = false;
 		$longest = -1;
-		foreach($GLOBALS['wp']['site_paths'] ?? [] as $prefix => $id)
+		foreach($GLOBALS['wp']['network_sites'] ?? [] as [$host, $prefix, $id])
 		{
-			if(str_starts_with($path, (string)$prefix) && strlen((string)$prefix) > $longest)
+			if($host === $domain && str_starts_with($path, $prefix) && strlen($prefix) > $longest)
 			{
-				$found = (object)['blog_id' => (string)$id, 'domain' => $domain];
-				$longest = strlen((string)$prefix);
+				$found = (object)['blog_id' => (string)$id, 'domain' => $host, 'path' => $prefix];
+				$longest = strlen($prefix);
 			}
 		}
 		
@@ -186,16 +219,23 @@ namespace Tests\Files
 	use ReflectionMethod;
 	use RuntimeException;
 	
+	use function addslashes;
 	use function array_column;
 	use function array_key_exists;
+	use function array_map;
 	use function array_replace;
+	use function count;
 	use function define;
 	use function defined;
 	use function dirname;
+	use function file_get_contents;
 	use function getenv;
 	use function hash;
+	use function hash_equals;
+	use function in_array;
 	use function is_array;
 	use function is_file;
+	use function is_string;
 	use function is_user_logged_in;
 	use function json_decode;
 	use function json_encode;
@@ -206,6 +246,7 @@ namespace Tests\Files
 	use function str_starts_with;
 	use function substr;
 	use function time;
+	use function usort;
 	use function wp_create_nonce;
 	
 	use const DIRECTORY_SEPARATOR;
@@ -223,17 +264,26 @@ namespace Tests\Files
 		}
 	}
 	
-	/** the nonce WordPress makes for an offer's button: its action, the rule and the decision */
+	/** the nonce WordPress makes for an offer's button: its action, the rule, the decision and the session's key */
 	function wp_nonce_for(
 		string $action,
 		int $rule,
 		int $at,
+		string $key,
 	): string
 	{
-		return wp_create_nonce(Adapter::offerNonce($action, $rule, $at));
+		return wp_create_nonce(Adapter::offerNonce($action, $rule, $at, $key));
 	}
 	
-	$given = json_decode((string)getenv('OVOS_OFFER_STAGE'), true);
+	/** a value as wp_magic_quotes() leaves it: every string slashed */
+	function slashed(
+		mixed $value,
+	): mixed
+	{
+		return is_array($value) ? array_map(slashed(...), $value) : (is_string($value) ? addslashes($value) : $value);
+	}
+	
+	$given = json_decode((string)file_get_contents((string)getenv('OVOS_OFFER_STAGE')), true);
 	$src = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
 	spl_autoload_register(static function(string $class) use ($src): void
 	{
@@ -246,8 +296,11 @@ namespace Tests\Files
 	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 	require $src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php';
 	require_once $src . 'Shield' . DIRECTORY_SEPARATOR . 'Wordpress.php';
+	// a nonce holds only for the user and the browser session it was made for, as WordPress checks it
+	$GLOBALS['wp']['verify_nonce'] = static fn(mixed $nonce, string|int $action): int|false => is_string($nonce) && $nonce !== ''
+		&& hash_equals(wp_create_nonce($action), $nonce) ? 1 : false;
 	
-	$GLOBALS['stage'] = ['checked' => [], 'reports' => []];
+	$GLOBALS['stage'] = ['checked' => [], 'reports' => [], 'died' => []] + (isset($given['admin']) ? ['admin' => $given['admin']] : []);
 	$dir = $given['dir'];
 	define('CODESAFE_STORE_DIR', $dir);
 	// the name WordPress gives the login cookie on this site
@@ -273,9 +326,10 @@ namespace Tests\Files
 			return 'stage-key';
 		}
 		
+		// the plugin's own word: on a network the main site's alone
 		public function shieldDetect(): bool
 		{
-			return true;
+			return $this->ownsSharedStore();
 		}
 		
 		public function shieldEnforce(): bool
@@ -312,14 +366,29 @@ namespace Tests\Files
 	$host = $given['host'] ?? 'site.example';
 	$base = ['HTTP_HOST' => $host, 'REMOTE_ADDR' => '203.0.113.9', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/',
 		'SCRIPT_FILENAME' => $dir . DIRECTORY_SEPARATOR . 'index.php'];
-	// offers as the kernel keeps them, each written at its own second, oldest first
+	// the record's key of a browser session: the sha256 of the token every stage makes of its login cookie
+	$keyOf = static fn(string $cookie): string => hash('sha256', (string)Prepend::whoOf([LOGGED_IN_COOKIE => $cookie], $base, $seal, [LOGGED_IN_COOKIE]));
+	// the vouches and the offers the record keeps, each written at its own second, oldest first: a write at a second drops what is later
+	$events = [];
+	foreach($given['vouched'] ?? [] as $vouch)
+	{
+		$events[] = [time() - $vouch['age'], $vouch, null];
+	}
 	foreach($given['seed'] ?? [] as $offer)
 	{
-		$who = (string)Prepend::whoOf([LOGGED_IN_COOKIE => $offer['cookie']], $base, $seal, [LOGGED_IN_COOKIE]);
-		$rule = $ruleset->ruleOf($offer['rule']);
-		$at = time() - $offer['age'];
-		$ruleset = $ruleset->withOffer(['rule' => $offer['rule'], 'at' => (int)Ruleset::trialOf($rule)['at'], 'who' => hash('sha256', $who), 'method' => 'GET',
-			'path' => $offer['path'] ?? '/', 'ts' => $at], $at);
+		$events[] = [time() - $offer['age'], ['cookie' => $offer['cookie']], $offer];
+	}
+	usort($events, static fn(array $one, array $other): int => $one[0] <=> $other[0]);
+	foreach($events as [$second, $vouch, $offer])
+	{
+		$ruleset = $ruleset->withVouch($keyOf($vouch['cookie']), $second);
+		if($offer !== null)
+		{
+			$rule = $ruleset->ruleOf($offer['rule']);
+			$ruleset = $ruleset->withOffer(['rule' => $offer['rule'], 'at' => (int)Ruleset::trialOf($rule)['at'], 'who' => $keyOf($offer['cookie']),
+				'method' => $offer['method'] ?? 'GET', 'path' => $offer['path'] ?? '/', 'query' => $offer['query'] ?? false, 'body' => $offer['body'] ?? false,
+				'matched' => $offer['matched'] ?? [], 'from' => $offer['from'] ?? null, 'ts' => $second], $second);
+		}
 	}
 	$store->write($ruleset->toRecord($seal));
 	$kernel = new Kernel('https://console.invalid', 'stage-key', $store, static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''],
@@ -334,6 +403,8 @@ namespace Tests\Files
 	foreach($given['steps'] as $step)
 	{
 		$GLOBALS['wp'] = array_replace($GLOBALS['wp'], $step['wp'] ?? []);
+		// the shim answers a transient it does not hold with the last one set: none here, each is read by its name
+		$GLOBALS['wp']['transient'] = null;
 		if(array_key_exists('auth_cookie', $step))
 		{
 			if($step['auth_cookie'] === null)
@@ -360,9 +431,28 @@ namespace Tests\Files
 		$_COOKIE = $step['cookies'] ?? [];
 		if(array_key_exists('nonce', $step))
 		{
-			$_POST['_wpnonce'] = is_array($step['nonce']) ? wp_nonce_for(...$step['nonce']) : $step['nonce'];
+			if(is_array($step['nonce']))
+			{
+				// made in the browser session `nonce_as` names, where given
+				$_COOKIE = isset($step['nonce_as']) ? [LOGGED_IN_COOKIE => $step['nonce_as']] : $_COOKIE;
+				$_POST['_wpnonce'] = wp_nonce_for(...$step['nonce']);
+				$_COOKIE = $step['cookies'] ?? [];
+			}
+			else
+			{
+				$_POST['_wpnonce'] = $step['nonce'];
+			}
+		}
+		// made for the user and the session of the request's own login cookie
+		if($step['rest_nonce'] ?? false)
+		{
+			$_SERVER['HTTP_X_WP_NONCE'] = wp_create_nonce('wp_rest');
 		}
 		$_REQUEST = $_GET + $_POST;
+		if($step['slashed'] ?? false)
+		{
+			[$_SERVER, $_GET, $_POST, $_COOKIE, $_REQUEST] = slashed([$_SERVER, $_GET, $_POST, $_COOKIE, $_REQUEST]);
+		}
 		$GLOBALS['pagenow'] = $step['pagenow'] ?? null;
 		try
 		{
@@ -382,7 +472,21 @@ namespace Tests\Files
 					
 					return [(int)($verdict?->rule['id'] ?? 0), $verdict?->isBlock()];
 				})(),
-				'offers' => array_column($adapter->offersHere($_SERVER, $_COOKIE), 'rule'),
+				'load' => $adapter->judge(),
+				'vouched' => (static function() use ($store, $adapter): array
+				{
+					$vouched = array_column($store->read()['vouched'] ?? [], 'who');
+					$who = $adapter->who($_SERVER, $_COOKIE);
+					
+					return [count($vouched), $who !== null && in_array(hash('sha256', $who), $vouched, true)];
+				})(),
+				'shown' => (static function() use ($adapter): array
+				{
+					$shown = $adapter->offersShown($_SERVER, $_COOKIE);
+					
+					return [$shown['answer'], array_map(static fn(array $offer): array => [$offer['rule'], $offer['own'], $offer['site']], $shown['offers'])];
+				})(),
+				'answering' => (Adapter::answering(Adapter::caller($_SERVER, $_GET, $_POST, is_user_logged_in(), false))['can'])($step['capability']),
 				'notice' => (static function() use ($adapter): string
 				{
 					ob_start();
@@ -413,8 +517,9 @@ namespace Tests\Files
 						$rules[] = $rule;
 					}
 					$fresh = Ruleset::fromPayload($payload($rules), time(), platforms: $platforms)->toRecord($seal);
-					// the offers as the record kept them: only the ones that still hold show
+					// the offers and the vouches as the record kept them: only the ones that still hold show
 					$fresh['offers'] = $record['offers'];
+					$fresh['vouched'] = $record['vouched'] ?? [];
 					$fresh['seal'] = Ruleset::seal($fresh, $seal);
 					
 					return $store->write($fresh);
@@ -433,5 +538,6 @@ namespace Tests\Files
 			$results[] = [$ended->how, $ended->where];
 		}
 	}
-	echo json_encode(['results' => $results, 'checked' => $GLOBALS['stage']['checked'], 'reports' => $GLOBALS['stage']['reports']]);
+	echo json_encode(['results' => $results, 'checked' => $GLOBALS['stage']['checked'], 'reports' => $GLOBALS['stage']['reports'],
+		'died' => $GLOBALS['stage']['died']]);
 }

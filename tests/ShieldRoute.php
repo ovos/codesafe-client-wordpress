@@ -28,7 +28,9 @@ use function array_intersect_key;
 use function array_key_exists;
 use function array_map;
 use function basename;
+use function constant;
 use function count;
+use function defined;
 use function dirname;
 use function explode;
 use function fclose;
@@ -959,11 +961,16 @@ class ShieldRoute extends Test
 	 * RULE: the adapter hooks rest_request_before_callbacks twice, its
 	 * judgement first of all callbacks and its refusal's keeper last, each
 	 * handed the response, the handler and the request; and
-	 * rest_post_dispatch before WordPress's rest_send_allow_header() at 10.
-	 * Falsify: hook the judgement at the default priority — a plugin's
-	 * callback before it sees the request first, and one that answers a
-	 * response skips the Shield; or close the route at 10 or later —
-	 * WordPress asks the refused handler's permission callback first.
+	 * rest_post_dispatch before WordPress's rest_send_allow_header() at 10;
+	 * and it tells the must-use stage that an adapter judges this request
+	 * (Prepend::ADAPTER), so what that stage left is not judged at
+	 * plugins_loaded a second time. Falsify: hook the judgement at the
+	 * default priority — a plugin's callback before it sees the request
+	 * first, and one that answers a response skips the Shield; or close the
+	 * route at 10 or later — WordPress asks the refused handler's permission
+	 * callback first; or leave the word out — a signed-in request the
+	 * must-use stage left is judged again before the adapter: an observed
+	 * match reported twice, a rate rule counting it twice.
 	 */
 	public function theHandlerHooksAreRegistered(): bool
 	{
@@ -975,7 +982,7 @@ class ShieldRoute extends Test
 		return in_array(['rest_request_before_callbacks', [$adapter, 'judgeRoute'], PHP_INT_MIN, 3], $hooked, true)
 			&& in_array(['rest_request_before_callbacks', [$adapter, 'holdRoute'], PHP_INT_MAX, 3], $hooked, true)
 			&& in_array(['rest_post_dispatch', [$adapter, 'closeRoute'], Adapter::ROUTE_CLOSE_PRIORITY, 3], $hooked, true)
-			&& Adapter::ROUTE_CLOSE_PRIORITY < 10;
+			&& Adapter::ROUTE_CLOSE_PRIORITY < 10 && defined(Prepend::ADAPTER) && constant(Prepend::ADAPTER) === true;
 	}
 	
 	/**

@@ -473,7 +473,7 @@ codesafe's SHIELD tab shows every rule's side effects of the last day and can
 switch a rule off on one project alone (**OFF HERE**). The sites stop refusing
 with their next report to codesafe, at the latest at the next five-minute pull.
 
-**A signed-in user stops a machine's block on this site, only by confirming
+**An administrator stops a machine's block on this site, only by confirming
 it.** A rule codesafe set to block by itself — its drafts agreed, its evidence
 or a sweep's guard decided — comes with the capability a user must hold to
 override it on this site (`trial`'s `can`): one role above the attacker the
@@ -483,74 +483,116 @@ set to block never carries one. Such a rule refuses every request it matches at
 the earliest layer that can judge it, as any block does — a signed-in user's
 own request included. Nothing a request carries switches it off.
 
-**The offer.** When the refused request came from a browser that carries
-WordPress's login cookie and says it was sent from this site's own pages
-(`Sec-Fetch-Site: same-origin`), the refusal keeps an offer in the sealed
-ruleset for that browser session: the rule, the decision it is served under,
-the method and the path (200 bytes at most, any byte outside printable ASCII
-written `%XX`) and when. The browser session is told apart by a keyed hash of
-the cookie's value — HMAC-SHA256 under the key the ruleset is sealed with, over
-the host the request named and the value; the record keeps only its SHA-256 —
-made the same way before WordPress, at the must-use stage and at
-`plugins_loaded`. No layer checks the cookie for it or keeps the cookie. An
-offer holds for an hour, until codesafe serves the rule under a new decision,
-or until it is answered; the record keeps 20 at most and takes no new one
-within 10 seconds of the last. A request with no login cookie, from another
-site, or refused by a rule a person set keeps none.
+**A browser session the plugin saw proven.** At `plugins_loaded`, on a request
+whose login cookie WordPress proved — its session checked and the cookie
+naming that very user — and whose user holds `edit_posts` on the site, the
+plugin vouches for that browser session in the sealed ruleset: the session is
+told apart by a keyed hash of the cookie's value — HMAC-SHA256 under the key
+the ruleset is sealed with, over the host the request named and the value; the
+record keeps only its SHA-256, never a user id — made the same way before
+WordPress, at the must-use stage and at `plugins_loaded`. A vouch holds for 12
+hours and is written at most once an hour per session; the record keeps 50
+sessions at most. REST and XML-RPC calls, Ajax (the heartbeat among them) and
+cron never vouch, and neither do the layers before the plugin: a login cookie
+anyone can make up never writes the record. An offer therefore exists only for
+a refusal after that browser session was seen proven once.
 
-**What the user sees.** The next admin page shows one notice (`admin_notices`,
-and `network_admin_notices`) to a user WordPress signed in by the login cookie
-— its session checked and the cookie naming that very user — whose cookie gives
-the same hash, and only the offers whose capability that user holds on the site
-that refused the request (on a network, the site WordPress routes the refused
-path to). A row for each offer: the method and the path (its first 120
-characters), the time in the site's time zone, the rule's number, its CVE and
-its finding, every value escaped; the sentence "codesafe's Shield refused this
-request from your browser. If this was your own work on this site, you can stop
-the Shield blocking it here. If you did not do this, dismiss it: someone may
-have made your browser send it."; a primary button **Stop blocking this here**
-and a secondary one, **Dismiss**. Below the rows: stopping lets that request
-through on this site for everyone, the rule only reporting it; codesafe is told
-who stopped it, and the block returns when codesafe sets the rule again; there
-is no undo on the site. The plugin's settings page shows the same rows in a
-section of its own at the top, instead of the notice. An application password,
-a token another plugin reads, another browser of the same user and a user
-without the capability see nothing.
+**The offer.** When the refused request came from a vouched browser session
+and says it was sent from this site's own pages on purpose
+(`Sec-Fetch-Site: same-origin`, and `Sec-Fetch-Mode` `navigate`, `cors` or
+`same-origin`), the refusal keeps an offer in the sealed ruleset: the rule, the
+decision it is served under, the session's key, the method and the path (200
+bytes at most, any byte outside printable ASCII written `%XX`), whether it
+carried a query and whether a form body — never what —, the names of the fields
+the rule read (three at most), the path of the page of this site it was sent
+from where its `Referer` names one, and when. No layer checks the cookie for it
+or keeps the cookie. An offer holds for an hour, until codesafe serves the rule
+under a new decision, or until it is answered; the record keeps one per rule
+and session, 20 at most. A request with no login cookie, from another site, an
+image or a script a page loads by itself, or refused by a rule a person set
+keeps none. On a network the must-use stage of a site other than the main one
+keeps none, since no adapter runs there to show it; before WordPress, where the
+site is not known yet, such an offer is listed with its site for the network
+administrator.
+
+**Who answers.** Only a user who could switch the plugin off anyway:
+`activate_plugins` on a single site; on a network `manage_network_plugins`,
+because one record judges every site of the network and one answer counts for
+all of them. That holds whatever capability the rule names, and the rule's own
+must be held too. A script that runs in such a user's browser gains nothing
+from the buttons it could not take already; for anyone else's browser the
+buttons are not there. A script on a page of the site that waits for the
+user's next click sends the same request headers as a real press, so no header
+is the protection.
+
+**What the admin shows.** The next admin page shows one notice
+(`admin_notices`, and `network_admin_notices`), only to a user WordPress signed
+in by the login cookie. A user who may answer sees every offer that holds, a
+row each: the method and the path (its first 120 characters), "with a query",
+"with a form body", "the rule read" and the field names, "sent from" and the
+page, the time in the site's time zone, the rule's number, its CVE and its
+finding, on a network the site, and "from your browser" or "from another
+signed-in user's browser" — every value escaped. Then: "codesafe's Shield
+refused this request. Stop blocking it only if it was work someone here meant
+to do: the request then goes through on this site for everyone, visitors who
+are not signed in included, and the rule only reports it. If no one here meant
+to send it, dismiss it: a link, an image or a script on a page can make a
+browser send a request its user never chose." (on a network: on every site of
+this network); a primary button **Dismiss** and a secondary one, **Stop
+blocking this here** (on a network **Stop blocking this on every site**).
+Below the rows: codesafe is told who stopped a block, the block returns when
+codesafe sets the rule again, and there is no undo on the site. A signed-in
+user without that capability whose own browser session has an offer sees the
+same row without whose browser and without buttons, and "codesafe's Shield
+refused this request from your browser. An administrator of this site can stop
+this block if it was your own work." Anyone else sees nothing. An application
+password or a token another plugin reads is shown nothing. The plugin's
+settings page shows the same rows in a section of its own at the top, instead
+of the notice.
 
 **What the buttons do.** Each is a plain form posted to
 `wp-admin/admin-post.php` (`ovos_codesafe_shield_step_back`,
-`ovos_codesafe_shield_dismiss`) with the rule, the decision and a WordPress
-nonce for that user, that button and that offer, and no referer field. It is
-answered only for a POST to `admin-post.php` — never the command line, cron,
-Ajax, a REST request or an XML-RPC call — whose nonce holds
-(`check_admin_referer()`; WordPress's own "link expired" page otherwise), sent
-from the site's own page (`Sec-Fetch-Site: same-origin`), by a user the login
-cookie signed in, in the browser session the offer was kept for, who holds the
-rule's capability on the site that refused the request. The kernel checks the
-session, the capability and the offer again before it writes. **Stop blocking
+`ovos_codesafe_shield_dismiss`) with the rule, the decision, the session's key
+and a WordPress nonce for that user's session, that button and that offer, and
+no referer field. What answers is the user: one the login cookie signed in who
+holds the capability above — and, to stop a block, the rule's own, which the
+kernel asks again before it writes. The rest are cheap extras, not the
+protection: a POST to `admin-post.php` alone — never the command line, cron,
+Ajax, a REST request or an XML-RPC call —, the nonce
+(`check_admin_referer()`; WordPress's own "link expired" page otherwise),
+`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: navigate`. **Stop blocking
 this here** writes the step back into the sealed ruleset, file and APCu, drops
 every offer of the rule and reports one `shield_observe` tagged `stepped` with
 the user's id: the rule then only observes on this site, in every layer, until
-codesafe serves it under a new decision. **Dismiss** drops the offer, and the
-rule keeps refusing. The browser goes back to the page it came from, which says
-what happened in plain words: stopped, dismissed, no longer offered (answered
-already, past its hour, or decided again by codesafe), or nothing changed.
-
-A request someone else makes the user's browser send from another site — a
-link, a form, a script there — keeps no offer: the browser says `cross-site`.
-One planted on the site's own pages keeps an offer and shows the notice, never
-more: a button works only with the nonce WordPress puts into that user's own
-admin page, and the notice tells the user to dismiss what they did not do.
+codesafe serves it under a new decision. **Dismiss** drops that offer, and the
+rule keeps refusing. The browser goes back to the admin page it came from (a
+page of this site on its own host and port; the dashboard otherwise), which
+says once, to that user alone, what happened in plain words: stopped,
+dismissed, no longer offered (answered already, past its hour, or decided
+again by codesafe), or nothing changed. The outcome waits a minute in a
+transient of that user, never in the address, where anyone could put it into a
+link.
 
 **Where the step back cannot happen.** A rule that refuses
 `wp-admin/admin-post.php` itself, or the button's post, refuses the confirmation
 like any request: the offer cannot be answered, and the block stands. A site
 without the plugin's admin pages — another platform, php-library on its own,
 the Shield killed — never steps a block back: only this screen confirms one.
-The Shield status line on the settings page says how many rules set to BLOCK a
-signed-in user may stop here, and that a rule refusing `admin-post.php` leaves
-its offers unconfirmed; it counts a stopped rule apart — "1 stopped here by a
-signed-in user who confirmed it" — never among those set to BLOCK.
+The Shield status line on the settings page says how many rules set to BLOCK an
+administrator may stop here, and that a rule refusing `admin-post.php` leaves
+its offers unanswered; it counts a stopped rule apart — "1 stopped here by an
+administrator who confirmed it" — never among those set to BLOCK.
+
+**What the must-use stage leaves to the plugin.** A request the must-use stage
+leaves for the plugin's adapter — one whose login cookie it proved, a token a
+plugin may sign in with — is judged at `plugins_loaded`, the first callback
+there, wherever no adapter hooked itself: a network's site other than the main
+one, a URL another must-use plugin keeps the plugin away from. It is judged as
+the user WordPress holds by then, with that user's capabilities and nonces; a
+token no plugin signed anyone in with, an XML-RPC call (its method signs its
+caller in later) and a REST request the login cookie signed in without a valid
+`wp_rest` nonce (which WordPress runs as no one) are judged as no one. Where
+the adapter hooked itself, nothing is judged there: the adapter judges it next.
 
 **The sign-in form's own fields.** codesafe's ruleset names the sign-in paths
 and the fields a sign-in form posts the user name and password under —
@@ -563,8 +605,13 @@ itself, refuse it as before.
 
 The **Shield status** line on the settings page says what this site holds:
 how many rules are live and how many of them may block, when the ruleset was
-last pulled, and whether blocking is on — or why the Shield is off. Where the
-must-use file below is not in place (its directory cannot be written, or
+last pulled, and whether blocking is on — or why the Shield is off. How long
+ago is said in the plugin's own words (seconds, minutes, hours or days), so a
+translation covers the whole sentence. Where the ruleset is kept in memory
+(APCu) and in a file, and the file does not read under this site's key —
+damaged, written under another key, gone — while the copy in memory does, the
+line says so: that copy judges until the next pull writes the file again,
+within five minutes. Where the must-use file below is not in place (its directory cannot be written, or
 another file holds its name) and no `auto_prepend_file` runs this plugin's
 stub, it says so with the file's path: WordPress serves `wp-activate.php` and
 its installer's pages without loading a plugin, so nothing judges them then.

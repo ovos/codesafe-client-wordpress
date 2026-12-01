@@ -21,6 +21,7 @@ use function file_put_contents;
 use function function_exists;
 use function is_dir;
 use function is_file;
+use function json_encode;
 use function mkdir;
 use function rmdir;
 use function scandir;
@@ -372,7 +373,8 @@ class ShieldSeal extends Test
 	 * WordPress reads it with the seal key the consent carries: a block the
 	 * machine set on the front page (rule 9) refuses the bot in the layer and
 	 * the editor's own request at plugins_loaded, which keeps an offer for
-	 * the editor's browser session; a subscriber's confirmation of that
+	 * the editor's browser session the adapter vouched for; at the kernel, a
+	 * subscriber's confirmation of that
 	 * offer changes nothing, and once the editor, who may edit posts,
 	 * confirms it the layer only observes the bot. Falsify: write the step
 	 * back without sealing it, or under another key — the layer reads no
@@ -402,13 +404,14 @@ class ShieldSeal extends Test
 			$GLOBALS['wp']['current_caps'] = $caps;
 			// signed in by the login cookie, as WordPress records a cookie it checked
 			$GLOBALS['wp_rest_auth_cookie'] = true;
-			$server = ['REQUEST_METHOD' => 'POST', 'HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->bot();
+			$server = ['REQUEST_METHOD' => 'POST', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate'] + $this->bot();
 			
 			return Adapter::facts($server, [], [], [], [], Adapter::caller($server, [], [], true, false), '203.0.113.9', who: str_repeat('a', 64));
 		};
 		try
 		{
 			$before = $layer();
+			$adapter->kernel()->vouch(str_repeat('a', 64));
 			$refused = $adapter->kernel()->judge($signedIn(['edit_posts']), $adapter->consent());
 			$offered = $adapter->kernel()->offersFor(str_repeat('a', 64));
 			$subscriber = $adapter->kernel()->stepBack(9, 1789990000, $signedIn(['read']));
@@ -430,14 +433,15 @@ class ShieldSeal extends Test
 	}
 	
 	/**
-	 * RULE: the settings page's Shield line counts a rule a signed-in user
+	 * RULE: the settings page's Shield line counts a rule an administrator
 	 * stopped here apart: not among those set to BLOCK, said in its own
 	 * sentence, and only while the step back holds — once codesafe decides
 	 * on the rule again (a new trial second), it is set to BLOCK again, no
-	 * sentence names it, and the line says that a signed-in user may stop
+	 * sentence names it, and the line says that an administrator may stop
 	 * it here, and that a rule refusing admin-post.php leaves that offer
-	 * unconfirmed. Falsify: count the stored modes — the settings page says
-	 * a rule blocks that refuses no one on this site.
+	 * unanswered; on a network, that a network administrator may stop it on
+	 * every site. Falsify: count the stored modes — the settings page says a
+	 * rule blocks that refuses no one on this site.
 	 */
 	public function statusSaysARuleSteppedBackHereApart(): bool
 	{
@@ -456,13 +460,88 @@ class ShieldSeal extends Test
 		$record['seal'] = Ruleset::seal($record, Kernel::sealKey(self::KEY));
 		$store->write($record);
 		$decided = $this->adapter()->status();
+		$GLOBALS['wp']['multisite'] = true;
+		try
+		{
+			$network = $this->adapter()->status();
+		}
+		finally
+		{
+			$GLOBALS['wp']['multisite'] = false;
+		}
 		
 		return str_contains($stepped, '2 rules live, 1 of them set to BLOCK')
-			&& str_contains($stepped, '1 stopped here by a signed-in user who confirmed it: it only reports on this site until codesafe sets it again.')
+			&& str_contains($stepped, '1 stopped here by an administrator who confirmed it: it only reports on this site until codesafe sets it again.')
 			&& str_contains($stepped, 'may stop blocking') === false
 			&& str_contains($decided, '2 rules live, 2 of them set to BLOCK') && str_contains($decided, 'stopped here') === false
-			&& str_contains($decided, '1 of them a signed-in user may stop blocking here')
-			&& str_contains($decided, 'a rule that refuses that page leaves the offer unconfirmed.');
+			&& str_contains($decided, '1 of them an administrator may stop blocking here: when it refuses a request from the browser of a user who writes here, an admin notice shows it to those who may switch plugins off,')
+			&& str_contains($decided, 'a rule that refuses that page leaves the offer unanswered.')
+			&& str_contains($network, '1 of them a network administrator may stop blocking on every site of this network:');
+	}
+	
+	/**
+	 * RULE: the Shield line says how long ago the ruleset was pulled in the
+	 * plugin's own words — whole seconds, minutes, hours or days, one or
+	 * many — so a site's language translates the sentence whole, never a
+	 * duration of WordPress's own inside the plugin's English. Falsify: ask
+	 * human_time_diff() — the line says "3 mins" inside the sentence.
+	 */
+	public function theStatusSaysHowLongAgoInThePluginsOwnWords(): bool
+	{
+		$store = $this->adapter()->kernel()->store();
+		$store->write(Ruleset::fromPayload(['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'harness', 'rules' => [self::RULE]],
+			time() - 180, platforms: Prepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		$english = $this->adapter()->status();
+		$GLOBALS['wp']['translations'] = ['pulled %1$s (%2$s ago)' => 'geholt %1$s (vor %2$s)', '%d minutes' => '%d Minuten'];
+		$translated = $this->adapter()->status();
+		$GLOBALS['wp']['translations'] = [];
+		if(is_file($this->adapter()->file()))
+		{
+			unlink($this->adapter()->file());
+		}
+		$words = [Adapter::ago(0), Adapter::ago(1), Adapter::ago(59), Adapter::ago(60), Adapter::ago(119), Adapter::ago(3599), Adapter::ago(3600), Adapter::ago(7200),
+			Adapter::ago(86399), Adapter::ago(86400), Adapter::ago(172800), Adapter::ago(-5)];
+		
+		return str_contains($english, '(3 minutes ago)') && str_contains($english, 'mins') === false && str_contains($translated, '(vor 3 Minuten)')
+			&& $words === ['0 seconds', '1 second', '59 seconds', '1 minute', '1 minute', '59 minutes', '1 hour', '2 hours', '23 hours', '1 day', '2 days', '0 seconds'];
+	}
+	
+	/**
+	 * RULE: the Shield line says when the record file does not read under
+	 * this site's key — damaged, written under another key, gone — while the
+	 * copy in memory does and judges: the rules are still counted from that
+	 * copy, and the sentence says the next pull writes the file again. A good
+	 * file says nothing of it. Falsify: read the status from memory alone —
+	 * a damaged file goes unseen until memory is emptied and every early
+	 * layer judges nothing.
+	 */
+	public function theStatusSaysWhenTheRecordFileDoesNotReadWhileMemoryDoes(): bool
+	{
+		$adapter = $this->adapter();
+		$file = $adapter->file();
+		$adapter->kernel()->store()->write($this->ruleset([self::RULE])->toRecord(Kernel::sealKey(self::KEY)));
+		$sentence = 'The record file on disk does not read under this site\'s key: the copy in memory judges until the next pull writes the file again';
+		try
+		{
+			$good = $this->adapter()->status();
+			file_put_contents($file, '{"rules": [');
+			$damaged = $this->adapter()->status();
+			file_put_contents($file, (string)json_encode($this->ruleset([self::RULE])->toRecord(Kernel::sealKey(self::OTHER_KEY))));
+			$foreign = $this->adapter()->status();
+			unlink($file);
+			$gone = $this->adapter()->status();
+		}
+		finally
+		{
+			if(is_file($file))
+			{
+				unlink($file);
+			}
+		}
+		
+		return str_contains($good, '1 rule live') && str_contains($good, $sentence) === false
+			&& str_contains($damaged, '1 rule live') && str_contains($damaged, $sentence)
+			&& str_contains($foreign, $sentence) && str_contains($gone, $sentence);
 	}
 	
 	// ---- helpers --------------------------------------------------------------

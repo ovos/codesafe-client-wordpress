@@ -815,7 +815,9 @@ class ShieldRest extends Test
 	/**
 	 * RULE: only a browser session WordPress proved by the login cookie may
 	 * confirm a step back, whatever Sec-Fetch-Site its request sends. With an
-	 * offer of rule 23 kept for one browser session, the kernel takes the
+	 * offer of rule 23 kept for one browser session the adapter vouched for
+	 * (Kernel::vouch()), sent from the site's own page as a navigation or a
+	 * script's call, the kernel takes the
 	 * step back from the editor the login cookie signed in, and from no one
 	 * proven otherwise: the editor's application password, the editor
 	 * another plugin signs in by a token, a login cookie WordPress's own word
@@ -832,11 +834,12 @@ class ShieldRest extends Test
 		$at = 1789990000;
 		$machine = $this->vpatch(23, 'block', 'anyone') + ['trial' => ['at' => $at, 'can' => 'edit_posts']];
 		$who = str_repeat('c', 64);
-		$post = ['HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->server();
+		$post = ['HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'cors'] + $this->server();
 		// one confirmation through an adapter of its own, the offer kept for the browser session first: whether the kernel took it
 		$confirm = function(array $server, bool $signedIn, bool $rest = false) use ($machine, $who, $post, $at): bool
 		{
 			$adapter = $this->ownAdapter($this->recordingSender(), [$machine]);
+			$adapter->kernel()->vouch($who);
 			$refused = Adapter::facts($post, [], [], [], [], Adapter::caller($post, [], [], false, false), '203.0.113.9', who: $who);
 			$adapter->kernel()->judge($refused, $adapter->consent());
 			

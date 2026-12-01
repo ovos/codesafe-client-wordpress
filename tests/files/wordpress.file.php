@@ -275,6 +275,7 @@ function __(
 	return $GLOBALS['wp']['translations'][$text] ?? $text;
 }
 
+// the form for $number, translated where 'translations' holds it
 function _n(
 	string $single,
 	string $plural,
@@ -282,7 +283,9 @@ function _n(
 	string $domain = '',
 ): string
 {
-	return $number === 1 ? $single : $plural;
+	$form = $number === 1 ? $single : $plural;
+	
+	return $GLOBALS['wp']['translations'][$form] ?? $form;
 }
 
 function wp_date(
@@ -649,11 +652,17 @@ function is_email(
 	return filter_var($email, FILTER_VALIDATE_EMAIL) === false ? false : $email;
 }
 
+// the valid nonce per action; a stage that makes nonces as WordPress does checks them its own way ('verify_nonce')
 function wp_verify_nonce(
 	mixed $nonce,
 	string|int $action = -1,
 ): int|false
 {
+	if(isset($GLOBALS['wp']['verify_nonce']))
+	{
+		return ($GLOBALS['wp']['verify_nonce'])($nonce, $action);
+	}
+	
 	return is_string($nonce) && $nonce !== '' && ($GLOBALS['wp']['nonces'][$action] ?? null) === $nonce ? 1 : false;
 }
 

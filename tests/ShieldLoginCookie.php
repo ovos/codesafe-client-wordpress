@@ -15,8 +15,10 @@ use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 
+use function array_fill_keys;
 use function array_intersect_key;
 use function array_key_exists;
+use function array_keys;
 use function array_map;
 use function base64_encode;
 use function basename;
@@ -692,6 +694,132 @@ class ShieldLoginCookie extends Test
 			&& count($queued) === 1 && $queued[0][0] === Verdict::KIND_BLOCK && ($queued[0][1]['rule'] ?? 0) === 41
 			&& str_contains($left, 'Status: 403') === false && str_contains($left, '{"plugins":true,"judged":false,"mark":false,"stash":null')
 			&& str_contains($upgraded, 'Status: 403') && str_contains($upgraded, 'X-Shield-Rule: 41');
+	}
+	
+	/**
+	 * RULE: through php-cgi, the must-use stage alone: what it leaves for the
+	 * plugin's adapter — a login cookie it proved, a token on a site where
+	 * the plugin is active — is judged at plugins_loaded, the first callback
+	 * there, where no adapter hooked itself (a site of a network other than
+	 * the main one, a plugin filtered out for the URL), as the caller
+	 * WordPress holds by then: the editor passes rule 41, which holds for
+	 * anonymous callers, and no one is refused there, 403 with the rule, the
+	 * block queued; a token no plugin signed anyone in with is no one, one
+	 * that did is its user; a REST request the login cookie signs in without
+	 * a wp_rest nonce is no one, as WordPress runs it. A refusal there is
+	 * queued with the refused request's Sec-Fetch-Site, -Mode and -Dest, as
+	 * at every other stage. Where the adapter hooked itself, nothing is
+	 * judged there: the adapter judges it next. Behind the layer before
+	 * WordPress the same: the cookie and the token that layer left for the
+	 * must-use stage, which leaves them on.
+	 * Falsify: leave the hook out — on a network's other sites a request
+	 * with any valid login cookie reaches every plugin unjudged; judge it
+	 * there as no one — every editor's save on such a site is refused.
+	 */
+	public function aRequestLeftForAnAdapterThatNeverHooksIsJudgedAtPluginsLoaded(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$mu = Prepend::ensureMuPlugin($this->dir, $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins');
+		$entry = $this->root . '/index.php';
+		file_put_contents($entry, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'mu-stage.file.php', true) . ";\n");
+		$live = [hash('sha256', self::TOKEN) => ['expiration' => time() + 3600]];
+		$active = ['ovos-codesafe/' . Prepend::MAIN_FILE];
+		$valid = self::name() . '=' . rawurlencode($this->editor(time() + 3600));
+		$editor = ['logged_in' => true, 'user_id' => 8, 'caps' => ['edit_posts'], 'auth_cookie' => true];
+		$nobody = ['logged_in' => false];
+		// the layer before WordPress, which leaves a login cookie and a token to the must-use stage
+		$stub = Prepend::ensureStub($this->dir);
+		// one request: the site's network, the user WordPress holds at plugins_loaded, what was queued
+		$run = function(array $loaded, string $cookie = '', array $headers = [], string $query = 'action=fx_save', array $wp = [], bool $stubbed = false) use ($cgi,
+			$entry, $live, $mu, $active, $stub): array
+		{
+			$state = $this->dir . DIRECTORY_SEPARATOR . 'state-' . uniqid() . '.json';
+			file_put_contents($state, json_encode(['options' => ['siteurl' => self::SITE, 'active_plugins' => $active], 'user_meta' => ['8' => ['session_tokens' => $live]],
+				'users' => self::USERS, 'constants' => self::CONSTANTS, 'root' => $this->root, 'mu_plugin' => $mu, 'loaded' => $loaded] + $wp));
+			$output = $this->runCgi($cgi, $stubbed ? $stub : '', $entry, $query, $cookie, $state, $headers);
+			$queued = [];
+			$fetched = [];
+			Prepend::drain($this->dir, static function(string $kind, string $message, array $extra, array $context) use (&$queued, &$fetched): void
+			{
+				$queued[] = [$kind, $extra['rule'] ?? 0];
+				$fetched[] = $context['headers'] ?? null;
+			});
+			
+			return [$output, $queued, $fetched];
+		};
+		$refused = static fn(array $run): bool => str_contains($run[0], 'Status: 403') && str_contains($run[0], 'X-Shield-Rule: 41')
+			&& str_contains($run[0], '"plugins"') === false && $run[1] === [[Verdict::KIND_BLOCK, 41]];
+		$fetch = ['HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate', 'HTTP_SEC_FETCH_DEST' => 'document'];
+		$noOne = $run($nobody, $valid, $fetch);
+		$passed = static fn(array $run): bool => str_contains($run[0], 'Status: 403') === false
+			&& str_contains($run[0], '{"plugins":true,"judged":true,"mark":false,"stash":null,"reports":0') && str_contains($run[0], '"loaded":true') && $run[1] === [];
+		$left = static fn(array $run): bool => str_contains($run[0], 'Status: 403') === false
+			&& str_contains($run[0], '{"plugins":true,"judged":false,"mark":false,"stash":null,"reports":0') && str_contains($run[0], '"loaded":true') && $run[1] === [];
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer x'];
+		$rest = 'rest_route=/fx/v1/save&action=fx_save';
+		$subsite = ['multisite' => true, 'main_site' => false, 'site_options' => ['active_sitewide_plugins' => [$active[0] => time()]]];
+		$results = [
+			'editor' => $passed($run($editor, $valid)),
+			'no one' => $refused($noOne) && $noOne[2] === [['sec-fetch-site' => 'same-origin', 'sec-fetch-mode' => 'navigate', 'sec-fetch-dest' => 'document']],
+			'adapter' => $left($run(['adapter' => true] + $nobody, $valid)),
+			'token' => $refused($run($nobody, '', $token)),
+			'token user' => $passed($run(['logged_in' => true, 'user_id' => 8, 'caps' => ['edit_posts']], '', $token)),
+			'token adapter' => $left($run(['adapter' => true] + $nobody, '', $token)),
+			'rest' => $refused($run($editor, $valid, [], $rest)),
+			'rest nonce' => $passed($run(['nonces' => ['wp_rest' => 'n0nce']] + $editor, $valid, [], $rest . '&_wpnonce=n0nce')),
+			'subsite editor' => $passed($run($editor, $valid, [], 'action=fx_save', $subsite)),
+			'subsite no one' => $refused($run($nobody, $valid, [], 'action=fx_save', $subsite)),
+			'stub editor' => $passed($run($editor, $valid, [], 'action=fx_save', [], true)),
+			'stub no one' => $refused($run($nobody, $valid, [], 'action=fx_save', [], true)),
+			'stub token' => $refused($run($nobody, '', $token, 'action=fx_save', [], true)),
+			'stub token user' => $passed($run(['logged_in' => true, 'user_id' => 8, 'caps' => ['edit_posts']], '', $token, 'action=fx_save', [], true)),
+		];
+		
+		return $results === array_fill_keys(array_keys($results), true);
+	}
+	
+	/**
+	 * RULE: whom plugins_loaded runs a request the must-use stage left as
+	 * (Prepend::holder()): the user WordPress holds, with that user's
+	 * capabilities and nonces; no one where it holds none, for an XML-RPC
+	 * call, whose method signs its caller in later, and for a REST request
+	 * the login cookie signed in without a valid wp_rest nonce, which
+	 * WordPress runs as no one. Falsify: take an XML-RPC call's cookie user —
+	 * a rule for anonymous callers spares a method that runs as no one; or a
+	 * REST request's without its nonce — the same for every REST handler.
+	 */
+	public function theCallerAtPluginsLoadedIsTheUserWordPressHolds(): bool
+	{
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 8;
+		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
+		$GLOBALS['wp']['nonces'] = ['wp_rest' => 'n0nce', 'fx_save' => 'f0rm'];
+		$page = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/wp-admin/admin-post.php', 'SCRIPT_FILENAME' => $this->root . '/wp-admin/admin-post.php'];
+		$xmlrpc = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/xmlrpc.php', 'SCRIPT_FILENAME' => $this->root . '/xmlrpc.php'];
+		$rest = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/wp-json/fx/v1/save', 'SCRIPT_FILENAME' => $this->root . '/index.php'];
+		$saved = $GLOBALS['wp_rest_auth_cookie'] ?? null;
+		try
+		{
+			$user = Prepend::holder($page, [], [], 'wp-json');
+			$call = Prepend::holder($xmlrpc, [], [], 'wp-json');
+			// WordPress's sign-in by the login cookie, which a REST request needs its nonce for
+			$GLOBALS['wp_rest_auth_cookie'] = true;
+			$bare = Prepend::holder($rest, [], [], 'wp-json');
+			$nonced = Prepend::holder($rest + ['HTTP_X_WP_NONCE' => 'n0nce'], [], [], 'wp-json');
+			$GLOBALS['wp']['logged_in'] = false;
+			$nobody = Prepend::holder($page, [], [], 'wp-json');
+		}
+		finally
+		{
+			$GLOBALS['wp_rest_auth_cookie'] = $saved;
+		}
+		// signed in, the id, a capability the user holds, a nonce made for them
+		$as = static fn(array $holder): array => [$holder['authed'], $holder['id'], ($holder['can'])('edit_posts'),
+			$holder['nonce'] === null ? null : ($holder['nonce'])('fx_save', 'f0rm')];
+		$none = [false, null, false, null];
+		
+		return $as($user) === [true, 8, true, true] && $as($call) === $none && $as($bare) === $none && $as($nonced) === [true, 8, true, true]
+			&& $as($nobody) === $none;
 	}
 	
 	/**

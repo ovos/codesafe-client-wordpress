@@ -234,6 +234,7 @@ use function fclose;
 use function file_get_contents;
 use function file_put_contents;
 use function filter_var;
+use function flock;
 use function gmmktime;
 use function ini_get;
 use function fopen;
@@ -245,6 +246,7 @@ use function hash;
 use function hash_equals;
 use function hash_hmac;
 use function hexdec;
+use function hrtime;
 use function http_get_last_response_headers;
 use function implode;
 use function in_array;
@@ -305,6 +307,7 @@ use function substr;
 use function time;
 use function trim;
 use function unlink;
+use function usleep;
 
 use const CURLINFO_RESPONSE_CODE;
 use const CURLOPT_CONNECTTIMEOUT_MS;
@@ -317,10 +320,13 @@ use const CURLOPT_URL;
 use const CURLOPT_USERAGENT;
 use const FILTER_VALIDATE_BOOLEAN;
 use const FILTER_VALIDATE_IP;
+use const JSON_PRESERVE_ZERO_FRACTION;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
 use const ARRAY_FILTER_USE_KEY;
 use const LOCK_EX;
+use const LOCK_NB;
+use const LOCK_UN;
 use const PCRE_JIT_SUPPORT;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
@@ -2506,19 +2512,35 @@ final class Ruleset
 	public const OFFER_LIFE = 3600;
 	
 	/**
-	 * the seconds after an offer is written in which no other is: the token
-	 * of a browser session is the host's word, so a scan that forges a new
-	 * one each request would otherwise rewrite the record on every refusal
+	 * the browser sessions a record keeps vouched for at most
+	 * (Kernel::vouch()): past it the one vouched for longest ago leaves. Only
+	 * a vouched session's refusal keeps an offer: the token of a browser
+	 * session is the host's word, and a scan that forges one per request
+	 * must never write the record
 	 */
-	public const OFFER_GAP = 10;
+	public const VOUCHED_MAX = 50;
+	
+	/** the seconds a vouch holds, on the kernel's clock */
+	public const VOUCH_LIFE = 43200;
+	
+	/** the seconds after a vouch in which the same session's vouch writes nothing */
+	public const VOUCH_AGAIN = 3600;
 	
 	/** the bytes of a refused request's method and path an offer keeps, before each byte outside printable ASCII is written %XX */
 	public const OFFER_METHOD_MAX = 16;
 	
 	public const OFFER_PATH_MAX = 200;
 	
+	/** the names of the fields a refusing rule read an offer keeps at most (Kernel::matchedOf()), and the bytes of each before it is escaped */
+	public const OFFER_FIELDS = 3;
+	
+	public const OFFER_NAME_MAX = 100;
+	
 	/** the highest revision a record carries: JavaScript's largest exact integer, which both kernels read alike */
 	public const REVISION_MAX = 9007199254740991;
+	
+	/** the largest `at` a trial names, either way: JavaScript's largest exact integer, which both kernels read alike */
+	public const AT_MAX = 9007199254740991;
 	
 	/**
 	 * The clock difference to the door a kernel corrects its expiries by at
@@ -2550,10 +2572,12 @@ final class Ruleset
 	 * @param list<array{rule: int, at: int, since: int}> $stepped the step backs this site wrote (steppedOf())
 	 * @param int $skew this host's clock minus the door's at the last full pull (skewOf())
 	 * @param ?int $soonest the soonest expiry of a rule this kernel can read, unix seconds; null for none
-	 * @param list<array{rule: int, at: int, who: string, method: string, path: string, ts: int}> $offers the refusals this site
-	 *   keeps for their browser session to confirm (offersOf(), Kernel::offered())
+	 * @param list<array{rule: int, at: int, who: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int}> $offers the
+	 *   refusals this site keeps for their browser session to confirm (offersOf(), Kernel::offered())
 	 * @param int $revision the record's own count of writes: each write is the record it was built on plus one
 	 *   (after()), what Store::shared() orders its tiers by
+	 * @param list<array{who: string, ts: int}> $vouched the browser sessions the host vouched for (vouchedOf(), Kernel::vouch()):
+	 *   only their refusals keep an offer
 	 */
 	public function __construct(
 		public readonly array $rules,
@@ -2571,6 +2595,7 @@ final class Ruleset
 		public readonly ?int $soonest = null,
 		public readonly array $offers = [],
 		public readonly int $revision = 0,
+		public readonly array $vouched = [],
 	)
 	{
 	}
@@ -2722,9 +2747,10 @@ final class Ruleset
 			self::steppedOf($record['stepped'] ?? null),
 			is_int($record['skew'] ?? null) && abs($record['skew']) <= self::SKEW_MAX ? $record['skew'] : 0,
 			array_key_exists('soonest', $record) ? (is_int($record['soonest']) ? $record['soonest'] : null) : self::soonestOf($record['rules']),
-			// a record from before the offers and the revision has none of either
+			// a record from before the offers, the revision and the vouches has none of them
 			self::offersOf($record['offers'] ?? null),
 			self::revisionOf($record),
+			self::vouchedOf($record['vouched'] ?? null),
 		);
 	}
 	
@@ -2818,6 +2844,7 @@ final class Ruleset
 			'sign_in' => $this->signIn,
 			'stepped' => $this->stepped,
 			'offers' => $this->offers,
+			'vouched' => $this->vouched,
 			'skew' => $this->skew,
 			'soonest' => $this->soonest,
 			'revision' => $this->revision,
@@ -2859,7 +2886,7 @@ final class Ruleset
 	{
 		return new self($this->rules, $this->digest, $fetchedAt, $this->usable, $this->project,
 			self::isVersion($version) ? $version : $this->version, $this->threats, $this->platforms, $this->dropped, $this->signIn, $this->stepped,
-			$this->skew, $this->soonest, $this->offers, $this->revision);
+			$this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched);
 	}
 	
 	/**
@@ -2908,7 +2935,7 @@ final class Ruleset
 			$rules[] = $trial !== null && $steps[$rule['id']] === $trial ? array_replace($rule, ['mode' => self::MODE_OBSERVE, 'stepped' => $trial]) : $rule;
 		}
 		$ruleset = new self($rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision);
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched);
 		$this->judged = ['from' => $from, 'until' => $until, 'ruleset' => $ruleset];
 		
 		return $ruleset;
@@ -2950,15 +2977,17 @@ final class Ruleset
 		}
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $stepped, $this->skew, $this->soonest, $this->offers, $this->revision);
+			$this->dropped, $this->signIn, $stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched);
 	}
 	
 	/**
-	 * A pulled ruleset with the step backs and the offers of the record
-	 * before it that still hold: a step back while the rule is served again
-	 * to block, with a trial of the same `at`; an offer as offerHolds() reads
-	 * it at $now on these rules. A rule served to observe, no longer served,
-	 * or under a new decision of the machine loses both
+	 * A pulled ruleset with the step backs, the offers and the vouches of the
+	 * record before it that still hold: a step back while the rule is served
+	 * again to block, with a trial of the same `at`; an offer as offerHolds()
+	 * reads it at $now on these rules; a vouch while it lives
+	 * (vouchedHeld()), whatever the rules. A rule served to observe, no
+	 * longer served, or under a new decision of the machine loses its step
+	 * back and its offers
 	 */
 	public function carrying(
 		?self $before,
@@ -2970,10 +2999,10 @@ final class Ruleset
 			&& self::blocks($rules[$entry['rule']]['mode'] ?? '') && (self::trialOf($rules[$entry['rule']])['at'] ?? null) === $entry['at']));
 		// the offers read against the step backs carried: an offer of a rule stepped back holds nothing
 		$carried = new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $before?->offers ?? [], $this->revision);
+			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $before?->offers ?? [], $this->revision, $this->vouched);
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $carried->offersHeld($now), $this->revision);
+			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $carried->offersHeld($now), $this->revision, $before?->vouchedHeld($now) ?? []);
 	}
 	
 	/** this ruleset as the write after a record of revision $revision: one past the higher of the two, at most REVISION_MAX */
@@ -2983,7 +3012,7 @@ final class Ruleset
 	{
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
 			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers,
-			min(self::REVISION_MAX, max($this->revision, $revision) + 1));
+			min(self::REVISION_MAX, max($this->revision, $revision) + 1), $this->vouched);
 	}
 	
 	/** the rule of this id the ruleset holds as served; null for none */
@@ -3009,7 +3038,7 @@ final class Ruleset
 	 * capability, not past its expiry (on the door's clock, as current()
 	 * reads one) and not stepped back
 	 *
-	 * @param array{rule: int, at: int, who: string, method: string, path: string, ts: int} $offer
+	 * @param array{rule: int, at: int, who: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int} $offer
 	 */
 	public function offerHolds(
 		array $offer,
@@ -3033,7 +3062,7 @@ final class Ruleset
 	/**
 	 * the offers that hold at $now (offerHolds()), in their order
 	 *
-	 * @return list<array{rule: int, at: int, who: string, method: string, path: string, ts: int}>
+	 * @return list<array{rule: int, at: int, who: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int}>
 	 */
 	public function offersHeld(
 		int $now,
@@ -3044,11 +3073,11 @@ final class Ruleset
 	
 	/**
 	 * This ruleset with $offer kept (Kernel::offered()): only one that
-	 * holds, never a second of its rule and browser session, none while the
-	 * newest is younger than OFFER_GAP; the offers that no longer hold are
-	 * left out, and past OFFERS_MAX the oldest. Itself where nothing is added
+	 * holds, of a browser session vouched for (vouches()), never a second of
+	 * its rule and session; the offers that no longer hold are left out, and
+	 * past OFFERS_MAX the oldest. Itself where nothing is added
 	 *
-	 * @param array{rule: int, at: int, who: string, method: string, path: string, ts: int} $offer
+	 * @param array{rule: int, at: int, who: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int} $offer
 	 */
 	public function withOffer(
 		array $offer,
@@ -3056,27 +3085,27 @@ final class Ruleset
 	): self
 	{
 		$held = $this->offersHeld($now);
-		if($this->offerHolds($offer, $now) === false)
+		if($this->offerHolds($offer, $now) === false || $this->vouches($offer['who'], $now) === false)
 		{
 			return $this;
 		}
 		foreach($held as $one)
 		{
-			// a repeat refreshes nothing, and a write within the gap waits for the next refusal after it
-			if(($one['rule'] === $offer['rule'] && $one['who'] === $offer['who']) || $now - $one['ts'] < self::OFFER_GAP)
+			// a repeat refreshes nothing
+			if($one['rule'] === $offer['rule'] && $one['who'] === $offer['who'])
 			{
 				return $this;
 			}
 		}
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, array_slice([...$held, $offer], -self::OFFERS_MAX), $this->revision);
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, array_slice([...$held, $offer], -self::OFFERS_MAX), $this->revision, $this->vouched);
 	}
 	
 	/**
 	 * This ruleset without the offers $drop picks; itself where it picks none
 	 *
-	 * @param Closure(array{rule: int, at: int, who: string, method: string, path: string, ts: int}): bool $drop
+	 * @param Closure(array{rule: int, at: int, who: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int}): bool $drop
 	 */
 	public function withoutOffers(
 		Closure $drop,
@@ -3089,14 +3118,74 @@ final class Ruleset
 		}
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $offers, $this->revision);
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $offers, $this->revision, $this->vouched);
+	}
+	
+	/** whether browser session $who, its sha256 as an offer keeps it, is vouched for at $now (vouchedHeld()) */
+	public function vouches(
+		string $who,
+		int $now,
+	): bool
+	{
+		foreach($this->vouchedHeld($now) as $entry)
+		{
+			if($entry['who'] === $who)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * the vouches that hold at $now on the kernel's clock, in their order:
+	 * written no later than $now and less than VOUCH_LIFE before
+	 *
+	 * @return list<array{who: string, ts: int}>
+	 */
+	public function vouchedHeld(
+		int $now,
+	): array
+	{
+		// a vouch ahead of the clock is none: the clock was set back, or it was never this kernel's
+		return array_values(array_filter($this->vouched, static fn(array $entry): bool => $entry['ts'] <= $now && $now - $entry['ts'] < self::VOUCH_LIFE));
+	}
+	
+	/**
+	 * This ruleset with browser session $who, its sha256, vouched for at $now
+	 * (Kernel::vouch()): its entry written anew and last, the vouches that no
+	 * longer hold left out, and past VOUCHED_MAX the oldest. Itself while
+	 * the session was vouched for less than VOUCH_AGAIN ago: a host vouches
+	 * on every request it proves, and the record takes one write an hour per
+	 * session
+	 */
+	public function withVouch(
+		string $who,
+		int $now,
+	): self
+	{
+		$held = $this->vouchedHeld($now);
+		foreach($held as $entry)
+		{
+			if($entry['who'] === $who && $now - $entry['ts'] < self::VOUCH_AGAIN)
+			{
+				return $this;
+			}
+		}
+		$others = array_values(array_filter($held, static fn(array $entry): bool => $entry['who'] !== $who));
+		
+		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision,
+			array_slice([...$others, ['who' => $who, 'ts' => $now]], -self::VOUCHED_MAX));
 	}
 	
 	/**
 	 * A rule's trial as the door serves it on a block the machine set: `at`,
-	 * the second that decision was made, and `can`, the capability that may
-	 * step it back on the site, where it names one; null for a rule without
-	 * one this kernel reads, which is judged as a person's block
+	 * the second that decision was made — an integer within AT_MAX either
+	 * way — and `can`, the capability that may step it back on the site,
+	 * where it names one; null for a rule without one this kernel reads,
+	 * which is judged as a person's block
 	 *
 	 * @return ?array{at: int, can?: string}
 	 */
@@ -3105,13 +3194,15 @@ final class Ruleset
 	): ?array
 	{
 		$trial = is_array($rule) ? ($rule['trial'] ?? null) : null;
-		if(is_array($trial) === false || is_int($trial['at'] ?? null) === false)
+		$at = is_array($trial) ? ($trial['at'] ?? null) : null;
+		// a number JSON writes with a fraction or an exponent is a float here, and the Node twin reads it as text: no trial in either
+		if(is_int($at) === false || $at < -self::AT_MAX || $at > self::AT_MAX)
 		{
 			return null;
 		}
 		$can = $trial['can'] ?? null;
 		
-		return ['at' => $trial['at']] + (is_string($can) && $can !== '' && strlen($can) <= self::CAN_MAX ? ['can' => $can] : []);
+		return ['at' => $at] + (is_string($can) && $can !== '' && strlen($can) <= self::CAN_MAX ? ['can' => $can] : []);
 	}
 	
 	/**
@@ -3177,12 +3268,13 @@ final class Ruleset
 	}
 	
 	/**
-	 * A record's offers, each {rule, at, who, method, path, ts} as
-	 * Kernel::offered() writes one — integers, `who` a sha256 in hex, the
-	 * method and the path text within their caps — at most OFFERS_MAX:
-	 * anything else is left out
+	 * A record's offers, each {rule, at, who, method, path, query, body,
+	 * matched, from, ts} as Kernel::offered() writes one — integers, `who` a
+	 * sha256 in hex, the method, the path and `from` (or null) text within
+	 * their caps, `query` and `body` booleans, `matched` a list of names
+	 * (namesWellFormed()) — at most OFFERS_MAX: anything else is left out
 	 *
-	 * @return list<array{rule: int, at: int, who: string, method: string, path: string, ts: int}>
+	 * @return list<array{rule: int, at: int, who: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int}>
 	 */
 	public static function offersOf(
 		mixed $list,
@@ -3195,10 +3287,57 @@ final class Ruleset
 			if(is_array($offer) && is_int($offer['rule'] ?? null) && is_int($offer['at'] ?? null) && is_int($offer['ts'] ?? null)
 				&& is_string($offer['who'] ?? null) && preg_match('~^[0-9a-f]{64}$~D', $offer['who']) === 1
 				&& is_string($offer['method'] ?? null) && strlen($offer['method']) <= 3 * self::OFFER_METHOD_MAX
-				&& is_string($offer['path'] ?? null) && strlen($offer['path']) <= 3 * self::OFFER_PATH_MAX && count($kept) < self::OFFERS_MAX)
+				&& is_string($offer['path'] ?? null) && strlen($offer['path']) <= 3 * self::OFFER_PATH_MAX && is_bool($offer['query'] ?? null)
+				&& is_bool($offer['body'] ?? null) && self::namesWellFormed($offer['matched'] ?? null) && array_key_exists('from', $offer)
+				&& ($offer['from'] === null || (is_string($offer['from']) && strlen($offer['from']) <= 3 * self::OFFER_PATH_MAX)) && count($kept) < self::OFFERS_MAX)
 			{
 				$kept[] = ['rule' => $offer['rule'], 'at' => $offer['at'], 'who' => $offer['who'], 'method' => $offer['method'], 'path' => $offer['path'],
-					'ts' => $offer['ts']];
+					'query' => $offer['query'], 'body' => $offer['body'], 'matched' => $offer['matched'], 'from' => $offer['from'], 'ts' => $offer['ts']];
+			}
+		}
+		
+		return $kept;
+	}
+	
+	/** whether an offer's `matched` is a list of at most OFFER_FIELDS names as Kernel::matchedOf() writes them: text within OFFER_NAME_MAX escaped */
+	protected static function namesWellFormed(
+		mixed $names,
+	): bool
+	{
+		if(is_array($names) === false || array_is_list($names) === false || count($names) > self::OFFER_FIELDS)
+		{
+			return false;
+		}
+		foreach($names as $name)
+		{
+			// an escaped byte takes three
+			if(is_string($name) === false || strlen($name) > 3 * self::OFFER_NAME_MAX)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * A record's vouches, each {who, ts} as Kernel::vouch() writes one — `who`
+	 * a sha256 in hex, `ts` an integer — at most VOUCHED_MAX: anything else
+	 * is left out
+	 *
+	 * @return list<array{who: string, ts: int}>
+	 */
+	public static function vouchedOf(
+		mixed $list,
+	): array
+	{
+		$kept = [];
+		foreach(is_array($list) ? $list : [] as $entry)
+		{
+			if(is_array($entry) && is_string($entry['who'] ?? null) && preg_match('~^[0-9a-f]{64}$~D', $entry['who']) === 1 && is_int($entry['ts'] ?? null)
+				&& count($kept) < self::VOUCHED_MAX)
+			{
+				$kept[] = ['who' => $entry['who'], 'ts' => $entry['ts']];
 			}
 		}
 		
@@ -3333,7 +3472,7 @@ final class Ruleset
 			&& self::holdsAt($rule['expires_at'] ?? null, $now - $this->skew)));
 		
 		return new self($held, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, null, $this->platforms, $this->dropped,
-			$this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision);
+			$this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched);
 	}
 	
 	/** whether a rule's expires_at lies ahead of $now: null never expires; anything but the door's UTC `Y-m-d H:i:s` from 1970 has */
@@ -6323,12 +6462,20 @@ final class Store
 {
 	public const LOCK_TTL = 30;
 	
+	/** the milliseconds hold() waits at most for the record's lock, asking again every LOCK_STEP_MS */
+	public const LOCK_WAIT_MS = 50;
+	
+	public const LOCK_STEP_MS = 5;
+	
 	/** counters live three minutes: the flush that folds them runs every one */
 	public const HITS_TTL = 180;
 	
 	protected bool $apcu;
 	
 	protected bool $forced = false;
+	
+	/** @var ?resource the lock file this store holds the record's lock on (hold()); null for none */
+	protected mixed $held = null;
 	
 	/** this instance's word on the last failed pull (pullFailed()); null until it read or wrote one */
 	protected ?int $failedAt = null;
@@ -6410,8 +6557,11 @@ final class Store
 	
 	/**
 	 * Both tiers; true when at least one took it. $pulled false for a
-	 * record this site changed between pulls (an offer, a step back): a pull
-	 * a request forced is still owed
+	 * record this site changed between pulls (an offer, a vouch, a step
+	 * back): a pull a request forced is still owed, and where there is a
+	 * file the file is the truth — the write counts only when the file took
+	 * it, and APCu is given it only then, so its copy never runs ahead of the
+	 * file with a revision the file never had (shared())
 	 */
 	public function write(
 		array $record,
@@ -6427,7 +6577,8 @@ final class Store
 			{
 				// a temp file of its own, unguessable: concurrent writers never share one, and rename() swaps the file whole
 				$temp = $this->file . '.' . bin2hex(random_bytes(12)) . '.tmp';
-				$json = (string)json_encode($record, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+				// a whole float stays one (1.0, not 1): read back, the record holds what the door served, as the APCu copy does
+				$json = (string)json_encode($record, JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 				// created exclusively: a file or a link planted at the name fails the open instead of being written through
 				$handle = @fopen($temp, 'xb');
 				if($handle !== false)
@@ -6449,7 +6600,8 @@ final class Store
 				@unlink($temp);
 			}
 		}
-		if($this->apcu)
+		// a change between pulls the file did not take is made nowhere
+		if($this->apcu && ($pulled || $this->file === '' || $written))
 		{
 			// apcu_store() first, so it runs even when the file took the record
 			$written = apcu_store($this->key('rules'), $record) || $written;
@@ -6461,6 +6613,61 @@ final class Store
 		}
 		
 		return $written;
+	}
+	
+	/**
+	 * The record's lock across processes and pools: an exclusive flock() on
+	 * `<file>.lock`, asked again every LOCK_STEP_MS until LOCK_WAIT_MS have
+	 * passed — what a write onto the record (Kernel::rewrite()) and a pull's
+	 * write hold from their read of the record to its rename, so neither
+	 * replaces what the other wrote. True once held; false where another
+	 * holds it past the wait. A store without a file holds nothing, nor one
+	 * whose lock file cannot be opened (its directory out of reach, where the
+	 * record's file cannot be written either): true. The operating system
+	 * lets go of the lock of a process that died
+	 */
+	public function hold(): bool
+	{
+		if($this->file === '' || $this->held !== null)
+		{
+			return true;
+		}
+		$path = $this->file . '.lock';
+		// a link planted at the name is never what the lock opens: it could name anyone's file
+		if(is_link($path))
+		{
+			@unlink($path);
+		}
+		$handle = @fopen($path, 'c');
+		if($handle === false)
+		{
+			return true;
+		}
+		$until = hrtime(true) + self::LOCK_WAIT_MS * 1000000;
+		while(flock($handle, LOCK_EX | LOCK_NB) === false)
+		{
+			if(hrtime(true) >= $until)
+			{
+				fclose($handle);
+				
+				return false;
+			}
+			usleep(self::LOCK_STEP_MS * 1000);
+		}
+		$this->held = $handle;
+		
+		return true;
+	}
+	
+	/** the record's lock let go (hold()); nothing where none is held */
+	public function release(): void
+	{
+		if($this->held !== null)
+		{
+			flock($this->held, LOCK_UN);
+			fclose($this->held);
+			$this->held = null;
+		}
 	}
 	
 	/** one puller per pool: apcu_add wins once; without APCu everyone may pull (a duplicate GET is harmless) */
@@ -6757,6 +6964,14 @@ final class Kernel
 	 * from a mail app or typed — and never a request without the header
 	 */
 	public const OFFER_SITE = 'same-origin';
+	
+	/**
+	 * the Sec-Fetch-Mode of a request a person can have sent on purpose — a
+	 * page opened, a form, a script's call — the only ones a refusal keeps an
+	 * offer for (offered()). Never `no-cors` — an image or a script a page
+	 * loads by itself — nor `websocket`, nor a request without the header
+	 */
+	public const OFFER_MODES = ['navigate', 'cors', 'same-origin'];
 	
 	/** how often a write onto the record (rewrite()) reads it again when another writer replaced it between the read and the write */
 	public const STEP_TRIES = 3;
@@ -7391,18 +7606,23 @@ final class Kernel
 	}
 	
 	/**
-	 * A refusal's offer, kept in the sealed record for the person whose
-	 * browser sent the request to confirm on the host's own screen
-	 * (offersFor(), stepBack()): only for a rule whose trial names a
+	 * A refusal's offer, kept in the sealed record for the host to show and
+	 * a person it allows to confirm on its own screen (offers(),
+	 * offersFor(), stepBack()): only for a rule whose trial names a
 	 * capability, a request that says, as the browser sent it
 	 * (Facts::sent(): never a batch item's own headers), Sec-Fetch-Site
-	 * same-origin (OFFER_SITE), from a browser session the host names
-	 * (Facts::$who) — a link opened from a mail app or another site makes
-	 * none. Its method (the one sent) and path are cut and escaped
-	 * (offerText()), the session kept as its sha256 (whoKey()). An offer the
-	 * ruleset this request was judged by holds already, or one within
-	 * OFFER_GAP of the newest, takes no lock and reads no file
-	 * (Ruleset::withOffer()); else it is written as a step back is
+	 * same-origin (OFFER_SITE) and a Sec-Fetch-Mode of OFFER_MODES, from a
+	 * browser session the host names (Facts::$who) and vouched for (vouch())
+	 * — a link opened from a mail app or another site, an image a page loads
+	 * by itself and a session the host never proved make none. Its method
+	 * (the one sent) and path are cut and escaped (offerText()), whether it
+	 * carried a query and a body kept as two booleans, never what, the names
+	 * of the fields the rule read (matchedOf()), the page it was sent from
+	 * (fromOf()), the session as its sha256 (whoKey()). An unvouched
+	 * session's refusal, and
+	 * an offer the ruleset this request was judged by holds already, take no
+	 * lock and read no body and no file (Ruleset::vouches(),
+	 * Ruleset::withOffer()); else it is written as a step back is
 	 * (rewrite()). The refusal as it came, whatever the store does; never
 	 * throws
 	 */
@@ -7416,14 +7636,19 @@ final class Kernel
 		{
 			$trial = Ruleset::trialOf($verdict->rule);
 			$sent = $facts->sent();
-			if(isset($trial['can']) === false || $sent->who === null || ($sent->headers['sec-fetch-site'] ?? null) !== self::OFFER_SITE)
+			$key = $sent->who === null ? null : self::whoKey($sent->who);
+			$stored = $this->ruleset();
+			if(isset($trial['can']) === false || $key === null || ($sent->headers['sec-fetch-site'] ?? null) !== self::OFFER_SITE
+				|| in_array($sent->headers['sec-fetch-mode'] ?? null, self::OFFER_MODES, true) === false || $stored === null || $stored->vouches($key, $now) === false)
 			{
 				return $verdict;
 			}
-			$offer = ['rule' => (int)$verdict->rule['id'], 'at' => $trial['at'], 'who' => (string)self::whoKey($sent->who),
-				'method' => self::offerText($sent->method, Ruleset::OFFER_METHOD_MAX), 'path' => self::offerText($sent->path(), Ruleset::OFFER_PATH_MAX), 'ts' => $now];
-			$stored = $this->ruleset();
-			if($stored !== null && $stored->withOffer($offer, $now) !== $stored)
+			$offer = ['rule' => (int)$verdict->rule['id'], 'at' => $trial['at'], 'who' => $key, 'method' => self::offerText($sent->method, Ruleset::OFFER_METHOD_MAX),
+				'path' => self::offerText($sent->path(), Ruleset::OFFER_PATH_MAX), 'query' => Facts::rawQuery($sent->sentUri() ?? $sent->uri) !== '',
+				// form fields, an upload, or body bytes the kernel reads
+				'body' => $sent->form !== [] || $sent->files !== [] || (string)$sent->body() !== '', 'matched' => self::matchedOf((array)$verdict->rule),
+				'from' => self::fromOf($sent), 'ts' => $now];
+			if($stored->withOffer($offer, $now) !== $stored)
 			{
 				$this->rewrite(static fn(Ruleset $fresh): Ruleset => $fresh->withOffer($offer, $now), 'offer');
 			}
@@ -7437,17 +7662,19 @@ final class Kernel
 	}
 	
 	/**
-	 * One change written onto the sealed record — an offer, a step back, a
-	 * dismissal: the record every pool shares (Store::shared()) is read
-	 * under the pull's lock, $change made on it, and written to both tiers
-	 * without the pull it may owe, one revision past it (Ruleset::after()),
-	 * only while the store still holds the record of the seal it was read
-	 * with — compared by that seal, never by a clock: a record another worker
-	 * wrote meanwhile (a pull without APCu's lock) is read again, STEP_TRIES
+	 * One change written onto the sealed record — an offer, a vouch, a step
+	 * back, a dismissal: the record every pool shares (Store::shared()) is
+	 * read under the pull's lock and the record's (Store::hold()), $change
+	 * made on it, and written without the pull it may owe, one revision past
+	 * it (Ruleset::after()), only while the store still holds the record of
+	 * the seal it was read with — compared by that seal, never by a clock: a
+	 * record another writer replaced meanwhile is read again, STEP_TRIES
 	 * times, and the change goes onto it. False where nothing changed, the
-	 * lock is held, the record does not read back, it changed under each
-	 * try or no tier took it — the log names $what for the last two and for
-	 * an error; never throws
+	 * pull's lock is held, the record's is held past Store::LOCK_WAIT_MS,
+	 * the record does not read back, it changed under each try or the store
+	 * did not take it (the file, where there is one: Store::write()) — the
+	 * log names $what for the record's lock, the last two and an error;
+	 * never throws
 	 *
 	 * @param Closure(Ruleset): Ruleset $change the record changed, or the one given where nothing changes
 	 */
@@ -7464,6 +7691,13 @@ final class Kernel
 			}
 			try
 			{
+				// held by another process past the wait: nothing is written, and the request goes on
+				if($this->store->hold() === false)
+				{
+					$this->log($what . ' not stored: the record is locked');
+					
+					return false;
+				}
 				for($try = 1; $try <= self::STEP_TRIES; $try++)
 				{
 					// the record every pool shares, never this pool's older copy
@@ -7481,7 +7715,7 @@ final class Kernel
 						$this->rulesetRead = false;
 						if($written === false)
 						{
-							$this->log($what . ' not stored: no tier took the record');
+							$this->log($what . ' not stored: the store did not take the record');
 						}
 						
 						return $written;
@@ -7493,6 +7727,7 @@ final class Kernel
 			}
 			finally
 			{
+				$this->store->release();
 				$this->store->unlock('pull');
 			}
 		}
@@ -7505,26 +7740,112 @@ final class Kernel
 	}
 	
 	/**
+	 * Browser session $who — the host's token as Facts::$who takes it —
+	 * vouched for at $now: the host proved it (WordPress: a login cookie it
+	 * verified, of a user who may edit posts), and only a vouched session's
+	 * refusal keeps an offer (offered()). Kept in the sealed record as its
+	 * sha256 for VOUCH_LIFE, at most VOUCHED_MAX sessions, the one vouched
+	 * for longest ago leaving first (Ruleset::withVouch()). A session
+	 * vouched for less than VOUCH_AGAIN ago, on the ruleset this request was
+	 * judged by or on the record every pool shares, writes nothing. True
+	 * where the session is vouched for once the call returns; false for a
+	 * token that is none, no record, a held lock, a store that does not take
+	 * the write and any error — no offer then. Never throws
+	 */
+	public function vouch(
+		string $who,
+		?int $now = null,
+	): bool
+	{
+		try
+		{
+			$key = self::whoKey($who);
+			if($key === null)
+			{
+				return false;
+			}
+			$now ??= time();
+			$stored = $this->ruleset();
+			// vouched for within the hour already: no lock, no file
+			if($stored !== null && $stored->withVouch($key, $now) === $stored)
+			{
+				return true;
+			}
+			$held = false;
+			$written = $this->rewrite(static function(Ruleset $fresh) use ($key, $now, &$held): Ruleset
+			{
+				$vouched = $fresh->withVouch($key, $now);
+				// another pool vouched for the session within the hour
+				$held = $vouched === $fresh;
+				
+				return $vouched;
+			}, 'vouch');
+			
+			return $written || $held;
+		}
+		catch(Throwable $e)
+		{
+			$this->log('vouch failed: ' . $e->getMessage());
+			
+			return false;
+		}
+	}
+	
+	/**
+	 * Every offer that holds at $now (Ruleset::offerHolds()), whichever
+	 * browser session it was kept for, oldest first: for a host that lets
+	 * only a person who could switch the Shield off anyway confirm, and shows
+	 * them every refusal of the site still open. Each row as offersFor()'s;
+	 * its `key` names the session as the record keeps it, for stepBack() and
+	 * dismiss() to take back. [] for none and on any error; never throws
+	 *
+	 * @return list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string}>
+	 */
+	public function offers(
+		?int $now = null,
+	): array
+	{
+		return $this->listed(null, $now);
+	}
+	
+	/**
 	 * The offers kept for one browser session — $who, the host's token as
 	 * Facts::$who takes it — that hold at $now (Ruleset::offerHolds()),
-	 * oldest first: for the host to show that session's user, once it has
-	 * proven them, what was refused (method and path as the offer keeps them,
-	 * when), the capability the rule's trial asks for (`can`), and what the
+	 * oldest first: for the host to show what was refused (method and path as
+	 * the offer keeps them, whether it carried a query and a body, the names
+	 * of the fields the rule read, the page it was sent from, when), the
+	 * session's `key` as the record keeps it (a sha256 in hex: never the
+	 * token), the capability the rule's trial asks for (`can`), and what the
 	 * door names the rule by (`cve`, `finding`, as served: text to escape).
 	 * [] for none, a token that is none, and on any error; never throws
 	 *
-	 * @return list<array{rule: int, at: int, method: string, path: string, ts: int, can: string, cve: string, finding: string}>
+	 * @return list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string}>
 	 */
 	public function offersFor(
 		string $who,
 		?int $now = null,
 	): array
 	{
+		$key = self::whoKey($who);
+		
+		return $key === null ? [] : $this->listed($key, $now);
+	}
+	
+	/**
+	 * The offers that hold at $now as offers() and offersFor() list them:
+	 * of the session $key alone, or of every session for null
+	 *
+	 * @return list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string}>
+	 */
+	protected function listed(
+		?string $key,
+		?int $now,
+	): array
+	{
 		try
 		{
-			$key = self::whoKey($who);
 			// the record every pool shares: the refusal may have been kept by another pool than the one the screen runs in
-			$ruleset = $key === null ? null : Ruleset::fromRecord($this->store->shared(), $this->sealKey, $this->platformNames());
+			$ruleset = Ruleset::fromRecord($this->store->shared(), $this->sealKey, $this->platformNames());
 			if($ruleset === null)
 			{
 				return [];
@@ -7533,12 +7854,13 @@ final class Kernel
 			$listed = [];
 			foreach($ruleset->offersHeld($now) as $offer)
 			{
-				if($offer['who'] !== $key)
+				if($key !== null && $offer['who'] !== $key)
 				{
 					continue;
 				}
 				$rule = (array)$ruleset->ruleOf($offer['rule']);
-				$listed[] = ['rule' => $offer['rule'], 'at' => $offer['at'], 'method' => $offer['method'], 'path' => $offer['path'], 'ts' => $offer['ts'],
+				$listed[] = ['rule' => $offer['rule'], 'at' => $offer['at'], 'key' => $offer['who'], 'method' => $offer['method'], 'path' => $offer['path'],
+					'query' => $offer['query'], 'body' => $offer['body'], 'matched' => $offer['matched'], 'from' => $offer['from'], 'ts' => $offer['ts'],
 					'can' => (string)(Ruleset::trialOf($rule)['can'] ?? ''), 'cve' => is_string($rule['cve'] ?? null) ? $rule['cve'] : '',
 					'finding' => is_string($rule['finding'] ?? null) ? $rule['finding'] : ''];
 			}
@@ -7554,32 +7876,36 @@ final class Kernel
 	}
 	
 	/**
-	 * A machine's block stepped back on this site because the person its
-	 * offer was kept for confirmed it on the host's own screen — the only
-	 * way a block steps back. True only where $caller, the confirming
-	 * request as the host proved it, is a caller the host told, signed in by
-	 * a browser session the host checked (Facts::$session true: a token or an
-	 * application password confirms nothing), names the browser session the
-	 * offer was kept for (Facts::$who) and holds the capability the rule's
-	 * trial names; and where an offer of that session for rule $rule under
+	 * A machine's block stepped back on this site because a person the host
+	 * allows confirmed an offer of it on the host's own screen — the only way
+	 * a block steps back. True only where $caller, the confirming request as
+	 * the host proved it, is a caller the host told, signed in by a browser
+	 * session the host checked (Facts::$session true: a token or an
+	 * application password confirms nothing) and holding the capability the
+	 * rule's trial names (the host answers Facts::can(), and may answer by a
+	 * stricter right of its own); and where an offer for rule $rule under
 	 * decision $at holds in the record every pool shares
 	 * (Ruleset::offerHolds(): the rule still served as a block under that
-	 * decision, not past its expiry, not stepped back). The step back is
-	 * then written into the sealed record and every offer of the rule
-	 * dropped (rewrite()), and reported as `stepped` (reportStep()). False
-	 * for anything else, for a store that does not take it, and on any
-	 * error; never throws
+	 * decision, not past its expiry, not stepped back) — the offer of the
+	 * session $key names, as offers() lists it, or without $key the one of
+	 * the caller's own session (Facts::$who). The step back is then written
+	 * into the sealed record and every offer of the rule dropped
+	 * (rewrite()), and reported as `stepped` (reportStep()). False for
+	 * anything else, a $key of any other shape, a store that does not take
+	 * it, and on any error; never throws
 	 */
 	public function stepBack(
 		int $rule,
 		int $at,
 		Facts $caller,
 		?int $now = null,
+		?string $key = null,
 	): bool
 	{
 		try
 		{
-			$key = $caller->who === null ? null : self::whoKey($caller->who);
+			// the offer's own key as the host hands it back, or the caller's own session's
+			$key = $key === null ? ($caller->who === null ? null : self::whoKey($caller->who)) : self::sessionKeyOf($key);
 			$can = Ruleset::trialOf($this->ruleset()?->ruleOf($rule))['can'] ?? null;
 			if($key === null || is_string($can) === false || $caller->callerKnown === false || $caller->authed === false || $caller->session !== true
 				|| $caller->can($can) !== true)
@@ -7627,17 +7953,20 @@ final class Kernel
 	}
 	
 	/**
-	 * The offer of browser session $who for rule $rule dropped — the person
-	 * dismissed it on the host's screen; true where one was. Never throws
+	 * The offer for rule $rule of one browser session dropped — a person
+	 * dismissed it on the host's screen: the session $key names, as offers()
+	 * lists it, or without $key the one whose token is $who; true where one
+	 * was. Never throws
 	 */
 	public function dismiss(
 		int $rule,
-		string $who,
+		?string $who = null,
+		?string $key = null,
 	): bool
 	{
 		try
 		{
-			$key = self::whoKey($who);
+			$key = $key === null ? self::whoKey($who ?? '') : self::sessionKeyOf($key);
 			
 			return $key !== null && $this->rewrite(static fn(Ruleset $fresh): Ruleset => $fresh->withoutOffers(static fn(array $offer): bool => $offer['rule'] === $rule
 				&& $offer['who'] === $key), 'dismissal');
@@ -7660,6 +7989,78 @@ final class Kernel
 	): ?string
 	{
 		return $who === '' || strlen($who) > Facts::WHO_MAX ? null : hash('sha256', $who);
+	}
+	
+	/** an offer's key as offers() lists it — a sha256 in lowercase hex — or null for any other text */
+	protected static function sessionKeyOf(
+		string $key,
+	): ?string
+	{
+		return preg_match('~^[0-9a-f]{64}$~D', $key) === 1 ? $key : null;
+	}
+	
+	/**
+	 * The fields a refusing rule read, as an offer keeps them — names, never
+	 * a value: a match rule's `field`; a virtual patch's condition targets in
+	 * their order, an `any` group's only where each of its conditions names
+	 * the same one (which of them held is not known); each once, the first
+	 * Ruleset::OFFER_FIELDS, cut and escaped as the offer's path
+	 * (offerText())
+	 *
+	 * @return list<string>
+	 */
+	protected static function matchedOf(
+		array $rule,
+	): array
+	{
+		$names = Ruleset::isVpatch($rule) === false && is_string($rule['field'] ?? null) ? [$rule['field']] : [];
+		foreach(Ruleset::isVpatch($rule) && is_array($rule['conditions'] ?? null) ? $rule['conditions'] : [] as $condition)
+		{
+			$group = is_array($condition) && is_array($condition[Ruleset::GROUP_ANY] ?? null) ? $condition[Ruleset::GROUP_ANY] : [$condition];
+			$target = null;
+			foreach($group as $at => $one)
+			{
+				$named = is_array($one) && is_string($one['target'] ?? null) ? $one['target'] : null;
+				// a group whose conditions name different fields, or one that names none, names nothing
+				if($named === null || ($at !== 0 && $named !== $target))
+				{
+					$target = null;
+					break;
+				}
+				$target = $named;
+			}
+			if($target !== null && in_array($target, $names, true) === false)
+			{
+				$names[] = $target;
+			}
+		}
+		
+		return array_map(static fn(string $name): string => self::offerText($name, Ruleset::OFFER_NAME_MAX), array_slice($names, 0, Ruleset::OFFER_FIELDS));
+	}
+	
+	/**
+	 * The page a refused request was sent from, as an offer keeps it: the
+	 * path of its Referer — no query, no fragment, `/` for none — where the
+	 * Referer is an http or https URL whose authority is the request's own
+	 * Host header, ASCII case folded (no user part, the same port), cut and
+	 * escaped as the offer's path (offerText()); null for no Referer,
+	 * another origin's and a request that names no host. A page of the site
+	 * may name any of its own paths as its Referer: what this says is the
+	 * page's word, shown, never checked
+	 */
+	protected static function fromOf(
+		Facts $sent,
+	): ?string
+	{
+		$host = $sent->headers['host'] ?? null;
+		$referer = $sent->headers['referer'] ?? null;
+		if(is_string($host) === false || $host === '' || is_string($referer) === false || preg_match('~^https?://([^/?#]*)([^?#]*)~i', $referer, $parts) !== 1
+			|| strtolower($parts[1]) !== strtolower($host))
+		{
+			return null;
+		}
+		
+		return self::offerText($parts[2] === '' ? '/' : $parts[2], Ruleset::OFFER_PATH_MAX);
 	}
 	
 	/**
@@ -7685,7 +8086,7 @@ final class Kernel
 	 * bounded as the offer keeps them): the request the report rides on is
 	 * the confirmation, whose URI is the host's own screen. Never throws
 	 *
-	 * @param array{rule: int, at: int, who: string, method: string, path: string, ts: int} $offer
+	 * @param array{rule: int, at: int, who: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int} $offer
 	 */
 	protected function reportStep(
 		array $rule,
@@ -8995,9 +9396,10 @@ final class Kernel
 			if($refused)
 			{
 				$this->log('stored ruleset refused (seal, contract or modules not this kernel\'s): pulling whole');
-				$current = Ruleset::refused($now, $this->platformNames());
-				$this->store->write($current->after(Ruleset::revisionOf($this->store->shared() ?? []))->toRecord($this->sealKey));
-				$this->rulesetRead = false;
+				$standIn = Ruleset::refused($now, $this->platformNames());
+				$current = $standIn;
+				// held elsewhere: the pull goes on, and its own write takes the stand-in's place
+				$this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => $standIn->after($revision), null);
 			}
 			if($force === false && $refused === false && $current !== null && $this->store->pullForced() === false && $current->fetchedAt + $this->interval > $now)
 			{
@@ -9057,31 +9459,23 @@ final class Kernel
 		}
 		$response = ($this->http ?? Closure::fromCallable([$this, 'transport']))($this->url . self::DOOR, $headers, $this->timeoutMs);
 		$status = (int)($response['status'] ?? 0);
-		// the record every pool shares as it stands now, under the pull's lock: a step back or an offer written since $current was
-		// read is in it, and the write goes one revision past it; $current where it does not read back
-		$shared = $this->store->shared();
-		$latest = Ruleset::fromRecord($shared, $this->sealKey, $this->platformNames()) ?? $current;
-		$revision = Ruleset::revisionOf($shared ?? []);
 		// never the stand-in for a refused record: no If-None-Match went out for it, so a 304 is no answer to this pull
 		if($status === 304 && $current !== null && $current->isRefused() === false)
 		{
 			// only a record that read back sealed is renewed, and it is sealed again
 			$renewed = $current->withFetchedAt($now, self::header($response, self::HEADER_VERSION));
-			$this->store->write($renewed->carrying($latest, $now)->after($revision)->toRecord($this->sealKey));
-			// the next ruleset() call reads the new record
-			$this->rulesetRead = false;
 			
-			return self::PULL_UNCHANGED;
+			return $this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => $renewed->carrying($latest, $now)->after($revision), $current)
+				? self::PULL_UNCHANGED : self::PULL_LOCKED;
 		}
 		// codesafe refusing this key (rotated, its project switched off or deleted) over the connection the site trusts, not a
 		// site cut off: every rule lifts, as on a contract this kernel does not know, and the interval applies
 		if($status === 401 && self::refusesKey($response))
 		{
 			$this->log('pull answered 401: the door refuses this key, every rule lifted until it answers');
-			$this->store->write(Ruleset::refused($now, $this->platformNames())->after($revision)->toRecord($this->sealKey));
-			$this->rulesetRead = false;
+			$refused = Ruleset::refused($now, $this->platformNames());
 			
-			return self::PULL_REFUSED;
+			return $this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => $refused->after($revision), $current) ? self::PULL_REFUSED : self::PULL_LOCKED;
 		}
 		if($status !== 200)
 		{
@@ -9103,12 +9497,14 @@ final class Kernel
 			
 			return self::PULL_FAILED;
 		}
-		// the step backs and offers of the record before it that still hold: the same machine decision served again to block
 		$ruleset = Ruleset::fromPayload($payload, $now, self::header($response, 'X-Shield-Sha256'),
-			self::header($response, self::HEADER_VERSION), $this->platforms)->carrying($latest, $now)->after($revision);
-		// stored even when unusable, so an unknown contract is not fetched again on every tick
-		$this->store->write($ruleset->toRecord($this->sealKey));
-		$this->rulesetRead = false;
+			self::header($response, self::HEADER_VERSION), $this->platforms);
+		// stored even when unusable, so an unknown contract is not fetched again on every tick; with the step backs, offers and vouches of
+		// the record before it that still hold: the same machine decision served again to block
+		if($this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => $ruleset->carrying($latest, $now)->after($revision), $current) === false)
+		{
+			return self::PULL_LOCKED;
+		}
 		if($ruleset->dropped !== [])
 		{
 			$this->log('pull kept ' . count($ruleset->rules) . ' rules and left out rule ' . implode(', ', $ruleset->dropped) . ': past the '
@@ -9122,6 +9518,44 @@ final class Kernel
 		}
 		
 		return self::PULL_FRESH;
+	}
+	
+	/**
+	 * A pull's record written under the record's lock (Store::hold()):
+	 * $build makes it from the record every pool shares as it stands now —
+	 * a step back, an offer or a vouch written since $current was read is in
+	 * it, $current where it does not read back — and the revision that
+	 * record carries, which the write goes one past. False, nothing written,
+	 * where another process holds the lock past the wait: the next tick
+	 * pulls again
+	 *
+	 * @param Closure(?Ruleset, int): Ruleset $build
+	 */
+	protected function stored(
+		Closure $build,
+		?Ruleset $current,
+	): bool
+	{
+		if($this->store->hold() === false)
+		{
+			$this->log('pull not stored: the record is locked');
+			
+			return false;
+		}
+		try
+		{
+			$shared = $this->store->shared();
+			$this->store->write($build(Ruleset::fromRecord($shared, $this->sealKey, $this->platformNames()) ?? $current, Ruleset::revisionOf($shared ?? []))
+				->toRecord($this->sealKey));
+			// the next ruleset() call reads the new record
+			$this->rulesetRead = false;
+			
+			return true;
+		}
+		finally
+		{
+			$this->store->release();
+		}
 	}
 	
 	/**

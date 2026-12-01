@@ -8,10 +8,15 @@ declare(strict_types=1);
  * wp-config's constants, the site root, the mu-plugin; where given, whether
  * it is a network, its options, whether this is its main site, and the
  * options whose read throws), a
- * users table behind $wpdb, ABSPATH, then the mu-plugin. What the request leaves for
- * plugins_loaded is printed: whether an early layer judged and passed it
- * (Prepend::JUDGED), stashed a verdict (Prepend::MARK), that verdict, the
- * reports stashed with it, and how many times the users table was read.
+ * users table behind $wpdb, ABSPATH, then the mu-plugin; where the state
+ * gives `loaded`, plugins_loaded then runs every callback hooked there, by
+ * priority, with the user WordPress holds by then (`logged_in`, `user_id`,
+ * `caps`, `auth_cookie`, `nonces`) and, where `adapter` says so, the
+ * plugin's adapter's word that it hooked itself (Prepend::ADAPTER). What
+ * the request leaves for the plugins is printed: whether an early layer
+ * judged and passed it (Prepend::JUDGED), stashed a verdict
+ * (Prepend::MARK), that verdict, the reports stashed with it, how many
+ * times the users table was read, and whether plugins_loaded ran.
  *
  * Under tests/files/, so the runner never takes it for a test.
  */
@@ -67,6 +72,29 @@ $GLOBALS['wpdb'] = new class($state['users'])
 };
 define('ABSPATH', $state['root'] . '/');
 include $state['mu_plugin'];
+if(isset($state['loaded']))
+{
+	$loaded = $state['loaded'];
+	$GLOBALS['wp']['logged_in'] = $loaded['logged_in'] ?? false;
+	$GLOBALS['wp']['user_id'] = $loaded['user_id'] ?? 0;
+	$GLOBALS['wp']['current_caps'] = $loaded['caps'] ?? [];
+	$GLOBALS['wp']['nonces'] = $loaded['nonces'] ?? [];
+	if(isset($loaded['auth_cookie']))
+	{
+		$GLOBALS['wp_rest_auth_cookie'] = $loaded['auth_cookie'];
+	}
+	if($loaded['adapter'] ?? false)
+	{
+		define('CODESAFE_SHIELD_ADAPTER', true);
+	}
+	// as WP_Hook runs them: by priority, in the order hooked within one
+	$hooked = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'plugins_loaded'));
+	usort($hooked, static fn(array $one, array $other): int => $one[2] <=> $other[2]);
+	foreach($hooked as $hook)
+	{
+		($hook[1])();
+	}
+}
 $stash = $GLOBALS['ovos_codesafe_shield_prepend'] ?? null;
 echo json_encode([
 	'plugins' => true,
@@ -75,4 +103,4 @@ echo json_encode([
 	'stash' => is_array($stash) ? $stash['verdict']->outcome : null,
 	'reports' => is_array($stash) ? count($stash['reports'] ?? []) : 0,
 	'queries' => $GLOBALS['wpdb']->queries,
-]);
+] + (isset($state['loaded']) ? ['loaded' => true] : []));
