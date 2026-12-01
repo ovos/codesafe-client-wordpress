@@ -46,6 +46,7 @@ use function ceil;
 use function class_exists;
 use function constant;
 use function count;
+use function ctype_digit;
 use function current_user_can;
 use function defined;
 use function dirname;
@@ -68,6 +69,7 @@ use function in_array;
 use function interface_exists;
 use function is_admin;
 use function is_array;
+use function is_bool;
 use function is_callable;
 use function is_dir;
 use function is_email;
@@ -187,15 +189,15 @@ catch(Throwable)
  * must never call home. Four gates stand before any request is refused: the
  * console's per-project switch, the rule's `block` mode, and these two.
  *
- * Hooked at `plugins_loaded`, priority 0 — every plugin has loaded, nothing
- * of the application has run (an mu-plugin fires earlier but a normal plugin
- * is not loaded yet when it does). The store is APCu plus a ruleset file
- * under `WP_CONTENT_DIR/ovos-codesafe/` (or CODESAFE_STORE_DIR) whose name the
- * consent draws, beside files that each begin with a PHP exit, behind a deny
- * .htaccess and an index.php; a host without APCu runs on the file alone. On
- * a multisite network the main site alone drives it. The pull rides a
- * shutdown function: one cache read per request, a conditional GET only
- * when the kernel's five-minute interval is due.
+ * Hooked at `plugins_loaded`, its first priority — every plugin has loaded,
+ * nothing of the application has run (an mu-plugin fires earlier but a
+ * normal plugin is not loaded yet when it does). The store is APCu plus a
+ * ruleset file under `WP_CONTENT_DIR/ovos-codesafe/` (or CODESAFE_STORE_DIR)
+ * whose name the consent draws, beside files that each begin with a PHP exit,
+ * behind a deny .htaccess and an index.php; a host without APCu runs on the
+ * file alone. On a multisite network the main site alone drives it. The pull
+ * rides a shutdown function: one cache read per request, a conditional GET
+ * only when the kernel's five-minute interval is due.
  *
  * Who the request is, is asked as WordPress will answer it (caller()). At
  * plugins_loaded a REST request is not authenticated yet: an application
@@ -242,8 +244,11 @@ catch(Throwable)
  */
 final class Adapter
 {
-	/** plugins_loaded: before any plugin's own hooks at the default priority */
-	public const HOOK_PRIORITY = 0;
+	/**
+	 * plugins_loaded: the first callback, before any plugin's own, whatever its priority — a hole on that hook runs only
+	 * after the request was judged
+	 */
+	public const HOOK_PRIORITY = PHP_INT_MIN;
 	
 	/** rest_authentication_errors: the last callback, once every authentication method has read its credentials */
 	public const AUTHENTICATED_PRIORITY = PHP_INT_MAX;
@@ -343,7 +348,7 @@ final class Adapter
 	/** @var array<string, bool> what standsReady() answered, by the classes it was asked about: read once a request */
 	protected static array $stands = [];
 	
-	/** @var array<string, bool> what sessionReady() answered, by the class it was asked about: read once a request */
+	/** @var array<string, bool> what sessionReady() and nonceReady() answered, by the class and the argument asked about: read once a request */
 	protected static array $sessions = [];
 	
 	/**
@@ -437,7 +442,7 @@ final class Adapter
 			// plugins_loaded runs before wp_magic_quotes(): the superglobals are still unslashed
 			$caller = self::caller($_SERVER, $_GET, $_POST, $signedIn, $rest, $xmlrpc);
 			// whom code outside a REST or XML-RPC handler runs as: the user WordPress holds now, until a handler signs one in
-			$standing = $rest || $xmlrpc ? self::standing($signedIn) : null;
+			$standing = self::standingOf($caller, $signedIn, $rest, $xmlrpc);
 			// $_REQUEST as PHP built it: WordPress rebuilds it from the query and the form only after plugins_loaded
 			$request = [$_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_REQUEST];
 			$ip = $this->sender->clientIp();
@@ -928,7 +933,9 @@ final class Adapter
 			return;
 		}
 		[$server, $get, $post, $cookies, $files] = $held['request'];
-		$caller ??= self::caller($server, $get, $post, function_exists('is_user_logged_in') && is_user_logged_in(), false);
+		// WordPress has applied its own REST nonce check by now: the caller as it runs the request, its session still counting only with that nonce
+		$caller ??= self::withNonce(self::caller($server, $get, $post, function_exists('is_user_logged_in') && is_user_logged_in(), false), $server, $get, $post,
+			self::servingRest());
 		// the standing caller as plugins_loaded read it: a rule judged as it gives its first answer, which the ledger drops
 		$facts = self::facts($server, $get, $post, $cookies, $files, $caller, $held['ip'], $held['restPrefix'], $held['request'][5] ?? null, $held['standing'] ?? null);
 		$consent = $this->consent();
@@ -1213,8 +1220,10 @@ final class Adapter
 		$caller = ($signedIn ? 'in:' : 'out:') . (function_exists('get_current_user_id') ? (int)get_current_user_id() : 0);
 		if($this->outer === null || $this->outerCaller !== $caller)
 		{
-			$this->outer = self::facts($server, $get, $post, $cookies, $files, self::caller($server, $get, $post, $signedIn, false), $snapshot['ip'],
-				$snapshot['restPrefix'], $snapshot['request'][5] ?? null, $snapshot['standing'] ?? null);
+			// an internal dispatch from a page WordPress serves without REST reads no REST nonce
+			$current = self::withNonce(self::caller($server, $get, $post, $signedIn, false), $server, $get, $post, self::servingRest());
+			$this->outer = self::facts($server, $get, $post, $cookies, $files, $current, $snapshot['ip'], $snapshot['restPrefix'], $snapshot['request'][5] ?? null,
+				$snapshot['standing'] ?? null);
 			$this->outerCaller = $caller;
 		}
 		$method = strtoupper((string)$request->get_method());
@@ -1461,8 +1470,34 @@ final class Adapter
 			default => $line,
 		};
 		
+		$prepend = self::prependStatus()['state'];
+		$read = $dir === '' ? null : Prepend::consent($dir);
+		
 		// a store no one can write is still the one the must-use file names: it is in place and runs on the consent there
-		return $line . self::earlyLine($dir === '' ? self::storePaths()['store'] : $dir, $muDir, self::prependStatus()['state']);
+		return $line . self::earlyLine($dir === '' ? self::storePaths()['store'] : $dir, $muDir, $prepend)
+			. self::trialLine($prepend, $read === null ? null : Prepend::loadsBefore($read));
+	}
+	
+	/**
+	 * What the settings line adds where the layer before WordPress runs
+	 * ($prepend: Prepend::status()'s state) and someone else's code runs
+	 * before the must-use stage ($first, Prepend::loadsBefore()): that layer
+	 * then refuses a block codesafe lets a signed-in user step back for
+	 * everyone, so no one steps it back on this site. '' otherwise
+	 */
+	public static function trialLine(
+		string $prepend,
+		?string $first,
+	): string
+	{
+		if(in_array($prepend, ['active', 'legacy'], true) === false || $first === null || $first === '')
+		{
+			return '';
+		}
+		
+		return ' ' . sprintf(
+			/* translators: %s: the file that runs first, such as wp-content/db.php or mu-plugins/loader.php */
+			__('A block codesafe lets a signed-in user step back cannot be stepped back on this site: %s runs before the Shield\'s must-use plugin, and the auto_prepend_file stub lets no request that merely carries a login cookie reach that file, so it refuses such a block for everyone.', 'ovos-codesafe'), $first);
 	}
 	
 	/**
@@ -2605,8 +2640,9 @@ final class Adapter
 	 * @param array<string, mixed> $post
 	 * @param array<string, mixed> $cookies
 	 * @param array<string, mixed> $files
-	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool, session?: bool} $caller
-	 *     its `session` handed to a kernel that reads it (sessionReady()); a caller without one is no browser session
+	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool, session?: bool, nonceVerified?: ?bool} $caller
+	 *     its `session` handed to a kernel that reads it (sessionReady()); a caller without one is no browser session; its
+	 *     `nonceVerified` likewise (nonceReady()), none where no nonce was checked
 	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool, session: bool} $standing whom code outside
 	 *     a handler runs as (standing()), handed to a kernel that reads it (standsReady()); null where that is the caller itself
 	 */
@@ -2632,6 +2668,8 @@ final class Adapter
 			...($standing !== null && self::standsReady() ? ['standing' => $standing] : []),
 			// only a browser session WordPress proved by the login cookie may step a machine's block back
 			...(self::sessionReady() ? ['session' => ($caller['session'] ?? false) === true] : []),
+			// a GET steps a block back only with a nonce this adapter verified for that session's user (withNonce())
+			...(self::nonceReady() ? ['nonceVerified' => is_bool($caller['nonceVerified'] ?? null) ? $caller['nonceVerified'] : null] : []),
 			ip: $ip,
 			user: $caller['user'],
 			get: $get,
@@ -2675,13 +2713,16 @@ final class Adapter
 	 * call, whose credentials are checked inside each method — and one that
 	 * cannot be told are unknown (`known` false): a rule that asks waits.
 	 * `session` says whether the caller is the user the login cookie signed
-	 * in (cookieSession()): an application password's user, one an unknown
-	 * caller may be and no one are none
+	 * in (cookieSession()), on a REST request only with the wp_rest nonce
+	 * WordPress asks of it: an application password's user, one an unknown
+	 * caller may be and no one are none. `nonceVerified` is the request's
+	 * wp_rest nonce as checked here for that user (withNonce()): only on a
+	 * REST request, null where none was checked
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $get
 	 * @param array<string, mixed> $post
-	 * @return array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known: bool, session: bool}
+	 * @return array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known: bool, session: bool, nonceVerified: ?bool}
 	 */
 	public static function caller(
 		array $server,
@@ -2692,7 +2733,7 @@ final class Adapter
 		bool $xmlrpc = false,
 	): array
 	{
-		$current = [
+		$current = self::withNonce([
 			'authed' => $signedIn,
 			'user' => self::userOf($signedIn, $server, $post),
 			'can' => function_exists('current_user_can') ? static fn(string $capability): bool => current_user_can($capability) : null,
@@ -2700,8 +2741,8 @@ final class Adapter
 			'nonce' => function_exists('wp_verify_nonce') ? static fn(string $action, string $value): bool => wp_verify_nonce($value, $action) !== false : null,
 			'known' => true,
 			'session' => self::cookieSession($signedIn),
-		];
-		$unknown = ['authed' => true, 'user' => '', 'can' => null, 'nonce' => null, 'known' => false, 'session' => false];
+		], $server, $get, $post, $rest && $xmlrpc === false);
+		$unknown = ['authed' => true, 'user' => '', 'can' => null, 'nonce' => null, 'known' => false, 'session' => false, 'nonceVerified' => null];
 		if($xmlrpc)
 		{
 			return $unknown;
@@ -2719,12 +2760,17 @@ final class Adapter
 				{
 					return $current;
 				}
+				// none: WordPress runs the request as user 0
+				if(self::restNonceOf($server, $get, $post) === null)
+				{
+					return self::anonymous();
+				}
 				
-				return match(self::restNonce($server, $get, $post))
+				return match($current['nonceVerified'])
 				{
 					true => $current,
-					// WordPress runs it as user 0, or refuses it: a nonce is checked for user 0 then, not for the current user
-					false => self::anonymous(),
+					// WordPress refuses it: a nonce is checked for user 0 then, not for the current user
+					false => ['nonceVerified' => false] + self::anonymous(),
 					null => ['user' => $current['user']] + $unknown,
 				};
 			}
@@ -2748,6 +2794,7 @@ final class Adapter
 				'known' => true,
 				// a password the client sends itself, whatever its Sec-Fetch-Site says
 				'session' => false,
+				'nonceVerified' => null,
 			];
 		}
 		catch(Throwable)
@@ -2760,11 +2807,12 @@ final class Adapter
 	 * The caller WordPress runs a request as when no one is signed in:
 	 * lacking every capability, no nonce answered for them
 	 *
-	 * @return array{authed: bool, user: string, can: Closure(string): bool, nonce: null, known: bool, session: bool}
+	 * @return array{authed: bool, user: string, can: Closure(string): bool, nonce: null, known: bool, session: bool, nonceVerified: null}
 	 */
 	protected static function anonymous(): array
 	{
-		return ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true, 'session' => false];
+		return ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true, 'session' => false,
+			'nonceVerified' => null];
 	}
 	
 	/**
@@ -2773,13 +2821,138 @@ final class Adapter
 	 * fires auth_cookie_valid, which core's rest_cookie_collect_status()
 	 * keeps as true in $wp_rest_auth_cookie, the word WordPress's own REST
 	 * nonce check reads. Another plugin that signs a user in by a token on
-	 * every request leaves it unset, so that user is no browser session
+	 * every request leaves it unset, so that user is no browser session; and
+	 * that word says only that some cookie held, so the user WordPress holds
+	 * must also be the one the login cookie names (cookieUser()): a plugin
+	 * that signs another user in after a subscriber's valid cookie does not
+	 * make that user a browser session
 	 */
 	protected static function cookieSession(
 		bool $signedIn,
 	): bool
 	{
-		return $signedIn && ($GLOBALS['wp_rest_auth_cookie'] ?? null) === true;
+		if($signedIn === false || ($GLOBALS['wp_rest_auth_cookie'] ?? null) !== true || function_exists('get_current_user_id') === false)
+		{
+			return false;
+		}
+		$current = (int)get_current_user_id();
+		
+		return $current > 0 && self::cookieUser() === $current;
+	}
+	
+	/**
+	 * The user the login cookie names, by WordPress's own check of it — its
+	 * HMAC and its session — as wp_validate_logged_in_cookie() asks it; 0
+	 * for no one, or where the check cannot run. The check fires the
+	 * auth_cookie_* actions again, and core keeps what they say in
+	 * $wp_rest_auth_cookie for its REST nonce check: put back as it was, so
+	 * that check reads the word WordPress's own sign-in left
+	 */
+	protected static function cookieUser(): int
+	{
+		if(function_exists('wp_validate_auth_cookie') === false)
+		{
+			return 0;
+		}
+		$kept = array_key_exists('wp_rest_auth_cookie', $GLOBALS);
+		$status = $GLOBALS['wp_rest_auth_cookie'] ?? null;
+		try
+		{
+			// '' reads the cookie WordPress names LOGGED_IN_COOKIE
+			$user = wp_validate_auth_cookie('', 'logged_in');
+		}
+		catch(Throwable)
+		{
+			$user = false;
+		}
+		finally
+		{
+			if($kept)
+			{
+				$GLOBALS['wp_rest_auth_cookie'] = $status;
+			}
+			else
+			{
+				unset($GLOBALS['wp_rest_auth_cookie']);
+			}
+		}
+		
+		return is_int($user) || (is_string($user) && ctype_digit($user)) ? (int)$user : 0;
+	}
+	
+	/**
+	 * $caller with the request's wp_rest nonce as checked here
+	 * (`nonceVerified`, nonceVerified()); on a REST request ($rest) its
+	 * browser session counts only where that nonce held: WordPress runs a
+	 * login cookie without it as no one
+	 *
+	 * @param array<string, mixed> $caller
+	 * @param array<string, mixed> $server
+	 * @param array<string, mixed> $get
+	 * @param array<string, mixed> $post
+	 * @return array<string, mixed>
+	 */
+	protected static function withNonce(
+		array $caller,
+		array $server,
+		array $get,
+		array $post,
+		bool $rest,
+	): array
+	{
+		$verified = self::nonceVerified($server, $get, $post, $rest);
+		
+		return ['nonceVerified' => $verified, 'session' => ($caller['session'] ?? false) === true && ($rest === false || $verified === true)] + $caller;
+	}
+	
+	/**
+	 * Whether a REST request's wp_rest nonce holds for the user WordPress
+	 * holds, checked here as rest_cookie_check_errors() checks it
+	 * (restNonceOf(), wp_verify_nonce()): true for one that holds, false for
+	 * one that does not. Null where none was checked: a request WordPress
+	 * does not serve from its REST API ($rest false: admin-ajax.php and the
+	 * admin's nonces belong to their own actions), one the login cookie did
+	 * not sign in (WordPress then asks no nonce), one without a nonce, or
+	 * where WordPress cannot check one
+	 *
+	 * @param array<string, mixed> $server
+	 * @param array<string, mixed> $get
+	 * @param array<string, mixed> $post
+	 */
+	protected static function nonceVerified(
+		array $server,
+		array $get,
+		array $post,
+		bool $rest,
+	): ?bool
+	{
+		if($rest === false || ($GLOBALS['wp_rest_auth_cookie'] ?? null) !== true)
+		{
+			return null;
+		}
+		$nonce = self::restNonceOf($server, $get, $post);
+		if($nonce === null)
+		{
+			return null;
+		}
+		// an array is no nonce WordPress accepts
+		if(is_string($nonce) === false)
+		{
+			return false;
+		}
+		if(function_exists('wp_verify_nonce') === false)
+		{
+			return null;
+		}
+		try
+		{
+			// 1 or 2 is a valid nonce (its age), false an invalid one
+			return wp_verify_nonce($nonce, 'wp_rest') !== false;
+		}
+		catch(Throwable)
+		{
+			return null;
+		}
 	}
 	
 	/**
@@ -2791,12 +2964,15 @@ final class Adapter
 	 * answered as first asked — WordPress checks one for its current user,
 	 * who may change before the request is judged again. No one lacks every
 	 * capability. Null where WordPress cannot say who that is: what asks who
-	 * calls then waits for WordPress to sign the caller in
+	 * calls then waits for WordPress to sign the caller in. That user is a
+	 * browser session only where $session allows it: on a REST request, the
+	 * request's wp_rest nonce held (withNonce())
 	 *
 	 * @return ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool, session: bool}
 	 */
 	public static function standing(
 		bool $signedIn,
+		bool $session = true,
 	): ?array
 	{
 		try
@@ -2824,8 +3000,33 @@ final class Adapter
 					return $nonces[$action . "\0" . $value] ??= wp_verify_nonce($value, $action) !== false;
 				}
 				: null,
-			'session' => self::cookieSession($signedIn),
+			'session' => $session && self::cookieSession($signedIn),
 		];
+	}
+	
+	/**
+	 * The standing caller judge() hands a REST request or an XML-RPC call
+	 * (standing()), null for any other: on a REST request that user's browser
+	 * session counts only where the request's wp_rest nonce held for the
+	 * caller WordPress settled ($caller's `nonceVerified`, withNonce()), as
+	 * WordPress runs a login cookie without it as no one
+	 *
+	 * @param array<string, mixed> $caller
+	 * @return ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool, session: bool}
+	 */
+	public static function standingOf(
+		array $caller,
+		bool $signedIn,
+		bool $rest,
+		bool $xmlrpc,
+	): ?array
+	{
+		if($rest === false && $xmlrpc === false)
+		{
+			return null;
+		}
+		
+		return self::standing($signedIn, $rest === false || ($caller['nonceVerified'] ?? null) === true);
 	}
 	
 	/**
@@ -2853,8 +3054,29 @@ final class Adapter
 		string $facts = Facts::class,
 	): bool
 	{
-		return self::$sessions[$facts] ??= method_exists($facts, 'fromServer')
-			&& in_array('session', array_map(static fn(ReflectionParameter $parameter): string => $parameter->getName(),
+		return self::takes($facts, 'session');
+	}
+	
+	/**
+	 * Whether the kernel loaded takes Facts' `nonceVerified`, as
+	 * sessionReady() asks of `session`: a kernel without it steps no block
+	 * back on a GET. Read once a request
+	 */
+	public static function nonceReady(
+		string $facts = Facts::class,
+	): bool
+	{
+		return self::takes($facts, 'nonceVerified');
+	}
+	
+	/** whether Facts::fromServer() of $facts has the argument $name: read once a request */
+	protected static function takes(
+		string $facts,
+		string $name,
+	): bool
+	{
+		return self::$sessions[$facts . '|' . $name] ??= method_exists($facts, 'fromServer')
+			&& in_array($name, array_map(static fn(ReflectionParameter $parameter): string => $parameter->getName(),
 				(new ReflectionMethod($facts, 'fromServer'))->getParameters()), true);
 	}
 	
@@ -3053,34 +3275,22 @@ final class Adapter
 	}
 	
 	/**
-	 * The wp_rest nonce of a cookie-signed REST request, read where
+	 * The wp_rest nonce a REST request carries, read where
 	 * rest_cookie_check_errors() reads it — _wpnonce from the request (the
 	 * form's over the query's, as WordPress merges $_REQUEST), else
-	 * X-WP-Nonce: true when valid, false when absent or invalid, null when
-	 * it cannot be checked
+	 * X-WP-Nonce — as sent, unchecked; null for none
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $get
 	 * @param array<string, mixed> $post
 	 */
-	protected static function restNonce(
+	protected static function restNonceOf(
 		array $server,
 		array $get,
 		array $post,
-	): ?bool
+	): mixed
 	{
-		$nonce = $post['_wpnonce'] ?? $get['_wpnonce'] ?? $server['HTTP_X_WP_NONCE'] ?? null;
-		// none: WordPress runs the request anonymous; an array is no nonce it accepts
-		if(is_string($nonce) === false)
-		{
-			return false;
-		}
-		if(function_exists('wp_verify_nonce') === false)
-		{
-			return null;
-		}
-		
-		return wp_verify_nonce($nonce, 'wp_rest') !== false;
+		return $post['_wpnonce'] ?? $get['_wpnonce'] ?? $server['HTTP_X_WP_NONCE'] ?? null;
 	}
 	
 	/**

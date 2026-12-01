@@ -104,9 +104,13 @@ function wp_shim_reset(): void
 		'user_meta' => [],
 		// __(): the translation of a text, by the text
 		'translations' => [],
+		// wp_validate_auth_cookie(): every [cookie, scheme] it was asked; `cookie_user`, set by a test, is the user the login
+		// cookie names (false for no one), else the current user is
+		'cookie_checks' => [],
 	];
-	// WordPress's own: whether the login cookie settled the current user (rest_cookie_collect_status())
-	unset($GLOBALS['wp_rest_auth_cookie'], $GLOBALS['pagenow']);
+	// WordPress's own: whether the login cookie settled the current user (rest_cookie_collect_status()), the page, and what
+	// wp-config may set: the network's super admins and the roles
+	unset($GLOBALS['wp_rest_auth_cookie'], $GLOBALS['pagenow'], $GLOBALS['super_admins'], $GLOBALS['wp_user_roles']);
 	// the hooks' callbacks as WordPress keeps them (WP_Hook::$callbacks), by hook name
 	$GLOBALS['wp_filter'] = [];
 }
@@ -902,6 +906,29 @@ function get_site_option(
 	return $GLOBALS['wp']['multisite']
 		? ($GLOBALS['wp']['site_options'][$name] ?? $default)
 		: ($GLOBALS['wp']['options'][$name] ?? $default);
+}
+
+/** core's: the logins wp-config's $super_admins names, else the network's site_admins option */
+function get_super_admins(): array
+{
+	return $GLOBALS['super_admins'] ?? get_site_option('site_admins', ['admin']);
+}
+
+/**
+ * The login cookie's check: the user `cookie_user` names, else the current
+ * user, false for no one; each call recorded, and its word left in
+ * $wp_rest_auth_cookie as core's rest_cookie_collect_status() leaves it
+ */
+function wp_validate_auth_cookie(
+	string $cookie = '',
+	string $scheme = '',
+): int|false
+{
+	$GLOBALS['wp']['cookie_checks'][] = [$cookie, $scheme];
+	$user = array_key_exists('cookie_user', $GLOBALS['wp']) ? $GLOBALS['wp']['cookie_user'] : ((int)$GLOBALS['wp']['user_id'] ?: false);
+	$GLOBALS['wp_rest_auth_cookie'] = $user === false ? 'bad_hash' : true;
+	
+	return $user;
 }
 
 function update_site_option(

@@ -370,8 +370,8 @@ class ShieldSeal extends Test
 	 * with the seal key the consent carries: a block the machine set on the
 	 * front page (rule 9) refuses the bot in both layers, a subscriber's
 	 * request at plugins_loaded included, and only observes it in the layer
-	 * once an editor who may edit posts sent the request from the site's own
-	 * page. Falsify: write the step back without sealing it, or under another
+	 * once an editor who may edit posts posted it from the site's own page.
+	 * Falsify: write the step back without sealing it, or under another
 	 * key — the layer reads no record and leaves every request to the adapter.
 	 */
 	public function aStepBackTheAdapterTookIsReadByTheLayerUnderTheConsentsSeal(): bool
@@ -389,7 +389,7 @@ class ShieldSeal extends Test
 			
 			return $verdict === null ? 0 : ($verdict->isBlock() ? 1 : -1) * (int)$verdict->rule['id'];
 		};
-		// plugins_loaded, signed in with these capabilities, the request sent from the site's own page
+		// plugins_loaded, signed in with these capabilities, the request posted from the site's own page
 		$signedIn = function(array $caps): ?Verdict
 		{
 			$GLOBALS['wp']['logged_in'] = true;
@@ -397,7 +397,7 @@ class ShieldSeal extends Test
 			$GLOBALS['wp']['current_caps'] = $caps;
 			// signed in by the login cookie, as WordPress records a cookie it checked
 			$GLOBALS['wp_rest_auth_cookie'] = true;
-			$server = ['HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->bot();
+			$server = ['REQUEST_METHOD' => 'POST', 'HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->bot();
 			
 			return $this->adapter()->judgeRequest([$server, [], [], [], []], Adapter::caller($server, [], [], true, false), '203.0.113.9', 'wp-json');
 		};

@@ -41,6 +41,7 @@ use function file_put_contents;
 use function function_exists;
 use function get_option;
 use function getenv;
+use function http_build_query;
 use function implode;
 use function is_dir;
 use function is_file;
@@ -255,15 +256,18 @@ class Shield extends Test
 	 * RULE: the adapter hands the kernel what a step back needs: the caller
 	 * WordPress signed in, current_user_can() as its `can`, and the browser's
 	 * Sec-Fetch-Site. A block the machine set that names edit_posts (rule 51)
-	 * lets an editor through from the site's own page, observed as stepped
-	 * back, its one report tagged and naming the decision, and the record
-	 * keeps the step back; a visitor after them is only observed, the report
-	 * naming the decision too. Refused, nothing kept: a subscriber, who may
-	 * not edit posts, the editor's browser sent from another site's page or
-	 * saying nothing of where it came from, and a person's block (rule 52).
-	 * Falsify: hand the kernel no `can`, or one that answers true — no one
-	 * steps a block back, or every subscriber does; or step a person's
-	 * block back.
+	 * lets an editor through by a form post from the site's own page,
+	 * observed as stepped back, its one report tagged and naming the
+	 * decision, and the record keeps the step back; a visitor after them is
+	 * only observed, the report naming the decision too. Refused, nothing
+	 * kept: a subscriber, who may not edit posts, the editor's browser sent
+	 * from another site's page or saying nothing of where it came from, a GET
+	 * from the site's own page (a link or an image there), one with a nonce
+	 * no one checked (`_wpnonce` outside REST), a link opened from a mail
+	 * (Sec-Fetch-Site none), and a person's block (rule 52). Falsify: hand
+	 * the kernel no `can`, or one that answers true — no one steps a block
+	 * back, or every subscriber does; hand it a GET's nonce as verified; or
+	 * step a person's block back.
 	 */
 	public function aCapableEditorStepsAMachinesBlockBackAtPluginsLoaded(): bool
 	{
@@ -304,8 +308,9 @@ class Shield extends Test
 			}
 		};
 		// one request at plugins_loaded, each with an adapter and a kernel of its own over the store: the verdict and the reports;
-		// signed in with these capabilities unless null, the browser's Sec-Fetch-Site unless ''
-		$judged = static function(string $action, ?array $caps, string $site = 'same-origin') use ($path, $config): array
+		// signed in with these capabilities unless null, the browser's Sec-Fetch-Site unless '', a form post unless another
+		// method is named, and `_wpnonce` in the query where given
+		$judged = static function(string $action, ?array $caps, string $site = 'same-origin', string $method = 'POST', string $nonce = '') use ($path, $config): array
 		{
 			$reports = [];
 			$kernel = new Kernel('', '', new Store($path, ''), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''],
@@ -318,10 +323,11 @@ class Shield extends Test
 			$GLOBALS['wp']['current_caps'] = $caps ?? [];
 			// signed in by the login cookie, as WordPress records a cookie it checked
 			$GLOBALS['wp_rest_auth_cookie'] = $caps !== null ? true : null;
-			$server = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=' . $action, 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9']
+			$query = ['action' => $action] + ($nonce === '' ? [] : ['_wpnonce' => $nonce]);
+			$server = ['REQUEST_METHOD' => $method, 'REQUEST_URI' => '/?' . http_build_query($query), 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9']
 				+ ($site === '' ? [] : ['HTTP_SEC_FETCH_SITE' => $site]);
-			$verdict = (new Adapter($config, new Sender(new Config), $kernel))->judgeRequest([$server, ['action' => $action], [], [], []],
-				Adapter::caller($server, ['action' => $action], [], $caps !== null, false), '203.0.113.9', 'wp-json');
+			$verdict = (new Adapter($config, new Sender(new Config), $kernel))->judgeRequest([$server, $query, [], [], []],
+				Adapter::caller($server, $query, [], $caps !== null, false), '203.0.113.9', 'wp-json');
 			
 			return [$verdict, $reports];
 		};
@@ -329,7 +335,10 @@ class Shield extends Test
 		try
 		{
 			$refused = [];
-			foreach([['fx_trial', ['read']], ['fx_trial', ['edit_posts'], 'cross-site'], ['fx_trial', ['edit_posts'], ''], ['fx_person', ['edit_posts']]] as $request)
+			$GLOBALS['wp']['nonces'] = ['wp_rest' => 'n0nce'];
+			foreach([['fx_trial', ['read']], ['fx_trial', ['edit_posts'], 'cross-site'], ['fx_trial', ['edit_posts'], ''],
+				['fx_trial', ['edit_posts'], 'same-origin', 'GET'], ['fx_trial', ['edit_posts'], 'same-origin', 'GET', 'n0nce'],
+				['fx_trial', ['edit_posts'], 'none', 'GET'], ['fx_person', ['edit_posts']]] as $request)
 			{
 				$verdict = $judged(...$request)[0];
 				$refused[] = $verdict?->isBlock() === true ? (int)$verdict->rule['id'] : 0;
@@ -348,9 +357,9 @@ class Shield extends Test
 			wp_shim_reset();
 		}
 		
-		return $refused === [51, 51, 51, 52] && $untouched === []
+		return $refused === [51, 51, 51, 51, 51, 51, 52] && $untouched === []
 			&& $stepped?->outcome === Verdict::OBSERVE && $stepped->reason === Verdict::REASON_STEPPED && $keeps === [51]
-			&& count($steppedReports) === 1 && $steppedReports[0][0] === Verdict::KIND_OBSERVE && str_contains($steppedReports[0][1], 'shield rule 51 stepped back GET /')
+			&& count($steppedReports) === 1 && $steppedReports[0][0] === Verdict::KIND_OBSERVE && str_contains($steppedReports[0][1], 'shield rule 51 stepped back POST /')
 			&& ($steppedReports[0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED] && ($steppedReports[0][2]['stepped'] ?? null) === $at
 			&& ($steppedReports[0][2]['authed'] ?? null) === true
 			&& $later?->outcome === Verdict::OBSERVE && $later->reason === ''

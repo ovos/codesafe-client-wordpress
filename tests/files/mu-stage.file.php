@@ -7,8 +7,8 @@ declare(strict_types=1);
  * (CODESAFE_MU_STATE: the site options, the user meta, the users table,
  * wp-config's constants, the site root, the mu-plugin; where given, whether
  * it is a network, its options, whether this is its main site, and the
- * options whose read throws), a
- * users table behind $wpdb, ABSPATH, then the mu-plugin. What the request leaves for
+ * options whose read throws), a users table behind $wpdb with the site's
+ * table prefix, ABSPATH, then the mu-plugin. What the request leaves for
  * plugins_loaded is printed: whether an early layer judged and passed it
  * (Prepend::JUDGED), stashed a verdict (Prepend::MARK), that verdict, the
  * reports stashed with it, and how many times the users table was read.
@@ -63,6 +63,29 @@ $GLOBALS['wpdb'] = new class($state['users'])
 		$row = $this->rows[$prepared[1][0] ?? ''] ?? null;
 		
 		return $row === null ? null : (object)['ID' => (string)$row[0], 'user_pass' => $row[1]];
+	}
+	
+	// a single site's table prefix
+	public function get_blog_prefix(): string
+	{
+		return 'wp_';
+	}
+	
+	// a user's login by their id, as the must-use stage asks it on a network
+	public function get_var(
+		array $prepared,
+	): ?string
+	{
+		$this->queries++;
+		foreach($this->rows as $login => $row)
+		{
+			if($row[0] === ($prepared[1][0] ?? null))
+			{
+				return (string)$login;
+			}
+		}
+		
+		return null;
 	}
 };
 define('ABSPATH', $state['root'] . '/');

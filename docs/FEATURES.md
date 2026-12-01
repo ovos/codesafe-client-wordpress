@@ -481,13 +481,20 @@ with the capability a user must hold to override it on this site (`trial`'s
 attack runs in the victim's own browser. A rule a person set to block never
 carries one. At `plugins_loaded` a request that rule refuses goes through when
 the user WordPress runs it as was signed in by the login cookie, its session
-checked, holds that capability (`current_user_can()`), and the browser says
-the request came from this site's own page or was typed (`Sec-Fetch-Site:
-same-origin` or `none`): a request from another site, or without the header,
-is refused as before. A caller signed in by a credential the client sends
-itself — an application password, a token another plugin reads — steps
-nothing back, whatever headers it sends: only a browser sets that header
-honestly. The rule then only observes on this site until codesafe decides
+checked and the cookie naming that very user (`wp_validate_auth_cookie()`),
+holds that capability (`current_user_can()`), and sent the request on purpose
+from this site's own page: the browser says `Sec-Fetch-Site: same-origin`, and
+the request is a form post or a script's call (any method but GET and HEAD),
+or carries the REST nonce WordPress gave that user (`X-WP-Nonce` or
+`_wpnonce`, checked with `wp_verify_nonce()` for `wp_rest`). Opening a link
+never steps a block back: a GET or HEAD without that nonce — a link or an image
+on the site's own pages too — a link opened from a mail or typed (`none`), a
+request from another site and one without the header are refused as before.
+A nonce outside the REST API (admin-ajax.php, a plugin's own form) belongs to
+its own action and counts as none: such a request steps a block back as a form
+post alone. A caller signed in by a credential the client sends itself — an
+application password, a token another plugin reads — steps nothing back,
+whatever headers it sends: only a browser sets that header honestly. The rule then only observes on this site until codesafe decides
 on it again, the request that stepped it back reports one `shield_observe`
 tagged `stepped` with the user's id and the
 reason, and every later match reports as observed with `stepped`. The step
@@ -495,7 +502,7 @@ back is written into the sealed ruleset, file and APCu, so the layers before
 WordPress, which read the file, honour it as well. They never take one
 themselves. A REST request steps a block back only as the user WordPress
 runs it as: a login cookie without its REST nonce is anonymous there and
-steps nothing back. The Shield status line on the settings page counts such a
+steps nothing back, and neither does the code that runs before its handler. The Shield status line on the settings page counts such a
 rule apart: "1 stepped back here by a signed-in user", never among those set
 to BLOCK.
 
@@ -504,13 +511,26 @@ before 1.0.4, and the user is refused like anyone. Before WordPress, where the
 must-use file is not in place in the must-use directory WordPress loads, as
 the consent names it: its directory cannot be written, another file holds its
 name, or the consent was written by an earlier version and not yet rewritten
-— a file left in a directory WordPress no longer loads counts for nothing. At
-the must-use stage, where it cannot check the login cookie the way WordPress
-does (below: a replaced cookie function, a `salt` filter, sessions kept
-elsewhere, a sample salt, a cookie name not learnt yet). On a network's sites
-other than the main one, which have no adapter; on a direct request to a
-plugin file and on an XML-RPC call; for a caller signed in by anything but
-the login cookie; and from a browser that sends no `Sec-Fetch-Site`.
+— a file left in a directory WordPress no longer loads counts for nothing.
+Where the `auto_prepend_file` stub runs, also where someone else's code runs
+before the must-use stage: a drop-in in the content directory
+(`advanced-cache.php`, `db.php`, `fatal-error-handler.php`, `maintenance.php`,
+`object-cache.php`, `sunrise.php`, each counted wherever the file is there) or
+a must-use plugin whose file name sorts before `ovos-codesafe-shield.php`
+(WordPress loads them in byte order, capitals before small letters, so a
+loader such as Bedrock's comes first): a request that only carries a login
+cookie, which anyone can send, would reach that code unjudged. The settings
+page's Shield line then names the file. Without the stub the must-use stage is
+the first layer and this does not apply. At the must-use stage, where it
+cannot check the login cookie the way WordPress does (below: a replaced cookie
+function, a `salt` filter, sessions kept elsewhere, a sample salt, a cookie
+name not learnt yet), and where the cookie's user cannot hold the capability
+on this site by the roles WordPress keeps before any plugin loads, or those
+cannot be read: a capability a plugin alone grants, by its own filters, is not
+seen there. On a network's sites other than the main one, which have no
+adapter; on a direct request to a plugin file and on an XML-RPC call; for a
+caller signed in by anything but the login cookie; for a link, an image or a
+mail; and from a browser that sends no `Sec-Fetch-Site`.
 
 **The sign-in form's own fields.** codesafe's ruleset names the sign-in paths
 and the fields a sign-in form posts the user name and password under —
@@ -605,11 +625,17 @@ caller is, a rate rule and every observe wait for `plugins_loaded`, which
 judges the request whole, with its user: an editor is refused here only by a
 rule that would refuse them there too, and the alarm's signed-in signal keeps
 working. A block a capable user may step back (above), where every blocking
-rule that holds on the request is one, waits too, but only for the must-use
-stage to check the cookie and only where that stage's file is in place in the
-must-use directory WordPress loads, which the consent names (`mu_dir`);
-without it, on a direct request to a plugin file and on an XML-RPC call, it
-refuses here as any block for anyone does. A REST request carrying Basic
+rule that holds on the request is one, waits too, but only on a request the
+user may have sent on purpose from the site's own page (`Sec-Fetch-Site:
+same-origin`, and a method other than GET and HEAD or a nonce in `_wpnonce` or
+`X-WP-Nonce`), only for the must-use stage to check the cookie, only where
+that stage's file is in place in the must-use directory WordPress loads, which
+the consent names (`mu_dir`), and only where no one else's code runs before
+it: no drop-in in the content directory the consent names (`content`), no
+must-use plugin that sorts before it. Those files are looked for on that
+request alone, every time, so nothing is kept that a file added later would
+make wrong. Otherwise, and on a direct request to a plugin file and on an
+XML-RPC call, it refuses here as any block for anyone does. A REST request carrying Basic
 credentials is judged here with its caller unknown as well, and whole at
 `plugins_loaded`:
 WordPress checks an application password only after this layer, and at
@@ -908,9 +934,16 @@ before any plugin's own code runs, and a forged cookie name walks no exploit
 past both early layers. A cookie that passes leaves the request to
 `plugins_loaded`, as above, but for a block that refuses whoever asks, which
 refuses it there and names the cookie's user. A block a capable user may step
-back is left only to a cookie that passes and only where the plugin runs at
-`plugins_loaded`; where the check cannot run, or the plugin is not active,
-it refuses as before. Where the check could differ from WordPress's, the
+back is left only to a cookie that passes, on a request sent on purpose from
+the site's own page, only where the plugin runs at `plugins_loaded`, and only
+where the cookie's user may hold every capability the blocking rules name, as
+WordPress keeps them before any plugin loads: the roles the user's
+`{prefix}capabilities` names, read from the site's `{prefix}user_roles` (or
+`$wp_user_roles` where `wp-config.php` sets it), their own capabilities over
+the roles', `{prefix}` the current site's; on a network a super admin holds
+every capability. A subscriber who registered on the site is refused here,
+before any plugin's own code runs. Where the check cannot run, the roles
+cannot be read, or the plugin is not active, it refuses as before. Where the check could differ from WordPress's, the
 cookie defers the request to `plugins_loaded`, as the prepend layer's does: a
 plugin or the theme replaces one of the functions WordPress checks the cookie
 with (`wp_validate_auth_cookie()`, `wp_parse_auth_cookie()`, `get_user_by()`,

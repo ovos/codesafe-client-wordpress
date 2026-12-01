@@ -15,9 +15,14 @@ use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use stdClass;
 
 use function array_column;
+use function array_key_exists;
+use function array_fill;
+use function array_filter;
 use function array_map;
+use function array_values;
 use function count;
 use function hash;
 use function implode;
@@ -38,6 +43,7 @@ use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
 use const PHP_INT_MAX;
+use const PHP_INT_MIN;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 // the kernel file holds Facts, Store and Ruleset beside Kernel: the adapter's require brings it
@@ -897,6 +903,117 @@ class ShieldRest extends Test
 		
 		return $results === ['password same-origin' => [23, true, []], 'password none' => [23, true, []], 'token' => [24, true, []],
 			'cookie' => [23, false, [23]]];
+	}
+	
+	/**
+	 * RULE: on a REST request the adapter hands the kernel the wp_rest nonce
+	 * as it verified it for the user the login cookie signed in
+	 * (`nonceVerified`: true, false for one that failed, null for none
+	 * checked), and a step back needs that nonce or a method no link sends.
+	 * The editor's REST GET from the site's own page with a valid X-WP-Nonce
+	 * steps rule 23 back. Refused, nothing kept: the GET without a nonce, with
+	 * a wrong one, or with one WordPress cannot check; a POST with a valid
+	 * nonce where WordPress's word on the login cookie ($wp_rest_auth_cookie)
+	 * is `expired` or `bad_hash`, the user signed in by other means, on a page
+	 * too (rule 24), where a form post from the editor steps a block back; and
+	 * where the login cookie names another user than the one WordPress holds,
+	 * or no one. The cookie's check is WordPress's own (wp_validate_auth_cookie() for
+	 * logged_in) and leaves $wp_rest_auth_cookie as the sign-in left it. Code
+	 * outside a handler is a browser session only with that nonce verified
+	 * (standingOf()). Falsify: hand the kernel a nonce as verified that was
+	 * only sent; take any word in $wp_rest_auth_cookie for the cookie's; skip
+	 * the comparison of the users; leave the check's own word behind; or hand
+	 * code outside a handler the session whatever the nonce.
+	 */
+	public function aStepBackOnRestNeedsTheNonceTheAdapterVerified(): bool
+	{
+		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
+		$machine = $this->vpatch(23, 'block', 'anyone') + ['trial' => ['at' => 1789990000, 'can' => 'edit_posts']];
+		$machinePage = ['id' => 24, 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]] + $machine;
+		$same = ['HTTP_SEC_FETCH_SITE' => 'same-origin'];
+		$get = ['REQUEST_METHOD' => 'GET'] + $same + $this->server();
+		$post = $same + $this->server();
+		$page = ['REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0'] + $post;
+		// one request through an adapter of its own, a REST one unless a page's query is given: the rule that answered, whether
+		// refused, what the record keeps, the nonce handed in
+		$run = function(array $server, ?array $query = null) use ($machine, $machinePage): array
+		{
+			$adapter = $this->ownAdapter($this->recordingSender(), [$machine, $machinePage]);
+			$caller = Adapter::caller($server, $query ?? [], [], true, $query === null);
+			$verdict = $adapter->judgeRequest([$server, $query ?? [], [], [], []], $caller, '203.0.113.9', 'wp-json');
+			
+			return [(int)($verdict?->rule['id'] ?? 0), $verdict?->isBlock(), array_column($adapter->kernel()->store()->read()['stepped'] ?? [], 'rule'),
+				array_key_exists('nonceVerified', $caller) ? $caller['nonceVerified'] : 'unset'];
+		};
+		// the editor, whom WordPress holds from plugins_loaded on
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 8;
+		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
+		$GLOBALS['wp_rest_auth_cookie'] = true;
+		$results = [
+			'get nonce' => $run(['HTTP_X_WP_NONCE' => self::NONCE] + $get),
+			'get bare' => $run($get),
+			'get wrong' => $run(['HTTP_X_WP_NONCE' => 'ffffffffff'] + $get),
+		];
+		$GLOBALS['wp']['nonces'] = new stdClass();
+		$results['get unchecked'] = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $get);
+		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
+		$results['page'] = $run($page, ['action' => 'fx_trial']);
+		// the login cookie names the editor, while WordPress's own word on it says it failed
+		$GLOBALS['wp']['cookie_user'] = 8;
+		foreach(['expired', 'bad_hash'] as $word)
+		{
+			$GLOBALS['wp_rest_auth_cookie'] = $word;
+			$results['post ' . $word] = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $post);
+			$results['page ' . $word] = $run($page, ['action' => 'fx_trial']);
+		}
+		unset($GLOBALS['wp']['cookie_user']);
+		$GLOBALS['wp_rest_auth_cookie'] = true;
+		$checks = $GLOBALS['wp']['cookie_checks'];
+		// the login cookie names user 9, then no one, while WordPress holds the editor
+		$GLOBALS['wp']['cookie_user'] = 9;
+		$results['other user'] = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $post);
+		$GLOBALS['wp']['cookie_user'] = false;
+		$results['no one'] = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $post);
+		$word = $GLOBALS['wp_rest_auth_cookie'];
+		unset($GLOBALS['wp']['cookie_user']);
+		// code outside a handler, as judge() hands it in: a REST request, an XML-RPC call, a page
+		$session = static fn(?bool $verified, bool $rest = true, bool $xmlrpc = false): ?bool
+			=> Adapter::standingOf(['nonceVerified' => $verified], true, $rest, $xmlrpc)['session'] ?? null;
+		$standing = [$session(true), $session(null), $session(false), $session(null, false, true), $session(true, false)];
+		
+		return $results === [
+			'get nonce' => [23, false, [23], true],
+			'get bare' => [23, true, [], null],
+			'get wrong' => [23, true, [], false],
+			'get unchecked' => [23, true, [], null],
+			'page' => [24, false, [24], null],
+			'post expired' => [23, true, [], null],
+			'page expired' => [24, true, [], null],
+			'post bad_hash' => [23, true, [], null],
+			'page bad_hash' => [24, true, [], null],
+			'other user' => [23, true, [], true],
+			'no one' => [23, true, [], true],
+		]
+			&& $checks !== [] && $checks === array_fill(0, count($checks), ['', 'logged_in']) && $word === true
+			&& $standing === [true, false, false, true, null];
+	}
+	
+	/**
+	 * RULE: the adapter judges at plugins_loaded before every plugin's own
+	 * callback there, whatever its priority (Adapter::HOOK_PRIORITY,
+	 * PHP_INT_MIN): a hole a plugin opens on that hook runs only after the
+	 * request was judged. Falsify: hook at 0 — a plugin's callback at -1 runs
+	 * the exploit first.
+	 */
+	public function theAdapterJudgesBeforeEveryPluginsOwnCallbackAtPluginsLoaded(): bool
+	{
+		$reports = [];
+		$adapter = $this->adapter($reports);
+		$adapter->register();
+		$hooked = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'plugins_loaded'));
+		
+		return Adapter::HOOK_PRIORITY === PHP_INT_MIN && $hooked === [['plugins_loaded', [$adapter, 'judge'], PHP_INT_MIN, 1]];
 	}
 	
 	// ---- helpers --------------------------------------------------------------

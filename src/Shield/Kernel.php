@@ -215,6 +215,7 @@ use function array_merge;
 use function array_pop;
 use function array_reduce;
 use function array_replace;
+use function array_search;
 use function array_slice;
 use function array_unique;
 use function array_values;
@@ -677,6 +678,11 @@ final class Facts
 	 *     its session token verified): false for a credential the client sends itself — an application password, a token —
 	 *     whose Sec-Fetch-Site is the client's own word; null where the host does not say. Only true steps a block back
 	 *     (Kernel::trips())
+	 * @param ?bool $nonceVerified whether the host verified, on this request, a nonce it issued to the user this request's
+	 *     session signed in (WordPress: X-WP-Nonce or _wpnonce for wp_rest, wp_verify_nonce()): true only for one it checked
+	 *     and that held, false for one that failed, null where it checked none. Only a page the site rendered for that user
+	 *     holds the nonce, so a GET carrying it was sent on purpose (Kernel::trips()); a request-wide word, read from the
+	 *     request as sent (sent())
 	 */
 	public function __construct(
 		public readonly string $method,
@@ -707,6 +713,7 @@ final class Facts
 		protected ?string $sentUri = null,
 		protected ?array $standing = null,
 		public readonly ?bool $session = null,
+		public readonly ?bool $nonceVerified = null,
 	)
 	{
 		$this->platforms = array_values(array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform));
@@ -757,7 +764,7 @@ final class Facts
 				$this->query, $this->form, $this->cookies, $this->headers, $this->files, $this->jsonThrough(...), $standing['can'], $standing['nonce'], true,
 				fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
 				$this->platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, session: $standing['session']);
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, session: $standing['session'], nonceVerified: $this->nonceVerified);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
 			$copy->root = $this->root ?? $this;
@@ -803,7 +810,7 @@ final class Facts
 	{
 		$sub = new self($method, $uri, $this->ua, $this->ip, $this->authed, null, $this->user, $query, $form, [], $headers, [], static fn(): mixed => $json,
 			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $options + $this->options, sentUri: $sentUri,
-			standing: $this->standing, session: $this->session);
+			standing: $this->standing, session: $this->session, nonceVerified: $this->nonceVerified);
 		$sub->outer = $this;
 		// a batch's thousand sub-requests spend their request's one budget
 		$sub->root = $this->root ?? $this;
@@ -837,7 +844,7 @@ final class Facts
 				fn(string $capability): ?bool => $this->can($capability), fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
 				$this->callerKnown, fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
 				$platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing, $this->session);
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing, $this->session, $this->nonceVerified);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
 			$copy->root = $this->root ?? $this;
@@ -876,7 +883,7 @@ final class Facts
 				$this->callerKnown, fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
 				$this->platforms, $this->options, $this->request === null ? null : $drop($this->request),
 				$this->formReader === null ? null : fn(): array => [$drop($this->form()), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing, $this->session);
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing, $this->session, $this->nonceVerified);
 			$copy->outer = $this->outer;
 			$copy->root = $this->root ?? $this;
 			
@@ -1062,6 +1069,17 @@ final class Facts
 		return $this->outer;
 	}
 	
+	/**
+	 * The request as the client sent it: the one a sub-request came in or a
+	 * copy was made of, this one where it is that request — whose headers
+	 * and method the browser wrote, never a batch item's own nor the method
+	 * an app runs it as (Kernel::trips())
+	 */
+	public function sent(): Facts
+	{
+		return $this->root ?? $this;
+	}
+	
 	/** the host the request named (its Host header) as authorityHost() reads one: '' when it named none */
 	public function host(): string
 	{
@@ -1104,6 +1122,7 @@ final class Facts
 	 * @param ?array{authed: bool, can?: ?callable(string): ?bool, nonce?: ?callable(string, string): ?bool, session?: ?bool} $standing
 	 *     the caller the request stands as until its handler signs one in (the constructor's); null where the host tells one caller
 	 * @param ?bool $session whether the host proved the caller by a browser session it checked (Facts::$session)
+	 * @param ?bool $nonceVerified whether the host verified a nonce of this user on this request (Facts::$nonceVerified)
 	 */
 	public static function fromServer(
 		array $server,
@@ -1125,6 +1144,7 @@ final class Facts
 		?array $request = null,
 		?array $standing = null,
 		?bool $session = null,
+		?bool $nonceVerified = null,
 	): self
 	{
 		$uri = is_string($server['REQUEST_URI'] ?? null) ? $server['REQUEST_URI'] : '/';
@@ -1174,6 +1194,7 @@ final class Facts
 			$uri,
 			$standing,
 			$session,
+			$nonceVerified,
 		);
 		$facts->jsonFor = static fn(array $platforms): ?Closure => self::jsonReader($contentType, $input, platforms: $platforms);
 		
@@ -2480,6 +2501,9 @@ final class Ruleset
 	 */
 	public const SKEW_MAX = 86400;
 	
+	/** the month names of an HTTP date, in order (dateSkew()) */
+	protected const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+	
 	/** one address · one user (Facts::$user) · the route itself, whoever asks */
 	public const RATE_KEY_IP = 'ip';
 	
@@ -2789,15 +2813,16 @@ final class Ruleset
 		return hash_hmac('sha256', (string)json_encode($record, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $key);
 	}
 	
-	/** renewed by a 304 — with the version it said, when it said one */
+	/** renewed by a 304 — with the version it said, when it said one, and the skew its Date header gave (dateSkew()), when it gave one */
 	public function withFetchedAt(
 		int $fetchedAt,
 		string $version = '',
+		?int $skew = null,
 	): self
 	{
 		return new self($this->rules, $this->digest, $fetchedAt, $this->usable, $this->project,
 			self::isVersion($version) ? $version : $this->version, $this->threats, $this->platforms, $this->dropped, $this->signIn, $this->stepped,
-			$this->skew, $this->soonest);
+			$skew ?? $this->skew, $this->soonest);
 	}
 	
 	/**
@@ -2997,7 +3022,7 @@ final class Ruleset
 		return $kept;
 	}
 	
-	/** a rule's expires_at as unix seconds: the door's UTC `Y-m-d H:i:s`; null for none and for one this kernel cannot read */
+	/** a rule's expires_at as unix seconds: the door's UTC `Y-m-d H:i:s`; null for none and for one this kernel cannot read (before 1970 too) */
 	public static function expiryOf(
 		mixed $expires,
 	): ?int
@@ -3007,7 +3032,29 @@ final class Ruleset
 			return null;
 		}
 		
-		return gmmktime((int)$at[4], (int)$at[5], (int)$at[6], (int)$at[2], (int)$at[3], (int)$at[1]);
+		return self::epochOf((int)$at[1], (int)$at[2], (int)$at[3], (int)$at[4], (int)$at[5], (int)$at[6]);
+	}
+	
+	/**
+	 * A UTC date and time as unix seconds; null before 1970, which PHP and
+	 * JavaScript read apart (a year below 100 is 19xx or 20xx to gmmktime()
+	 * and 19xx to Date.UTC()), so both kernels read it as no date
+	 */
+	protected static function epochOf(
+		int $year,
+		int $month,
+		int $day,
+		int $hour,
+		int $minute,
+		int $second,
+	): ?int
+	{
+		if($year < 1970)
+		{
+			return null;
+		}
+		
+		return gmmktime($hour, $minute, $second, $month, $day, $year);
 	}
 	
 	/**
@@ -3048,8 +3095,41 @@ final class Ruleset
 		{
 			return 0;
 		}
+		$generatedAt = self::epochOf((int)$at[1], (int)$at[2], (int)$at[3], (int)$at[4], (int)$at[5], (int)$at[6]);
+		if($generatedAt === null)
+		{
+			return 0;
+		}
 		$offset = $at[7] === 'Z' ? 0 : ($at[8] === '-' ? -1 : 1) * ((int)$at[9] * 3600 + (int)$at[10] * 60);
-		$skew = $fetchedAt - (gmmktime((int)$at[4], (int)$at[5], (int)$at[6], (int)$at[2], (int)$at[3], (int)$at[1]) - $offset);
+		$skew = $fetchedAt - ($generatedAt - $offset);
+		
+		return abs($skew) > self::SKEW_MAX ? 0 : $skew;
+	}
+	
+	/**
+	 * This host's clock minus the door's when it answered, read off its Date
+	 * header (RFC 9110's IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`), at
+	 * the second the answer was fetched: what a 304, which carries no
+	 * generated_at, renews the skew with. 0 past SKEW_MAX either way, as
+	 * skewOf(); null for a header this kernel does not read, which keeps the
+	 * skew the ruleset has
+	 */
+	public static function dateSkew(
+		string $date,
+		int $fetchedAt,
+	): ?int
+	{
+		if(preg_match('~^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$~D',
+			$date, $at) !== 1)
+		{
+			return null;
+		}
+		$answeredAt = self::epochOf((int)$at[3], (int)array_search($at[2], self::MONTHS, true) + 1, (int)$at[1], (int)$at[4], (int)$at[5], (int)$at[6]);
+		if($answeredAt === null)
+		{
+			return null;
+		}
+		$skew = $fetchedAt - $answeredAt;
 		
 		return abs($skew) > self::SKEW_MAX ? 0 : $skew;
 	}
@@ -3091,7 +3171,7 @@ final class Ruleset
 			$this->signIn, $this->stepped, $this->skew, $this->soonest);
 	}
 	
-	/** whether a rule's expires_at lies ahead of $now: null never expires; anything but the door's UTC `Y-m-d H:i:s` has */
+	/** whether a rule's expires_at lies ahead of $now: null never expires; anything but the door's UTC `Y-m-d H:i:s` from 1970 has */
 	protected static function holdsAt(
 		mixed $expires,
 		int $now,
@@ -3101,12 +3181,9 @@ final class Ruleset
 		{
 			return true;
 		}
-		if(is_string($expires) === false || preg_match('~^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$~D', $expires, $at) !== 1)
-		{
-			return false;
-		}
+		$expiry = self::expiryOf($expires);
 		
-		return $now < gmmktime((int)$at[4], (int)$at[5], (int)$at[6], (int)$at[2], (int)$at[3], (int)$at[1]);
+		return $expiry !== null && $now < $expiry;
 	}
 	
 	/** @param list<Platform> $platforms the modules whose words a vpatch may use */
@@ -6116,6 +6193,44 @@ final class Store
 				return $hit;
 			}
 		}
+		$record = $this->fromFile();
+		if($record !== null && $this->apcu)
+		{
+			apcu_store($this->key('rules'), $record);
+		}
+		
+		return $record;
+	}
+	
+	/**
+	 * The record every pool shares, read afresh: the file's, never this
+	 * pool's APCu copy that another pool's pull left behind; APCu's only where
+	 * it was fetched later (a pull the file did not take) or there is no file.
+	 * What a step back is written onto (Kernel::steppedBack())
+	 */
+	public function shared(): ?array
+	{
+		$file = $this->fromFile();
+		$own = $this->apcu ? apcu_fetch($this->key('rules')) : null;
+		if(is_array($own) && ($file === null || self::fetchedAt($own) > self::fetchedAt($file)))
+		{
+			return $own;
+		}
+		
+		return $file;
+	}
+	
+	/** a record's fetched_at; the earliest second for one without it */
+	protected static function fetchedAt(
+		array $record,
+	): int
+	{
+		return is_int($record['fetched_at'] ?? null) ? $record['fetched_at'] : PHP_INT_MIN;
+	}
+	
+	/** the file's record; null for no file, a link planted at the path, or anything but a JSON object */
+	protected function fromFile(): ?array
+	{
 		// a link planted at the path is no store: the next pull writes a real one
 		if($this->file === '' || is_link($this->file) || is_file($this->file) === false)
 		{
@@ -6129,16 +6244,8 @@ final class Store
 		{
 			return null;
 		}
-		if(is_array($record) === false)
-		{
-			return null;
-		}
-		if($this->apcu)
-		{
-			apcu_store($this->key('rules'), $record);
-		}
 		
-		return $record;
+		return is_array($record) ? $record : null;
 	}
 	
 	/**
@@ -6484,8 +6591,22 @@ final class Kernel
 	
 	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial';
 	
-	/** the Sec-Fetch-Site values of a request a user's own browser sent from this site, or typed: the only ones that step a block back */
-	public const STEP_SITES = ['same-origin', 'none'];
+	/**
+	 * the Sec-Fetch-Site of a request a page of this site sent: the only one
+	 * that steps a block back. Never `none` — a link opened from a mail app or
+	 * typed — and never a request without the header
+	 */
+	public const STEP_SITE = 'same-origin';
+	
+	/**
+	 * the methods a link, an image or any other element on a page sends
+	 * without a script or a form: such a request steps a block back only with
+	 * a nonce the host verified on it (Facts::$nonceVerified)
+	 */
+	public const LINK_METHODS = ['GET', 'HEAD'];
+	
+	/** how often a step back reads the record again when another writer replaced it between the read and the write */
+	public const STEP_TRIES = 3;
 	
 	/** the methods a sign-in form is sent with: only such a request is judged again without the form's own fields */
 	public const SIGN_IN_METHODS = ['GET', 'POST'];
@@ -7122,15 +7243,17 @@ final class Kernel
 	 * Whether a request steps a machine's block back on this site: the rule
 	 * names the capability that may (its trial's `can`), the host told who
 	 * the caller is, the caller the rule was judged as ($caller) is signed in
-	 * and the host answers that they hold it, and the browser says the
-	 * request came from this site's own page or was typed (Sec-Fetch-Site,
-	 * STEP_SITES): a page on another site cannot make a capable user's
-	 * browser step a block back, and a request without the header does not.
-	 * Only a caller the host proved by a browser session it checked (Facts'
-	 * session true): a credential the client sends itself (an application
-	 * password, a token) sends whatever Sec-Fetch-Site it likes, and a host
-	 * that does not say (null) is answered as for a capability it cannot
-	 * answer — no step back
+	 * by a browser session the host proved (Facts' session true: a credential
+	 * the client sends itself, an application password or a token, sends
+	 * whatever headers it likes, and a host that does not say steps nothing
+	 * back) and the host answers that they hold it; and the user sent the
+	 * request on purpose from this site's own page: the browser says
+	 * Sec-Fetch-Site same-origin (STEP_SITE), and either the host verified a
+	 * nonce of this user on it (Facts::$nonceVerified) or its method is one
+	 * that no link, image or other element a visitor can plant on a page
+	 * sends (LINK_METHODS). Read off the request as the browser sent it
+	 * (Facts::sent()): a batch item's own headers and an app's method
+	 * override are the client's word
 	 */
 	protected static function trips(
 		array $rule,
@@ -7139,17 +7262,22 @@ final class Kernel
 	): bool
 	{
 		$can = Ruleset::trialOf($rule)['can'] ?? null;
-		$site = $facts->headers['sec-fetch-site'] ?? null;
+		$sent = $facts->sent();
 		
-		return is_string($can) && $facts->callerKnown && $caller->callerKnown && $caller->authed && $caller->session === true && is_string($site)
-			&& in_array($site, self::STEP_SITES, true) && $caller->can($can) === true;
+		return is_string($can) && $facts->callerKnown && $caller->callerKnown && $caller->authed && $caller->session === true
+			&& ($sent->headers['sec-fetch-site'] ?? null) === self::STEP_SITE
+			&& ($sent->nonceVerified === true || in_array(strtoupper($sent->method), self::LINK_METHODS, true) === false)
+			&& $caller->can($can) === true;
 	}
 	
 	/**
 	 * The step backs a verdict carries (Verdict::REASON_STEPPED, its own or
 	 * beside it) written into the sealed record, once the request is known to
-	 * pass: the record is read again under the pull's lock and written back
-	 * to both tiers without the pull it may owe; the next judgement reads it.
+	 * pass: the record every pool shares (Store::shared()) is read again
+	 * under the pull's lock and written back to both tiers without the pull it
+	 * may owe, only while it still holds what was read — a record another
+	 * worker wrote meanwhile is read again, STEP_TRIES times, and kept; the
+	 * next judgement reads it.
 	 * A store that cannot be written keeps nothing: the next such request
 	 * steps the rule back again. The verdict as it came; never throws
 	 */
@@ -7178,12 +7306,28 @@ final class Kernel
 			}
 			try
 			{
-				$fresh = Ruleset::fromRecord($this->store->read(), $this->sealKey, $this->platformNames());
-				$stepped = $fresh?->withSteps($rules, $now);
-				if($stepped !== null && $stepped !== $fresh)
+				for($try = 1; $try <= self::STEP_TRIES; $try++)
 				{
-					$this->store->write($stepped->toRecord($this->sealKey), false);
-					$this->rulesetRead = false;
+					// the record every pool shares, never this pool's older copy
+					$read = $this->store->shared();
+					$fresh = Ruleset::fromRecord($read, $this->sealKey, $this->platformNames());
+					$stepped = $fresh?->withSteps($rules, $now);
+					if($stepped === null || $stepped === $fresh)
+					{
+						break;
+					}
+					// just before the write: a record another worker wrote since the read (a pull without APCu's lock) is kept, and the
+					// step back goes onto it
+					if(($this->store->shared()['seal'] ?? null) === ($read['seal'] ?? null))
+					{
+						$this->store->write($stepped->toRecord($this->sealKey), false);
+						$this->rulesetRead = false;
+						break;
+					}
+					if($try === self::STEP_TRIES)
+					{
+						$this->log('step back not stored: the record changed under each of ' . self::STEP_TRIES . ' tries');
+					}
 				}
 			}
 			finally
@@ -8525,7 +8669,9 @@ final class Kernel
 		if($status === 304 && $current !== null && $current->isRefused() === false)
 		{
 			// only a record that read back sealed is renewed, and it is sealed again
-			$this->store->write($current->withFetchedAt($now, self::header($response, self::HEADER_VERSION))->carrying($this->latest($current))->toRecord($this->sealKey));
+			// a 304 has no body: the door's clock comes from its Date header, and without one the skew stays
+			$renewed = $current->withFetchedAt($now, self::header($response, self::HEADER_VERSION), Ruleset::dateSkew(self::header($response, 'Date'), $now));
+			$this->store->write($renewed->carrying($this->latest($current))->toRecord($this->sealKey));
 			// the next ruleset() call reads the new record
 			$this->rulesetRead = false;
 			

@@ -1641,8 +1641,9 @@ class ShieldStore extends Test
 		$at = 1789990000;
 		$machine = ['id' => 71, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null, 'who' => 'anyone',
 			'trial' => ['at' => $at, 'can' => 'edit_posts'], 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
-		$server = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9',
-			'SCRIPT_FILENAME' => $root . '/index.php'];
+		// a form posted from the site's own page, as a step back needs
+		$server = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9',
+			'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin'];
 		$apcu = function_exists('apcu_enabled') && apcu_enabled();
 		$results = [];
 		foreach($apcu ? [true, false] : [false] as $tiered)
@@ -1655,8 +1656,8 @@ class ShieldStore extends Test
 				// the rule's state as the layer judges it under the consent's prefix: 71 refused, 0 passed, -71 observed
 				$layer = function(string $under, array $cookies = []) use ($root, $server): int
 				{
-					BasePrepend::writeConsent($this->dir, ['prefix' => $under, 'root' => $root, 'mu_dir' => $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins']
-						+ self::ENFORCE);
+					BasePrepend::writeConsent($this->dir, ['prefix' => $under, 'root' => $root, 'content' => $root . '/wp-content',
+						'mu_dir' => $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins'] + self::ENFORCE);
 					$verdict = BasePrepend::judge($this->dir, $server, [], $cookies)['verdict'] ?? null;
 					
 					return $verdict === null ? 0 : ($verdict->isBlock() ? 1 : -1) * (int)$verdict->rule['id'];
@@ -1667,7 +1668,7 @@ class ShieldStore extends Test
 				// plugins_loaded: an editor the login cookie signed in, who may edit posts, from the site's own page
 				$kernel = new Kernel('', '', new Store($file, $prefix, $tiered), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''], null,
 					platforms: BasePrepend::platforms(), sealKey: Kernel::sealKey(self::KEY));
-				$editor = Facts::fromServer(['HTTP_SEC_FETCH_SITE' => 'same-origin'] + $server, [], null, true, '203.0.113.9', 'user:8', ['action' => 'fx_trial'],
+				$editor = Facts::fromServer($server, [], null, true, '203.0.113.9', 'user:8', ['action' => 'fx_trial'],
 					can: static fn(string $capability): ?bool => $capability === 'edit_posts', platforms: BasePrepend::platforms(), session: true);
 				$stepped = $kernel->judge($editor, new Consent(true, true, false))->reason;
 				$onDisk = array_column((new Store($file, '', false))->read()['stepped'] ?? [], 'rule');
