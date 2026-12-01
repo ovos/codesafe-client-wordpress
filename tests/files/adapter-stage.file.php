@@ -60,6 +60,13 @@ declare(strict_types=1);
  *   its own kernel and module, as a request that began before an update:
  *   the plugin's start, the settings line, a request a rule refuses, and
  *   a deactivation at its shutdown;
+ * - `released-adapter`: a released Adapter.php with its Prepend, kernel and
+ *   module (`released`, one folder), as an opcode cache keeps them after an
+ *   update, beside this version's Settings and Lifecycle: the settings
+ *   page's Shield rows, then a deactivation and the end of its request,
+ *   each over the Shield on and its must-use file, then the uninstall's
+ *   names and its removal of the store where PHP's configuration cannot be
+ *   known: whether the stub is the inert one;
  * - `drain-throws` (php-cgi): a report queued before WordPress, the Sender
  *   throwing at the first report it is handed, and a request the prepend
  *   layer marked with two observes: what reached the Sender;
@@ -124,7 +131,9 @@ use ArrayObject;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Lifecycle;
 use Ovos\Codesafe\Plugin;
+use Ovos\Codesafe\ScanRunner;
 use Ovos\Codesafe\Sender;
+use Ovos\Codesafe\Settings;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
@@ -174,6 +183,8 @@ use function json_encode;
 use function md5;
 use function method_exists;
 use function mkdir;
+use function ob_get_clean;
+use function ob_start;
 use function preg_replace;
 use function preg_replace_callback;
 use function proc_close;
@@ -260,6 +271,62 @@ if($given['mode'] === 'released-prepend')
 	$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_evil', 'HTTP_USER_AGENT' => 'fx/2.1', 'REMOTE_ADDR' => '203.0.113.9'] + $_SERVER;
 	$_GET = ['action' => 'fx_evil'];
 	$adapter->judge();
+	
+	return;
+}
+
+if($given['mode'] === 'released-adapter')
+{
+	// the release's Shield files, each requiring its kernel and module beside it; the rest is this version's
+	require $given['released'] . DIRECTORY_SEPARATOR . 'Prepend.php';
+	require $given['released'] . DIRECTORY_SEPARATOR . 'Adapter.php';
+	spl_autoload_register(static function(string $class) use ($src): void
+	{
+		$file = $src . str_replace('\\', '/', substr($class, 14)) . '.php';
+		if(str_starts_with($class, 'Ovos\\Codesafe\\') && is_file($file))
+		{
+			require $file;
+		}
+	});
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	require __DIR__ . DIRECTORY_SEPARATOR . 'escape.file.php';
+	define('WP_CONTENT_DIR', $given['site'] . DIRECTORY_SEPARATOR . 'wp-content');
+	define('WPMU_PLUGIN_DIR', WP_CONTENT_DIR . DIRECTORY_SEPARATOR . 'mu-plugins');
+	$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key', 'shield_detect' => true,
+		'shield_enforce' => true];
+	$answer = ['released' => (new ReflectionClass(Adapter::class))->getFileName() === realpath($given['released'] . DIRECTORY_SEPARATOR . 'Adapter.php')];
+	// the settings page's Shield rows, each as the page prints it
+	$settings = new Settings(new Config(), (new ReflectionClass(Sender::class))->newInstanceWithoutConstructor(), dirname($src) . DIRECTORY_SEPARATOR
+		. 'ovos-codesafe.php', (new ReflectionClass(ScanRunner::class))->newInstanceWithoutConstructor());
+	foreach(['renderShieldOffers', 'shieldStatusRow', 'storeStatusRow', 'prependStatusRow'] as $row)
+	{
+		ob_start();
+		(new ReflectionMethod($settings, $row))->invoke($settings);
+		$answer[$row] = (string)ob_get_clean();
+	}
+	// the Shield on, as the released plugin's sync left it
+	$dir = Adapter::storeDir();
+	$on = static function() use ($dir): void
+	{
+		Prepend::writeConsent($dir, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => '', 'entries' => false]);
+		Prepend::ensureMuPlugin($dir, WPMU_PLUGIN_DIR);
+	};
+	$state = static fn(): array => [Prepend::consent($dir)['detect'] ?? null, is_file(WPMU_PLUGIN_DIR . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN)];
+	$on();
+	$answer['on'] = $state();
+	Lifecycle::deactivate(true, null, $dir);
+	$answer['deactivate'] = $state();
+	// a request switched both on again before WordPress saved; then the end of the deactivating request
+	$on();
+	Lifecycle::deactivated($dir);
+	$answer['deactivated'] = $state();
+	// the uninstall: the names it removes, read as it reads them, and the stub kept, inert, as on the command line
+	$answer['names'] = in_array('ovos_codesafe_shield_sessions', Lifecycle::OPTIONS, true)
+		&& in_array('ovos_codesafe_shield_vouch_failed_', Lifecycle::TRANSIENT_PREFIXES, true);
+	Prepend::ensureStub($dir);
+	Lifecycle::removeStore($dir, null, true);
+	$answer['inert'] = file_get_contents($dir . DIRECTORY_SEPARATOR . Prepend::STUB) === Lifecycle::INERT_STUB;
+	echo json_encode($answer);
 	
 	return;
 }

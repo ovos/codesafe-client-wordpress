@@ -2722,8 +2722,7 @@ final class Ruleset
 		array $platforms = [],
 	): ?self
 	{
-		if($key === '' || is_array($record) === false || is_array($record['rules'] ?? null) === false || is_int($record['fetched_at'] ?? null) === false
-			|| is_string($record['seal'] ?? null) === false || hash_equals(self::seal($record, $key), $record['seal']) === false)
+		if(self::sealHolds($record, $key) === false)
 		{
 			return null;
 		}
@@ -2883,6 +2882,21 @@ final class Ruleset
 		unset($record['seal']);
 		
 		return hash_hmac('sha256', (string)json_encode($record, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $key);
+	}
+	
+	/**
+	 * Whether $record is a record a holder of $key wrote and nobody changed
+	 * since: rules, an integer fetched_at and a seal (seal()) that holds —
+	 * whatever contract, dialect and modules it names (fromRecord() asks
+	 * those of this kernel). False for an empty key
+	 */
+	public static function sealHolds(
+		mixed $record,
+		string $key,
+	): bool
+	{
+		return $key !== '' && is_array($record) && is_array($record['rules'] ?? null) && is_int($record['fetched_at'] ?? null)
+			&& is_string($record['seal'] ?? null) && hash_equals(self::seal($record, $key), $record['seal']);
 	}
 	
 	/**
@@ -7777,12 +7791,14 @@ final class Kernel
 	/**
 	 * The record every pool shares as seen (Store::shared()), the record a
 	 * write goes onto, and its ruleset: the shared one, or — where that one
-	 * does not read under this kernel's seal and modules (a damaged file) —
-	 * the copy this pool judges by (Store::read()), where that one reads: a
-	 * write onto the record goes onto it and puts a sealed file back, and a
-	 * host's screen lists its offers. A file that does not read is no record
-	 * to any kernel (Ruleset::fromRecord()), so nothing a file holds is
-	 * written over. The ruleset null where neither reads
+	 * fails its seal (a damaged file: Ruleset::sealHolds()) — the copy this
+	 * pool judges by (Store::read()), where that one reads: a write onto the
+	 * record goes onto it and puts a sealed file back, and a host's screen
+	 * lists its offers. A file whose seal fails is no record to any kernel,
+	 * so nothing a file holds is written over. One sealed under this key
+	 * that names another contract, dialect or modules is another kernel
+	 * version's, read by the pools that run it: never written over from
+	 * here (only a pull replaces it). The ruleset null where neither reads
 	 *
 	 * @return array{0: ?array, 1: ?array, 2: ?Ruleset}
 	 */
@@ -7790,7 +7806,8 @@ final class Kernel
 	{
 		$seen = $this->store->shared();
 		$ruleset = Ruleset::fromRecord($seen, $this->sealKey, $this->platformNames());
-		if($ruleset !== null || $seen === null)
+		// another kernel version's valid record: two such pools would otherwise put their own copy back over each other's on every write
+		if($ruleset !== null || $seen === null || Ruleset::sealHolds($seen, $this->sealKey))
 		{
 			return [$seen, $seen, $ruleset];
 		}

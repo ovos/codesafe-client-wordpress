@@ -43,12 +43,21 @@ declare(strict_types=1);
  * - `state`: the rules stepped back in the record, and its offers' rules;
  * - `who`: the adapter's token for the request's browser session;
  * - `signout`: the request's session signs out (clear_auth_cookie);
- * - `hold`: the record's lock held, as by another process;
+ * - `hold`: the record's lock held, as by another process; `release`: let
+ *   go;
  * - `end`: the session of login cookie `cookie` ends without the plugin
  *   told (its token gone from WordPress);
  * - `gone`, `role`: user `user` deleted, or given capabilities `caps`;
  * - `sessions`: the users of the sessions the plugin noted, by key's order;
+ *   `noted`: those that hold `at` seconds after the stage began; `reads`:
+ *   how often the option was read so far;
+ * - `remember`: the session of login cookie `cookie` noted as user `user`'s
+ *   `at` seconds after the stage began: whether the option was written;
  * - `coverage`: the settings page's Shield coverage row.
+ *
+ * A step with `fresh` starts a request of its own first: a new store and
+ * kernel, so nothing an earlier step kept in memory holds. `kernel_without`
+ * names kernel methods an older copy lacks, renamed out of reach.
  *
  * The database lists the plugin as active unless the shim's `listed` is
  * false.
@@ -109,6 +118,30 @@ namespace
 	): string
 	{
 		return esc_html(__($text, $domain));
+	}
+	
+	// WordPress's compat.php, as php-cgi -n has no mbstring: by UTF-8 character
+	if(function_exists('mb_strlen') === false)
+	{
+		function mb_strlen(
+			string $string,
+			?string $encoding = null,
+		): int
+		{
+			return (int)preg_match_all('/./us', $string);
+		}
+		
+		function mb_substr(
+			string $string,
+			int $start,
+			?int $length = null,
+			?string $encoding = null,
+		): string
+		{
+			preg_match_all('/./us', $string, $characters);
+			
+			return implode('', array_slice($characters[0], $start, $length));
+		}
 	}
 	
 	function admin_url(
@@ -243,6 +276,7 @@ namespace Tests\Files
 	use Ovos\Codesafe\Shield\Ruleset;
 	use Ovos\Codesafe\Shield\Store;
 	use Ovos\Codesafe\Shield\Wordpress;
+	use Closure;
 	use ReflectionClass;
 	use ReflectionMethod;
 	use RuntimeException;
@@ -261,6 +295,7 @@ namespace Tests\Files
 	use function dirname;
 	use function explode;
 	use function file_get_contents;
+	use function file_put_contents;
 	use function flock;
 	use function fopen;
 	use function get_site_option;
@@ -277,6 +312,7 @@ namespace Tests\Files
 	use function json_encode;
 	use function ob_get_clean;
 	use function ob_start;
+	use function preg_replace;
 	use function serialize;
 	use function spl_autoload_register;
 	use function str_contains;
@@ -290,6 +326,7 @@ namespace Tests\Files
 	use const DIRECTORY_SEPARATOR;
 	use const LOCK_EX;
 	use const LOCK_NB;
+	use const LOCK_UN;
 	use const LOGGED_IN_COOKIE;
 	
 	/** how a step ended the request: WordPress's nonce check, wp_die(), a redirect */
@@ -334,7 +371,15 @@ namespace Tests\Files
 		}
 	});
 	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
-	require $src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php';
+	$kernelFile = $src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php';
+	if(($given['kernel_without'] ?? []) !== [])
+	{
+		// an older copy: the methods named renamed, wherever the file names them
+		$older = $given['dir'] . DIRECTORY_SEPARATOR . 'older-kernel.php';
+		file_put_contents($older, (string)preg_replace('~\b(' . implode('|', $given['kernel_without']) . ')\(~', '$1Gone(', (string)file_get_contents($kernelFile)));
+		$kernelFile = $older;
+	}
+	require $kernelFile;
 	require_once $src . 'Shield' . DIRECTORY_SEPARATOR . 'Wordpress.php';
 	// a nonce holds only for the user and the browser session it was made for, as WordPress checks it
 	$GLOBALS['wp']['verify_nonce'] = static fn(mixed $nonce, string|int $action): int|false => is_string($nonce) && $nonce !== ''
@@ -472,25 +517,33 @@ namespace Tests\Files
 				'matched' => $offer['matched'] ?? [], 'from' => $offer['from'] ?? null, 'ts' => $second], $second);
 		}
 	}
-	// sessions noted besides: [login cookie or key, user, seconds left]
+	// sessions noted besides: [login cookie or key, user, seconds left]; the second the stage began, which `noted` and `remember` count from
+	$start = time();
 	foreach($given['noted'] ?? [] as [$noted, $user, $left])
 	{
-		$sessions[str_contains($noted, '|') ? $keyOf($noted) : $noted] = ['user' => $user, 'verifier' => hash('sha256', $tokenOf($noted)), 'until' => time() + $left];
+		$sessions[str_contains($noted, '|') ? $keyOf($noted) : $noted] = ['user' => $user, 'verifier' => hash('sha256', $tokenOf($noted)), 'until' => $start + $left];
 	}
 	$store->write($ruleset->toRecord($seal));
 	$GLOBALS['wp']['options'][Adapter::SESSIONS] = $sessions;
 	$GLOBALS['wp']['site_options'][Adapter::SESSIONS] = $sessions;
-	$kernel = new Kernel('https://console.invalid', 'stage-key', $store, static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''],
-		static function(string $kind, string $message, array $extra): void
+	$build = static fn(Store $store): Kernel => new Kernel('https://console.invalid', 'stage-key', $store, static fn(): array => ['status' => 0, 'headers' => [],
+		'body' => ''], static function(string $kind, string $message, array $extra): void
 		{
 			$GLOBALS['stage']['reports'][] = [$kind, $extra['rule'] ?? 0];
 		}, platforms: $platforms, sealKey: $seal);
-	$adapter = new Adapter($config, $sender, $kernel);
+	$adapter = new Adapter($config, $sender, $build($store));
+	// the adapter's own, called as its hooks call them
+	$inside = static fn(Closure $call): mixed => Closure::bind($call, null, Adapter::class)();
 	// each step's request from the process's own: no header of an earlier step stays
 	$process = $_SERVER;
 	$results = [];
 	foreach($given['steps'] as $step)
 	{
+		if($step['fresh'] ?? false)
+		{
+			$store = new Store(Prepend::rules($dir), '');
+			$adapter = new Adapter($config, $sender, $build($store));
+		}
 		$GLOBALS['wp'] = array_replace($GLOBALS['wp'], $step['wp'] ?? []);
 		// the shim answers a transient it does not hold with the last one set: none here, each is read by its name
 		$GLOBALS['wp']['transient'] = null;
@@ -639,6 +692,7 @@ namespace Tests\Files
 					
 					return flock($GLOBALS['stage']['lock'], LOCK_EX | LOCK_NB);
 				})(),
+				'release' => flock($GLOBALS['stage']['lock'], LOCK_UN),
 				// the session the cookie names ended as WordPress ends one: its token gone from the user's meta
 				'end' => (static function() use ($given, $tokenOf, $step): void
 				{
@@ -660,6 +714,15 @@ namespace Tests\Files
 					$adapter->roleChanged($step['user']);
 				})(),
 				'sessions' => array_values(array_column((array)get_site_option(Adapter::SESSIONS, []), 'user')),
+				'reads' => $GLOBALS['wp']['reads'][Adapter::SESSIONS] ?? 0,
+				'noted' => array_values(array_column($inside(static fn(): array => Adapter::sessions($start + $step['at'])), 'user')),
+				'remember' => (static function() use ($inside, $keyOf, $tokenOf, $start, $step): bool
+				{
+					$writes = $GLOBALS['wp']['writes'][Adapter::SESSIONS] ?? 0;
+					$inside(static fn(): mixed => Adapter::rememberSession($keyOf($step['cookie']), $step['user'], $tokenOf($step['cookie']), $start + $step['at']));
+					
+					return ($GLOBALS['wp']['writes'][Adapter::SESSIONS] ?? 0) > $writes;
+				})(),
 			};
 		}
 		catch(StageEnded $ended)
@@ -668,5 +731,5 @@ namespace Tests\Files
 		}
 	}
 	echo json_encode(['results' => $results, 'checked' => $GLOBALS['stage']['checked'], 'reports' => $GLOBALS['stage']['reports'],
-		'died' => $GLOBALS['stage']['died'], 'writes' => $GLOBALS['wp']['writes'] ?? []]);
+		'died' => $GLOBALS['stage']['died'], 'writes' => $GLOBALS['wp']['writes'] ?? [], 'reads' => $GLOBALS['wp']['reads'] ?? []]);
 }

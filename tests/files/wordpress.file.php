@@ -966,6 +966,9 @@ function get_site_option(
 	mixed $default = false,
 ): mixed
 {
+	// how often each was read, for the tests that count the database's work
+	$GLOBALS['wp']['reads'][$name] = ($GLOBALS['wp']['reads'][$name] ?? 0) + 1;
+	
 	return $GLOBALS['wp']['multisite']
 		? ($GLOBALS['wp']['site_options'][$name] ?? $default)
 		: ($GLOBALS['wp']['options'][$name] ?? $default);

@@ -16,6 +16,7 @@ use function delete_site_option;
 use function delete_transient;
 use function dirname;
 use function file_get_contents;
+use function file_put_contents;
 use function function_exists;
 use function get_option;
 use function get_sites;
@@ -27,6 +28,7 @@ use function is_file;
 use function is_link;
 use function is_multisite;
 use function is_object;
+use function method_exists;
 use function plugin_basename;
 use function restore_current_blog;
 use function rmdir;
@@ -85,21 +87,23 @@ final class Lifecycle
 		Rollup::OPTION_REFUSED,
 		CoreUpdate::OPTION,
 		Inventory::OURS,
-		Adapter::SESSIONS,
+		// Adapter::SESSIONS by its value: an opcode cache may keep an Adapter from before it
+		'ovos_codesafe_shield_sessions',
 	];
 	
 	/** the network's own options a multisite uninstall removes once, after every site's */
 	public const SITE_OPTIONS = [
 		CoreUpdate::OPTION,
 		Inventory::OURS,
-		Adapter::SESSIONS,
+		'ovos_codesafe_shield_sessions',
 	];
 	
 	/**
 	 * The transients with a fixed name: the Updater's release cache and the
 	 * two report budgets. The ones with a suffix — Checksums' `_sums_<version>`,
-	 * Security's `_authfail_<scope>_<md5>`, Connect's and the Shield's answer to
-	 * an offer's button, by user id — go by PREFIX (TRANSIENT_PREFIXES)
+	 * Security's `_authfail_<scope>_<md5>`, Connect's, the Shield's answer to
+	 * an offer's button, by user id, and its vouch not taken, by session key —
+	 * go by PREFIX (TRANSIENT_PREFIXES)
 	 */
 	public const TRANSIENTS = [
 		'ovos_codesafe_latest_release',
@@ -111,7 +115,9 @@ final class Lifecycle
 		'ovos_codesafe_sums_',
 		'ovos_codesafe_authfail_',
 		Connect::TRANSIENT_PREFIX,
-		Adapter::OUTCOME,
+		// Adapter::OUTCOME and Adapter::VOUCH_FAILED by their values, as SESSIONS above
+		'ovos_codesafe_shield_outcome_',
+		'ovos_codesafe_shield_vouch_failed_',
 	];
 	
 	/**
@@ -205,7 +211,8 @@ final class Lifecycle
 		{
 			try
 			{
-				$active = Adapter::activeInDatabase();
+				// an Adapter from before an update, kept by an opcode cache, cannot ask: off, as below
+				$active = method_exists(Adapter::class, 'activeInDatabase') && Adapter::activeInDatabase();
 			}
 			catch(Throwable)
 			{
@@ -218,7 +225,8 @@ final class Lifecycle
 			}
 			$there = static fn(string $name): bool => is_file($dir . DIRECTORY_SEPARATOR . $name);
 			// the consent's lock, which a must-use stage loaded before an update to this version knows nothing of
-			$locked = static fn(): bool => Adapter::prependHas('CONSENT_LOCK') && $there(Prepend::CONSENT_LOCK);
+			$locked = static fn(): bool => self::prependHas('CONSENT_LOCK') && self::prependHas('consentLocked') && self::prependHas('CONSENT_OFF_WAIT_MS')
+				&& $there(Prepend::CONSENT_LOCK);
 			try
 			{
 				// the hook wrote the consent wherever the store can be written; if it is gone now, something removed it since (an
@@ -302,7 +310,19 @@ final class Lifecycle
 			'prefix' => (string)($current['prefix'] ?? ''),
 			'root' => (string)($current['root'] ?? ''),
 			'entries' => false,
-		], null, Adapter::prependHas('CONSENT_OFF_WAIT_MS') ? Prepend::CONSENT_OFF_WAIT_MS : null);
+		], null, self::prependHas('CONSENT_OFF_WAIT_MS') ? Prepend::CONSENT_OFF_WAIT_MS : null);
+	}
+	
+	/**
+	 * Whether the Prepend class loaded has $member, a constant or a method:
+	 * one loaded before an update to this version may lack it, and so may
+	 * the Adapter, whose own Adapter::prependHas() is therefore not asked
+	 */
+	protected static function prependHas(
+		string $member,
+	): bool
+	{
+		return defined(Prepend::class . '::' . $member) || method_exists(Prepend::class, $member);
 	}
 	
 	/** the Shield's mu-plugin stage goes with the plugin (Prepend::ensureMuPlugin) */
@@ -434,8 +454,11 @@ final class Lifecycle
 			}
 			if($keeps($name, $path))
 			{
-				// by rename, never in place: a cut stub would fail every request PHP prepends it to
-				$kept = ((string)@file_get_contents($path) === self::INERT_STUB || Prepend::replaceFile($path, self::INERT_STUB)) || $kept;
+				// by rename, never in place: a cut stub would fail every request PHP prepends it to; beside a Prepend from before an
+				// update, kept by an opcode cache, which has no such rename, it is written in place
+				$replaced = static fn(): bool => self::prependHas('replaceFile') ? Prepend::replaceFile($path, self::INERT_STUB)
+					: @file_put_contents($path, self::INERT_STUB) !== false;
+				$kept = ((string)@file_get_contents($path) === self::INERT_STUB || $replaced()) || $kept;
 				
 				continue;
 			}

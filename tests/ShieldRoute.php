@@ -861,6 +861,46 @@ class ShieldRoute extends Test
 	}
 	
 	/**
+	 * RULE: where an opcode cache still serves 1.0.3's Adapter — with its
+	 * Prepend, kernel and module — beside this version's Settings and
+	 * Lifecycle, the settings page prints its Shield rows without the
+	 * offers 1.0.3 does not keep, and a deactivation, then the end of its
+	 * request after a request switched the Shield on again, each write the
+	 * early layers' consent off and remove the must-use file; the uninstall
+	 * reads its names and leaves the stub inert. The release is taken from
+	 * git; skipped without it. Falsify: call an Adapter or Prepend member
+	 * 1.0.3 lacks without asking — offersShown() or networkOfferLine() on the
+	 * settings page, activeInDatabase() or prependHas() on deactivation,
+	 * Adapter::SESSIONS among the uninstall's names, Prepend::replaceFile()
+	 * for the stub: the page dies, the layers stay on, or the uninstall
+	 * stops.
+	 */
+	public function aReleasedAdapterAnOpcodeCacheKeepsLeavesSettingsAndDeactivationWhole(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-adapter-' . uniqid();
+		mkdir($dir . DIRECTORY_SEPARATOR . 'v1.0.3', 0700, true);
+		try
+		{
+			// the release's four files in one folder: its Prepend and Adapter require the kernel and module beside them
+			foreach(['Prepend', 'Adapter', 'Kernel', 'Wordpress'] as $name)
+			{
+				rename($this->released('v1.0.3', 'src/Shield/' . $name . '.php', $dir), $dir . DIRECTORY_SEPARATOR . 'v1.0.3' . DIRECTORY_SEPARATOR . $name . '.php');
+			}
+			$answer = $this->stage('released-adapter', PHP_BINARY, ['released' => $dir . DIRECTORY_SEPARATOR . 'v1.0.3'], $dir . DIRECTORY_SEPARATOR . 'stage');
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		
+		return is_array($answer) && $answer['released'] === true && $answer['renderShieldOffers'] === ''
+			&& str_contains($answer['shieldStatusRow'], '<th scope="row">Shield status</th>') && str_contains($answer['storeStatusRow'], '<th scope="row">Store</th>')
+			&& str_contains($answer['prependStatusRow'], '<th scope="row">Shield coverage</th>')
+			&& $answer['on'] === [true, true] && $answer['deactivate'] === [false, false] && $answer['deactivated'] === [false, false]
+			&& $answer['names'] === true && $answer['inert'] === true;
+	}
+	
+	/**
 	 * RULE: beside a kernel too old for the adapter, loaded first, the
 	 * plugin still writes its must-use file while the Shield is on — it
 	 * needs no kernel — and the next request, which WordPress starts with

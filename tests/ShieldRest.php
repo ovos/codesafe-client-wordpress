@@ -896,9 +896,9 @@ class ShieldRest extends Test
 	
 	/**
 	 * RULE: the adapter hears a sign-out, a user deleted or removed from the
-	 * site, and a role changed, each by its own callback, which takes the
-	 * session's vouch back. Falsify: leave one unhooked — that session's
-	 * offers stay until its vouch lapses.
+	 * site, and a role set, added or removed, each by its own callback, which
+	 * takes the session's vouch back. Falsify: leave one unhooked — that
+	 * session's offers stay until its vouch lapses.
 	 */
 	public function theAdapterHearsASignOutADeletedUserAndARoleChanged(): bool
 	{
@@ -908,14 +908,15 @@ class ShieldRest extends Test
 		$heard = [];
 		foreach($GLOBALS['wp']['hooked'] as [$hook, $callback])
 		{
-			if(in_array($hook, ['clear_auth_cookie', 'deleted_user', 'remove_user_from_blog', 'set_user_role'], true))
+			if(in_array($hook, ['clear_auth_cookie', 'deleted_user', 'remove_user_from_blog', 'set_user_role', 'add_user_role', 'remove_user_role'], true))
 			{
 				$heard[$hook] = $callback;
 			}
 		}
 		
 		return $heard === ['clear_auth_cookie' => [$adapter, 'signedOut'], 'deleted_user' => [$adapter, 'userGone'],
-			'remove_user_from_blog' => [$adapter, 'userGone'], 'set_user_role' => [$adapter, 'roleChanged']];
+			'remove_user_from_blog' => [$adapter, 'userGone'], 'set_user_role' => [$adapter, 'roleChanged'], 'add_user_role' => [$adapter, 'roleChanged'],
+			'remove_user_role' => [$adapter, 'roleChanged']];
 	}
 	
 	// ---- helpers --------------------------------------------------------------

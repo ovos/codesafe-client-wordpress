@@ -265,6 +265,20 @@ class Lifecycle extends Test
 	}
 	
 	/**
+	 * RULE: the Shield's option and transient prefixes the uninstall removes
+	 * are written out, never read off the Adapter — an opcode cache may keep
+	 * an Adapter from before an update while this file is new — and are the
+	 * Adapter's own: its sessions, the answer to an offer's button, the vouch
+	 * not taken. Falsify: leave one out or misspell it — the uninstall leaves
+	 * it behind.
+	 */
+	public function theShieldsNamesAreTheAdaptersOwn(): bool
+	{
+		return in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::SITE_OPTIONS, true)
+			&& in_array(Adapter::OUTCOME, BaseLifecycle::TRANSIENT_PREFIXES, true) && in_array(Adapter::VOUCH_FAILED, BaseLifecycle::TRANSIENT_PREFIXES, true);
+	}
+	
+	/**
 	 * Every `ovos_codesafe_…` name the plugin's code spells is an option or a
 	 * transient the uninstall removes, or a name that stores nothing (a hook,
 	 * a filter, a nonce action, an error code, a global): a new option that

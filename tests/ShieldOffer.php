@@ -6,12 +6,15 @@ namespace Tests;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend;
+use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 
 use function array_diff;
+use function array_fill;
 use function array_keys;
+use function array_map;
 use function array_slice;
 use function array_unique;
 use function basename;
@@ -34,6 +37,7 @@ use function json_encode;
 use function mkdir;
 use function preg_match;
 use function preg_match_all;
+use function preg_quote;
 use function preg_replace;
 use function proc_close;
 use function proc_open;
@@ -61,12 +65,14 @@ require_once __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' 
 
 /**
  * A block steps back on a site only when an administrator who could switch
- * the plugin off anyway confirms it: a refusal of a request a signed-in
+ * the plugin off anyway confirms it, and only for a refusal of such an
+ * administrator's own browser session: a refusal of a request a signed-in
  * user's browser sent from the site's own page keeps an offer, once the
  * plugin saw that browser session proven; the admin shows every offer to
- * such an administrator, with whose browser it came from, and a refusal of
- * their own browser to any other signed-in user, without buttons; a button
- * posted to admin-post.php answers it. Run in a process of its own
+ * such an administrator, with whose browser it came from, any other user's
+ * read-only but for Dismiss, and a refusal of their own browser to any other
+ * signed-in user, without buttons; a button posted to admin-post.php answers
+ * it. Run in a process of its own
  * (tests/files/offer-stage.file.php), under php-cgi as WordPress's admin
  * runs, against rule 81 — a machine's block that names edit_posts — rule
  * 83 and 85, other such blocks, rule 84, a machine's block that names
@@ -139,20 +145,24 @@ class ShieldOffer extends Test
 	/**
 	 * RULE: an administrator — a user who may switch plugins off — sees every
 	 * offer that holds, oldest first, each saying whose browser sent it
-	 * (their own, or the user's name, login and role), what the browser sent
-	 * labelled as such and quoted, never as the plugin's own words, the
-	 * sentence that stopping
-	 * lets the request through for everyone, visitors who are not signed in
-	 * included, and two forms: Dismiss the primary button, then "Stop
-	 * blocking this here", each with the offer's own session key and a
-	 * nonce for its action and that offer. A signed-in user below that sees
-	 * the refusals of their own browser alone, without a form: an
-	 * administrator can stop it. A user with no offer of their own, a token's
-	 * user and a session the login cookie does not prove see nothing. On the
-	 * plugin's settings page the rows are in the page's section, not in the
-	 * notice. Falsify: let anyone answer — the editor gets the buttons; list
-	 * the user's own offers to an administrator — the editor's refusal is
-	 * hidden from them; or mark every row as their own browser's.
+	 * (their own, or the user's login, name and role), what the browser sent
+	 * labelled as such and quoted, never as the plugin's own words. A row
+	 * whose user could switch the plugin off too has the sentence that
+	 * stopping lets the request through for everyone, visitors who are not
+	 * signed in included, and two forms: Dismiss the primary button, then
+	 * "Stop blocking this here", each with the offer's own session key and a
+	 * nonce for its action and that offer. The editor's row says the block
+	 * can be stopped in codesafe or by an administrator who sends the same
+	 * request, with Dismiss alone. A signed-in user below that sees the
+	 * refusals of their own browser alone, without a form, told the same. A
+	 * user with no offer of their own, a token's user and a session the
+	 * login cookie does not prove see nothing. On the plugin's settings page
+	 * the rows are in the page's section, not in the notice, which says who
+	 * can stop a block here. Falsify: let anyone answer — the editor gets the
+	 * buttons; offer a step back for the editor's refusal — a script in the
+	 * editor's browser puts a Stop button before the administrator; list the
+	 * user's own offers to an administrator — the editor's refusal is hidden
+	 * from them; or mark every row as their own browser's.
 	 */
 	public function anAdministratorSeesEveryOfferAndWhoseBrowserSentIt(): bool
 	{
@@ -169,46 +179,53 @@ class ShieldOffer extends Test
 			['op' => 'notice', 'pagenow' => 'options-general.php', 'get' => ['page' => 'ovos-codesafe']] + $admin,
 			['op' => 'settings'] + $admin,
 			['op' => 'settings'] + $editor,
-		], [['rule' => 83, 'cookie' => self::ADMIN, 'age' => 120, 'path' => '/a/'], ['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60, 'path' => '/b/']]);
+		], [['rule' => 83, 'cookie' => self::ADMIN, 'age' => 120, 'path' => '/a/'], ['rule' => 85, 'cookie' => self::ADMIN_OTHER, 'age' => 90, 'path' => '/c/'],
+			['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60, 'path' => '/b/']]);
 		$notice = (string)($results[1] ?? '');
+		$elsewhere = 'Not offered to stop: o&#039;brien may not switch plugins off on this site. The block can be stopped in codesafe, or here by an administrator who sends the same request from their own browser.';
 		$rows = str_contains($notice, '<p>Request, as the browser sent it: “<bdi>GET /a/</bdi>”</p>') && str_contains($notice, '“<bdi>GET /b/</bdi>”')
-			&& preg_match('~<p>From your browser · [^<]*rule 83</p>.*?GET /a/.*?<p>Refused for <bdi>Pat O&#039;Brien</bdi> \(<bdi>o&#039;brien</bdi>, Editor\) · .*?GET /b/~s', $notice) === 1
+			&& preg_match('~<p>From your browser · [^<]*rule 83</p>.*?GET /a/.*?<p>Refused for <bdi>admin</bdi> \(<bdi>Ada Admin</bdi>, Administrator\) · .*?GET /c/'
+				. '.*?<p>Refused for <bdi>o&#039;brien</bdi> \(<bdi>Pat O&#039;Brien</bdi>, Editor\) · .*?GET /b/~s', $notice) === 1
 			&& substr_count($notice, 'From your browser') === 1 && str_contains($notice, '<code>') === false
 			&& str_contains($notice, 'rule 81 · CVE-2026-0001 · &lt;b&gt;F-1&lt;/b&gt;') && str_contains($notice, '<b>') === false
 			&& substr_count($notice, 'codesafe&#039;s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on this site for everyone, visitors who are not signed in included, and the rule only reports it.') === 2
 			&& preg_match_all('~class="button button-primary">Dismiss</button></form><form [^>]*>.*?class="button button-secondary">Stop blocking this here</button>~s', $notice) === 2
+			&& preg_match('~<p>' . preg_quote($elsewhere, '~') . '</p><div><form [^>]*>(?:(?!</form>).)*class="button button-secondary">Dismiss</button></form></div></div>~s', $notice) === 1
 			&& substr_count($notice, 'there is no undo here') === 1 && str_contains($notice, 'name="_wp_http_referer"') === false
 			&& str_contains($notice, 'action="https://site.example/wp-admin/admin-post.php"');
 		// each row's forms name its own session's key, and each form's nonce is its own
-		$keys = preg_match_all('~name="key" value="([0-9a-f]{64})"~', $notice, $found) === 4
-			&& $found[1] === [self::key(self::ADMIN), self::key(self::ADMIN), self::key(self::EDITOR), self::key(self::EDITOR)];
-		$nonces = preg_match_all('~name="_wpnonce" value="([0-9a-f]{10})"~', $notice, $made) === 4 && count(array_unique($made[1])) === 4;
+		$keys = preg_match_all('~name="key" value="([0-9a-f]{64})"~', $notice, $found) === 5
+			&& $found[1] === [self::key(self::ADMIN), self::key(self::ADMIN), self::key(self::ADMIN_OTHER), self::key(self::ADMIN_OTHER), self::key(self::EDITOR)];
+		$nonces = preg_match_all('~name="_wpnonce" value="([0-9a-f]{10})"~', $notice, $made) === 5 && count(array_unique($made[1])) === 5;
 		$own = (string)($results[3] ?? '');
 		$read = str_contains($own, '<p>Request, as the browser sent it: “<bdi>GET /b/</bdi>”</p>') && str_contains($own, 'GET /a/') === false
-			&& str_contains($own, 'codesafe&#039;s Shield refused this request from your browser. An administrator of this site can stop this block if it was your own work.')
+			&& str_contains($own, 'codesafe&#039;s Shield refused this request from your browser. If it was your own work, the block can be stopped in codesafe, or by an administrator of this site who sends the same request from their own browser.')
 			&& str_contains($own, '<form') === false && str_contains($own, '<button') === false && str_contains($own, 'Refused for') === false
 			&& str_contains($own, 'From your browser') === false;
 		$settings = (string)($results[8] ?? '');
 		$editorsSection = (string)($results[9] ?? '');
+		$who = 'A refusal can be stopped here only where the user it was refused for could switch this plugin off. Any other user&#039;s is stopped in codesafe, or by an administrator who sends the same request from their own browser.';
 		
-		return ($results[0] ?? null) === [true, [[83, true, ''], [81, false, '']]] && $rows && $keys && $nonces
+		return ($results[0] ?? null) === [true, [[83, true, ''], [85, false, ''], [81, false, '']]] && $rows && $keys && $nonces
 			&& ($results[2] ?? null) === [false, [[81, true, '']]] && $read
 			&& ($results[4] ?? null) === [false, []] && ($results[5] ?? null) === [false, []] && ($results[6] ?? null) === [false, []]
 			&& ($results[7] ?? null) === ''
-			&& str_contains($settings, '<h2>Shield: refused requests of signed-in users</h2>') && substr_count($settings, '>Stop blocking this here</button>') === 2
-			&& str_contains($editorsSection, '<h2>Shield: refused requests from your browser</h2>') && str_contains($editorsSection, '<form') === false;
+			&& str_contains($settings, '<h2>Shield: refused requests of signed-in users</h2><p class="description">' . $who . '</p>')
+			&& substr_count($settings, '>Stop blocking this here</button>') === 2 && str_contains($settings, $elsewhere)
+			&& str_contains($editorsSection, '<h2>Shield: refused requests from your browser</h2>') && str_contains($editorsSection, '<form') === false
+			&& str_contains($editorsSection, $who) === false;
 	}
 	
 	/**
 	 * RULE: only an administrator answers an offer, whatever capability the
-	 * rule names: the editor whose browser sent the request, holding
-	 * edit_posts as rule 81 names it, can neither stop nor dismiss it; an
-	 * administrator without that capability cannot stop it; the kernel
-	 * counts the rule's capability only for a caller who also may switch
-	 * plugins off (Adapter::answering()). The administrator holding both
-	 * stops it by the editor's session key. Falsify: ask the rule's
-	 * capability alone — the editor, or a script in the editor's browser,
-	 * stops the block.
+	 * rule names: the editor, holding edit_posts as rule 81 names it, can
+	 * neither stop nor dismiss the administrator's refusal; an administrator
+	 * without that capability cannot stop it; the kernel counts the rule's
+	 * capability only for a caller who also may switch plugins off
+	 * (Adapter::answering()). The administrator holding both stops it by the
+	 * session key of their other browser. Falsify: ask the rule's capability
+	 * alone — the editor, or a script in the editor's browser, stops the
+	 * block.
 	 */
 	public function onlyAnAdministratorAnswersWhateverTheRuleNames(): bool
 	{
@@ -222,7 +239,7 @@ class ShieldOffer extends Test
 			['op' => 'answering', 'capability' => 'manage_options'] + $this->admin(),
 			$this->press(true, $this->admin()),
 			['op' => 'state'],
-		], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]]);
+		], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]]);
 		
 		return $results === ['refused', 'refused', ['stepped' => [], 'offers' => [81]], 'refused', false, true, false, 'stepped', ['stepped' => [81], 'offers' => []]];
 	}
@@ -233,8 +250,10 @@ class ShieldOffer extends Test
 	 * button, that rule, that decision and that session's key, in this
 	 * user's own browser session, by an administrator the login cookie
 	 * signed in. Cheap extras besides, which a script on the site's own page
-	 * sends as well: Sec-Fetch-Site same-origin and Sec-Fetch-Mode navigate;
-	 * Sec-Fetch-User is not asked. A GET, a key that is no sha256, admin-ajax,
+	 * sends as well: Sec-Fetch-Site same-origin and Sec-Fetch-Mode navigate,
+	 * and for a step back Sec-Fetch-User ?1, without which nothing changes
+	 * and the user is told to press the button themselves; a dismiss does
+	 * not ask it. A GET, a key that is no sha256, admin-ajax,
 	 * a REST request, cron and a rule that is no number are no button's form
 	 * at all: ignored before the nonce is asked. A missing, wrong or other
 	 * button's, offer's or session key's nonce, a nonce of the administrator's
@@ -243,7 +262,8 @@ class ShieldOffer extends Test
 	 * nothing; a key no offer has finds nothing; the administrator's post
 	 * then stops the block, and a replay finds nothing.
 	 * Falsify: drop any one check — its request stops the block, or the
-	 * kernel answers it instead of the adapter.
+	 * kernel answers it instead of the adapter; drop Sec-Fetch-User — a
+	 * script's form.submit() without a click stops the block.
 	 */
 	public function theButtonsAnswerOnlyTheirOwnFormPostedFromTheSitesOwnPage(): bool
 	{
@@ -253,23 +273,26 @@ class ShieldOffer extends Test
 			$this->press(true, $admin, server: ['REQUEST_METHOD' => 'GET']),
 			$this->press(true, $admin, nonce: null),
 			$this->press(true, $admin, nonce: 'deadbeef00'),
-			$this->press(true, $admin, nonce: [Adapter::ACTION_STEP_BACK, 83, self::AT, self::key(self::EDITOR)]),
-			$this->press(true, $admin, nonce: [Adapter::ACTION_DISMISS, 81, self::AT, self::key(self::EDITOR)]),
+			$this->press(true, $admin, nonce: [Adapter::ACTION_STEP_BACK, 83, self::AT, self::key(self::ADMIN_OTHER)]),
+			$this->press(true, $admin, nonce: [Adapter::ACTION_DISMISS, 81, self::AT, self::key(self::ADMIN_OTHER)]),
 			$this->press(true, $admin, nonce: [Adapter::ACTION_STEP_BACK, 81, self::AT, self::key(self::ADMIN)]),
 			['nonce_as' => self::ADMIN_OTHER] + $this->press(true, $admin),
 			$this->press(true, $admin, server: ['HTTP_SEC_FETCH_SITE' => 'cross-site']),
 			$this->press(true, $admin, server: ['HTTP_SEC_FETCH_SITE' => null]),
 			$this->press(true, $admin, server: ['HTTP_SEC_FETCH_MODE' => 'cors']),
 			$this->press(true, $admin, server: ['HTTP_SEC_FETCH_MODE' => null]),
-			$this->press(true, $admin, post: ['action' => Adapter::ACTION_STEP_BACK, 'rule' => '81', 'at' => (string)self::AT, 'key' => 'X' . substr(self::key(self::EDITOR), 1)]),
+			$this->press(true, $admin, post: ['action' => Adapter::ACTION_STEP_BACK, 'rule' => '81', 'at' => (string)self::AT, 'key' => 'X' . substr(self::key(self::ADMIN_OTHER), 1)]),
 			$this->press(true, $admin, $stranger),
 			$this->press(true, $this->admin(proven: false)),
 			$this->press(true, $this->token(1, self::ADMIN_CAPS, self::ADMIN)),
 			$this->press(true, $this->admin(extra: ['doing_ajax' => true]), page: 'admin-ajax.php'),
 			$this->press(true, $this->admin(extra: ['serving_rest' => true])),
 			$this->press(true, $this->admin(extra: ['doing_cron' => true])),
-			$this->press(true, $admin, post: ['action' => Adapter::ACTION_STEP_BACK, 'rule' => 'x81', 'at' => (string)self::AT, 'key' => self::key(self::EDITOR)]),
+			$this->press(true, $admin, post: ['action' => Adapter::ACTION_STEP_BACK, 'rule' => 'x81', 'at' => (string)self::AT, 'key' => self::key(self::ADMIN_OTHER)]),
+			$this->press(true, $admin, server: ['HTTP_SEC_FETCH_USER' => null]),
+			$this->press(true, $admin, server: ['HTTP_SEC_FETCH_USER' => '?0']),
 			['op' => 'state'],
+			$this->press(false, $admin, server: ['HTTP_SEC_FETCH_USER' => null], rule: 83),
 			$this->press(true, $admin),
 			['op' => 'state'],
 			$this->press(true, $admin),
@@ -277,23 +300,27 @@ class ShieldOffer extends Test
 		$nonce = ['nonce', ''];
 		
 		return $results === ['ignored', $nonce, $nonce, $nonce, $nonce, $nonce, $nonce, 'refused', 'refused', 'refused', 'refused', 'ignored', 'gone', 'refused',
-			'refused', 'ignored', 'ignored', 'ignored', 'ignored', ['stepped' => [], 'offers' => [83, 81]], 'stepped', ['stepped' => [81], 'offers' => [83]], 'gone'];
+			'refused', 'ignored', 'ignored', 'ignored', 'ignored', 'unpressed', 'unpressed', ['stepped' => [], 'offers' => [83, 81]], 'dismissed', 'stepped',
+			['stepped' => [81], 'offers' => []], 'gone'];
 	}
 	
 	/**
 	 * RULE: a dismissed offer is gone: its step back button finds nothing
 	 * after, the record keeps no step back and the rule still refuses the
-	 * request, which keeps a new offer. Falsify: answer `dismissed` without
-	 * dropping the offer — the replayed step back stops the block.
+	 * request, which keeps a new offer. An administrator dismisses the
+	 * editor's refusal too, which has no step back. Falsify: answer
+	 * `dismissed` without dropping the offer — the replayed step back stops
+	 * the block.
 	 */
 	public function aDismissedOfferCannotBeConfirmedAfter(): bool
 	{
 		$admin = $this->admin();
+		$editor = self::key(self::EDITOR);
 		$results = $this->stage([
-			$this->press(false, $admin),
+			$this->press(false, $admin, $editor),
 			['op' => 'state'],
-			$this->press(true, $admin),
-			$this->press(false, $admin),
+			$this->press(true, $admin, $editor),
+			$this->press(false, $admin, $editor),
 			$this->refusal($this->session()),
 			['op' => 'state'],
 		], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]]);
@@ -313,16 +340,16 @@ class ShieldOffer extends Test
 	{
 		$admin = $this->admin();
 		$late = $this->stage([['op' => 'shown'] + $admin, $this->press(true, $admin), ['op' => 'state']],
-			[['rule' => 81, 'cookie' => self::EDITOR, 'age' => 3700]]);
+			[['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 3700]]);
 		$decided = $this->stage([
 			['op' => 'shown'] + $admin,
 			['op' => 'decide', 'rule' => 81, 'at' => self::AT + 5],
 			['op' => 'shown'] + $admin,
 			$this->press(true, $admin),
-			$this->press(true, $admin, post: ['action' => Adapter::ACTION_STEP_BACK, 'rule' => '81', 'at' => (string)(self::AT + 5), 'key' => self::key(self::EDITOR)],
-				nonce: [Adapter::ACTION_STEP_BACK, 81, self::AT + 5, self::key(self::EDITOR)]),
+			$this->press(true, $admin, post: ['action' => Adapter::ACTION_STEP_BACK, 'rule' => '81', 'at' => (string)(self::AT + 5), 'key' => self::key(self::ADMIN_OTHER)],
+				nonce: [Adapter::ACTION_STEP_BACK, 81, self::AT + 5, self::key(self::ADMIN_OTHER)]),
 			['op' => 'state'],
-		], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]]);
+		], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]]);
 		
 		// the record keeps an offer past its hour until its next write, where it does not hold
 		return $late === [[true, []], 'gone', ['stepped' => [], 'offers' => [81]]]
@@ -338,7 +365,7 @@ class ShieldOffer extends Test
 	public function xmlRpcAndTheCommandLineNeverAnswerAnOffer(): bool
 	{
 		$admin = $this->admin();
-		$seeds = [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]];
+		$seeds = [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]];
 		$answered = $this->stage([$this->press(true, $admin)], $seeds);
 		$xmlrpc = $this->stage([['define' => ['XMLRPC_REQUEST']] + $this->press(true, $admin), ['op' => 'state']], $seeds);
 		$cli = $this->stage([$this->press(true, $admin), ['op' => 'state']], $seeds, true);
@@ -354,17 +381,22 @@ class ShieldOffer extends Test
 	 * button saying "every site of this network", and stops it there; a
 	 * site's administrator who may not manage the network's plugins sees no
 	 * button and cannot stop it; on another site the Shield shows and
-	 * answers nothing. The outcome says it holds on every site. The editor
-	 * reads that a network administrator can stop it. The rule's capability
-	 * is asked on the site the path is under: an editor of the main site who
-	 * may only read the shop gets no button for a refusal there. With BASIC
-	 * coverage the settings page says a refusal on another site is never
-	 * offered. Falsify: ask activate_plugins on a network — a site's
-	 * administrator stops a block for every site; or ask the capability on
-	 * the main site — the shop's reader gets the button.
+	 * answers nothing. The outcome says it holds on every site. A site's
+	 * administrator's own refusal has no step back: the row says a network
+	 * administrator can stop it, as the editor reads of their own. Both
+	 * capabilities are asked on the site the path is under: a network
+	 * administrator who may only manage the network's plugins on the shop
+	 * gets no button for a refusal there. With BASIC coverage the settings
+	 * page says a refusal on another site is never offered. Falsify: ask
+	 * activate_plugins on a network — a site's administrator stops a block
+	 * for every site, or puts a button before the network administrator; or
+	 * ask the capability on the main site — the shop's refusal gets the
+	 * button.
 	 */
 	public function onANetworkANetworkAdministratorAnswersForEverySite(): bool
 	{
+		// the administrator a network administrator, on every site but where blog_caps says otherwise
+		$users = ['admin' => [1, 'admin@site.example', [...self::ADMIN_CAPS, 'manage_network_plugins'], 'Ada Admin', ['administrator']]] + self::USERS;
 		$network = $this->admin(['edit_posts', 'activate_plugins', 'manage_network_plugins'], extra: self::NETWORK);
 		$siteAdmin = $this->admin(extra: self::NETWORK);
 		$subsite = $this->admin(['edit_posts', 'activate_plugins', 'manage_network_plugins'], extra: ['main_site' => false, 'blog_id' => 2] + self::NETWORK);
@@ -378,13 +410,15 @@ class ShieldOffer extends Test
 			['op' => 'handle'] + $this->press(true, $network, server: ['HTTP_REFERER' => 'https://site.example/wp-admin/network/']),
 			['op' => 'notice'] + $network,
 			['op' => 'state'],
-		], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60, 'path' => '/shop/wp-admin/post.php']]);
+		], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60, 'path' => '/shop/wp-admin/post.php']], users: $users);
 		$notice = (string)($results[1] ?? '');
 		$editor = $this->stage([['op' => 'notice'] + $this->session(extra: self::NETWORK)], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]]);
-		// on the shop the editor holds read alone
-		$shop = $this->stage([['op' => 'notice'] + $this->admin(['edit_posts', 'activate_plugins', 'manage_network_plugins'], extra: ['blog_caps' => [2 => ["o'brien" => ['read']]]]
-			+ self::NETWORK)], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60, 'path' => '/shop/wp-admin/post.php'],
-			['rule' => 83, 'cookie' => self::OTHER, 'age' => 30, 'path' => '/wp-admin/post.php']]);
+		// a site's administrator: activate_plugins, not the network's plugins
+		$siteAdmins = $this->stage([['op' => 'notice'] + $network], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]]);
+		// on the shop the network administrator may manage the network's plugins alone
+		$shop = $this->stage([['op' => 'notice'] + $this->admin(['edit_posts', 'activate_plugins', 'manage_network_plugins'], extra: ['blog_caps' => [2 => ['admin' => ['manage_network_plugins']]]]
+			+ self::NETWORK)], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60, 'path' => '/shop/wp-admin/post.php'],
+			['rule' => 83, 'cookie' => self::ADMIN_OTHER, 'age' => 30, 'path' => '/wp-admin/post.php']], users: $users);
 		$shopRows = explode('<div class="ovos-codesafe-shield-offer">', (string)($shop[0] ?? ''));
 		$rows = $this->stage([['op' => 'coverage'] + $network, ['op' => 'coverage'] + $this->admin()]);
 		$basic = 'On this network, a request refused on a site other than the main one is never offered to stop: with BASIC coverage only the main site keeps such offers.';
@@ -396,9 +430,11 @@ class ShieldOffer extends Test
 		
 		return ($results[0] ?? null) === [true, [[81, false, 'site.example/shop/']]]
 			&& str_contains($notice, '“<bdi>GET /shop/wp-admin/post.php</bdi>”') && str_contains($notice, ' · on site.example/shop/</p>')
-			&& str_contains((string)($editor[0] ?? ''), 'codesafe&#039;s Shield refused this request from your browser. A network administrator can stop this block if it was your own work.')
-			&& count($shopRows) === 3 && str_contains($shopRows[1], '<p>Not offered to stop: o&#039;brien does not hold edit_posts, which this rule asks of whoever sent the request.</p>')
-			&& str_contains($shopRows[1], '<form') === false && substr_count($shopRows[2], '<form') === 2 && $coverage
+			&& str_contains((string)($editor[0] ?? ''), 'codesafe&#039;s Shield refused this request from your browser. If it was your own work, the block can be stopped in codesafe, or by a network administrator who sends the same request from their own browser.')
+			&& str_contains((string)($siteAdmins[0] ?? ''), '<p>Not offered to stop: admin may not switch plugins off on this network. The block can be stopped in codesafe, or here by a network administrator who sends the same request from their own browser.</p>')
+			&& substr_count((string)($siteAdmins[0] ?? ''), '<form') === 1 && str_contains((string)($siteAdmins[0] ?? ''), 'Stop blocking') === false
+			&& count($shopRows) === 3 && str_contains($shopRows[1], '<p>Not offered to stop: admin does not hold edit_posts, which this rule asks of whoever sent the request.</p>')
+			&& substr_count($shopRows[1], '<form') === 1 && substr_count($shopRows[2], '<form') === 2 && $coverage
 			&& str_contains($notice, 'the request then goes through on every site of this network for everyone, visitors who are not signed in included')
 			&& str_contains($notice, '>Stop blocking this on every site</button>')
 			&& ($results[2] ?? null) === [false, []] && ($results[3] ?? null) === 'refused' && ($results[4] ?? null) === '' && ($results[5] ?? null) === 'refused'
@@ -555,7 +591,7 @@ class ShieldOffer extends Test
 		return str_contains($notice, '<p>Request, as the browser sent it: “<bdi>POST /' . str_repeat('p', 119) . '…</bdi>” · with a query · with a form body · the rule read query:action, body:&lt;x&gt;</p>'
 			. '<p>Sent from, as the browser sent it: “<bdi>/wp-admin/&lt;b&gt;edit&lt;/b&gt;.php</bdi>”</p>')
 			&& str_contains($notice, '<p>Request, as the browser sent it: “<bdi>GET ' . $exact . '</bdi>”</p>')
-			&& preg_match('~<p>Refused for <bdi>Pat O&#039;Brien</bdi> \(<bdi>o&#039;brien</bdi>, Editor\) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} · rule 81 · CVE-2026-0001 · &lt;b&gt;F-1&lt;/b&gt;</p>~', $notice) === 1
+			&& preg_match('~<p>Refused for <bdi>o&#039;brien</bdi> \(<bdi>Pat O&#039;Brien</bdi>, Editor\) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} · rule 81 · CVE-2026-0001 · &lt;b&gt;F-1&lt;/b&gt;</p>~', $notice) === 1
 			&& str_contains($notice, '<b>') === false && str_contains($notice, '<x>') === false
 			&& str_contains((string)($real[1] ?? ''), '<p>Request, as the browser sent it: “<bdi>GET /</bdi>” · with a query · the rule read query:action</p>'
 				. '<p>Sent from, as the browser sent it: “<bdi>/wp-admin/edit.php</bdi>”</p>');
@@ -601,7 +637,8 @@ class ShieldOffer extends Test
 	 * outcome for the user who pressed it, for the next admin page alone,
 	 * which says it once in plain words: stopped for everyone here, visitors
 	 * who are not signed in included, until codesafe sets the rule again;
-	 * dismissed; the offer gone; or nothing changed. Never from the query: a
+	 * dismissed; the offer gone; nothing changed; or nothing changed until a
+	 * person presses the button. Never from the query: a
 	 * link naming an outcome says nothing, nor does a stored word the
 	 * plugin does not know, nor another user's outcome; a request that is no
 	 * button's form keeps no outcome, so it never hides the one before. With
@@ -615,6 +652,8 @@ class ShieldOffer extends Test
 		$admin = $this->admin();
 		$back = 'https://site.example/wp-admin/edit.php?post_type=page';
 		$results = $this->stage([
+			['op' => 'handle'] + $this->press(true, $admin, server: ['HTTP_REFERER' => $back, 'HTTP_SEC_FETCH_USER' => null]),
+			['op' => 'notice'] + $admin,
 			['op' => 'handle'] + $this->press(true, $admin, server: ['HTTP_REFERER' => $back]),
 			['op' => 'handle'] + $this->press(false, $admin, server: ['REQUEST_METHOD' => 'GET']),
 			['op' => 'notice'] + $this->session(),
@@ -626,14 +665,17 @@ class ShieldOffer extends Test
 			['op' => 'notice', 'wp' => ['transients' => [Adapter::OUTCOME . '1' => '<b>x</b>']]] + $admin,
 			['op' => 'handle'] + $this->press(false, $this->session()),
 			['op' => 'notice'] + $this->session(),
-		], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]]);
+		], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]]);
 		$said = static fn(int $at, string $words): bool => str_contains((string)($results[$at] ?? ''), $words);
 		
-		return ($results[0] ?? null) === ['redirect', $back] && ($results[1] ?? null) === ['redirect', 'https://site.example/wp-admin/'] && ($results[2] ?? null) === ''
-			&& $said(3, 'The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns when codesafe sets the rule again.')
-			&& ($results[4] ?? null) === '' && ($results[5] ?? null) === ''
-			&& $said(7, 'That refusal is no longer offered') && ($results[8] ?? null) === ''
-			&& $said(10, 'Nothing was changed: only an administrator who may switch plugins off here can answer a refusal');
+		return ($results[0] ?? null) === ['redirect', $back]
+			&& $said(1, 'Nothing was changed: your browser did not say a person pressed the button. To stop that block, press its button yourself. The Shield keeps blocking it.')
+			&& str_contains((string)($results[1] ?? ''), '>Stop blocking this here</button>')
+			&& ($results[2] ?? null) === ['redirect', $back] && ($results[3] ?? null) === ['redirect', 'https://site.example/wp-admin/'] && ($results[4] ?? null) === ''
+			&& $said(5, 'The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns when codesafe sets the rule again.')
+			&& ($results[6] ?? null) === '' && ($results[7] ?? null) === ''
+			&& $said(9, 'That refusal is no longer offered') && ($results[10] ?? null) === ''
+			&& $said(12, 'Nothing was changed: only an administrator who may switch plugins off here can answer a refusal');
 	}
 	
 	/**
@@ -664,7 +706,7 @@ class ShieldOffer extends Test
 			&& Adapter::backTo('http://localhost/wp-admin/x', $local) === $local
 			&& Adapter::backTo('http://localhost:80/wp-admin/x', 'http://localhost/wp-admin/') === 'http://localhost:80/wp-admin/x';
 		$results = $this->stage([['op' => 'handle'] + $this->press(true, $this->admin(), server: ['HTTP_REFERER' => 'https://site.example:8443/wp-admin/'])],
-			[['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]]);
+			[['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]]);
 		
 		return $pure && $results === [['redirect', 'https://site.example/wp-admin/']];
 	}
@@ -674,8 +716,9 @@ class ShieldOffer extends Test
 	 * browser sent it: WordPress slashes the cookies after plugins_loaded,
 	 * and a name with a quote gives another token slashed than the early
 	 * stages gave it. The notice and the settings page show the editor their
-	 * own refusal and the administrator's press goes through the handler
-	 * alike; the token the slashed cookie gives is another. Falsify: hand the
+	 * own refusal and the administrator's press of their other session's
+	 * goes through the handler alike; the token the slashed cookie gives is
+	 * another. Falsify: hand the
 	 * notice or the settings page $_COOKIE as WordPress slashed it — the
 	 * editor's refusal is shown to nobody.
 	 */
@@ -688,14 +731,14 @@ class ShieldOffer extends Test
 			['op' => 'who'] + $editor,
 			['op' => 'who'] + $this->session(),
 			['op' => 'settings'] + $editor,
-			['op' => 'handle', 'slashed' => true] + $this->press(true, $this->admin(), server: ['HTTP_REFERER' => '/wp-admin/']),
+			['op' => 'handle', 'slashed' => true] + $this->press(true, $this->admin(), server: ['HTTP_REFERER' => '/wp-admin/'], rule: 83),
 			['op' => 'state'],
-		], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]]);
+		], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60], ['rule' => 83, 'cookie' => self::ADMIN_OTHER, 'age' => 30]]);
 		
 		return str_contains((string)($results[0] ?? ''), 'codesafe&#039;s Shield refused this request from your browser.') && ($results[1] ?? null) === [false, []]
 			&& is_string($results[2] ?? null) && is_string($results[3] ?? null) && $results[2] !== $results[3]
 			&& str_contains((string)($results[4] ?? ''), 'codesafe&#039;s Shield refused this request from your browser.')
-			&& ($results[5] ?? null) === ['redirect', '/wp-admin/'] && ($results[6] ?? null) === ['stepped' => [81], 'offers' => []];
+			&& ($results[5] ?? null) === ['redirect', '/wp-admin/'] && ($results[6] ?? null) === ['stepped' => [83], 'offers' => [81]];
 	}
 	
 	/**
@@ -760,11 +803,13 @@ class ShieldOffer extends Test
 	 * RULE: a refusal someone else makes the editor's browser send creates
 	 * at most a notice, never a step back: a page elsewhere that sends it
 	 * keeps no offer at all; one sent from the site's own page keeps an
-	 * offer, which the editor's own browser cannot answer, and a forged post
-	 * of the administrator's button — from elsewhere, or without the nonce
-	 * the attacker cannot read — changes nothing, the rule still refusing
-	 * the request. Falsify: drop the nonce or the Sec-Fetch-Site check — the
-	 * forged post stops the block.
+	 * offer, which the editor's own browser cannot answer, a forged post of
+	 * the administrator's button — from elsewhere, or without the nonce the
+	 * attacker cannot read — changes nothing, and neither does the
+	 * administrator's own post of a step back the row never offered, the
+	 * rule still refusing the request. Falsify: drop the nonce or the
+	 * Sec-Fetch-Site check — the forged post stops the block; or let the
+	 * editor's refusal be stepped back — the administrator's press opens it.
 	 */
 	public function aRefusalAnAttackerInducesLeavesANoticeNeverAStepBack(): bool
 	{
@@ -772,32 +817,37 @@ class ShieldOffer extends Test
 		$admin = $this->admin();
 		$vouched = [['cookie' => self::EDITOR, 'age' => 600]];
 		$elsewhere = $this->stage([$this->refusal($editor, 'cross-site'), ['op' => 'state']], vouched: $vouched);
+		$key = self::key(self::EDITOR);
 		$onSite = $this->stage([
 			$this->refusal($editor),
-			$this->press(true, $editor),
-			$this->press(true, $admin, nonce: null, server: ['HTTP_SEC_FETCH_SITE' => 'cross-site']),
-			$this->press(true, $admin, nonce: null),
-			$this->press(true, $admin, server: ['HTTP_SEC_FETCH_SITE' => 'cross-site']),
+			$this->press(true, $editor, $key),
+			$this->press(true, $admin, $key, nonce: null, server: ['HTTP_SEC_FETCH_SITE' => 'cross-site']),
+			$this->press(true, $admin, $key, nonce: null),
+			$this->press(true, $admin, $key, server: ['HTTP_SEC_FETCH_SITE' => 'cross-site']),
+			$this->press(true, $admin, $key),
 			['op' => 'state'],
 			$this->refusal($editor),
 		], vouched: $vouched);
 		
 		return $elsewhere === [['died', '403'], ['stepped' => [], 'offers' => []]]
-			&& $onSite === [['died', '403'], 'refused', ['nonce', ''], ['nonce', ''], 'refused', ['stepped' => [], 'offers' => [81]], ['died', '403']];
+			&& $onSite === [['died', '403'], 'refused', ['nonce', ''], ['nonce', ''], 'refused', 'refused', ['stepped' => [], 'offers' => [81]], ['died', '403']];
 	}
 	
 	/**
 	 * RULE: a row names whose refusal it is, and shows its buttons only while
-	 * that user could have meant it: the user is still there, the session
-	 * WordPress signed them in with still holds, and they hold the capability
-	 * the rule names. Otherwise the row says why and has no button, and a
-	 * press of its step back changes nothing: a refusal of a rule that names
-	 * manage_options sent by the editor, who holds edit_posts alone; one of a
-	 * session that ended; one of a session WordPress no longer knows. The
-	 * administrator's step back of the editor's own refusal of rule 81 goes
-	 * through. Falsify: drop any one of the three checks, from the row or
-	 * from the press — its row shows the button, or its press stops the
-	 * block.
+	 * that user could have meant it and could have switched the plugin off
+	 * themselves: the user is still there, the session WordPress signed them
+	 * in with still holds, they may switch plugins off on the site and they
+	 * hold the capability the rule names. Otherwise the row says why and has
+	 * Dismiss alone, and a press of its step back changes nothing: a
+	 * refusal of a rule that names manage_options sent by the administrator's
+	 * other browser, the administrator holding edit_posts and
+	 * activate_plugins alone; one of a session that ended; one of a session
+	 * WordPress no longer knows; the editor's, who may not switch plugins
+	 * off. The administrator's step back of their other browser's refusal of
+	 * rule 85 goes through. Falsify: drop any one of the four checks, from
+	 * the row or from the press — its row shows the button, or its press
+	 * stops the block.
 	 */
 	public function aRowShowsItsButtonsOnlyWhileItsUserCouldHaveMeantIt(): bool
 	{
@@ -809,31 +859,38 @@ class ShieldOffer extends Test
 			$this->press(true, $admin, rule: 84),
 			$this->press(true, $admin, self::key(self::OTHER), rule: 83),
 			$this->press(true, $admin, self::key(self::STRANGER)),
+			$this->press(true, $admin, self::key(self::EDITOR)),
 			['op' => 'notice'] + $this->session(),
-			$this->press(true, $admin),
+			$this->press(true, $admin, rule: 85),
 			['op' => 'state'],
-		], [['rule' => 84, 'cookie' => self::EDITOR, 'age' => 300], ['rule' => 83, 'cookie' => self::OTHER, 'age' => 240],
-			['rule' => 81, 'cookie' => self::STRANGER, 'age' => 180], ['rule' => 81, 'cookie' => self::EDITOR, 'age' => 120]]);
+		], [['rule' => 84, 'cookie' => self::ADMIN_OTHER, 'age' => 300], ['rule' => 83, 'cookie' => self::OTHER, 'age' => 240],
+			['rule' => 81, 'cookie' => self::STRANGER, 'age' => 180], ['rule' => 81, 'cookie' => self::EDITOR, 'age' => 150],
+			['rule' => 85, 'cookie' => self::ADMIN_OTHER, 'age' => 120]]);
 		$rows = static fn(mixed $view): array => array_slice(explode('<div class="ovos-codesafe-shield-offer">', (string)$view), 1);
-		$named = '<p>Refused for <bdi>Pat O&#039;Brien</bdi> (<bdi>o&#039;brien</bdi>, Editor) · ';
-		$held = static fn(string $row, string $why): bool => str_contains($row, '<p>' . $why . '</p></div>') && str_contains($row, '<form') === false;
-		// the editor's three rows first, then the one of the session no one is known for
-		$expected = static fn(array $rows): bool => str_contains($rows[0] ?? '', $named) && str_contains($rows[0], ' · rule 84</p>')
-			&& $held($rows[0], 'Not offered to stop: o&#039;brien does not hold manage_options, which this rule asks of whoever sent the request.')
-			&& str_contains($rows[1] ?? '', $named) && str_contains($rows[1], ' · rule 83</p>')
-			&& $held($rows[1], 'Not offered to stop: the session that sent it has ended, signed out or its login expired.')
-			&& str_contains($rows[2] ?? '', $named) && str_contains($rows[2], ' · rule 81 · ') && substr_count($rows[2], '<form') === 2;
+		$administrator = '<p>Refused for <bdi>admin</bdi> (<bdi>Ada Admin</bdi>, Administrator) · ';
+		$editor = '<p>Refused for <bdi>o&#039;brien</bdi> (<bdi>Pat O&#039;Brien</bdi>, Editor) · ';
+		// why, then Dismiss alone
+		$held = static fn(string $row, string $why): bool => str_contains($row, '<p>' . $why . '</p><div><form') && substr_count($row, '<form') === 1
+			&& str_contains($row, '>Dismiss</button>') && str_contains($row, 'Stop blocking') === false;
+		// by user, each in the order of their oldest: the administrator's two rows, the editor's two, the one no one is known for
+		$expected = static fn(array $rows): bool => str_contains($rows[0] ?? '', $administrator) && str_contains($rows[0], ' · rule 84</p>')
+			&& $held($rows[0], 'Not offered to stop: admin does not hold manage_options, which this rule asks of whoever sent the request.')
+			&& str_contains($rows[1] ?? '', $administrator) && str_contains($rows[1], ' · rule 85</p>') && substr_count($rows[1], '<form') === 2
+			&& str_contains($rows[2] ?? '', $editor) && str_contains($rows[2], ' · rule 83</p>')
+			&& $held($rows[2], 'Not offered to stop: the session that sent it has ended, signed out or its login expired.');
 		$notice = $rows($results[1] ?? '');
 		$settings = $rows($results[2] ?? '');
-		$own = $rows($results[6] ?? '');
+		$own = $rows($results[7] ?? '');
 		
-		return $expected($notice) && count($notice) === 3 && str_contains($notice[2], '<p>and 1 more: see ')
-			&& $expected($settings) && count($settings) === 4 && str_contains($settings[3], '<p>Refused for a signed-in session WordPress no longer knows · ')
-			&& $held($settings[3], 'Not offered to stop: WordPress no longer knows the signed-in session that sent it.')
-			&& ($results[3] ?? null) === 'refused' && ($results[4] ?? null) === 'refused' && ($results[5] ?? null) === 'refused'
-			// the editor's own rows: an administrator can stop rule 81's, no one rule 84's
-			&& count($own) === 2 && str_contains($own[0], 'can stop this block') === false && str_contains($own[1], 'An administrator of this site can stop this block')
-			&& ($results[7] ?? null) === 'stepped' && ($results[8] ?? null) === ['stepped' => [81], 'offers' => [84, 83]];
+		return $expected($notice) && count($notice) === 3 && str_contains($notice[2], '<p>and 2 more: see ')
+			&& $expected($settings) && count($settings) === 5 && str_contains($settings[3], $editor) && str_contains($settings[3], ' · rule 81 · ')
+			&& $held($settings[3], 'Not offered to stop: o&#039;brien may not switch plugins off on this site. The block can be stopped in codesafe, or here by an administrator who sends the same request from their own browser.')
+			&& str_contains($settings[4], '<p>Refused for a signed-in session WordPress no longer knows · ')
+			&& $held($settings[4], 'Not offered to stop: WordPress no longer knows the signed-in session that sent it.')
+			&& array_slice($results, 3, 4) === ['refused', 'refused', 'refused', 'refused']
+			// the editor's own row: codesafe, or an administrator who sends it again, can stop it
+			&& count($own) === 1 && str_contains($own[0], 'If it was your own work, the block can be stopped in codesafe')
+			&& ($results[8] ?? null) === 'stepped' && ($results[9] ?? null) === ['stepped' => [85], 'offers' => [84, 83, 81, 81]];
 	}
 	
 	/**
@@ -841,8 +898,11 @@ class ShieldOffer extends Test
 	 * every session of a user whose new role may no longer edit posts are no
 	 * longer vouched for: the record drops them with every offer they kept,
 	 * and the plugin forgets whose they were. A role that still may edit
-	 * posts keeps them. Falsify: leave the vouch at sign-out, deletion or a
-	 * lost role — the session's refusals stay offered until the vouch lapses.
+	 * posts keeps them. A user who lost edit_posts by a route no hook tells
+	 * of loses every session's vouch at the next page they open. Falsify:
+	 * leave the vouch at sign-out, deletion or a lost role, or for a
+	 * capability taken by another route — the session's refusals stay
+	 * offered until the vouch lapses.
 	 */
 	public function aSessionSignedOutDeletedOrDemotedIsVouchedForNoLonger(): bool
 	{
@@ -864,18 +924,27 @@ class ShieldOffer extends Test
 			['op' => 'sessions'],
 			['op' => 'state'],
 		], $seeds);
+		// the editor's edit_posts taken without a role's hook: their next page
+		$taken = ["o'brien" => [7, 'pat@site.example', ['read'], "Pat O'Brien", ['editor']]] + self::USERS;
+		$elsewhere = $this->stage([
+			['op' => 'load', 'server' => ['REQUEST_URI' => '/wp-admin/profile.php']] + $this->session(['read'], extra: ['users' => $taken]),
+			['op' => 'sessions'],
+			['op' => 'state'],
+			['op' => 'vouched'] + $this->session(cookie: self::OTHER),
+		], $seeds);
 		
 		return $signedOut === [[7, 7, 1], null, [7, 1], ['stepped' => [], 'offers' => [83, 83]], [2, false], [2, true]]
 			&& $gone === [null, [1], ['stepped' => [], 'offers' => [83]], [1, false]]
-			&& $demoted === [null, [7, 7, 1], null, [1], ['stepped' => [], 'offers' => [83]]];
+			&& $demoted === [null, [7, 7, 1], null, [1], ['stepped' => [], 'offers' => [83]]]
+			&& $elsewhere === [null, [1], ['stepped' => [], 'offers' => [83]], [1, false]];
 	}
 	
 	/**
 	 * RULE: the plugin notes whose session it vouches for when it vouches,
 	 * written once a VOUCH_AGAIN: a user who may edit posts, signed in by the
 	 * login cookie; a subscriber's session is not noted. Falsify: note no
-	 * one — every row names a session WordPress no longer knows and offers
-	 * no button; or write it on every page.
+	 * one — every row names a session WordPress no longer knows; or write it
+	 * on every page.
 	 */
 	public function theVouchNotesWhoseSessionItIs(): bool
 	{
@@ -884,7 +953,7 @@ class ShieldOffer extends Test
 			['op' => 'load'] + $page + $this->session(['read'], cookie: self::OTHER, user: 9),
 			['op' => 'sessions'],
 			['op' => 'load'] + $page + $this->session(),
-			['op' => 'load'] + $page + $this->session(),
+			['op' => 'load', 'fresh' => true] + $page + $this->session(),
 			['op' => 'sessions'],
 			$this->refusal($this->session()),
 			['op' => 'notice'] + $this->admin(),
@@ -896,7 +965,8 @@ class ShieldOffer extends Test
 		
 		// two pages, one write: the session is noted once a VOUCH_AGAIN
 		return array_slice($results, 0, 6) === [null, [], null, null, [7], ['died', '403']] && $writes === 1
-			&& str_contains($notice, '<p>Refused for <bdi>Pat O&#039;Brien</bdi> (<bdi>o&#039;brien</bdi>, Editor) · ') && substr_count($notice, '<form') === 2
+			&& str_contains($notice, '<p>Refused for <bdi>o&#039;brien</bdi> (<bdi>Pat O&#039;Brien</bdi>, Editor) · ')
+			&& str_contains($notice, 'Not offered to stop: o&#039;brien may not switch plugins off on this site.')
 			&& $network === [null, [7]];
 	}
 	
@@ -1003,7 +1073,7 @@ class ShieldOffer extends Test
 	public function noRowHasAButtonWhereTheShieldIsPinnedOn(): bool
 	{
 		$admin = $this->admin();
-		$seeds = [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]];
+		$seeds = [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60], ['rule' => 83, 'cookie' => self::EDITOR, 'age' => 30]];
 		$listed = ['listed' => false];
 		$unlisted = $this->stage([
 			['op' => 'notice'] + $this->admin(extra: $listed),
@@ -1016,11 +1086,13 @@ class ShieldOffer extends Test
 			$this->press(true, $admin),
 			['op' => 'state'],
 		], $seeds);
-		$kept = ['stepped' => [], 'offers' => [81]];
-		$why = static fn(mixed $view, string $words): bool => str_contains((string)$view, '<p>' . $words . '</p></div>') && str_contains((string)$view, '<form') === false;
+		$kept = ['stepped' => [], 'offers' => [81, 83]];
+		// each row says why, with Dismiss alone
+		$why = static fn(mixed $view, string $words): bool => substr_count((string)$view, '<p>' . $words . '</p><div><form') === 2
+			&& substr_count((string)$view, '<form') === 2 && str_contains((string)$view, 'Stop blocking') === false;
 		
 		return $why($unlisted[0] ?? '', 'Not offered to stop: this plugin is not switched on in the plugins list, a must-use plugin or this site&#039;s configuration loads it, so it cannot be switched off here. Change it there.')
-			&& ($unlisted[1] ?? null) === 'refused' && str_contains((string)($unlisted[2] ?? ''), 'can stop this block') === false
+			&& ($unlisted[1] ?? null) === 'refused' && str_contains((string)($unlisted[2] ?? ''), 'can be stopped') === false
 			&& str_contains((string)($unlisted[2] ?? ''), 'refused this request from your browser') && ($unlisted[3] ?? null) === $kept
 			&& $why($constant[0] ?? '', 'Not offered to stop: this site&#039;s configuration pins the Shield on. Change it there.')
 			&& ($constant[1] ?? null) === 'refused' && ($constant[2] ?? null) === $kept;
@@ -1044,7 +1116,7 @@ class ShieldOffer extends Test
 			['rule' => 83, 'cookie' => self::ADMIN, 'age' => 200], ['rule' => 83, 'cookie' => self::ADMIN_OTHER, 'age' => 150],
 			['rule' => 81, 'cookie' => self::ADMIN, 'age' => 100],
 		]);
-		$folded = '<details class="ovos-codesafe-shield-offers"><summary>4 refusals for <bdi>Pat O&#039;Brien</bdi> (<bdi>o&#039;brien</bdi>, Editor) in the last hour</summary>';
+		$folded = '<details class="ovos-codesafe-shield-offers"><summary>4 refusals for <bdi>o&#039;brien</bdi> (<bdi>Pat O&#039;Brien</bdi>, Editor) in the last hour</summary>';
 		$notice = (string)($results[0] ?? '');
 		$settings = (string)($results[1] ?? '');
 		$inside = static fn(string $view): int => substr_count((string)preg_replace('~^.*?<details[^>]*>(.*?)</details>.*$~s', '$1', $view), '<div class="ovos-codesafe-shield-offer">');
@@ -1054,6 +1126,158 @@ class ShieldOffer extends Test
 			&& str_contains($notice, '<p>and 1 more: see <a href="https://site.example/wp-admin/options-general.php?page=ovos-codesafe">Settings → ovos codesafe</a></p>')
 			&& substr_count($settings, $folded) === 1 && $inside($settings) === 4 && substr_count($settings, '<div class="ovos-codesafe-shield-offer">') === 7
 			&& str_contains($settings, 'more: see') === false;
+	}
+	
+	/**
+	 * RULE: a row names its user login first, then the display name — which
+	 * a user chooses for themselves — as written, an entity shown as its
+	 * characters, cut after 120 characters as the path is, then the role, in
+	 * the notice and on the settings page alike. Falsify: print the name with
+	 * esc_html(), which leaves an entity as it is — a right-to-left mark in a
+	 * nickname turns the line around; leave it whole — a long name reads as
+	 * "Site Administrator" and pushes the login out of sight; or cut it by
+	 * bytes — a name in another script ends in half a character.
+	 */
+	public function aRowNamesItsUserByLoginThenTheirNameAsWrittenAndCut(): bool
+	{
+		$users = ["o'brien" => [7, 'pat@site.example', ['edit_posts'], 'Site Administrator&rlm;&#x202e;' . str_repeat('ñ', 150), ['editor']]] + self::USERS;
+		$results = $this->stage([['op' => 'notice'] + $this->admin(), ['op' => 'settings'] + $this->admin()], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]],
+			users: $users);
+		// 120 characters: the name's 31 before the ñ's
+		$named = '<p>Refused for <bdi>o&#039;brien</bdi> (<bdi>Site Administrator&amp;rlm;&amp;#x202e;' . str_repeat('ñ', 89) . '…</bdi>, Editor) · ';
+		$shown = [];
+		foreach($results as $view)
+		{
+			$shown[] = str_contains((string)$view, $named) && str_contains((string)$view, '&rlm;') === false && str_contains((string)$view, '&#x202e;') === false;
+		}
+		
+		return $shown === [true, true];
+	}
+	
+	/**
+	 * RULE: one user's browser sessions are vouched for three at a time: a
+	 * fourth's vouch withdraws the oldest of the others — the one whose
+	 * vouch lapses first — with its offers. A contributor who signs in twenty
+	 * times and sends a refused request from each keeps three offers, and an
+	 * editor's refusal still keeps its own. Beside a kernel that cannot take
+	 * a vouch back, the fourth is vouched for all the same, and the plugin
+	 * forgets the oldest. Falsify: vouch for every session — the
+	 * contributor's twenty offers fill the record and the editor's refusal
+	 * keeps none; keep four; withdraw the newest — the session about to lapse
+	 * stays and a fresh one goes; or ask a kernel without unvouch() to take
+	 * one back — the fourth sign-in is never vouched for.
+	 */
+	public function oneAccountsManySignInsNeverCrowdOutAnotherUsersOffer(): bool
+	{
+		$page = ['server' => ['REQUEST_URI' => '/wp-admin/edit.php']];
+		$users = self::USERS + ['mallory' => [11, 'mal@site.example', ['edit_posts'], 'Mal Lory', ['contributor']]];
+		$owners = [self::EDITOR => 7];
+		$cookies = [];
+		$contributor = [];
+		$loads = [];
+		$refusals = [];
+		for($i = 0; $i < 20; $i++)
+		{
+			$cookie = 'mallory|1999999999|' . str_pad((string)$i, 43, 'm', STR_PAD_LEFT) . '|hmac';
+			$cookies[] = $cookie;
+			$owners[$cookie] = 11;
+			$contributor[$i] = $this->session(cookie: $cookie, user: 11);
+			// each sign-in a request of its own
+			$loads[] = ['op' => 'load', 'fresh' => true] + $page + $contributor[$i];
+			$refusals[] = $this->refusal($contributor[$i]);
+		}
+		$results = $this->stage([...$loads, ['op' => 'sessions'], ['op' => 'vouched'] + $contributor[16], ['op' => 'vouched'] + $contributor[17], ...$refusals,
+			$this->refusal($this->session()), ['op' => 'state'], ['op' => 'vouched'] + $this->session()], vouched: [['cookie' => self::EDITOR, 'age' => 600]],
+			users: $users, owners: $owners);
+		$older = $this->stage([...array_slice($loads, 0, 4), ['op' => 'sessions'], ['op' => 'vouched'] + $contributor[3]], users: $users, owners: $owners,
+			without: ['unvouch']);
+		// three sessions noted out of their order, the second the soonest to lapse: the fourth sign-in withdraws that one
+		$lapsing = $this->stage([$loads[3], ['op' => 'vouched'] + $contributor[1], ['op' => 'vouched'] + $contributor[0], ['op' => 'vouched'] + $contributor[2],
+			['op' => 'vouched'] + $contributor[3]], vouched: array_map(static fn(string $cookie): array => ['cookie' => $cookie, 'age' => 600], array_slice($cookies, 0, 3)),
+			users: $users, owners: $owners, noted: [[$cookies[0], 11, 300], [$cookies[1], 11, 100], [$cookies[2], 11, 200]]);
+		
+		return array_slice($results, 20, 3) === [[11, 11, 11, 7], [4, false], [4, true]]
+			&& array_slice($results, 23, 21) === array_fill(0, 21, ['died', '403'])
+			&& array_slice($results, 44) === [['stepped' => [], 'offers' => [81, 81, 81, 81]], [4, true]]
+			&& $older === [null, null, null, null, [11, 11, 11], [4, true]]
+			&& $lapsing === [null, [3, false], [3, true], [3, true], [3, true]];
+	}
+	
+	/**
+	 * RULE: a vouch the store did not take is not asked again for an hour,
+	 * from the next request on too, where no APCu keeps the kernel's word:
+	 * while another process holds the record's lock the editor's page
+	 * vouches nothing; with the lock free, a new request still asks nothing;
+	 * once the transient lapses, the next page vouches. Falsify: keep the
+	 * failure for the request alone — every page of every editor waits for
+	 * the lock again and logs it.
+	 */
+	public function aVouchTheStoreDidNotTakeIsNotAskedAgainWithinTheHour(): bool
+	{
+		$page = ['server' => ['REQUEST_URI' => '/wp-admin/edit.php']];
+		$editor = $this->session();
+		$results = $this->stage([
+			['op' => 'hold'],
+			['op' => 'load'] + $page + $editor,
+			['op' => 'release'],
+			['op' => 'load', 'fresh' => true] + $page + $editor,
+			['op' => 'vouched'] + $editor,
+			['op' => 'load', 'fresh' => true] + $page + $this->session(extra: ['transients' => []]),
+			['op' => 'vouched'] + $editor,
+		]);
+		
+		return $results === [true, null, true, null, [0, false], null, [1, true]];
+	}
+	
+	/**
+	 * RULE: the sessions option is read only where it is needed: an offer
+	 * shown or pressed, a session about to be vouched for anew, a user
+	 * without edit_posts whose session the record still vouches for — never
+	 * for an admin page without an offer, a page of a session vouched for
+	 * within the hour, or a subscriber's page. Falsify: read it before an
+	 * offer is known, or note the session on every page.
+	 */
+	public function theSessionsOptionIsReadOnlyWhereItIsNeeded(): bool
+	{
+		$page = ['server' => ['REQUEST_URI' => '/wp-admin/edit.php']];
+		$results = $this->stage([
+			['op' => 'notice'] + $this->admin(),
+			['op' => 'reads'],
+			['op' => 'load'] + $page + $this->session(['read'], cookie: self::OTHER, user: 9),
+			['op' => 'reads'],
+			['op' => 'load', 'fresh' => true] + $page + $this->session(),
+			['op' => 'reads'],
+			['op' => 'load', 'fresh' => true] + $page + $this->session(),
+			['op' => 'reads'],
+			$this->refusal($this->session()),
+			['op' => 'notice'] + $this->admin(),
+			['op' => 'reads'],
+		], owners: [self::OTHER => 9, self::EDITOR => 7]);
+		
+		return [$results[1] ?? null, $results[3] ?? null, $results[5] ?? null, $results[7] ?? null, $results[10] ?? null] === [0, 0, 1, 1, 2]
+			&& ($this->whole['writes'][Adapter::SESSIONS] ?? null) === 1;
+	}
+	
+	/**
+	 * RULE: a session noted holds to the second before its time, and is
+	 * noted again only once its vouch is a VOUCH_AGAIN old: with exactly
+	 * VOUCH_LIFE - VOUCH_AGAIN left it is written anew, with a second more
+	 * it is not; at its own second it names no one. Falsify: read it at its
+	 * own second — a row names a user whose vouch is gone; or skip the
+	 * renewal at the hour — the plugin forgets whose a session is an hour
+	 * before the record does.
+	 */
+	public function aSessionNotedHoldsToTheSecond(): bool
+	{
+		$left = Ruleset::VOUCH_LIFE - Ruleset::VOUCH_AGAIN;
+		$results = $this->stage([
+			['op' => 'noted', 'at' => $left - 1],
+			['op' => 'noted', 'at' => $left],
+			['op' => 'remember', 'cookie' => self::EDITOR, 'user' => 7, 'at' => -1],
+			['op' => 'remember', 'cookie' => self::EDITOR, 'user' => 7, 'at' => 0],
+		], owners: [], noted: [[self::EDITOR, 7, $left]]);
+		
+		return $results === [[7], [], false, true];
 	}
 	
 	// ---- helpers --------------------------------------------------------------
@@ -1118,10 +1342,10 @@ class ShieldOffer extends Test
 	
 	/**
 	 * A button of rule $rule's offer kept for the browser session $key names
-	 * (the editor's unless given), posted to admin-post.php as a navigation
-	 * from the site's own page: $nonce true for the one WordPress made for
-	 * it, null for none, [action, rule, at, key] for another's, a string as
-	 * it is
+	 * (the administrator's other one unless given), pressed by a person and
+	 * posted to admin-post.php as a navigation from the site's own page:
+	 * $nonce true for the one WordPress made for it, null for none, [action,
+	 * rule, at, key] for another's, a string as it is
 	 */
 	protected function press(
 		bool $stepBack,
@@ -1134,10 +1358,10 @@ class ShieldOffer extends Test
 		int $rule = 81,
 	): array
 	{
-		$key ??= self::key(self::EDITOR);
+		$key ??= self::key(self::ADMIN_OTHER);
 		$action = $stepBack ? Adapter::ACTION_STEP_BACK : Adapter::ACTION_DISMISS;
 		$press = ['op' => 'confirm', 'step' => $stepBack, 'server' => $server + ['REQUEST_METHOD' => 'POST', 'HTTP_SEC_FETCH_SITE' => 'same-origin',
-			'HTTP_SEC_FETCH_MODE' => 'navigate', 'REQUEST_URI' => '/wp-admin/admin-post.php'],
+			'HTTP_SEC_FETCH_MODE' => 'navigate', 'HTTP_SEC_FETCH_USER' => '?1', 'REQUEST_URI' => '/wp-admin/admin-post.php'],
 			'post' => $post ?? ['action' => $action, 'rule' => (string)$rule, 'at' => (string)self::AT, 'key' => $key], 'pagenow' => $page] + $session;
 		if($nonce !== null)
 		{
@@ -1155,19 +1379,19 @@ class ShieldOffer extends Test
 		return hash('sha256', (string)Prepend::whoOf([self::COOKIE => $cookie], ['HTTP_HOST' => 'site.example'], Kernel::sealKey('stage-key'), [self::COOKIE]));
 	}
 	
-	/** the editor's offers of rules 83 and 81, kept two minutes and a minute ago */
+	/** the offers of rules 83 and 81 of the administrator's other browser session, kept two minutes and a minute ago */
 	protected function seeds(): array
 	{
-		return [['rule' => 83, 'cookie' => self::EDITOR, 'age' => 120], ['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]];
+		return [['rule' => 83, 'cookie' => self::ADMIN_OTHER, 'age' => 120], ['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]];
 	}
 	
 	/**
 	 * tests/files/offer-stage.file.php once, under php-cgi (the CLI where
 	 * $cli says so), with the rules, the offers to seed, the sessions
 	 * vouched for, the site's accounts, whose session each login cookie is,
-	 * the sessions noted besides ([login cookie or key, user, seconds left])
-	 * and the steps: what each step gave. The test is skipped without
-	 * php-cgi
+	 * the sessions noted besides ([login cookie or key, user, seconds left]),
+	 * the kernel methods an older copy lacks ($without) and the steps: what
+	 * each step gave. The test is skipped without php-cgi
 	 */
 	protected function stage(
 		array $steps,
@@ -1177,6 +1401,7 @@ class ShieldOffer extends Test
 		array $users = self::USERS,
 		array $owners = self::OWNERS,
 		array $noted = [],
+		array $without = [],
 	): array
 	{
 		$binary = $cli ? PHP_BINARY : $this->cgiBinary();
@@ -1185,7 +1410,7 @@ class ShieldOffer extends Test
 		mkdir($dir, 0700, true);
 		$given = $dir . DIRECTORY_SEPARATOR . 'stage.json';
 		file_put_contents($given, (string)json_encode(['dir' => $dir, 'rules' => self::RULES, 'seed' => $seed, 'vouched' => $vouched, 'users' => $users,
-			'owners' => $owners, 'noted' => $noted, 'steps' => $steps]));
+			'owners' => $owners, 'noted' => $noted, 'kernel_without' => $without, 'steps' => $steps]));
 		$environment = ['OVOS_OFFER_STAGE' => $given, 'GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $file, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/'];
 		// Windows' own libraries need it in any process
 		if(getenv('SYSTEMROOT') !== false)

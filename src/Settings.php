@@ -31,6 +31,7 @@ use function is_array;
 use function is_multisite;
 use function max;
 use function mb_substr;
+use function method_exists;
 use function min;
 use function number_format_i18n;
 use function plugin_basename;
@@ -702,10 +703,16 @@ class Settings
 	 * those of this user's own browser to read; first on the page and outside
 	 * the settings form, each row's buttons being forms of their own. The
 	 * admin notice leaves them to this section on this page. The superglobals
-	 * as the browser sent them: WordPress slashed them by now
+	 * as the browser sent them: WordPress slashed them by now. Nothing beside
+	 * an adapter loaded before an update, which keeps no offers
 	 */
 	protected function renderShieldOffers(): void
 	{
+		// an opcode cache may keep an older adapter while this file is new
+		if(method_exists(Shield\Adapter::class, 'offersShown') === false || method_exists(Shield\Adapter::class, 'offerRows') === false)
+		{
+			return;
+		}
 		$shown = (new Shield\Adapter($this->config, $this->sender))->offersShown(wp_unslash($_SERVER), wp_unslash($_COOKIE));
 		$rows = Shield\Adapter::offerRows($shown['offers'], $shown['answer']);
 		if($rows === '')
@@ -713,6 +720,10 @@ class Settings
 			return;
 		}
 		echo '<h2>' . esc_html($shown['answer'] ? __('Shield: refused requests of signed-in users', 'ovos-codesafe') : __('Shield: refused requests from your browser', 'ovos-codesafe')) . '</h2>';
+		if($shown['answer'])
+		{
+			echo '<p class="description">' . esc_html__('A refusal can be stopped here only where the user it was refused for could switch this plugin off. Any other user\'s is stopped in codesafe, or by an administrator who sends the same request from their own browser.', 'ovos-codesafe') . '</p>';
+		}
 		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by Shield\Adapter::offerRows()
 		echo '<div class="notice notice-warning inline">' . $rows . '</div>';
 	}
@@ -783,7 +794,9 @@ class Settings
 		{
 			$line .= ' ' . __('The executed-file watch below rides the same layer.', 'ovos-codesafe');
 		}
-		$network = Shield\Adapter::networkOfferLine(function_exists('is_multisite') && is_multisite(), $status['state']);
+		// asked only of an adapter that keeps offers: an opcode cache may keep an older one while this file is new
+		$network = method_exists(Shield\Adapter::class, 'networkOfferLine')
+			? Shield\Adapter::networkOfferLine(function_exists('is_multisite') && is_multisite(), $status['state']) : '';
 		$line .= $network === '' ? '' : ' ' . $network;
 		echo '<tr><th scope="row">' . esc_html__('Shield coverage', 'ovos-codesafe') . '</th><td>'
 			. '<p class="description" style="margin: 0;">' . esc_html($line) . '</p>';
