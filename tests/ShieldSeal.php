@@ -9,6 +9,7 @@ use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Codesafe\Shield\Ruleset;
+use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
@@ -361,6 +362,96 @@ class ShieldSeal extends Test
 		return $judged === null && $ran === false && $mu === false
 			&& $this->adapter()->kernel()->store()->pullForced() === false
 			&& $this->adapterBlocks();
+	}
+	
+	/**
+	 * RULE: a step back the adapter's own kernel takes is sealed into its
+	 * record under the project key, and the layer before WordPress reads it
+	 * with the seal key the consent carries: a block the machine set on the
+	 * front page (rule 9) refuses the bot in both layers, a subscriber's
+	 * request at plugins_loaded included, and only observes it in the layer
+	 * once an editor who may edit posts sent the request from the site's own
+	 * page. Falsify: write the step back without sealing it, or under another
+	 * key — the layer reads no record and leaves every request to the adapter.
+	 */
+	public function aStepBackTheAdapterTookIsReadByTheLayerUnderTheConsentsSeal(): bool
+	{
+		$machine = ['id' => 9, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anyone',
+			'trial' => ['at' => 1789990000, 'can' => 'edit_posts'], 'conditions' => [['target' => 'path', 'test' => 'equals', 'value' => '/']]];
+		$adapter = $this->adapter();
+		$this->door([$machine]);
+		$pulled = $adapter->kernel()->pull($adapter->consent());
+		Prepend::writeConsent($this->dir, Adapter::consentOf(new Config()));
+		// the layer's word on the bot: 9 refused, -9 observed, 0 left to the adapter
+		$layer = function(): int
+		{
+			$verdict = Prepend::judge($this->dir, $this->bot())['verdict'] ?? null;
+			
+			return $verdict === null ? 0 : ($verdict->isBlock() ? 1 : -1) * (int)$verdict->rule['id'];
+		};
+		// plugins_loaded, signed in with these capabilities, the request sent from the site's own page
+		$signedIn = function(array $caps): ?Verdict
+		{
+			$GLOBALS['wp']['logged_in'] = true;
+			$GLOBALS['wp']['user_id'] = 8;
+			$GLOBALS['wp']['current_caps'] = $caps;
+			// signed in by the login cookie, as WordPress records a cookie it checked
+			$GLOBALS['wp_rest_auth_cookie'] = true;
+			$server = ['HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->bot();
+			
+			return $this->adapter()->judgeRequest([$server, [], [], [], []], Adapter::caller($server, [], [], true, false), '203.0.113.9', 'wp-json');
+		};
+		try
+		{
+			$before = $layer();
+			$subscriber = $signedIn(['read']);
+			$between = $layer();
+			$editor = $signedIn(['edit_posts']);
+			$after = $layer();
+		}
+		finally
+		{
+			// the adapter's record outside the store directory: no WP_CONTENT_DIR in the test process
+			if(is_file($adapter->file()))
+			{
+				unlink($adapter->file());
+			}
+		}
+		
+		return $pulled === Kernel::PULL_FRESH && $before === 9
+			&& $subscriber?->isBlock() === true && $between === 9
+			&& $editor?->reason === Verdict::REASON_STEPPED && $after === -9;
+	}
+	
+	/**
+	 * RULE: the settings page's Shield line counts a rule a signed-in user
+	 * stepped back here apart: not among those set to BLOCK, said in its own
+	 * sentence, and only while the step back holds — once codesafe decides
+	 * on the rule again (a new trial second), it is set to BLOCK again and
+	 * no sentence names it. Falsify: count the stored modes — the settings
+	 * page says a rule blocks that refuses no one on this site.
+	 */
+	public function statusSaysARuleSteppedBackHereApart(): bool
+	{
+		$trial = ['at' => 1789990000, 'can' => 'edit_posts'];
+		$ruleset = $this->ruleset([self::RULE + ['trial' => $trial], ['id' => 8, 'value' => 'zz-other-bot', 'mode' => 'block'] + self::RULE]);
+		$store = $this->adapter()->kernel()->store();
+		$record = $ruleset->toRecord(Kernel::sealKey(self::KEY));
+		$record['stepped'] = [['rule' => (int)self::RULE['id'], 'at' => $trial['at'], 'since' => time()]];
+		$record['seal'] = Ruleset::seal($record, Kernel::sealKey(self::KEY));
+		$store->write($record);
+		$stepped = $this->adapter()->status();
+		// codesafe decided on the rule again: the step back no longer holds
+		$renewed = $this->ruleset([self::RULE + ['trial' => ['at' => $trial['at'] + 60] + $trial], ['id' => 8, 'value' => 'zz-other-bot', 'mode' => 'block'] + self::RULE]);
+		$record = $renewed->toRecord(Kernel::sealKey(self::KEY));
+		$record['stepped'] = [['rule' => (int)self::RULE['id'], 'at' => $trial['at'], 'since' => time()]];
+		$record['seal'] = Ruleset::seal($record, Kernel::sealKey(self::KEY));
+		$store->write($record);
+		$decided = $this->adapter()->status();
+		
+		return str_contains($stepped, '2 rules live, 1 of them set to BLOCK')
+			&& str_contains($stepped, '1 stepped back here by a signed-in user: it only reports on this site until codesafe decides on it again.')
+			&& str_contains($decided, '2 rules live, 2 of them set to BLOCK') && str_contains($decided, 'stepped back') === false;
 	}
 	
 	// ---- helpers --------------------------------------------------------------

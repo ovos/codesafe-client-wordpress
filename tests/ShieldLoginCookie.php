@@ -15,6 +15,7 @@ use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 
+use function array_column;
 use function array_intersect_key;
 use function array_key_exists;
 use function array_map;
@@ -121,7 +122,19 @@ class ShieldLoginCookie extends Test
 	/** a virtual patch for anyone on ?action=fx_sweep: it refuses whoever asks, as every sweep guard does */
 	protected const array SWEEP_GUARD = ['id' => 43, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven',
 		'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_sweep']]];
-		
+	
+	/** the second the machine decided the block below */
+	protected const int AT = 1789990000;
+	
+	/** a block the machine set on ?action=fx_trial for anyone: a signed-in user who may edit posts steps it back */
+	protected const array TRIAL_GUARD = ['id' => 44, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven',
+		'expires_at' => null, 'who' => 'anyone', 'trial' => ['at' => self::AT, 'can' => 'edit_posts'],
+		'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
+	
+	/** a person's block on the same request: it carries no trial */
+	protected const array TRIAL_TWIN = ['id' => 45, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven',
+		'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
+	
 	/** the users table the check reads: login => [ID, user_pass] */
 	protected const array USERS = [
 		'editor' => [8, self::PHPASS],
@@ -1020,6 +1033,230 @@ class ShieldLoginCookie extends Test
 		return $run('', $valid) === [true, [[43, 8, true, null]]]
 			&& $run('', $forged) === [true, [[43, null, false, null]]]
 			&& $run($stub, $valid) === [true, [[43, null, false, false]]];
+	}
+	
+	/**
+	 * RULE: before WordPress, a block the machine set that a capable user may
+	 * step back (rule 44, its trial naming edit_posts) is left to the
+	 * must-use stage for a request carrying a login cookie by name, while that
+	 * stage's file is in place in the must-use directory the consent names
+	 * (`mu_dir`, or a network's `network_mu`): nothing judged, counted or
+	 * reported here. Refused here as ever: the request without the cookie, a
+	 * person's block (rule 43), the machine's block beside a person's on the
+	 * same request (rule 45), a direct hit on a plugin file, which never
+	 * loads WordPress, an XML-RPC call, and the cookie where the must-use
+	 * file is not in place, where it is left in a directory WordPress no
+	 * longer loads, or where the consent names no must-use directory, the
+	 * content directory beside it notwithstanding. Falsify: leave every block
+	 * with a cookie — a person's block no longer refuses before the plugins
+	 * load; leave the plugin file's hit — the exploit runs before anything
+	 * judges it; leave without the must-use file, or for one WordPress does
+	 * not load — a junk cookie takes the block past every plugin's
+	 * include-time code.
+	 */
+	public function aMachinesBlockWithALoginCookieGoesOnToTheMustUseStage(): bool
+	{
+		$this->ruleset(self::TRIAL_GUARD, self::SWEEP_GUARD);
+		$muDir = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		$mu = Prepend::ensureMuPlugin($this->dir, $muDir);
+		Prepend::writeConsent($this->dir, ['mu_dir' => $muDir] + $this->consent());
+		$plugin = $this->root . '/wp-content/plugins/fx/ajax.php';
+		mkdir(dirname($plugin), 0700, true);
+		file_put_contents($plugin, "<?php\n");
+		file_put_contents($this->root . '/xmlrpc.php', "<?php\n");
+		$forged = [self::name() => 'editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32))];
+		// before WordPress: the rule that refused (0 for none), whether the request was left for its cookie, and whether for a step back
+		$before = function(array $cookies, string $query = 'action=fx_trial', array $server = []): array
+		{
+			$left = null;
+			$trial = null;
+			$judged = Prepend::judge($this->dir, $server + $this->server($query), [], $cookies, null, null, $ran, null, [], null, null, null, $left, null, $waits, $trial);
+			
+			return [($judged['verdict'] ?? null)?->isBlock() === true ? (int)$judged['verdict']->rule['id'] : 0, $left, $trial];
+		};
+		$cases = [
+			'cookie' => $before($forged),
+			'none' => $before([]),
+			'person' => $before($forged, 'action=fx_sweep'),
+			'plugin' => $before($forged, 'action=fx_trial', ['REQUEST_URI' => '/wp-content/plugins/fx/ajax.php?action=fx_trial', 'SCRIPT_FILENAME' => $plugin]),
+			'xmlrpc' => $before($forged, 'action=fx_trial', ['REQUEST_URI' => '/xmlrpc.php?action=fx_trial', 'SCRIPT_FILENAME' => $this->root . '/xmlrpc.php']),
+		];
+		// the person's block judged after the machine's: the verdict is the machine's, the request still refused
+		$this->ruleset(self::TRIAL_GUARD, self::TRIAL_TWIN);
+		$cases['beside'] = $before($forged);
+		$this->ruleset(self::TRIAL_GUARD);
+		Prepend::writeConsent($this->dir, ['network_mu' => $muDir] + $this->consent());
+		$cases['network'] = $before($forged);
+		unlink($mu);
+		$cases['unplaced'] = $before($forged);
+		Prepend::ensureMuPlugin($this->dir, $muDir);
+		// the file left below the content directory, while WordPress loads the must-use plugins from another one
+		$elsewhere = $this->dir . DIRECTORY_SEPARATOR . 'mu-elsewhere';
+		mkdir($elsewhere);
+		Prepend::writeConsent($this->dir, ['mu_dir' => $elsewhere, 'content' => $this->dir] + $this->consent());
+		$cases['stale'] = $before($forged);
+		// a consent that names no must-use directory, as an older version wrote it
+		Prepend::writeConsent($this->dir, ['content' => $this->dir] + $this->consent());
+		$cases['unnamed'] = $before($forged);
+		
+		return $cases === [
+			'cookie' => [0, true, true],
+			'none' => [44, false, false],
+			'person' => [43, false, false],
+			'plugin' => [44, false, false],
+			'xmlrpc' => [44, false, false],
+			'beside' => [44, false, false],
+			'network' => [0, true, true],
+			'unplaced' => [44, false, false],
+			'stale' => [44, false, false],
+			'unnamed' => [44, false, false],
+		];
+	}
+	
+	/**
+	 * RULE: at the must-use stage a block the machine set that a capable
+	 * user may step back (rule 44) goes on to the adapter only for a login
+	 * cookie this stage proves, where the adapter runs: unjudged here,
+	 * nothing counted or reported, whether the judge makes the check or is
+	 * handed its answer. Refused here as rule 44 refuses anyone: a forged
+	 * cookie, one this stage cannot check (the adapter named no cookie), and
+	 * a proven one while the plugin is switched off, as while it updates; a
+	 * person's block (rule 43) refuses the proven cookie too, the refusal
+	 * naming its user. Falsify: leave a cookie this stage could not prove — a
+	 * junk cookie gets every plugin's include-time code past the block; leave
+	 * it where no adapter runs — no one judges it at all.
+	 */
+	public function atTheMustUseStageOnlyAProvenCookieGoesOnToTheAdapter(): bool
+	{
+		$this->ruleset(self::TRIAL_GUARD, self::SWEEP_GUARD);
+		$active = ['ovos-codesafe/' . Prepend::MAIN_FILE];
+		$GLOBALS['wp']['options']['active_plugins'] = $active;
+		$valid = [self::name() => $this->signedIn(time() + 3600)];
+		$forged = [self::name() => 'editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32))];
+		// inside WordPress: the rule that refused, the user it names, whether left for the cookie, whether for a step back, whether judged
+		$inside = function(array $cookies, string $query = 'action=fx_trial', ?bool $signedIn = null): array
+		{
+			$ran = null;
+			$left = null;
+			$trial = null;
+			$judged = Prepend::judge($this->dir, $this->server($query), [], $cookies, null, null, $ran, null, [], true, null, $signedIn, $left, null, $waits, $trial);
+			
+			return [($judged['verdict'] ?? null)?->isBlock() === true ? (int)$judged['verdict']->rule['id'] : 0, $judged['user'] ?? null, $left, $trial, $ran];
+		};
+		$cases = [
+			'proven' => $inside($valid),
+			'told' => $inside($valid, 'action=fx_trial', true),
+			'forged' => $inside($forged),
+			'person' => $inside($valid, 'action=fx_sweep'),
+		];
+		$GLOBALS['wp']['options']['active_plugins'] = [];
+		$cases['inactive'] = $inside($valid);
+		$cases['inactiveTold'] = $inside($valid, 'action=fx_trial', true);
+		$GLOBALS['wp']['options']['active_plugins'] = $active;
+		Prepend::writeConsent($this->dir, ['login_cookie' => ''] + $this->consent());
+		$cases['unchecked'] = $inside($valid);
+		
+		return $cases === [
+			'proven' => [0, null, true, true, false],
+			'told' => [0, null, true, true, false],
+			'forged' => [44, null, false, false, true],
+			'person' => [43, 8, false, false, true],
+			'inactive' => [44, 8, false, false, true],
+			'inactiveTold' => [44, null, false, false, true],
+			'unchecked' => [44, null, false, false, true],
+		];
+	}
+	
+	/**
+	 * RULE: through php-cgi, as a site runs it, the plugin active and its
+	 * must-use file in WordPress's default directory: a block the machine set
+	 * that a capable user may step back (rule 44). A proven login cookie
+	 * passes both early layers unjudged and waits for the adapter, the cookie
+	 * checked once. Refused at the must-use stage, one block queued: a forged
+	 * cookie, one that stage cannot check, and a proven one while the plugin
+	 * is switched off. With the must-use file not in place, or left in a
+	 * directory WordPress no longer loads the must-use plugins from, the
+	 * prepend refuses even the proven cookie, the caller not told; the must-use stage
+	 * alone leaves the proven cookie and refuses the forged one. Once the
+	 * adapter judged an editor who may edit posts, sent from the site's own
+	 * page, the record keeps the step back, and both early layers pass the
+	 * next request, with a forged cookie or none, observed. Falsify: leave
+	 * the block in recheck() for any cookie the prepend left — the forged one
+	 * reaches every plugin unjudged; or keep the early layers from reading
+	 * the step back — the site refuses everyone after the editor.
+	 */
+	public function aMachinesBlockWaitsThroughBothStagesForAProvenCookieAlone(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$this->ruleset(self::TRIAL_GUARD);
+		$stub = Prepend::ensureStub($this->dir);
+		$muDir = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
+		$mu = Prepend::ensureMuPlugin($this->dir, $muDir);
+		// a must-use plugin that does nothing: the prepend stands alone
+		$idle = $muDir . DIRECTORY_SEPARATOR . 'idle.php';
+		file_put_contents($idle, "<?php\n");
+		Prepend::writeConsent($this->dir, ['mu_dir' => $muDir] + $this->consent());
+		$entry = $this->root . '/index.php';
+		file_put_contents($entry, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'mu-stage.file.php', true) . ";\n");
+		$live = [hash('sha256', self::TOKEN) => ['expiration' => time() + 3600]];
+		$valid = self::name() . '=' . rawurlencode($this->editor(time() + 3600));
+		$forged = self::name() . '=' . rawurlencode('editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32)));
+		// one request: the stub unless the must-use stage stands alone, the must-use plugin WordPress loads, whether this plugin is
+		// active; each queued report's kind, rule, what it says of whether the caller was told, and the step back it names
+		$run = function(string $cookie, bool $stubbed = true, string $muPlugin = '', bool $active = true) use ($cgi, $stub, $mu, $entry, $live): array
+		{
+			$state = $this->dir . DIRECTORY_SEPARATOR . 'state-' . uniqid() . '.json';
+			file_put_contents($state, json_encode(['options' => ['siteurl' => self::SITE, 'active_plugins' => $active ? ['ovos-codesafe/' . Prepend::MAIN_FILE] : []],
+				'user_meta' => ['8' => ['session_tokens' => $live]], 'users' => self::USERS, 'constants' => self::CONSTANTS, 'root' => $this->root,
+				'mu_plugin' => $muPlugin !== '' ? $muPlugin : $mu]));
+			$output = $this->runCgi($cgi, $stubbed ? $stub : '', $entry, 'action=fx_trial', $cookie, $state);
+			
+			return [$output, array_map(static fn(array $one): array => [$one[0], $one[1]['rule'] ?? 0, $one[1]['known'] ?? null, $one[1]['stepped'] ?? null],
+				$this->drainedQueue())];
+		};
+		$refused = static fn(array $run, ?bool $known = null): bool => str_contains($run[0], 'Status: 403') && str_contains($run[0], 'X-Shield-Rule: 44')
+			&& $run[1] === [[Verdict::KIND_BLOCK, 44, $known, null]];
+		$waits = static fn(array $run): bool => str_contains($run[0], '{"plugins":true,"judged":false,"mark":false,"stash":null,"reports":0,"queries":1}')
+			&& $run[1] === [];
+		$cases = [
+			'valid' => $waits($run($valid)),
+			'forged' => $refused($run($forged)),
+			'inactive' => $refused($run($valid, true, '', false)),
+			'alone' => $waits($run($valid, false)),
+			'aloneForged' => $refused($run($forged, false)),
+		];
+		// the must-use file not in place: the prepend stands alone
+		unlink($mu);
+		$cases['unplaced'] = $refused($run($valid, true, $idle), false);
+		Prepend::ensureMuPlugin($this->dir, $muDir);
+		// the file still there, while WordPress loads the must-use plugins from another directory, which holds none
+		$elsewhere = $this->dir . DIRECTORY_SEPARATOR . 'mu-elsewhere';
+		mkdir($elsewhere);
+		Prepend::writeConsent($this->dir, ['mu_dir' => $elsewhere] + $this->consent());
+		$cases['stale'] = $refused($run($valid, true, $idle), false);
+		Prepend::writeConsent($this->dir, ['mu_dir' => $muDir, 'login_cookie' => ''] + $this->consent());
+		$cases['unchecked'] = $refused($run($valid), false);
+		Prepend::writeConsent($this->dir, ['mu_dir' => $muDir] + $this->consent());
+		// plugins_loaded: the editor signed in and allowed to edit posts, the request sent from the site's own page
+		$reports = [];
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 8;
+		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
+		// signed in by the login cookie, as WordPress records a cookie it checked
+		$GLOBALS['wp_rest_auth_cookie'] = true;
+		$request = [['HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->server('action=fx_trial'), ['action' => 'fx_trial'], [], [], []];
+		$stepped = $this->adapter($reports)->judgeRequest($request, Adapter::caller($request[0], $request[1], [], true, false), '203.0.113.9', 'wp-json');
+		$kept = array_column((new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->read()['stepped'] ?? [], 'rule');
+		// no adapter in the fixture to claim the stash: the observe is queued at shutdown, naming the step back
+		$observed = static fn(array $run): bool => str_contains($run[0], 'Status: 403') === false && str_contains($run[0], '"mark":true,"stash":"observe","reports":1')
+			&& $run[1] === [[Verdict::KIND_OBSERVE, 44, null, self::AT]];
+		$after = [$observed($run($forged)), $observed($run(''))];
+		
+		return $cases === ['valid' => true, 'forged' => true, 'inactive' => true, 'alone' => true, 'aloneForged' => true, 'unplaced' => true, 'stale' => true,
+			'unchecked' => true]
+			&& $stepped?->outcome === Verdict::OBSERVE && $stepped->reason === Verdict::REASON_STEPPED && $kept === [44]
+			&& count($reports) === 1 && ($reports[0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED]
+			&& $after === [true, true];
 	}
 	
 	// ---- helpers --------------------------------------------------------------

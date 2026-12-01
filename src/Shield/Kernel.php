@@ -202,6 +202,7 @@ use function apcu_enabled;
 use function apcu_fetch;
 use function apcu_inc;
 use function apcu_store;
+use function array_column;
 use function array_diff;
 use function array_diff_key;
 use function array_fill;
@@ -213,6 +214,7 @@ use function array_map;
 use function array_merge;
 use function array_pop;
 use function array_reduce;
+use function array_replace;
 use function array_slice;
 use function array_unique;
 use function array_values;
@@ -317,9 +319,11 @@ use const FILTER_VALIDATE_BOOLEAN;
 use const FILTER_VALIDATE_IP;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
+use const ARRAY_FILTER_USE_KEY;
 use const LOCK_EX;
 use const PCRE_JIT_SUPPORT;
 use const PHP_INT_MAX;
+use const PHP_INT_MIN;
 use const PREG_OFFSET_CAPTURE;
 
 /**
@@ -666,9 +670,13 @@ final class Facts
 	 * @param string $serverScript the script the server says runs, as serverScriptOf() reads it; '' where the host does not say
 	 * @param ?string $sentUri the request URI as the host handed it, before any decoding (REQUEST_URI, the request target);
 	 *     null where the caller has only a decoded one
-	 * @param ?array{authed: bool, can?: ?Closure(string): ?bool, nonce?: ?Closure(string, string): ?bool} $standing the caller the
-	 *     request stands as until its handler signs one in — who code outside a handler runs as (WordPress's user at
-	 *     plugins_loaded) — signed in or not, and the host's answers for them; null where the host tells one caller (stood())
+	 * @param ?array{authed: bool, can?: ?Closure(string): ?bool, nonce?: ?Closure(string, string): ?bool, session?: ?bool} $standing
+	 *     the caller the request stands as until its handler signs one in — who code outside a handler runs as (WordPress's user
+	 *     at plugins_loaded) — signed in or not, and the host's answers for them; null where the host tells one caller (stood())
+	 * @param ?bool $session whether the host proved the caller by a browser session it checked (WordPress: the login cookie,
+	 *     its session token verified): false for a credential the client sends itself — an application password, a token —
+	 *     whose Sec-Fetch-Site is the client's own word; null where the host does not say. Only true steps a block back
+	 *     (Kernel::trips())
 	 */
 	public function __construct(
 		public readonly string $method,
@@ -698,6 +706,7 @@ final class Facts
 		protected string $serverScript = '',
 		protected ?string $sentUri = null,
 		protected ?array $standing = null,
+		public readonly ?bool $session = null,
 	)
 	{
 		$this->platforms = array_values(array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform));
@@ -706,9 +715,10 @@ final class Facts
 	
 	/**
 	 * A standing caller as stood() reads it: signed in only when `authed` is
-	 * true, each answer a closure or none; null for none given
+	 * true, each answer a closure or none, `session` as the host said it;
+	 * null for none given
 	 *
-	 * @return ?array{authed: bool, can: ?Closure, nonce: ?Closure}
+	 * @return ?array{authed: bool, can: ?Closure, nonce: ?Closure, session: ?bool}
 	 */
 	protected static function standingOf(
 		?array $standing,
@@ -722,7 +732,7 @@ final class Facts
 		$nonce = $standing['nonce'] ?? null;
 		
 		return ['authed' => ($standing['authed'] ?? false) === true, 'can' => is_callable($can) ? Closure::fromCallable($can) : null,
-			'nonce' => is_callable($nonce) ? Closure::fromCallable($nonce) : null];
+			'nonce' => is_callable($nonce) ? Closure::fromCallable($nonce) : null, 'session' => is_bool($standing['session'] ?? null) ? $standing['session'] : null];
 	}
 	
 	/**
@@ -747,7 +757,7 @@ final class Facts
 				$this->query, $this->form, $this->cookies, $this->headers, $this->files, $this->jsonThrough(...), $standing['can'], $standing['nonce'], true,
 				fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
 				$this->platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri);
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, session: $standing['session']);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
 			$copy->root = $this->root ?? $this;
@@ -793,7 +803,7 @@ final class Facts
 	{
 		$sub = new self($method, $uri, $this->ua, $this->ip, $this->authed, null, $this->user, $query, $form, [], $headers, [], static fn(): mixed => $json,
 			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $options + $this->options, sentUri: $sentUri,
-			standing: $this->standing);
+			standing: $this->standing, session: $this->session);
 		$sub->outer = $this;
 		// a batch's thousand sub-requests spend their request's one budget
 		$sub->root = $this->root ?? $this;
@@ -827,9 +837,47 @@ final class Facts
 				fn(string $capability): ?bool => $this->can($capability), fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
 				$this->callerKnown, fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
 				$platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing);
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing, $this->session);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
+			$copy->root = $this->root ?? $this;
+			
+			return $copy;
+		});
+	}
+	
+	/**
+	 * This request without the parameters named: gone from its query, its
+	 * form, its request bag and the top level of its JSON body; every other
+	 * read goes through this request, as for withPlatforms(), and its budgets
+	 * are this request's. What a machine's block is judged again on for a
+	 * request that signs in (Kernel::asideFor())
+	 *
+	 * @param list<string> $names
+	 */
+	public function without(
+		array $names,
+	): self
+	{
+		return $this->kept('without:' . implode("\0", $names), function() use ($names): self
+		{
+			// PHP reads a numeric name as an int key: compared as the text it came as
+			$drop = static fn(array $bag): array => array_filter($bag, static fn(int|string $name): bool => in_array((string)$name, $names, true) === false,
+				ARRAY_FILTER_USE_KEY);
+			$copy = new self($this->method, $this->uri, $this->ua, $this->ip, $this->authed, fn(): array => [$this->body(), $this->bodyWasCapped()], $this->user,
+				$drop($this->query), $drop($this->form), $this->cookies, $this->headers, $this->files, function() use ($drop): mixed
+				{
+					// past the cap it is unread here too (jsonThrough()); a list has no names
+					$json = $this->jsonThrough();
+					
+					return is_array($json) && array_is_list($json) === false ? $drop($json) : $json;
+				},
+				fn(string $capability): ?bool => $this->can($capability), fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
+				$this->callerKnown, fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
+				$this->platforms, $this->options, $this->request === null ? null : $drop($this->request),
+				$this->formReader === null ? null : fn(): array => [$drop($this->form()), $this->formUnread()],
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing, $this->session);
+			$copy->outer = $this->outer;
 			$copy->root = $this->root ?? $this;
 			
 			return $copy;
@@ -1053,8 +1101,9 @@ final class Facts
 	 * @param list<Platform> $platforms the platform modules the kernel was given (Kernel::platforms())
 	 * @param array<string, scalar> $options what a platform module reads of the host (Facts::$options)
 	 * @param ?array<string, mixed> $request the host's request bag ($_REQUEST), read by a request: target beside the query and the form
-	 * @param ?array{authed: bool, can?: ?callable(string): ?bool, nonce?: ?callable(string, string): ?bool} $standing the caller the
-	 *     request stands as until its handler signs one in (the constructor's); null where the host tells one caller
+	 * @param ?array{authed: bool, can?: ?callable(string): ?bool, nonce?: ?callable(string, string): ?bool, session?: ?bool} $standing
+	 *     the caller the request stands as until its handler signs one in (the constructor's); null where the host tells one caller
+	 * @param ?bool $session whether the host proved the caller by a browser session it checked (Facts::$session)
 	 */
 	public static function fromServer(
 		array $server,
@@ -1075,6 +1124,7 @@ final class Facts
 		array $options = [],
 		?array $request = null,
 		?array $standing = null,
+		?bool $session = null,
 	): self
 	{
 		$uri = is_string($server['REQUEST_URI'] ?? null) ? $server['REQUEST_URI'] : '/';
@@ -1123,6 +1173,7 @@ final class Facts
 			self::serverScriptOf($server),
 			$uri,
 			$standing,
+			$session,
 		);
 		$facts->jsonFor = static fn(array $platforms): ?Closure => self::jsonReader($contentType, $input, platforms: $platforms);
 		
@@ -2172,6 +2223,19 @@ final class Verdict
 	public const TAG_STALE = 'stale';
 	
 	/**
+	 * A machine's block a signed-in user stepped back on this site
+	 * (Kernel::trips()): the request passed, and the rule only observes here
+	 * from then on; the report says it with the tag of the same name
+	 */
+	public const REASON_STEPPED = 'stepped';
+	
+	/** the tag of the report a step back sends, the one row that proves who stepped it back */
+	public const TAG_STEPPED = 'stepped';
+	
+	/** a machine's block that held only on the sign-in form's own fields, on a request that signs in: observed */
+	public const REASON_SIGN_IN = 'sign_in';
+	
+	/**
 	 * @param ?array<string, mixed> $rule the rule that matched, as served
 	 * @param string $matched the fragment that matched, capped by the kernel
 	 * @param int $count a rate rule's count in its window (the sliding estimate, rounded up)
@@ -2398,6 +2462,24 @@ final class Ruleset
 	
 	public const PASS_MAX = 100;
 	
+	/** the step backs a record keeps at most: one per virtual patch a kernel keeps */
+	public const STEPPED_MAX = 100;
+	
+	/** the sign-in form's field names a ruleset keeps at most, and the bytes of each */
+	public const FIELDS_MAX = 20;
+	
+	public const FIELD_MAX = 100;
+	
+	/** the bytes of a capability a trial may name */
+	public const CAN_MAX = 100;
+	
+	/**
+	 * The clock difference to the door a kernel corrects its expiries by at
+	 * most, either way: a larger one is no clock that drifted but an answer
+	 * that is not fresh, and reads as none
+	 */
+	public const SKEW_MAX = 86400;
+	
 	/** one address · one user (Facts::$user) · the route itself, whoever asks */
 	public const RATE_KEY_IP = 'ip';
 	
@@ -2417,6 +2499,10 @@ final class Ruleset
 	 *   kernel reads back only a record pulled with its own (fromRecord())
 	 * @param list<int> $dropped the ids of the rules the door served that this kernel left out: past RULES_MAX or VPATCHES_MAX,
 	 *   or refused by its own checks (wellFormed(), reachesEverything()) — at most DROPPED_MAX, in the door's order
+	 * @param ?array{pass: list<string>, pass_exact?: list<string>, fields: list<string>} $signIn the door's sign-in lists (signIn())
+	 * @param list<array{rule: int, at: int, since: int}> $stepped the step backs this site wrote (steppedOf())
+	 * @param int $skew this host's clock minus the door's at the last full pull (skewOf())
+	 * @param ?int $soonest the soonest expiry of a rule this kernel can read, unix seconds; null for none
 	 */
 	public function __construct(
 		public readonly array $rules,
@@ -2428,9 +2514,16 @@ final class Ruleset
 		public readonly ?array $threats = null,
 		public readonly array $platforms = [],
 		public readonly array $dropped = [],
+		public readonly ?array $signIn = null,
+		public readonly array $stepped = [],
+		public readonly int $skew = 0,
+		public readonly ?int $soonest = null,
 	)
 	{
 	}
+	
+	/** @var ?array{from: int, until: int, ruleset: self} the rules current() last judged by: the seconds on the door's clock they hold for */
+	protected ?array $judged = null;
 	
 	/**
 	 * What takes a refused record's place in the store (Kernel::pull()):
@@ -2507,15 +2600,18 @@ final class Ruleset
 		}
 		if(preg_match('~^[0-9a-f]{64}$~', $digest) !== 1)
 		{
+			// the rules, the threats and the sign-in lists as they came
 			$digest = hash('sha256', (string)json_encode(is_array($payload['rules'] ?? null) ? $payload['rules'] : [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
-				. (isset($payload['threats']) ? (string)json_encode($payload['threats'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : ''));
+				. (isset($payload['threats']) ? (string)json_encode($payload['threats'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : '')
+				. (isset($payload['sign_in']) ? (string)json_encode($payload['sign_in'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : ''));
 		}
 		
 		return new self($rules, $digest, $fetchedAt, $usable, is_string($payload['project'] ?? null) ? $payload['project'] : '',
 			self::isVersion($version) ? $version : '', $usable ? self::threats($payload['threats'] ?? null) : null,
 			// an entry that is no module names nothing, as it keeps no rule (targetOf())
 			array_values(array_map(static fn(Platform $platform): string => $platform->name(),
-				array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform))), $dropped);
+				array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform))), $dropped,
+			$usable ? self::signIn($payload['sign_in'] ?? null) : null, [], self::skewOf($payload['generated_at'] ?? null, $fetchedAt), self::soonestOf($rules));
 	}
 	
 	/**
@@ -2568,6 +2664,11 @@ final class Ruleset
 			$record['platforms'],
 			// a record from before the field drops nothing
 			array_values(array_filter(is_array($record['dropped'] ?? null) ? $record['dropped'] : [], is_int(...))),
+			// a record from before the sign-in lists, the step backs, the skew and the soonest expiry has none of the first three, and its expiries read now
+			self::signIn($record['sign_in'] ?? null),
+			self::steppedOf($record['stepped'] ?? null),
+			is_int($record['skew'] ?? null) && abs($record['skew']) <= self::SKEW_MAX ? $record['skew'] : 0,
+			array_key_exists('soonest', $record) ? (is_int($record['soonest']) ? $record['soonest'] : null) : self::soonestOf($record['rules']),
 		);
 	}
 	
@@ -2658,6 +2759,10 @@ final class Ruleset
 			'threats' => $this->threats,
 			'usable' => $this->usable,
 			'dropped' => $this->dropped,
+			'sign_in' => $this->signIn,
+			'stepped' => $this->stepped,
+			'skew' => $this->skew,
+			'soonest' => $this->soonest,
 			'rules' => $this->rules,
 		];
 		$record['seal'] = self::seal($record, $key);
@@ -2691,7 +2796,262 @@ final class Ruleset
 	): self
 	{
 		return new self($this->rules, $this->digest, $fetchedAt, $this->usable, $this->project,
-			self::isVersion($version) ? $version : $this->version, $this->threats, $this->platforms, $this->dropped);
+			self::isVersion($version) ? $version : $this->version, $this->threats, $this->platforms, $this->dropped, $this->signIn, $this->stepped,
+			$this->skew, $this->soonest);
+	}
+	
+	/**
+	 * The rules as judged at $now: this ruleset itself while no expiry this
+	 * kernel reads has passed and no step back is stored — one comparison a
+	 * request. Else without the rules past their expiry, read against the
+	 * door's clock ($now - skew; one it cannot read stands), and with every
+	 * rule this site stepped back (stepped) served to observe, `stepped`
+	 * naming its trial's second: an entry holds only while the rule carries
+	 * a trial of the same `at`, so a person's block and a new decision of
+	 * the machine are never stepped back by it. Judged, never stored:
+	 * toRecord() writes the rules as the door served them
+	 */
+	public function current(
+		int $now,
+	): self
+	{
+		// the second on the door's clock
+		$at = $now - $this->skew;
+		$expiring = $this->soonest !== null && $at >= $this->soonest;
+		if($expiring === false && $this->stepped === [])
+		{
+			return $this;
+		}
+		// the rules as last judged, while no expiry lies between that second and this one
+		if($this->judged !== null && $at >= $this->judged['from'] && $at < $this->judged['until'])
+		{
+			return $this->judged['ruleset'];
+		}
+		$steps = array_column($this->stepped, 'at', 'rule');
+		$rules = [];
+		$from = PHP_INT_MIN;
+		// before the soonest expiry no rule's expiry is read: only the rules stepped back change, until then
+		$until = $expiring ? PHP_INT_MAX : ($this->soonest ?? PHP_INT_MAX);
+		foreach($this->rules as $rule)
+		{
+			$expiry = $expiring ? self::expiryOf($rule['expires_at'] ?? null) : null;
+			if($expiry !== null && $at >= $expiry)
+			{
+				$from = max($from, $expiry);
+				
+				continue;
+			}
+			$until = $expiry === null ? $until : min($until, $expiry);
+			$trial = isset($steps[$rule['id']]) ? (self::trialOf($rule)['at'] ?? null) : null;
+			$rules[] = $trial !== null && $steps[$rule['id']] === $trial ? array_replace($rule, ['mode' => self::MODE_OBSERVE, 'stepped' => $trial]) : $rule;
+		}
+		$ruleset = new self($rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest);
+		$this->judged = ['from' => $from, 'until' => $until, 'ruleset' => $ruleset];
+		
+		return $ruleset;
+	}
+	
+	/**
+	 * This ruleset with a step back of each of these rules stored
+	 * (Kernel::steppedBack()) at $now: only of a rule it holds with a trial
+	 * of the same `at`, one entry per rule, at most STEPPED_MAX; itself
+	 * where nothing is added
+	 *
+	 * @param list<array<string, mixed>> $rules
+	 */
+	public function withSteps(
+		array $rules,
+		int $now,
+	): self
+	{
+		$stepped = $this->stepped;
+		$held = array_column($this->rules, null, 'id');
+		foreach($rules as $rule)
+		{
+			$at = self::trialOf($rule)['at'] ?? null;
+			if($at === null || isset($held[$rule['id']]) === false || (self::trialOf($held[$rule['id']])['at'] ?? null) !== $at
+				|| array_filter($stepped, static fn(array $entry): bool => $entry['rule'] === $rule['id'] && $entry['at'] === $at) !== [])
+			{
+				continue;
+			}
+			// a new decision of the machine replaces the entry for the one before it
+			$others = array_values(array_filter($stepped, static fn(array $entry): bool => $entry['rule'] !== $rule['id']));
+			if(count($others) < self::STEPPED_MAX)
+			{
+				$stepped = [...$others, ['rule' => $rule['id'], 'at' => $at, 'since' => $now]];
+			}
+		}
+		if($stepped === $this->stepped)
+		{
+			return $this;
+		}
+		
+		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
+			$this->dropped, $this->signIn, $stepped, $this->skew, $this->soonest);
+	}
+	
+	/**
+	 * A pulled ruleset with the step backs of the record before it that
+	 * still hold: the rule served again to block, with a trial of the same
+	 * `at`. A rule served to observe, no longer served, or under a new
+	 * decision of the machine loses its entry
+	 */
+	public function carrying(
+		?self $before,
+	): self
+	{
+		$rules = array_column($this->rules, null, 'id');
+		$held = array_values(array_filter($before?->stepped ?? [], static fn(array $entry): bool => isset($rules[$entry['rule']])
+			&& self::blocks($rules[$entry['rule']]['mode'] ?? '') && (self::trialOf($rules[$entry['rule']])['at'] ?? null) === $entry['at']));
+		if($held === [] && $this->stepped === [])
+		{
+			return $this;
+		}
+		
+		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
+			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest);
+	}
+	
+	/**
+	 * A rule's trial as the door serves it on a block the machine set: `at`,
+	 * the second that decision was made, and `can`, the capability that may
+	 * step it back on the site, where it names one; null for a rule without
+	 * one this kernel reads, which is judged as a person's block
+	 *
+	 * @return ?array{at: int, can?: string}
+	 */
+	public static function trialOf(
+		mixed $rule,
+	): ?array
+	{
+		$trial = is_array($rule) ? ($rule['trial'] ?? null) : null;
+		if(is_array($trial) === false || is_int($trial['at'] ?? null) === false)
+		{
+			return null;
+		}
+		$can = $trial['can'] ?? null;
+		
+		return ['at' => $trial['at']] + (is_string($can) && $can !== '' && strlen($can) <= self::CAN_MAX ? ['can' => $can] : []);
+	}
+	
+	/**
+	 * The door's sign-in lists, checked: `pass` and `pass_exact` as the
+	 * threat section's (threats()), `fields` at most FIELDS_MAX names of at
+	 * most FIELD_MAX bytes; null when there is none
+	 *
+	 * @return ?array{pass: list<string>, pass_exact?: list<string>, fields: list<string>}
+	 */
+	public static function signIn(
+		mixed $section,
+	): ?array
+	{
+		if(is_array($section) === false)
+		{
+			return null;
+		}
+		$passes = ['pass' => [], 'pass_exact' => []];
+		foreach($passes as $kind => $kept)
+		{
+			foreach(is_array($section[$kind] ?? null) ? $section[$kind] : [] as $path)
+			{
+				if(is_string($path) && str_starts_with($path, '/') && strlen($path) <= self::PASS_MAX && count($kept) < self::PASSES_MAX)
+				{
+					$kept[] = $path;
+				}
+			}
+			$passes[$kind] = $kept;
+		}
+		$fields = [];
+		foreach(is_array($section['fields'] ?? null) ? $section['fields'] : [] as $name)
+		{
+			if(is_string($name) && $name !== '' && strlen($name) <= self::FIELD_MAX && count($fields) < self::FIELDS_MAX)
+			{
+				$fields[] = $name;
+			}
+		}
+		
+		return ['pass' => $passes['pass']] + ($passes['pass_exact'] === [] ? [] : ['pass_exact' => $passes['pass_exact']]) + ['fields' => $fields];
+	}
+	
+	/**
+	 * A record's step backs, each {rule, at, since} with integers, at most
+	 * STEPPED_MAX: anything else is left out
+	 *
+	 * @return list<array{rule: int, at: int, since: int}>
+	 */
+	public static function steppedOf(
+		mixed $list,
+	): array
+	{
+		$kept = [];
+		foreach(is_array($list) ? $list : [] as $entry)
+		{
+			if(is_array($entry) && is_int($entry['rule'] ?? null) && is_int($entry['at'] ?? null) && is_int($entry['since'] ?? null)
+				&& count($kept) < self::STEPPED_MAX)
+			{
+				$kept[] = ['rule' => $entry['rule'], 'at' => $entry['at'], 'since' => $entry['since']];
+			}
+		}
+		
+		return $kept;
+	}
+	
+	/** a rule's expires_at as unix seconds: the door's UTC `Y-m-d H:i:s`; null for none and for one this kernel cannot read */
+	public static function expiryOf(
+		mixed $expires,
+	): ?int
+	{
+		if(is_string($expires) === false || preg_match('~^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$~D', $expires, $at) !== 1)
+		{
+			return null;
+		}
+		
+		return gmmktime((int)$at[4], (int)$at[5], (int)$at[6], (int)$at[2], (int)$at[3], (int)$at[1]);
+	}
+	
+	/**
+	 * the soonest expiry among these rules that this kernel can read; null when none has one
+	 *
+	 * @param array<mixed> $rules
+	 */
+	public static function soonestOf(
+		array $rules,
+	): ?int
+	{
+		$soonest = null;
+		foreach($rules as $rule)
+		{
+			$expiry = self::expiryOf(is_array($rule) ? ($rule['expires_at'] ?? null) : null);
+			if($expiry !== null && ($soonest === null || $expiry < $soonest))
+			{
+				$soonest = $expiry;
+			}
+		}
+		
+		return $soonest;
+	}
+	
+	/**
+	 * This host's clock minus the door's when it answered (`generated_at`,
+	 * ISO 8601 with its offset), at the second the answer was fetched: what
+	 * every expiry is read against (current()). 0 for an answer without a
+	 * time this kernel reads, and for one past SKEW_MAX either way
+	 */
+	public static function skewOf(
+		mixed $generated,
+		int $fetchedAt,
+	): int
+	{
+		if(is_string($generated) === false
+			|| preg_match('~^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$~D', $generated, $at) !== 1)
+		{
+			return 0;
+		}
+		$offset = $at[7] === 'Z' ? 0 : ($at[8] === '-' ? -1 : 1) * ((int)$at[9] * 3600 + (int)$at[10] * 60);
+		$skew = $fetchedAt - (gmmktime((int)$at[4], (int)$at[5], (int)$at[6], (int)$at[2], (int)$at[3], (int)$at[1]) - $offset);
+		
+		return abs($skew) > self::SKEW_MAX ? 0 : $skew;
 	}
 	
 	/** a version is the door's sha256, lowercase hex */
@@ -2723,10 +3083,12 @@ final class Ruleset
 		int $now,
 	): self
 	{
-		$held = array_values(array_filter($this->rules, static fn(array $rule): bool => self::blocks($rule['mode'] ?? '')
-			&& self::holdsAt($rule['expires_at'] ?? null, $now)));
+		// against the door's clock, as current() reads an expiry
+		$held = array_values(array_filter($this->rules, fn(array $rule): bool => self::blocks($rule['mode'] ?? '')
+			&& self::holdsAt($rule['expires_at'] ?? null, $now - $this->skew)));
 		
-		return new self($held, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, null, $this->platforms, $this->dropped);
+		return new self($held, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, null, $this->platforms, $this->dropped,
+			$this->signIn, $this->stepped, $this->skew, $this->soonest);
 	}
 	
 	/** whether a rule's expires_at lies ahead of $now: null never expires; anything but the door's UTC `Y-m-d H:i:s` has */
@@ -5779,9 +6141,14 @@ final class Store
 		return $record;
 	}
 	
-	/** both tiers; true when at least one took it */
+	/**
+	 * Both tiers; true when at least one took it. $pulled false for a
+	 * record this site changed between pulls (a step back): a pull a request
+	 * forced is still owed
+	 */
 	public function write(
 		array $record,
+		bool $pulled = true,
 	): bool
 	{
 		$written = false;
@@ -5820,7 +6187,7 @@ final class Store
 			// apcu_store() first, so it runs even when the file took the record
 			$written = apcu_store($this->key('rules'), $record) || $written;
 		}
-		if($written)
+		if($written && $pulled)
 		{
 			// knowledge again: a pending forced pull is satisfied
 			$this->forcePull(false);
@@ -6110,11 +6477,18 @@ final class Kernel
 	 * what this kernel reads — the door serves rate rules only to a pull that
 	 * names them, and says a blocking rule `block` only to one naming `mode-block`;
 	 * `observe-all` tells the door that a match which only observes never ends
-	 * this kernel's judgement (judge())
+	 * this kernel's judgement (judge()); `trial` that it reads a machine
+	 * block's `trial` and the payload's `sign_in`
 	 */
 	public const HEADER_KINDS = 'X-Shield-Kinds';
 	
-	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all';
+	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial';
+	
+	/** the Sec-Fetch-Site values of a request a user's own browser sent from this site, or typed: the only ones that step a block back */
+	public const STEP_SITES = ['same-origin', 'none'];
+	
+	/** the methods a sign-in form is sent with: only such a request is judged again without the form's own fields */
+	public const SIGN_IN_METHODS = ['GET', 'POST'];
 	
 	/**
 	 * named after KINDS by a kernel whose host tells who is signed in (an
@@ -6487,6 +6861,8 @@ final class Kernel
 				return Verdict::pass($ruleset->isRefused() ? 'refused store' : 'unknown contract');
 			}
 			$now ??= time();
+			// a rule past its expiry is not judged, and one this site stepped back only observes
+			$ruleset = $ruleset->current($now);
 			// past the ceiling the blocking rules hold, each until its expiry, and every request asks for a pull until one renews them
 			if($ruleset->isStale($now, $this->ceiling))
 			{
@@ -6538,7 +6914,7 @@ final class Kernel
 				}
 				if(Ruleset::isVpatch($rule))
 				{
-					$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen);
+					$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen, $ruleset->signIn);
 					if($block !== null)
 					{
 						return $block;
@@ -6570,16 +6946,17 @@ final class Kernel
 					continue;
 				}
 				$verdict = new Verdict($blocks ? Verdict::BLOCK : Verdict::OBSERVE, $rule, substr($matched, 0, self::MATCHED_MAX));
-				if($verdict->isBlock())
+				if($verdict->isBlock() && self::trips($rule, $facts, $facts) === false)
 				{
 					return $verdict;
 				}
-				$seen[] = $verdict;
+				// a machine's block a capable user stepped back: the request goes on, observed
+				$seen[] = $verdict->isBlock() ? new Verdict(Verdict::OBSERVE, $rule, $verdict->matched, Verdict::REASON_STEPPED) : $verdict;
 			}
 			// what would block but could not be answered ends judgement here, as a block does: no rate rule counts the request
 			if($held !== null)
 			{
-				return $held->with($seen, false);
+				return $this->steppedBack($held->with($seen, false), $now);
 			}
 			if($counted !== null)
 			{
@@ -6623,7 +7000,7 @@ final class Kernel
 				return Verdict::pass('no match')->with([], true);
 			}
 			
-			return $seen[0]->with(array_slice($seen, 1), true);
+			return $this->steppedBack($seen[0]->with(array_slice($seen, 1), true), $now);
 		}
 		catch(Throwable $e)
 		{
@@ -6643,6 +7020,7 @@ final class Kernel
 	 * @param list<Platform> $unread
 	 * @param list<Platform> $failed
 	 * @param list<Verdict> $seen
+	 * @param ?array{pass: list<string>, pass_exact?: list<string>, fields: list<string>} $signIn the ruleset's sign-in lists (asideFor())
 	 */
 	protected static function vpatchJudged(
 		array $rule,
@@ -6653,9 +7031,12 @@ final class Kernel
 		array $failed,
 		?Verdict &$held,
 		array &$seen,
+		?array $signIn = null,
 	): ?Verdict
 	{
 		$hit = self::patched($rule, $facts);
+		// whether the request itself, not one inside it, decided the hit: only it is judged again without the sign-in fields
+		$own = $hit !== null;
 		foreach($subs as $sub)
 		{
 			// a sub-request (a batch's) reaches its route's handler as a request of its own; an answered hit wins
@@ -6663,6 +7044,7 @@ final class Kernel
 			if($subHit !== null && ($hit === null || $subHit['resolved']))
 			{
 				$hit = $subHit;
+				$own = false;
 			}
 		}
 		// sub-requests the kernel could not read may have reached the handler the rule names (Platform::reaches()): past the
@@ -6690,14 +7072,131 @@ final class Kernel
 			
 			return null;
 		}
-		if($verdict->isBlock())
+		// a machine's block steps aside for the sign-in form's own fields, or for a capable user who stepped it back
+		$aside = $verdict->isBlock() ? self::asideFor($rule, $facts, $own, $signIn) : '';
+		if($verdict->isBlock() && $aside === '')
 		{
 			return $verdict;
 		}
 		// an observe never ends judgement: every rule after it is heard too
-		$seen[] = $verdict;
+		$seen[] = $aside === '' ? $verdict : new Verdict(Verdict::OBSERVE, $rule, $verdict->matched, $aside);
 		
 		return null;
+	}
+	
+	/**
+	 * Why a machine's block that would refuse this request lets it pass,
+	 * observed — '' where it refuses. Only a rule carrying a trial
+	 * (Ruleset::trialOf()) steps aside; a person's block never does.
+	 * Verdict::REASON_SIGN_IN: the request signs in by the door's lists
+	 * (signsIn()), was sent as GET or POST, and the rule, judged again
+	 * without the sign-in form's own fields (Facts::without()), no longer
+	 * holds — $own says the request itself decided the hit, never a request
+	 * inside it. Verdict::REASON_STEPPED: a capable user stepped it back
+	 * (trips()). The sign-in fields first: they spare the request without
+	 * stepping the rule back for everyone
+	 *
+	 * @param ?array{pass: list<string>, pass_exact?: list<string>, fields: list<string>} $signIn
+	 */
+	protected static function asideFor(
+		array $rule,
+		Facts $facts,
+		bool $own,
+		?array $signIn,
+	): string
+	{
+		if(Ruleset::trialOf($rule) === null)
+		{
+			return '';
+		}
+		if($own && $signIn !== null && $signIn['fields'] !== [] && in_array(strtoupper($facts->method), self::SIGN_IN_METHODS, true)
+			&& self::signsIn($signIn, $facts) && self::patched($rule, $facts->without($signIn['fields'])) === null)
+		{
+			return Verdict::REASON_SIGN_IN;
+		}
+		
+		return self::trips($rule, $facts, Ruleset::isVpatch($rule) ? self::callerOf($rule, $facts) : $facts) ? Verdict::REASON_STEPPED : '';
+	}
+	
+	/**
+	 * Whether a request steps a machine's block back on this site: the rule
+	 * names the capability that may (its trial's `can`), the host told who
+	 * the caller is, the caller the rule was judged as ($caller) is signed in
+	 * and the host answers that they hold it, and the browser says the
+	 * request came from this site's own page or was typed (Sec-Fetch-Site,
+	 * STEP_SITES): a page on another site cannot make a capable user's
+	 * browser step a block back, and a request without the header does not.
+	 * Only a caller the host proved by a browser session it checked (Facts'
+	 * session true): a credential the client sends itself (an application
+	 * password, a token) sends whatever Sec-Fetch-Site it likes, and a host
+	 * that does not say (null) is answered as for a capability it cannot
+	 * answer — no step back
+	 */
+	protected static function trips(
+		array $rule,
+		Facts $facts,
+		Facts $caller,
+	): bool
+	{
+		$can = Ruleset::trialOf($rule)['can'] ?? null;
+		$site = $facts->headers['sec-fetch-site'] ?? null;
+		
+		return is_string($can) && $facts->callerKnown && $caller->callerKnown && $caller->authed && $caller->session === true && is_string($site)
+			&& in_array($site, self::STEP_SITES, true) && $caller->can($can) === true;
+	}
+	
+	/**
+	 * The step backs a verdict carries (Verdict::REASON_STEPPED, its own or
+	 * beside it) written into the sealed record, once the request is known to
+	 * pass: the record is read again under the pull's lock and written back
+	 * to both tiers without the pull it may owe; the next judgement reads it.
+	 * A store that cannot be written keeps nothing: the next such request
+	 * steps the rule back again. The verdict as it came; never throws
+	 */
+	protected function steppedBack(
+		Verdict $verdict,
+		int $now,
+	): Verdict
+	{
+		$rules = [];
+		foreach([$verdict, ...$verdict->also] as $one)
+		{
+			if($one->reason === Verdict::REASON_STEPPED && $one->rule !== null)
+			{
+				$rules[] = $one->rule;
+			}
+		}
+		if($rules === [])
+		{
+			return $verdict;
+		}
+		try
+		{
+			if($this->store->lock('pull') === false)
+			{
+				return $verdict;
+			}
+			try
+			{
+				$fresh = Ruleset::fromRecord($this->store->read(), $this->sealKey, $this->platformNames());
+				$stepped = $fresh?->withSteps($rules, $now);
+				if($stepped !== null && $stepped !== $fresh)
+				{
+					$this->store->write($stepped->toRecord($this->sealKey), false);
+					$this->rulesetRead = false;
+				}
+			}
+			finally
+			{
+				$this->store->unlock('pull');
+			}
+		}
+		catch(Throwable $e)
+		{
+			$this->log('step back not stored: ' . $e->getMessage());
+		}
+		
+		return $verdict;
 	}
 	
 	/**
@@ -6737,6 +7236,8 @@ final class Kernel
 				return Verdict::pass($ruleset->isRefused() ? 'refused store' : 'unknown contract');
 			}
 			$now ??= time();
+			// a rule past its expiry is not judged, and one this site stepped back only observes
+			$ruleset = $ruleset->current($now);
 			// past the ceiling the blocking rules hold, each until its expiry
 			if($ruleset->isStale($now, $this->ceiling))
 			{
@@ -6749,7 +7250,7 @@ final class Kernel
 			[$subs, $unread, $failed] = self::subRequests($facts);
 			foreach(self::blockingFirst($rules) as $rule)
 			{
-				$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen);
+				$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen, $ruleset->signIn);
 				if($block !== null)
 				{
 					return $block;
@@ -6757,10 +7258,10 @@ final class Kernel
 			}
 			if($held !== null)
 			{
-				return $held->with($seen, false);
+				return $this->steppedBack($held->with($seen, false), $now);
 			}
 			
-			return $seen === [] ? Verdict::pass('no match') : $seen[0]->with(array_slice($seen, 1), false);
+			return $seen === [] ? Verdict::pass('no match') : $this->steppedBack($seen[0]->with(array_slice($seen, 1), false), $now);
 		}
 		catch(Throwable $e)
 		{
@@ -7052,6 +7553,8 @@ final class Kernel
 			{
 				return $done;
 			}
+			// on the rules judge() reads: none past its expiry
+			$ruleset = $ruleset->current($now);
 			// past the ceiling the counting runs on what judge() holds and stops with the last rule held: the heartbeat says
 			// the kernel still judges; under it a ruleset without a rule counts as any other
 			if($ruleset->isStale($now, $this->ceiling))
@@ -7647,10 +8150,14 @@ final class Kernel
 			// a verdict on what was not read whole says so — `reason`, the tag codesafe's grid filters by — and names no match: the
 			// value that pinned the handler is no payload, and an honest heavy save refused there must not read as an exploit
 			$unread = $verdict->reason === Verdict::REASON_UNREAD;
-			$tags = [...($unread ? [Verdict::REASON_UNREAD] : []), ...($stale === [] ? [] : [Verdict::TAG_STALE])];
+			// the request that stepped a machine's block back: the one report that says who did, by its tag
+			$stepping = $verdict->reason === Verdict::REASON_STEPPED;
+			$tags = [...($unread ? [Verdict::REASON_UNREAD] : []), ...($stale === [] ? [] : [Verdict::TAG_STALE]), ...($stepping ? [Verdict::TAG_STEPPED] : [])];
+			// the trial's second the rule is stepped back under: the one this request proved, or the one stored for the rule
+			$stepped = $stepping ? (Ruleset::trialOf($rule)['at'] ?? null) : (is_int($rule['stepped'] ?? null) ? $rule['stepped'] : null);
 			// codesafe's Shield\Alarm reads the rule id off the message's `shield rule N ` start
 			($this->report)($verdict->kind(), sprintf('shield rule %d %s %s %s', (int)$rule['id'],
-				$verdict->isBlock() ? 'refused' : 'observed', $facts->method, substr($facts->path(), 0, 200)), [
+				$verdict->isBlock() ? 'refused' : ($stepping ? 'stepped back' : 'observed'), $facts->method, substr($facts->path(), 0, 200)), [
 				'rule' => (int)$rule['id'],
 				'finding' => is_string($rule['finding'] ?? null) ? $rule['finding'] : '',
 				'cve' => is_string($rule['cve'] ?? null) ? $rule['cve'] : '',
@@ -7663,7 +8170,8 @@ final class Kernel
 				'reason' => $verdict->reason,
 				'authed' => self::reportedCaller($rule, $facts)->authed,
 				'body_capped' => $facts->bodyWasCapped(),
-			] + ($tags === [] ? [] : ['tags' => $tags]) + $stale + (Ruleset::isVpatch($rule) ? ['who' => (string)($rule['who'] ?? '')] : []));
+			] + ($stepped === null ? [] : ['stepped' => $stepped]) + ($tags === [] ? [] : ['tags' => $tags]) + $stale
+				+ (Ruleset::isVpatch($rule) ? ['who' => (string)($rule['who'] ?? '')] : []));
 		}
 		catch(Throwable $e)
 		{
@@ -8017,7 +8525,7 @@ final class Kernel
 		if($status === 304 && $current !== null && $current->isRefused() === false)
 		{
 			// only a record that read back sealed is renewed, and it is sealed again
-			$this->store->write($current->withFetchedAt($now, self::header($response, self::HEADER_VERSION))->toRecord($this->sealKey));
+			$this->store->write($current->withFetchedAt($now, self::header($response, self::HEADER_VERSION))->carrying($this->latest($current))->toRecord($this->sealKey));
 			// the next ruleset() call reads the new record
 			$this->rulesetRead = false;
 			
@@ -8053,8 +8561,9 @@ final class Kernel
 			
 			return self::PULL_FAILED;
 		}
+		// the step backs of the record before it that still hold: the same machine decision served again to block
 		$ruleset = Ruleset::fromPayload($payload, $now, self::header($response, 'X-Shield-Sha256'),
-			self::header($response, self::HEADER_VERSION), $this->platforms);
+			self::header($response, self::HEADER_VERSION), $this->platforms)->carrying($this->latest($current));
 		// stored even when unusable, so an unknown contract is not fetched again on every tick
 		$this->store->write($ruleset->toRecord($this->sealKey));
 		$this->rulesetRead = false;
@@ -8071,6 +8580,18 @@ final class Kernel
 		}
 		
 		return self::PULL_FRESH;
+	}
+	
+	/**
+	 * The record as stored now, under the pull's lock: a step back written
+	 * since the pull read $current is in it; $current where it does not read
+	 * back
+	 */
+	protected function latest(
+		?Ruleset $current,
+	): ?Ruleset
+	{
+		return Ruleset::fromRecord($this->store->read(), $this->sealKey, $this->platformNames()) ?? $current;
 	}
 	
 	/**

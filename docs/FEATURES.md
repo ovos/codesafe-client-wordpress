@@ -456,7 +456,9 @@ does not load.
 live CVE finding on this site justifies it: update the plugin, and the rule
 leaves the next pull by itself. A rule a person writes by hand in codesafe
 carries an expiry or a name and a note — every rule either expires or is
-accountable.
+accountable. A rule past its expiry is left out from the next request in
+every layer, by codesafe's clock (the pull's `generated_at` against the
+site's), not only once a pull brings a ruleset without it.
 
 **The alarm.** A blocking rule can be wrong — a pattern wider than the fix
 that refuses an editor's save, a user-agent fragment shared with a partner's
@@ -470,6 +472,54 @@ with one action — **SET TO OBSERVE** — and page the project's mail and chat.
 codesafe's SHIELD tab shows every rule's side effects of the last day and can
 switch a rule off on one project alone (**OFF HERE**). The sites stop refusing
 with their next report to codesafe, at the latest at the next five-minute pull.
+
+**A capable user steps a machine's block back.** A rule codesafe set to block
+by itself — its drafts agreed, its evidence or a sweep's guard decided — comes
+with the capability a user must hold to override it on this site (`trial`'s
+`can`): one role above the attacker the advisory names, never below
+`edit_posts`, and none where the attacker may be an administrator or the
+attack runs in the victim's own browser. A rule a person set to block never
+carries one. At `plugins_loaded` a request that rule refuses goes through when
+the user WordPress runs it as was signed in by the login cookie, its session
+checked, holds that capability (`current_user_can()`), and the browser says
+the request came from this site's own page or was typed (`Sec-Fetch-Site:
+same-origin` or `none`): a request from another site, or without the header,
+is refused as before. A caller signed in by a credential the client sends
+itself — an application password, a token another plugin reads — steps
+nothing back, whatever headers it sends: only a browser sets that header
+honestly. The rule then only observes on this site until codesafe decides
+on it again, the request that stepped it back reports one `shield_observe`
+tagged `stepped` with the user's id and the
+reason, and every later match reports as observed with `stepped`. The step
+back is written into the sealed ruleset, file and APCu, so the layers before
+WordPress, which read the file, honour it as well. They never take one
+themselves. A REST request steps a block back only as the user WordPress
+runs it as: a login cookie without its REST nonce is anonymous there and
+steps nothing back. The Shield status line on the settings page counts such a
+rule apart: "1 stepped back here by a signed-in user", never among those set
+to BLOCK.
+
+**Where the step back cannot happen.** The block then stands, as it did
+before 1.0.4, and the user is refused like anyone. Before WordPress, where the
+must-use file is not in place in the must-use directory WordPress loads, as
+the consent names it: its directory cannot be written, another file holds its
+name, or the consent was written by an earlier version and not yet rewritten
+— a file left in a directory WordPress no longer loads counts for nothing. At
+the must-use stage, where it cannot check the login cookie the way WordPress
+does (below: a replaced cookie function, a `salt` filter, sessions kept
+elsewhere, a sample salt, a cookie name not learnt yet). On a network's sites
+other than the main one, which have no adapter; on a direct request to a
+plugin file and on an XML-RPC call; for a caller signed in by anything but
+the login cookie; and from a browser that sends no `Sec-Fetch-Site`.
+
+**The sign-in form's own fields.** codesafe's ruleset names the sign-in paths
+and the fields a sign-in form posts the user name and password under —
+WordPress's `log`, `pwd`, `user_login`, `pass1`, `pass2`. On a sign-in POST
+every layer judges a machine's block again without those fields, and where
+only they set it off the request goes through, reported as observed with the
+reason `sign_in`: a password with a quote in it is not an attack. A rule a
+person set to block, and a virtual patch that reads one of those fields
+itself, refuse it as before.
 
 The **Shield status** line on the settings page says what this site holds:
 how many rules are live and how many of them may block, when the ruleset was
@@ -554,9 +604,16 @@ a virtual patch for anyone — refuses it here; a rule that asks who the
 caller is, a rate rule and every observe wait for `plugins_loaded`, which
 judges the request whole, with its user: an editor is refused here only by a
 rule that would refuse them there too, and the alarm's signed-in signal keeps
-working. So is a REST request carrying Basic credentials, judged here the
-same way and whole at `plugins_loaded`: WordPress checks an application
-password only after this layer, and at `plugins_loaded` the plugin checks it
+working. A block a capable user may step back (above), where every blocking
+rule that holds on the request is one, waits too, but only for the must-use
+stage to check the cookie and only where that stage's file is in place in the
+must-use directory WordPress loads, which the consent names (`mu_dir`);
+without it, on a direct request to a plugin file and on an XML-RPC call, it
+refuses here as any block for anyone does. A REST request carrying Basic
+credentials is judged here with its caller unknown as well, and whole at
+`plugins_loaded`:
+WordPress checks an application password only after this layer, and at
+`plugins_loaded` the plugin checks it
 the same way, read-only
 (no use recorded, no action fired), so an integration is judged as its user
 — not as anonymous. The must-use stage leaves such a request to
@@ -769,7 +826,8 @@ its new file is written again under the lock. One request's waits for the
 lock add up to 0.2 seconds at most, each of the deactivation's writes waits
 up to 2 seconds, also where the store cannot be written, and past the wait,
 or on a store that cannot lock, the write goes on without it. The writers at `init` that change one field add it to the
-consent as read under the lock. The consent has the fields it has in v1.0.3.
+consent as read under the lock. The consent has the fields it has in v1.0.3,
+and `mu_dir`, the must-use directory WordPress loads, on every site.
 What remains: until the end of the deactivating request, a request that still
 runs the plugin may switch the layers on again, and the end switches them off.
 A deactivating request that dies before its end (a timeout, a kill, or another
@@ -849,7 +907,10 @@ reported as anonymous — a virtual patch for anonymous callers refuses it
 before any plugin's own code runs, and a forged cookie name walks no exploit
 past both early layers. A cookie that passes leaves the request to
 `plugins_loaded`, as above, but for a block that refuses whoever asks, which
-refuses it there and names the cookie's user. Where the check could differ from WordPress's, the
+refuses it there and names the cookie's user. A block a capable user may step
+back is left only to a cookie that passes and only where the plugin runs at
+`plugins_loaded`; where the check cannot run, or the plugin is not active,
+it refuses as before. Where the check could differ from WordPress's, the
 cookie defers the request to `plugins_loaded`, as the prepend layer's does: a
 plugin or the theme replaces one of the functions WordPress checks the cookie
 with (`wp_validate_auth_cookie()`, `wp_parse_auth_cookie()`, `get_user_by()`,

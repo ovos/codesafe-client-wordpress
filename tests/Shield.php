@@ -22,6 +22,7 @@ use Ovos\Test\Exception\SkipException;
 use ReflectionClass;
 
 use function apcu_delete;
+use function array_column;
 use function array_diff;
 use function array_splice;
 use function basename;
@@ -248,6 +249,112 @@ class Shield extends Test
 			&& count($facts->platforms) === 1 && $facts->platforms[0] instanceof Wordpress && Wordpress::restPrefix($facts) === 'api'
 			&& (function_exists('current_user_can') || $facts->can('manage_options') === null)
 			&& (function_exists('wp_verify_nonce') || $facts->nonceValid('fx_save', 'abc123') === null);
+	}
+	
+	/**
+	 * RULE: the adapter hands the kernel what a step back needs: the caller
+	 * WordPress signed in, current_user_can() as its `can`, and the browser's
+	 * Sec-Fetch-Site. A block the machine set that names edit_posts (rule 51)
+	 * lets an editor through from the site's own page, observed as stepped
+	 * back, its one report tagged and naming the decision, and the record
+	 * keeps the step back; a visitor after them is only observed, the report
+	 * naming the decision too. Refused, nothing kept: a subscriber, who may
+	 * not edit posts, the editor's browser sent from another site's page or
+	 * saying nothing of where it came from, and a person's block (rule 52).
+	 * Falsify: hand the kernel no `can`, or one that answers true — no one
+	 * steps a block back, or every subscriber does; or step a person's
+	 * block back.
+	 */
+	public function aCapableEditorStepsAMachinesBlockBackAtPluginsLoaded(): bool
+	{
+		wp_shim_reset();
+		$path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-step-' . uniqid() . '.json';
+		$at = 1789990000;
+		$rule = static fn(int $id, string $action, ?array $trial): array => ['id' => $id, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '',
+			'mode' => 'proven', 'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => $action]]]
+			+ ($trial === null ? [] : ['trial' => $trial]);
+		(new Store($path, ''))->write(Ruleset::fromPayload(['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'harness', 'rules' => [
+			$rule(51, 'fx_trial', ['at' => $at, 'can' => 'edit_posts']),
+			$rule(52, 'fx_person', null),
+		]], time(), platforms: Prepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		$config = new class extends Config
+		{
+			public function __construct()
+			{
+			}
+			
+			public function enabled(): bool
+			{
+				return true;
+			}
+			
+			public function shieldDetect(): bool
+			{
+				return true;
+			}
+			
+			public function shieldEnforce(): bool
+			{
+				return true;
+			}
+			
+			public function shieldKill(): bool
+			{
+				return false;
+			}
+		};
+		// one request at plugins_loaded, each with an adapter and a kernel of its own over the store: the verdict and the reports;
+		// signed in with these capabilities unless null, the browser's Sec-Fetch-Site unless ''
+		$judged = static function(string $action, ?array $caps, string $site = 'same-origin') use ($path, $config): array
+		{
+			$reports = [];
+			$kernel = new Kernel('', '', new Store($path, ''), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''],
+				static function(string $kind, string $message, array $extra) use (&$reports): void
+				{
+					$reports[] = [$kind, $message, $extra];
+				}, platforms: Prepend::platforms(), sealKey: Kernel::sealKey(self::KEY));
+			$GLOBALS['wp']['logged_in'] = $caps !== null;
+			$GLOBALS['wp']['user_id'] = $caps === null ? 0 : 8;
+			$GLOBALS['wp']['current_caps'] = $caps ?? [];
+			// signed in by the login cookie, as WordPress records a cookie it checked
+			$GLOBALS['wp_rest_auth_cookie'] = $caps !== null ? true : null;
+			$server = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=' . $action, 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9']
+				+ ($site === '' ? [] : ['HTTP_SEC_FETCH_SITE' => $site]);
+			$verdict = (new Adapter($config, new Sender(new Config), $kernel))->judgeRequest([$server, ['action' => $action], [], [], []],
+				Adapter::caller($server, ['action' => $action], [], $caps !== null, false), '203.0.113.9', 'wp-json');
+			
+			return [$verdict, $reports];
+		};
+		$kept = static fn(): array => array_column((new Store($path, ''))->read()['stepped'] ?? [], 'rule');
+		try
+		{
+			$refused = [];
+			foreach([['fx_trial', ['read']], ['fx_trial', ['edit_posts'], 'cross-site'], ['fx_trial', ['edit_posts'], ''], ['fx_person', ['edit_posts']]] as $request)
+			{
+				$verdict = $judged(...$request)[0];
+				$refused[] = $verdict?->isBlock() === true ? (int)$verdict->rule['id'] : 0;
+			}
+			$untouched = $kept();
+			[$stepped, $steppedReports] = $judged('fx_trial', ['edit_posts']);
+			$keeps = $kept();
+			[$later, $laterReports] = $judged('fx_trial', null);
+		}
+		finally
+		{
+			if(is_file($path))
+			{
+				unlink($path);
+			}
+			wp_shim_reset();
+		}
+		
+		return $refused === [51, 51, 51, 52] && $untouched === []
+			&& $stepped?->outcome === Verdict::OBSERVE && $stepped->reason === Verdict::REASON_STEPPED && $keeps === [51]
+			&& count($steppedReports) === 1 && $steppedReports[0][0] === Verdict::KIND_OBSERVE && str_contains($steppedReports[0][1], 'shield rule 51 stepped back GET /')
+			&& ($steppedReports[0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED] && ($steppedReports[0][2]['stepped'] ?? null) === $at
+			&& ($steppedReports[0][2]['authed'] ?? null) === true
+			&& $later?->outcome === Verdict::OBSERVE && $later->reason === ''
+			&& count($laterReports) === 1 && ($laterReports[0][2]['stepped'] ?? null) === $at && isset($laterReports[0][2]['tags']) === false;
 	}
 	
 	/**
@@ -803,22 +910,23 @@ class Shield extends Test
 	}
 	
 	/**
-	 * RULE: the consent the plugin keeps names WordPress's must-use
-	 * directory on a network's main site, where the layer before WordPress
-	 * needs it, and on no single site: a single site's consent keeps the
-	 * fields it always had, is not written again for the field, and loses it
-	 * when the site stops being a network. Written once, the same consent is
-	 * not rewritten, and the settings line does not call it behind. Through
-	 * php-cgi, where the sync runs. Falsify: name the directory on every
-	 * site — every single site's consent is rewritten once for nothing;
-	 * leave the field out of what the consent reads back — the settings line
-	 * says on every request that the early layers judge by old switches.
+	 * RULE: the consent the plugin keeps names the must-use directory
+	 * WordPress loads on every site (`mu_dir`), which the layer before
+	 * WordPress reads before it leaves a block a capable user may step back
+	 * to the must-use stage, and as `network_mu` on a network's main site
+	 * alone: a single site's consent has no `network_mu`, and loses it when
+	 * the site stops being a network. Written once, the same consent is not
+	 * rewritten, and the settings line does not call it behind. Through
+	 * php-cgi, where the sync runs. Falsify: leave `mu_dir` out — the layer
+	 * before WordPress refuses every such block it could leave; leave a field
+	 * out of what the consent reads back — the settings line says on every
+	 * request that the early layers judge by old switches.
 	 */
-	public function a6OnlyANetworksConsentNamesItsMustUseDirectory(): bool
+	public function a6TheConsentNamesTheMustUseDirectoryOnEverySite(): bool
 	{
 		$answer = json_decode($this->stage('network-consent', $this->cgiBinary()), true);
 		
-		return $answer === ['single' => [null, false], 'network' => [true, false, false], 'back' => [null, false]];
+		return $answer === ['single' => [null, false, true], 'network' => [true, false, false, true], 'back' => [null, false, true]];
 	}
 	
 	/**

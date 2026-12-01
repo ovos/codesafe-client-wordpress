@@ -3,10 +3,13 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use APCUIterator;
 use Closure;
 use ErrorException;
 use Ovos\Codesafe\Lifecycle;
 use Ovos\Codesafe\Shield\Adapter;
+use Ovos\Codesafe\Shield\Consent;
+use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend as BasePrepend;
 use Ovos\Codesafe\Shield\Ruleset;
@@ -21,6 +24,9 @@ use RuntimeException;
 use Tests\Files\StoreProbe;
 use Throwable;
 
+use function apcu_delete;
+use function apcu_enabled;
+use function array_column;
 use function array_diff_key;
 use function array_fill;
 use function array_filter;
@@ -52,9 +58,11 @@ use function is_resource;
 use function json_decode;
 use function json_encode;
 use function microtime;
+use function md5;
 use function mkdir;
 use function preg_match;
 use function preg_match_all;
+use function preg_quote;
 use function preg_replace;
 use function proc_close;
 use function proc_open;
@@ -64,6 +72,7 @@ use function restore_error_handler;
 use function rmdir;
 use function scandir;
 use function set_error_handler;
+use function sha1_file;
 use function sort;
 use function str_contains;
 use function str_ends_with;
@@ -1610,6 +1619,71 @@ class ShieldStore extends Test
 		BasePrepend::pruneTemps($this->dir);
 		
 		return ($old[0]['handed'] ?? null) === [] && $leftByOld && $handed === ['claimed'] && is_file($claim) === false && is_file($temp) === false;
+	}
+	
+	/**
+	 * RULE: the step back the adapter's kernel takes lands in the record on
+	 * disk as well as in APCu, and the layer before WordPress honours it from
+	 * the file: the machine's block (rule 71) only observes for anyone after,
+	 * the layer reading the file alone or APCu under the consent's prefix.
+	 * The layer itself writes nothing: a request it leaves to the must-use
+	 * stage for its login cookie and one it refuses leave the record as it
+	 * was. With APCu and without. Falsify: keep the step back in APCu alone —
+	 * a layer reading the file refuses the request the editor stepped back
+	 * on every server; or let the layer write it — a junk cookie changes the
+	 * record.
+	 */
+	public function a44AStepBackTheAdaptersKernelTakesReachesTheLayerOnDisk(): bool
+	{
+		$root = $this->site();
+		$file = $this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME;
+		BasePrepend::ensureMuPlugin($this->dir, $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins');
+		$at = 1789990000;
+		$machine = ['id' => 71, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null, 'who' => 'anyone',
+			'trial' => ['at' => $at, 'can' => 'edit_posts'], 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
+		$server = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9',
+			'SCRIPT_FILENAME' => $root . '/index.php'];
+		$apcu = function_exists('apcu_enabled') && apcu_enabled();
+		$results = [];
+		foreach($apcu ? [true, false] : [false] as $tiered)
+		{
+			$prefix = $tiered ? 'tests:shield-store-step:' . uniqid() . ':' : '';
+			try
+			{
+				(new Store($file, $prefix, $tiered))->write(Ruleset::fromPayload(['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'harness',
+					'rules' => [$machine]], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+				// the rule's state as the layer judges it under the consent's prefix: 71 refused, 0 passed, -71 observed
+				$layer = function(string $under, array $cookies = []) use ($root, $server): int
+				{
+					BasePrepend::writeConsent($this->dir, ['prefix' => $under, 'root' => $root, 'mu_dir' => $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins']
+						+ self::ENFORCE);
+					$verdict = BasePrepend::judge($this->dir, $server, [], $cookies)['verdict'] ?? null;
+					
+					return $verdict === null ? 0 : ($verdict->isBlock() ? 1 : -1) * (int)$verdict->rule['id'];
+				};
+				$written = sha1_file($file);
+				$before = [$layer($prefix, ['wordpress_logged_in_' . md5('x') => 'junk']), $layer($prefix)];
+				$untouched = sha1_file($file) === $written;
+				// plugins_loaded: an editor the login cookie signed in, who may edit posts, from the site's own page
+				$kernel = new Kernel('', '', new Store($file, $prefix, $tiered), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''], null,
+					platforms: BasePrepend::platforms(), sealKey: Kernel::sealKey(self::KEY));
+				$editor = Facts::fromServer(['HTTP_SEC_FETCH_SITE' => 'same-origin'] + $server, [], null, true, '203.0.113.9', 'user:8', ['action' => 'fx_trial'],
+					can: static fn(string $capability): ?bool => $capability === 'edit_posts', platforms: BasePrepend::platforms(), session: true);
+				$stepped = $kernel->judge($editor, new Consent(true, true, false))->reason;
+				$onDisk = array_column((new Store($file, '', false))->read()['stepped'] ?? [], 'rule');
+				$results[] = [$before, $untouched, $stepped, $onDisk, $layer(''), $layer($prefix)];
+			}
+			finally
+			{
+				if($tiered)
+				{
+					apcu_delete(new APCUIterator('~^' . preg_quote($prefix, '~') . '~'));
+				}
+			}
+		}
+		$each = [[0, 71], true, Verdict::REASON_STEPPED, [71], -71, -71];
+		
+		return $results === ($apcu ? [$each, $each] : [$each]);
 	}
 	
 	/**

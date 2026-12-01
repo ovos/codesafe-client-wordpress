@@ -343,6 +343,9 @@ final class Adapter
 	/** @var array<string, bool> what standsReady() answered, by the classes it was asked about: read once a request */
 	protected static array $stands = [];
 	
+	/** @var array<string, bool> what sessionReady() answered, by the class it was asked about: read once a request */
+	protected static array $sessions = [];
+	
 	/**
 	 * @var ?array{0: ?bool} what the lists of active plugins this request
 	 * loaded said of this plugin (activeInCache()), read once a request:
@@ -1656,7 +1659,8 @@ final class Adapter
 	
 	/**
 	 * What the store holds, as the kernel judges by it: the rules live, how
-	 * many may block, when they were pulled, whether this site blocks
+	 * many may block, when they were pulled, whether this site blocks, and
+	 * how many a signed-in user stepped back here, which only observe
 	 */
 	protected function storeLine(): string
 	{
@@ -1688,14 +1692,21 @@ final class Adapter
 		{
 			return __('no ruleset in use — the stored one was not sealed under this site\'s key and codesafe has not answered the pull that replaces it yet; it is asked again every five minutes.', 'ovos-codesafe');
 		}
-		$rules = $ruleset->rules;
+		// the rules as a request is judged now: none past its expiry, one stepped back here observing; a kernel without current() keeps them as stored
+		$rules = (method_exists($ruleset, 'current') ? $ruleset->current(time()) : $ruleset)->rules;
 		$blocks = 0;
+		$stepped = 0;
 		foreach($rules as $rule)
 		{
 			// `block`, or `proven` from a codesafe before rule modes
 			if(is_array($rule) && Ruleset::blocks($rule['mode'] ?? ''))
 			{
 				$blocks++;
+			}
+			// the decision's second the step back holds under, kept on the rule it turned to observe
+			if(is_array($rule) && isset($rule['stepped']))
+			{
+				$stepped++;
 			}
 		}
 		$fetchedAt = $ruleset->fetchedAt;
@@ -1712,6 +1723,14 @@ final class Adapter
 			/* translators: 1: number of live rules, 2: number of rules set to block, 3: when the ruleset was pulled, 4: the blocking state */
 			_n('%1$d rule live, %2$d of them set to BLOCK — %3$s · %4$s', '%1$d rules live, %2$d of them set to BLOCK — %3$s · %4$s', count($rules), 'ovos-codesafe'),
 			count($rules), $blocks, $pulled, $blocking) . '.';
+		if($stepped > 0)
+		{
+			$line .= ' ' . sprintf(
+				/* translators: %d: number of rules a signed-in user stepped back on this site */
+				_n('%d stepped back here by a signed-in user: it only reports on this site until codesafe decides on it again.',
+					'%d stepped back here by a signed-in user: they only report on this site until codesafe decides on them again.', $stepped, 'ovos-codesafe'),
+				$stepped);
+		}
 		if($ruleset->usable === false)
 		{
 			$line .= ' ' . __('The last pull carried a ruleset this version cannot run; the rules above are the ones kept.', 'ovos-codesafe');
@@ -2203,9 +2222,10 @@ final class Adapter
 	 * never the key: syncPrepend() compares it on every request, so a new
 	 * key — a settings save, a Connect, a constant — reaches the file on the
 	 * next one, whose shutdown pull seals the store under that key. On a
-	 * network it also names the must-use directory (networkMu())
+	 * network it also names the must-use directory (networkMu()), and on
+	 * every site the one WordPress loads the must-use plugins from (muDir())
 	 *
-	 * @return array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads_guard: bool, entries: bool, proxy_header: string, proxies: list<string>, seal: string, network_mu?: string}
+	 * @return array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads_guard: bool, entries: bool, proxy_header: string, proxies: list<string>, seal: string, network_mu?: string, mu_dir?: string}
 	 */
 	public static function consentOf(
 		Config $config,
@@ -2213,6 +2233,7 @@ final class Adapter
 	{
 		$connected = $config->enabled() && $config->url() !== '' && $config->apiKey() !== '';
 		$mu = self::networkMu();
+		$muDir = self::muDir();
 		
 		return [
 			'detect' => $config->shieldDetect() && $connected,
@@ -2234,7 +2255,19 @@ final class Adapter
 			// the key kernel() seals the store under: the layer reads the record with it and the same modules (Prepend::platforms());
 			// another plugin's kernel without sealKey() (this plugin's 1.0.1, php-library's up to v8.5.50) seals nothing
 			'seal' => $connected && class_exists(Kernel::class, false) && method_exists(Kernel::class, 'sealKey') ? Kernel::sealKey($config->apiKey()) : '',
-		] + ($mu === '' ? [] : ['network_mu' => $mu]);
+		] + ($mu === '' ? [] : ['network_mu' => $mu]) + ($muDir === '' ? [] : ['mu_dir' => $muDir]);
+	}
+	
+	/**
+	 * The must-use directory WordPress loads the must-use plugins from, on
+	 * any site: the layer before WordPress leaves a block a capable user may
+	 * step back to the must-use stage only while the plugin's must-use file
+	 * is in place there (Prepend::muStageRuns()). '' where WordPress has not
+	 * defined it
+	 */
+	public static function muDir(): string
+	{
+		return defined('WPMU_PLUGIN_DIR') ? (string)constant('WPMU_PLUGIN_DIR') : '';
 	}
 	
 	/**
@@ -2572,9 +2605,10 @@ final class Adapter
 	 * @param array<string, mixed> $post
 	 * @param array<string, mixed> $cookies
 	 * @param array<string, mixed> $files
-	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool} $caller
-	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool} $standing whom code outside a handler
-	 *     runs as (standing()), handed to a kernel that reads it (standsReady()); null where that is the caller itself
+	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool, session?: bool} $caller
+	 *     its `session` handed to a kernel that reads it (sessionReady()); a caller without one is no browser session
+	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool, session: bool} $standing whom code outside
+	 *     a handler runs as (standing()), handed to a kernel that reads it (standsReady()); null where that is the caller itself
 	 */
 	public static function facts(
 		array $server,
@@ -2596,6 +2630,8 @@ final class Adapter
 			$caller['authed'],
 			// an older kernel has no such argument: named to it, the call would throw
 			...($standing !== null && self::standsReady() ? ['standing' => $standing] : []),
+			// only a browser session WordPress proved by the login cookie may step a machine's block back
+			...(self::sessionReady() ? ['session' => ($caller['session'] ?? false) === true] : []),
 			ip: $ip,
 			user: $caller['user'],
 			get: $get,
@@ -2637,12 +2673,15 @@ final class Adapter
 	 * password's user. A caller WordPress tells only later — a REST request
 	 * with a token another plugin reads (Bearer, JWT, OAuth), every XML-RPC
 	 * call, whose credentials are checked inside each method — and one that
-	 * cannot be told are unknown (`known` false): a rule that asks waits
+	 * cannot be told are unknown (`known` false): a rule that asks waits.
+	 * `session` says whether the caller is the user the login cookie signed
+	 * in (cookieSession()): an application password's user, one an unknown
+	 * caller may be and no one are none
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $get
 	 * @param array<string, mixed> $post
-	 * @return array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known: bool}
+	 * @return array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known: bool, session: bool}
 	 */
 	public static function caller(
 		array $server,
@@ -2660,8 +2699,9 @@ final class Adapter
 			// 1 or 2 is a valid nonce (its age), false an invalid one
 			'nonce' => function_exists('wp_verify_nonce') ? static fn(string $action, string $value): bool => wp_verify_nonce($value, $action) !== false : null,
 			'known' => true,
+			'session' => self::cookieSession($signedIn),
 		];
-		$unknown = ['authed' => true, 'user' => '', 'can' => null, 'nonce' => null, 'known' => false];
+		$unknown = ['authed' => true, 'user' => '', 'can' => null, 'nonce' => null, 'known' => false, 'session' => false];
 		if($xmlrpc)
 		{
 			return $unknown;
@@ -2706,6 +2746,8 @@ final class Adapter
 				// WordPress checks a nonce for the user it runs as, and this one is not the current user yet
 				'nonce' => null,
 				'known' => true,
+				// a password the client sends itself, whatever its Sec-Fetch-Site says
+				'session' => false,
 			];
 		}
 		catch(Throwable)
@@ -2718,11 +2760,26 @@ final class Adapter
 	 * The caller WordPress runs a request as when no one is signed in:
 	 * lacking every capability, no nonce answered for them
 	 *
-	 * @return array{authed: bool, user: string, can: Closure(string): bool, nonce: null, known: bool}
+	 * @return array{authed: bool, user: string, can: Closure(string): bool, nonce: null, known: bool, session: bool}
 	 */
 	protected static function anonymous(): array
 	{
-		return ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true];
+		return ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true, 'session' => false];
+	}
+	
+	/**
+	 * Whether the user WordPress holds was signed in by the login cookie,
+	 * its HMAC and its session token checked: wp_validate_auth_cookie() then
+	 * fires auth_cookie_valid, which core's rest_cookie_collect_status()
+	 * keeps as true in $wp_rest_auth_cookie, the word WordPress's own REST
+	 * nonce check reads. Another plugin that signs a user in by a token on
+	 * every request leaves it unset, so that user is no browser session
+	 */
+	protected static function cookieSession(
+		bool $signedIn,
+	): bool
+	{
+		return $signedIn && ($GLOBALS['wp_rest_auth_cookie'] ?? null) === true;
 	}
 	
 	/**
@@ -2736,7 +2793,7 @@ final class Adapter
 	 * capability. Null where WordPress cannot say who that is: what asks who
 	 * calls then waits for WordPress to sign the caller in
 	 *
-	 * @return ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool}
+	 * @return ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool, session: bool}
 	 */
 	public static function standing(
 		bool $signedIn,
@@ -2767,6 +2824,7 @@ final class Adapter
 					return $nonces[$action . "\0" . $value] ??= wp_verify_nonce($value, $action) !== false;
 				}
 				: null,
+			'session' => self::cookieSession($signedIn),
 		];
 	}
 	
@@ -2784,6 +2842,20 @@ final class Adapter
 	): bool
 	{
 		return self::$stands[$facts . '|' . $module] ??= self::standingRead($facts, $module);
+	}
+	
+	/**
+	 * Whether the kernel loaded takes Facts' `session` — another plugin's
+	 * older copy, loaded first, does not: named to it, the call would throw.
+	 * Read once a request
+	 */
+	public static function sessionReady(
+		string $facts = Facts::class,
+	): bool
+	{
+		return self::$sessions[$facts] ??= method_exists($facts, 'fromServer')
+			&& in_array('session', array_map(static fn(ReflectionParameter $parameter): string => $parameter->getName(),
+				(new ReflectionMethod($facts, 'fromServer'))->getParameters()), true);
 	}
 	
 	/** standsReady(), read now */

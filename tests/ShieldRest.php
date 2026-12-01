@@ -16,6 +16,7 @@ use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Test;
 use Ovos\Test\Internal;
 
+use function array_column;
 use function array_map;
 use function count;
 use function hash;
@@ -807,6 +808,97 @@ class ShieldRest extends Test
 			&& $named(true, 'editor') === null;
 	}
 	
+	/**
+	 * RULE: on a REST request a block the machine set that names edit_posts
+	 * (rule 23) steps back only for the user WordPress runs the request as.
+	 * The editor's login cookie with a valid wp_rest nonce, sent from the
+	 * site's own page, steps it back: one observe through the Sender, tagged
+	 * and naming the decision, the editor as its user, and the record keeps
+	 * the step back. Refused, nothing kept: the same cookie without the
+	 * nonce, which WordPress runs as no one, and the editor's application
+	 * password from a client that says nothing of where it came from.
+	 * Falsify: take a nonce-less cookie for its user — a request WordPress
+	 * runs as no one switches the block off for everyone.
+	 */
+	public function aRestRequestStepsAMachinesBlockBackOnlyAsTheUserWordPressRunsItAs(): bool
+	{
+		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
+		$at = 1789990000;
+		$machine = $this->vpatch(23, 'block', 'anyone') + ['trial' => ['at' => $at, 'can' => 'edit_posts']];
+		$same = ['HTTP_SEC_FETCH_SITE' => 'same-origin'];
+		// one request through an adapter of its own: the verdict, what the Sender was handed, the user each event names, what the record keeps
+		$run = function(array $server, bool $signedIn) use ($machine): array
+		{
+			$sender = $this->recordingSender();
+			$adapter = $this->ownAdapter($sender, [$machine]);
+			$verdict = $adapter->judgeRequest([$server, [], [], [], []], Adapter::caller($server, [], [], $signedIn, true), '203.0.113.9', 'wp-json');
+			
+			return [$verdict, $sender->handed, array_column($sender->sentContexts(), 2), array_column($adapter->kernel()->store()->read()['stepped'] ?? [], 'rule')];
+		};
+		$password = $run($this->basic('editor', self::PASSWORD), false);
+		// by login cookie, which WordPress holds from plugins_loaded on
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 8;
+		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
+		$GLOBALS['wp_rest_auth_cookie'] = true;
+		$bare = $run($same + $this->server(), true);
+		$nonce = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $same + $this->server(), true);
+		unset($GLOBALS['wp_rest_auth_cookie']);
+		$refused = static fn(array $run): bool => $run[0]?->isBlock() === true && (int)$run[0]->rule['id'] === 23 && $run[3] === [];
+		
+		return $refused($password) && $refused($bare) && $bare[2] === [null]
+			&& $nonce[0]?->outcome === Verdict::OBSERVE && $nonce[0]->reason === Verdict::REASON_STEPPED && $nonce[3] === [23]
+			&& count($nonce[1]) === 1 && $nonce[1][0][0] === Verdict::KIND_OBSERVE
+			&& ($nonce[1][0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED] && ($nonce[1][0][2]['stepped'] ?? null) === $at
+			&& $nonce[2] === ['8'];
+	}
+	
+	/**
+	 * RULE: only a browser session WordPress proved by the login cookie
+	 * steps a machine's block back. A caller proven by a credential the
+	 * client sends itself is refused, nothing kept, whatever Sec-Fetch-Site
+	 * it sends: the editor's application password on a REST route with
+	 * `same-origin` and with `none`, and an editor another plugin signs in on
+	 * a page request by a token, with no login cookie checked. The editor
+	 * the login cookie signed in, with the REST nonce, steps it back. Falsify:
+	 * read an application password's user as a session, or any signed-in
+	 * user as one — a client that sets one header switches the block off for
+	 * everyone.
+	 */
+	public function aCallerProvenByItsOwnCredentialStepsNothingBack(): bool
+	{
+		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
+		$machine = $this->vpatch(23, 'block', 'anyone') + ['trial' => ['at' => 1789990000, 'can' => 'edit_posts']];
+		$page = ['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial'];
+		$machinePage = ['id' => 24, 'conditions' => [$page]] + $machine;
+		// one request through an adapter of its own: the rule that answered, whether refused, what the record keeps
+		$run = function(array $server, array $get, bool $signedIn, bool $rest) use ($machine, $machinePage): array
+		{
+			$adapter = $this->ownAdapter($this->recordingSender(), [$machine, $machinePage]);
+			$verdict = $adapter->judgeRequest([$server, $get, [], [], []], Adapter::caller($server, $get, [], $signedIn, $rest), '203.0.113.9', 'wp-json');
+			
+			return [(int)($verdict?->rule['id'] ?? 0), $verdict?->isBlock(), array_column($adapter->kernel()->store()->read()['stepped'] ?? [], 'rule')];
+		};
+		$results = [];
+		foreach(['same-origin', 'none'] as $site)
+		{
+			$results['password ' . $site] = $run(['HTTP_SEC_FETCH_SITE' => $site] + $this->basic('editor', self::PASSWORD), [], false, true);
+		}
+		// a page request: the editor signed in by another plugin's token, no login cookie checked
+		$GLOBALS['wp']['logged_in'] = true;
+		$GLOBALS['wp']['user_id'] = 8;
+		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
+		$results['token'] = $run(['HTTP_SEC_FETCH_SITE' => 'same-origin', 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_trial',
+			'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9'], ['action' => 'fx_trial'], true, false);
+		// the login cookie checked, with the REST nonce
+		$GLOBALS['wp_rest_auth_cookie'] = true;
+		$results['cookie'] = $run(['HTTP_X_WP_NONCE' => self::NONCE, 'HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->server(), [], true, true);
+		unset($GLOBALS['wp_rest_auth_cookie']);
+		
+		return $results === ['password same-origin' => [23, true, []], 'password none' => [23, true, []], 'token' => [24, true, []],
+			'cookie' => [23, false, [23]]];
+	}
+	
 	// ---- helpers --------------------------------------------------------------
 	
 	/**
@@ -853,9 +945,10 @@ class ShieldRest extends Test
 		};
 	}
 	
-	/** an adapter with a kernel of its own, as the plugin makes it — its reports reach $sender — holding rules 21 and 22 */
+	/** an adapter with a kernel of its own, as the plugin makes it — its reports reach $sender — holding rules 21 and 22, or the rules given */
 	protected function ownAdapter(
 		Sender $sender,
+		?array $rules = null,
 	): Adapter
 	{
 		$GLOBALS['wp']['options']['home'] = 'https://rest-' . uniqid() . '.invalid';
@@ -863,7 +956,7 @@ class ShieldRest extends Test
 			'shield_detect' => true, 'shield_enforce' => true];
 		$adapter = new Adapter(new Config(), $sender);
 		$this->files[] = $adapter->file();
-		$adapter->kernel()->store()->write(Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => [
+		$adapter->kernel()->store()->write(Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => $rules ?? [
 			$this->vpatch(21, 'block', 'anonymous'),
 			$this->vpatch(22, 'block', 'lacks:manage_options'),
 		]], time(), platforms: Prepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));

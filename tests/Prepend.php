@@ -3238,6 +3238,69 @@ class Prepend extends Test
 		}
 	}
 	
+	/**
+	 * RULE: both early layers judge by the record as the adapter's kernel
+	 * keeps it, before WordPress and at the must-use stage alike. A sign-in
+	 * to wp-login.php whose password holds a quote passes a machine's block
+	 * on that field (rule 61), observed with the reason `sign_in`; the same
+	 * quote in another field of such a request (rule 62) is refused. A step
+	 * back sealed into the record makes the machine's block on
+	 * ?action=fx_trial (rule 63) observe for anyone, its report naming the
+	 * decision; a person's block (rule 64) still refuses, and so does one on
+	 * the sign-in form's own field (rule 65). Falsify: hand the layers' kernel
+	 * the request without its form — no sign-in field is told apart and a
+	 * quoted password is refused; drop the record's step backs — the site
+	 * refuses everyone again after an editor stepped the block back; or set
+	 * a person's block aside for the sign-in fields — rule 65 lets the sign-in
+	 * it was written for through.
+	 */
+	public function bothLayersHonourAStepBackAndTheSignInFormsOwnFields(): bool
+	{
+		$root = $this->site();
+		$this->stage($root, 'wp-login.php');
+		$trial = ['at' => 1789990000, 'can' => 'edit_posts'];
+		$vpatch = static fn(int $id, array $conditions, ?array $trial): array => ['id' => $id, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '',
+			'cve' => '', 'mode' => 'proven', 'expires_at' => null, 'who' => 'anyone', 'conditions' => $conditions] + ($trial === null ? [] : ['trial' => $trial]);
+		$login = ['target' => 'path', 'test' => 'suffix', 'value' => '/wp-login.php'];
+		$record = Ruleset::fromPayload(['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'harness', 'rules' => [
+			$vpatch(61, [$login, ['target' => 'body:pwd', 'test' => 'has_quote']], $trial),
+			$vpatch(62, [$login, ['target' => 'body:redirect_to', 'test' => 'has_quote']], $trial),
+			$vpatch(63, [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']], $trial),
+			$vpatch(64, [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_person']], null),
+			$vpatch(65, [$login, ['target' => 'body:log', 'test' => 'equals', 'value' => 'probe']], null),
+		], 'sign_in' => ['pass' => ['/wp-login.php'], 'fields' => ['log', 'pwd']]], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY));
+		// the step back the adapter's kernel took for rule 63, sealed as it seals one
+		$record['stepped'] = [['rule' => 63, 'at' => $trial['at'], 'since' => time()]];
+		$record['seal'] = Ruleset::seal($record, Kernel::sealKey(self::KEY));
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write($record);
+		BasePrepend::writeConsent($this->dir, ['root' => $root] + self::ENFORCE);
+		$signIn = ['REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'application/x-www-form-urlencoded'] + $this->server('Mozilla/5.0', '/wp-login.php', $root . '/wp-login.php');
+		$stages = [];
+		foreach(['before' => null, 'inside' => true] as $stage => $wordpress)
+		{
+			// one request at this stage: the rule, whether refused, the reason, the step back its report names
+			$said = function(array $server, array $post = []) use ($wordpress): array
+			{
+				$ran = null;
+				$judged = BasePrepend::judge($this->dir, $server, $post, [], null, null, $ran, null, [], $wordpress);
+				
+				return [(int)($judged['verdict']->rule['id'] ?? 0), ($judged['verdict'] ?? null)?->isBlock(), $judged['verdict']->reason ?? null,
+					$judged['report'][2]['stepped'] ?? null];
+			};
+			$stages[$stage] = [
+				$said($signIn, ['log' => 'admin', 'pwd' => "pa'ss", 'redirect_to' => '/wp-admin/']),
+				$said($signIn, ['log' => 'admin', 'pwd' => 'secret', 'redirect_to' => "/wp-admin/'x"]),
+				$said($this->server('Mozilla/5.0', '/?action=fx_trial', $root . '/index.php')),
+				$said($this->server('Mozilla/5.0', '/?action=fx_person', $root . '/index.php')),
+				$said($signIn, ['log' => 'probe', 'pwd' => 'secret']),
+			];
+		}
+		$expected = [[61, false, Verdict::REASON_SIGN_IN, null], [62, true, '', null], [63, false, '', $trial['at']], [64, true, '', null],
+			[65, true, '', null]];
+		
+		return $stages === ['before' => $expected, 'inside' => $expected];
+	}
+	
 	// ---- helpers --------------------------------------------------------------
 	
 	protected function server(
