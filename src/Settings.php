@@ -306,6 +306,7 @@ class Settings
 		
 		echo '<div class="wrap"><h1>' . esc_html__('ovos codesafe', 'ovos-codesafe') . '</h1>';
 		
+		$this->renderShieldOffers();
 		$this->renderConnectForm();
 		
 		echo '<form method="post" action="' . esc_url(admin_url('options.php')) . '">';
@@ -692,6 +693,24 @@ class Settings
 		echo '<tr><th scope="row">' . esc_html__('Shield status', 'ovos-codesafe') . '</th><td>'
 			. '<p class="description" style="margin: 0;">' . esc_html((new Shield\Adapter($this->config, $this->sender))->status()) . '</p>'
 			. '</td></tr>';
+	}
+	
+	/**
+	 * The Shield's refusals of this user's own requests that they may stop
+	 * blocking here (Shield\Adapter::offersHere()), first on the page and
+	 * outside the settings form: each row's buttons are forms of their own.
+	 * The admin notice leaves them to this section on this page
+	 */
+	protected function renderShieldOffers(): void
+	{
+		$rows = Shield\Adapter::offerRows((new Shield\Adapter($this->config, $this->sender))->offersHere($_SERVER, $_COOKIE));
+		if($rows === '')
+		{
+			return;
+		}
+		echo '<h2>' . esc_html__('Shield: refused requests from your browser', 'ovos-codesafe') . '</h2>';
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by Shield\Adapter::offerRows()
+		echo '<div class="notice notice-warning inline">' . $rows . '</div>';
 	}
 	
 	/**

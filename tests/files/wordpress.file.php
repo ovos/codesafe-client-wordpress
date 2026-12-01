@@ -39,6 +39,8 @@ function wp_shim_reset(): void
 		'main_site' => true,
 		// is_main_network(): whether the current network is the installation's first
 		'main_network' => true,
+		// get_current_blog_id(): the site this request runs on
+		'blog_id' => 1,
 		// wp_get_upload_dir()'s basedir: '' answers as a site without the function did
 		'upload_basedir' => '',
 		'user_id' => 0,
@@ -108,9 +110,8 @@ function wp_shim_reset(): void
 		// cookie names (false for no one), else the current user is
 		'cookie_checks' => [],
 	];
-	// WordPress's own: whether the login cookie settled the current user (rest_cookie_collect_status()), the page, and what
-	// wp-config may set: the network's super admins and the roles
-	unset($GLOBALS['wp_rest_auth_cookie'], $GLOBALS['pagenow'], $GLOBALS['super_admins'], $GLOBALS['wp_user_roles']);
+	// WordPress's own: whether the login cookie settled the current user (rest_cookie_collect_status())
+	unset($GLOBALS['wp_rest_auth_cookie'], $GLOBALS['pagenow']);
 	// the hooks' callbacks as WordPress keeps them (WP_Hook::$callbacks), by hook name
 	$GLOBALS['wp_filter'] = [];
 }
@@ -383,7 +384,7 @@ function get_blog_option(
 
 function get_current_blog_id(): int
 {
-	return 1;
+	return $GLOBALS['wp']['blog_id'];
 }
 
 /** the network's site ids, cut to `number` as core cuts them (0 = every site) */
@@ -906,12 +907,6 @@ function get_site_option(
 	return $GLOBALS['wp']['multisite']
 		? ($GLOBALS['wp']['site_options'][$name] ?? $default)
 		: ($GLOBALS['wp']['options'][$name] ?? $default);
-}
-
-/** core's: the logins wp-config's $super_admins names, else the network's site_admins option */
-function get_super_admins(): array
-{
-	return $GLOBALS['super_admins'] ?? get_site_option('site_admins', ['admin']);
 }
 
 /**

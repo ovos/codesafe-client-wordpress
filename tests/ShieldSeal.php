@@ -6,15 +6,16 @@ namespace Tests;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
+use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Codesafe\Shield\Ruleset;
-use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 
 use function apcu_enabled;
+use function count;
 use function file_get_contents;
 use function file_put_contents;
 use function function_exists;
@@ -25,6 +26,7 @@ use function rmdir;
 use function scandir;
 use function sprintf;
 use function str_contains;
+use function str_repeat;
 use function str_replace;
 use function strtoupper;
 use function sys_get_temp_dir;
@@ -365,16 +367,18 @@ class ShieldSeal extends Test
 	}
 	
 	/**
-	 * RULE: a step back the adapter's own kernel takes is sealed into its
-	 * record under the project key, and the layer before WordPress reads it
-	 * with the seal key the consent carries: a block the machine set on the
-	 * front page (rule 9) refuses the bot in both layers, a subscriber's
-	 * request at plugins_loaded included, and only observes it in the layer
-	 * once an editor who may edit posts posted it from the site's own page.
-	 * Falsify: write the step back without sealing it, or under another
-	 * key — the layer reads no record and leaves every request to the adapter.
+	 * RULE: a step back an editor confirms through the adapter's own kernel
+	 * is sealed into its record under the project key, and the layer before
+	 * WordPress reads it with the seal key the consent carries: a block the
+	 * machine set on the front page (rule 9) refuses the bot in the layer and
+	 * the editor's own request at plugins_loaded, which keeps an offer for
+	 * the editor's browser session; a subscriber's confirmation of that
+	 * offer changes nothing, and once the editor, who may edit posts,
+	 * confirms it the layer only observes the bot. Falsify: write the step
+	 * back without sealing it, or under another key — the layer reads no
+	 * record and leaves every request to the adapter.
 	 */
-	public function aStepBackTheAdapterTookIsReadByTheLayerUnderTheConsentsSeal(): bool
+	public function aStepBackAnEditorConfirmedIsReadByTheLayerUnderTheConsentsSeal(): bool
 	{
 		$machine = ['id' => 9, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anyone',
 			'trial' => ['at' => 1789990000, 'can' => 'edit_posts'], 'conditions' => [['target' => 'path', 'test' => 'equals', 'value' => '/']]];
@@ -389,8 +393,9 @@ class ShieldSeal extends Test
 			
 			return $verdict === null ? 0 : ($verdict->isBlock() ? 1 : -1) * (int)$verdict->rule['id'];
 		};
-		// plugins_loaded, signed in with these capabilities, the request posted from the site's own page
-		$signedIn = function(array $caps): ?Verdict
+		// plugins_loaded, signed in by the login cookie with these capabilities, the request posted from the site's own page in one
+		// browser session: the facts the adapter hands its kernel
+		$signedIn = function(array $caps): Facts
 		{
 			$GLOBALS['wp']['logged_in'] = true;
 			$GLOBALS['wp']['user_id'] = 8;
@@ -399,14 +404,16 @@ class ShieldSeal extends Test
 			$GLOBALS['wp_rest_auth_cookie'] = true;
 			$server = ['REQUEST_METHOD' => 'POST', 'HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->bot();
 			
-			return $this->adapter()->judgeRequest([$server, [], [], [], []], Adapter::caller($server, [], [], true, false), '203.0.113.9', 'wp-json');
+			return Adapter::facts($server, [], [], [], [], Adapter::caller($server, [], [], true, false), '203.0.113.9', who: str_repeat('a', 64));
 		};
 		try
 		{
 			$before = $layer();
-			$subscriber = $signedIn(['read']);
+			$refused = $adapter->kernel()->judge($signedIn(['edit_posts']), $adapter->consent());
+			$offered = $adapter->kernel()->offersFor(str_repeat('a', 64));
+			$subscriber = $adapter->kernel()->stepBack(9, 1789990000, $signedIn(['read']));
 			$between = $layer();
-			$editor = $signedIn(['edit_posts']);
+			$editor = $adapter->kernel()->stepBack(9, 1789990000, $signedIn(['edit_posts']));
 			$after = $layer();
 		}
 		finally
@@ -418,18 +425,19 @@ class ShieldSeal extends Test
 			}
 		}
 		
-		return $pulled === Kernel::PULL_FRESH && $before === 9
-			&& $subscriber?->isBlock() === true && $between === 9
-			&& $editor?->reason === Verdict::REASON_STEPPED && $after === -9;
+		return $pulled === Kernel::PULL_FRESH && $before === 9 && $refused->isBlock() && count($offered) === 1
+			&& $subscriber === false && $between === 9 && $editor && $after === -9;
 	}
 	
 	/**
 	 * RULE: the settings page's Shield line counts a rule a signed-in user
-	 * stepped back here apart: not among those set to BLOCK, said in its own
+	 * stopped here apart: not among those set to BLOCK, said in its own
 	 * sentence, and only while the step back holds — once codesafe decides
-	 * on the rule again (a new trial second), it is set to BLOCK again and
-	 * no sentence names it. Falsify: count the stored modes — the settings
-	 * page says a rule blocks that refuses no one on this site.
+	 * on the rule again (a new trial second), it is set to BLOCK again, no
+	 * sentence names it, and the line says that a signed-in user may stop
+	 * it here, and that a rule refusing admin-post.php leaves that offer
+	 * unconfirmed. Falsify: count the stored modes — the settings page says
+	 * a rule blocks that refuses no one on this site.
 	 */
 	public function statusSaysARuleSteppedBackHereApart(): bool
 	{
@@ -450,8 +458,11 @@ class ShieldSeal extends Test
 		$decided = $this->adapter()->status();
 		
 		return str_contains($stepped, '2 rules live, 1 of them set to BLOCK')
-			&& str_contains($stepped, '1 stepped back here by a signed-in user: it only reports on this site until codesafe decides on it again.')
-			&& str_contains($decided, '2 rules live, 2 of them set to BLOCK') && str_contains($decided, 'stepped back') === false;
+			&& str_contains($stepped, '1 stopped here by a signed-in user who confirmed it: it only reports on this site until codesafe sets it again.')
+			&& str_contains($stepped, 'may stop blocking') === false
+			&& str_contains($decided, '2 rules live, 2 of them set to BLOCK') && str_contains($decided, 'stopped here') === false
+			&& str_contains($decided, '1 of them a signed-in user may stop blocking here')
+			&& str_contains($decided, 'a rule that refuses that page leaves the offer unconfirmed.');
 	}
 	
 	// ---- helpers --------------------------------------------------------------

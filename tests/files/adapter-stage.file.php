@@ -734,16 +734,14 @@ elseif($given['mode'] === 'network-consent')
 	// the must-use directory the consent names as written, and whether the request's consent written again rewrites it
 	$named = static fn(): mixed => ((array)Prepend::read(Adapter::storeDir() . DIRECTORY_SEPARATOR . Prepend::CONSENT))['network_mu'] ?? null;
 	$again = static fn(): bool => Prepend::writeConsent(Adapter::storeDir(), Adapter::consentOf($config));
-	// the must-use directory WordPress loads, which every site's consent names
-	$loads = static fn(): bool => (((array)Prepend::read(Adapter::storeDir() . DIRECTORY_SEPARATOR . Prepend::CONSENT))['mu_dir'] ?? null) === WPMU_PLUGIN_DIR;
 	Adapter::syncPrepend($config);
-	$single = [$named(), $again(), $loads()];
+	$single = [$named(), $again()];
 	$GLOBALS['wp']['multisite'] = true;
 	Adapter::syncPrepend($config);
-	$network = [$named() === WPMU_PLUGIN_DIR, $again(), str_contains($adapter->status(), 'no longer shows'), $loads()];
+	$network = [$named() === WPMU_PLUGIN_DIR, $again(), str_contains($adapter->status(), 'no longer shows')];
 	$GLOBALS['wp']['multisite'] = false;
 	Adapter::syncPrepend($config);
-	echo json_encode(['single' => $single, 'network' => $network, 'back' => [$named(), $again(), $loads()]]);
+	echo json_encode(['single' => $single, 'network' => $network, 'back' => [$named(), $again()]]);
 }
 elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost', 'mu-cost', 'deactivate', 'deactivate-readonly', 'deactivate-uninstall',
 	'deactivate-nostore'], true))

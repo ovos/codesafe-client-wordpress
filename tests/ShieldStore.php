@@ -8,7 +8,6 @@ use Closure;
 use ErrorException;
 use Ovos\Codesafe\Lifecycle;
 use Ovos\Codesafe\Shield\Adapter;
-use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend as BasePrepend;
@@ -72,7 +71,6 @@ use function restore_error_handler;
 use function rmdir;
 use function scandir;
 use function set_error_handler;
-use function sha1_file;
 use function sort;
 use function str_contains;
 use function str_ends_with;
@@ -1622,26 +1620,25 @@ class ShieldStore extends Test
 	}
 	
 	/**
-	 * RULE: the step back the adapter's kernel takes lands in the record on
-	 * disk as well as in APCu, and the layer before WordPress honours it from
-	 * the file: the machine's block (rule 71) only observes for anyone after,
-	 * the layer reading the file alone or APCu under the consent's prefix.
-	 * The layer itself writes nothing: a request it leaves to the must-use
-	 * stage for its login cookie and one it refuses leave the record as it
-	 * was. With APCu and without. Falsify: keep the step back in APCu alone —
-	 * a layer reading the file refuses the request the editor stepped back
-	 * on every server; or let the layer write it — a junk cookie changes the
-	 * record.
+	 * RULE: the layer before WordPress refuses the machine's block (rule 71)
+	 * for the editor's browser as for anyone, and keeps an offer for that
+	 * browser session in the record on disk, never a step back; the step
+	 * back the editor confirms through the adapter's kernel lands in the
+	 * record on disk as well as in APCu, and the layer honours it from the
+	 * file: the rule only observes for anyone after, the layer reading the
+	 * file alone or APCu under the consent's prefix. With APCu and without.
+	 * Falsify: keep the offer or the step back in APCu alone — the editor
+	 * confirms nothing, or a layer reading the file refuses the request the
+	 * editor stepped back on every server; or let the layer step it back.
 	 */
-	public function a44AStepBackTheAdaptersKernelTakesReachesTheLayerOnDisk(): bool
+	public function a44AnOfferTheLayerKeepsIsConfirmedThroughTheAdaptersKernel(): bool
 	{
 		$root = $this->site();
 		$file = $this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME;
-		BasePrepend::ensureMuPlugin($this->dir, $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins');
 		$at = 1789990000;
 		$machine = ['id' => 71, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven', 'expires_at' => null, 'who' => 'anyone',
 			'trial' => ['at' => $at, 'can' => 'edit_posts'], 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
-		// a form posted from the site's own page, as a step back needs
+		// a form posted from the site's own page, as an offer needs
 		$server = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9',
 			'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin'];
 		$apcu = function_exists('apcu_enabled') && apcu_enabled();
@@ -1656,23 +1653,25 @@ class ShieldStore extends Test
 				// the rule's state as the layer judges it under the consent's prefix: 71 refused, 0 passed, -71 observed
 				$layer = function(string $under, array $cookies = []) use ($root, $server): int
 				{
-					BasePrepend::writeConsent($this->dir, ['prefix' => $under, 'root' => $root, 'content' => $root . '/wp-content',
-						'mu_dir' => $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins'] + self::ENFORCE);
+					BasePrepend::writeConsent($this->dir, ['prefix' => $under, 'root' => $root, 'content' => $root . '/wp-content'] + self::ENFORCE);
 					$verdict = BasePrepend::judge($this->dir, $server, [], $cookies)['verdict'] ?? null;
 					
 					return $verdict === null ? 0 : ($verdict->isBlock() ? 1 : -1) * (int)$verdict->rule['id'];
 				};
-				$written = sha1_file($file);
-				$before = [$layer($prefix, ['wordpress_logged_in_' . md5('x') => 'junk']), $layer($prefix)];
-				$untouched = sha1_file($file) === $written;
-				// plugins_loaded: an editor the login cookie signed in, who may edit posts, from the site's own page
+				// the editor's browser session, as every stage tells it by the login cookie's value
+				$cookies = ['wordpress_logged_in_' . md5('x') => 'editor|1999999999|token|hmac'];
+				$who = (string)BasePrepend::whoOf($cookies, $server, Kernel::sealKey(self::KEY));
+				$before = [$layer($prefix, $cookies), $layer($prefix)];
+				$kept = (new Store($file, '', false))->read();
+				$layerKept = [array_column($kept['offers'] ?? [], 'rule'), array_column($kept['stepped'] ?? [], 'rule')];
+				// the editor's confirmation at admin-post.php: signed in by the login cookie, who may edit posts, in that browser session
 				$kernel = new Kernel('', '', new Store($file, $prefix, $tiered), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''], null,
 					platforms: BasePrepend::platforms(), sealKey: Kernel::sealKey(self::KEY));
 				$editor = Facts::fromServer($server, [], null, true, '203.0.113.9', 'user:8', ['action' => 'fx_trial'],
-					can: static fn(string $capability): ?bool => $capability === 'edit_posts', platforms: BasePrepend::platforms(), session: true);
-				$stepped = $kernel->judge($editor, new Consent(true, true, false))->reason;
+					can: static fn(string $capability): ?bool => $capability === 'edit_posts', platforms: BasePrepend::platforms(), session: true, who: $who);
+				$stepped = $kernel->stepBack(71, $at, $editor);
 				$onDisk = array_column((new Store($file, '', false))->read()['stepped'] ?? [], 'rule');
-				$results[] = [$before, $untouched, $stepped, $onDisk, $layer(''), $layer($prefix)];
+				$results[] = [$before, $layerKept, $stepped, $onDisk, $layer(''), $layer($prefix)];
 			}
 			finally
 			{
@@ -1682,7 +1681,7 @@ class ShieldStore extends Test
 				}
 			}
 		}
-		$each = [[0, 71], true, Verdict::REASON_STEPPED, [71], -71, -71];
+		$each = [[71, 71], [[71], []], true, [71], -71, -71];
 		
 		return $results === ($apcu ? [$each, $each] : [$each]);
 	}

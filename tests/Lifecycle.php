@@ -275,6 +275,8 @@ class Lifecycle extends Test
 			'ovos_codesafe_unsigned', 'ovos_codesafe_version', 'ovos_codesafe_shield_prepend', 'ovos_codesafe_',
 			// CONNECT's two admin-post actions
 			'ovos_codesafe_connect_start', 'ovos_codesafe_connect',
+			// the two admin-post actions that answer a Shield offer
+			'ovos_codesafe_shield_step_back', 'ovos_codesafe_shield_dismiss',
 			// the REST error a refused handler answers with
 			'ovos_codesafe_shield',
 			// the update errors that keep the plugin's folder: a package without the main file, a refused move

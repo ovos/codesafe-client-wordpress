@@ -9,6 +9,7 @@ use Ovos\Codesafe\Entries;
 use Ovos\Codesafe\Legacy;
 use Ovos\Codesafe\Redactor;
 use Ovos\Codesafe\Sender;
+use Ovos\Codesafe\Settings;
 use Ovos\Codesafe\Spool;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
@@ -35,6 +36,8 @@ use function __;
 use function _n;
 use function add_action;
 use function add_filter;
+use function add_query_arg;
+use function admin_url;
 use function array_filter;
 use function array_key_exists;
 use function array_keys;
@@ -43,6 +46,7 @@ use function array_slice;
 use function array_values;
 use function call_user_func;
 use function ceil;
+use function check_admin_referer;
 use function class_exists;
 use function constant;
 use function count;
@@ -50,12 +54,17 @@ use function ctype_digit;
 use function current_user_can;
 use function defined;
 use function dirname;
+use function esc_attr;
+use function esc_html;
 use function esc_html__;
+use function esc_url;
 use function file_get_contents;
 use function file_put_contents;
 use function function_exists;
+use function get_current_blog_id;
 use function get_current_user_id;
 use function get_option;
+use function get_site_by_path;
 use function get_site_option;
 use function get_user_by;
 use function has_filter;
@@ -69,7 +78,6 @@ use function in_array;
 use function interface_exists;
 use function is_admin;
 use function is_array;
-use function is_bool;
 use function is_callable;
 use function is_dir;
 use function is_email;
@@ -119,8 +127,11 @@ use function wp_cache_get;
 use function wp_check_password;
 use function wp_date;
 use function wp_die;
+use function wp_doing_ajax;
+use function wp_doing_cron;
 use function wp_get_current_user;
 use function wp_get_nocache_headers;
+use function wp_get_referer;
 use function wp_get_upload_dir;
 use function wp_is_application_passwords_available;
 use function wp_is_application_passwords_available_for_user;
@@ -128,13 +139,16 @@ use function wp_is_serving_rest_request;
 use function wp_kses_normalize_entities;
 use function wp_kses_post;
 use function wp_load_alloptions;
+use function wp_nonce_field;
 use function wp_remote_get;
 use function wp_remote_retrieve_body;
 use function wp_remote_retrieve_headers;
 use function wp_remote_retrieve_response_code;
+use function wp_safe_redirect;
 use function wp_salt;
 use function wp_unslash;
 use function wp_using_ext_object_cache;
+use function wp_validate_auth_cookie;
 use function wp_verify_nonce;
 
 use const ABSPATH;
@@ -277,6 +291,21 @@ final class Adapter
 	
 	public const HEADER_RULE = 'X-Shield-Rule';
 	
+	/** admin-post's action that stops the rule of an offer blocking on this site (confirmOffer(), Kernel::stepBack()) */
+	public const ACTION_STEP_BACK = 'ovos_codesafe_shield_step_back';
+	
+	/** admin-post's action that drops an offer (confirmOffer(), Kernel::dismiss()) */
+	public const ACTION_DISMISS = 'ovos_codesafe_shield_dismiss';
+	
+	/** the query argument the redirect after either action names its outcome in (offerResult()) */
+	public const OFFER_RESULT = 'ovos-codesafe-shield';
+	
+	/** what confirmOffer() answers: stopped, dismissed, no longer offered, refused */
+	public const OFFER_OUTCOMES = ['stepped', 'dismissed', 'gone', 'refused'];
+	
+	/** the characters of a refused path an offer's row shows; the kernel keeps up to Ruleset::OFFER_PATH_MAX bytes */
+	public const OFFER_PATH_SHOWN = 120;
+	
 	/**
 	 * The rollup field prefix of each outcome the kernel store counts: the
 	 * verdicts, then a vpatch's evidence (Kernel::tallied()). Closed: an
@@ -348,7 +377,7 @@ final class Adapter
 	/** @var array<string, bool> what standsReady() answered, by the classes it was asked about: read once a request */
 	protected static array $stands = [];
 	
-	/** @var array<string, bool> what sessionReady() and nonceReady() answered, by the class and the argument asked about: read once a request */
+	/** @var array<string, bool> what sessionReady() answered, by the class it was asked about: read once a request */
 	protected static array $sessions = [];
 	
 	/**
@@ -385,6 +414,12 @@ final class Adapter
 		add_filter('rest_request_before_callbacks', [$this, 'holdRoute'], self::ROUTE_HOLD_PRIORITY, 3);
 		add_filter('rest_post_dispatch', [$this, 'closeRoute'], self::ROUTE_CLOSE_PRIORITY, 3);
 		register_shutdown_function([$this, 'tick']);
+		// a refusal of a signed-in user's own request, offered to that user alone in the admin; admin-post fires these for a signed-in
+		// user only
+		add_action('admin_notices', [$this, 'offersNotice']);
+		add_action('network_admin_notices', [$this, 'offersNotice']);
+		add_action('admin_post_' . self::ACTION_STEP_BACK, [$this, 'handleStepBack']);
+		add_action('admin_post_' . self::ACTION_DISMISS, [$this, 'handleDismiss']);
 	}
 	
 	/** the software version on the pull's answer goes to $hook — the inventory's nudge */
@@ -442,7 +477,7 @@ final class Adapter
 			// plugins_loaded runs before wp_magic_quotes(): the superglobals are still unslashed
 			$caller = self::caller($_SERVER, $_GET, $_POST, $signedIn, $rest, $xmlrpc);
 			// whom code outside a REST or XML-RPC handler runs as: the user WordPress holds now, until a handler signs one in
-			$standing = self::standingOf($caller, $signedIn, $rest, $xmlrpc);
+			$standing = $rest || $xmlrpc ? self::standing($signedIn) : null;
 			// $_REQUEST as PHP built it: WordPress rebuilds it from the query and the form only after plugins_loaded
 			$request = [$_SERVER, $_GET, $_POST, $_COOKIE, $_FILES, $_REQUEST];
 			$ip = $this->sender->clientIp();
@@ -617,7 +652,9 @@ final class Adapter
 			return null;
 		}
 		$this->remember($request, $ip, $restPrefix, $standing);
-		$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix, $request[5] ?? null, $standing);
+		// a refusal keeps an offer for the browser session that sent it (who())
+		$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix, $request[5] ?? null, $standing,
+			$this->who($request[0], $request[3]));
 		$verdict = $this->kernel()->judge($facts, $this->consent());
 		if(($caller['known'] ?? true) === false)
 		{
@@ -933,11 +970,10 @@ final class Adapter
 			return;
 		}
 		[$server, $get, $post, $cookies, $files] = $held['request'];
-		// WordPress has applied its own REST nonce check by now: the caller as it runs the request, its session still counting only with that nonce
-		$caller ??= self::withNonce(self::caller($server, $get, $post, function_exists('is_user_logged_in') && is_user_logged_in(), false), $server, $get, $post,
-			self::servingRest());
+		$caller ??= self::caller($server, $get, $post, function_exists('is_user_logged_in') && is_user_logged_in(), false);
 		// the standing caller as plugins_loaded read it: a rule judged as it gives its first answer, which the ledger drops
-		$facts = self::facts($server, $get, $post, $cookies, $files, $caller, $held['ip'], $held['restPrefix'], $held['request'][5] ?? null, $held['standing'] ?? null);
+		$facts = self::facts($server, $get, $post, $cookies, $files, $caller, $held['ip'], $held['restPrefix'], $held['request'][5] ?? null, $held['standing'] ?? null,
+			$this->who($server, $cookies));
 		$consent = $this->consent();
 		$verdict = $held['verdict'];
 		if($verdict === null)
@@ -1220,10 +1256,8 @@ final class Adapter
 		$caller = ($signedIn ? 'in:' : 'out:') . (function_exists('get_current_user_id') ? (int)get_current_user_id() : 0);
 		if($this->outer === null || $this->outerCaller !== $caller)
 		{
-			// an internal dispatch from a page WordPress serves without REST reads no REST nonce
-			$current = self::withNonce(self::caller($server, $get, $post, $signedIn, false), $server, $get, $post, self::servingRest());
-			$this->outer = self::facts($server, $get, $post, $cookies, $files, $current, $snapshot['ip'], $snapshot['restPrefix'], $snapshot['request'][5] ?? null,
-				$snapshot['standing'] ?? null);
+			$this->outer = self::facts($server, $get, $post, $cookies, $files, self::caller($server, $get, $post, $signedIn, false), $snapshot['ip'],
+				$snapshot['restPrefix'], $snapshot['request'][5] ?? null, $snapshot['standing'] ?? null, $this->who($server, $cookies));
 			$this->outerCaller = $caller;
 		}
 		$method = strtoupper((string)$request->get_method());
@@ -1470,34 +1504,8 @@ final class Adapter
 			default => $line,
 		};
 		
-		$prepend = self::prependStatus()['state'];
-		$read = $dir === '' ? null : Prepend::consent($dir);
-		
 		// a store no one can write is still the one the must-use file names: it is in place and runs on the consent there
-		return $line . self::earlyLine($dir === '' ? self::storePaths()['store'] : $dir, $muDir, $prepend)
-			. self::trialLine($prepend, $read === null ? null : Prepend::loadsBefore($read));
-	}
-	
-	/**
-	 * What the settings line adds where the layer before WordPress runs
-	 * ($prepend: Prepend::status()'s state) and someone else's code runs
-	 * before the must-use stage ($first, Prepend::loadsBefore()): that layer
-	 * then refuses a block codesafe lets a signed-in user step back for
-	 * everyone, so no one steps it back on this site. '' otherwise
-	 */
-	public static function trialLine(
-		string $prepend,
-		?string $first,
-	): string
-	{
-		if(in_array($prepend, ['active', 'legacy'], true) === false || $first === null || $first === '')
-		{
-			return '';
-		}
-		
-		return ' ' . sprintf(
-			/* translators: %s: the file that runs first, such as wp-content/db.php or mu-plugins/loader.php */
-			__('A block codesafe lets a signed-in user step back cannot be stepped back on this site: %s runs before the Shield\'s must-use plugin, and the auto_prepend_file stub lets no request that merely carries a login cookie reach that file, so it refuses such a block for everyone.', 'ovos-codesafe'), $first);
+		return $line . self::earlyLine($dir === '' ? self::storePaths()['store'] : $dir, $muDir, self::prependStatus()['state']);
 	}
 	
 	/**
@@ -1694,8 +1702,11 @@ final class Adapter
 	
 	/**
 	 * What the store holds, as the kernel judges by it: the rules live, how
-	 * many may block, when they were pulled, whether this site blocks, and
-	 * how many a signed-in user stepped back here, which only observe
+	 * many may block, when they were pulled, whether this site blocks; how
+	 * many of those a signed-in user may stop blocking here from the admin
+	 * notice a refusal of their own request offers them (offersNotice()),
+	 * which a rule that refuses admin-post.php keeps them from confirming;
+	 * and how many a signed-in user stopped here, which only observe
 	 */
 	protected function storeLine(): string
 	{
@@ -1730,6 +1741,7 @@ final class Adapter
 		// the rules as a request is judged now: none past its expiry, one stepped back here observing; a kernel without current() keeps them as stored
 		$rules = (method_exists($ruleset, 'current') ? $ruleset->current(time()) : $ruleset)->rules;
 		$blocks = 0;
+		$offered = 0;
 		$stepped = 0;
 		foreach($rules as $rule)
 		{
@@ -1737,6 +1749,11 @@ final class Adapter
 			if(is_array($rule) && Ruleset::blocks($rule['mode'] ?? ''))
 			{
 				$blocks++;
+				// a machine's block that names the capability a user must hold to stop it here; a kernel without trials offers none
+				if(Prepend::offers() && isset(Ruleset::trialOf($rule)['can']))
+				{
+					$offered++;
+				}
 			}
 			// the decision's second the step back holds under, kept on the rule it turned to observe
 			if(is_array($rule) && isset($rule['stepped']))
@@ -1758,12 +1775,20 @@ final class Adapter
 			/* translators: 1: number of live rules, 2: number of rules set to block, 3: when the ruleset was pulled, 4: the blocking state */
 			_n('%1$d rule live, %2$d of them set to BLOCK — %3$s · %4$s', '%1$d rules live, %2$d of them set to BLOCK — %3$s · %4$s', count($rules), 'ovos-codesafe'),
 			count($rules), $blocks, $pulled, $blocking) . '.';
+		if($offered > 0)
+		{
+			$line .= ' ' . sprintf(
+				/* translators: %d: number of rules set to block that a signed-in user may stop blocking on this site */
+				_n('%d of them a signed-in user may stop blocking here: when it refuses a request from that user\'s own browser, an admin notice offers it to them alone, its buttons posting to wp-admin/admin-post.php — a rule that refuses that page leaves the offer unconfirmed.',
+					'%d of them a signed-in user may stop blocking here: when one refuses a request from that user\'s own browser, an admin notice offers it to them alone, its buttons posting to wp-admin/admin-post.php — a rule that refuses that page leaves the offer unconfirmed.', $offered, 'ovos-codesafe'),
+				$offered);
+		}
 		if($stepped > 0)
 		{
 			$line .= ' ' . sprintf(
-				/* translators: %d: number of rules a signed-in user stepped back on this site */
-				_n('%d stepped back here by a signed-in user: it only reports on this site until codesafe decides on it again.',
-					'%d stepped back here by a signed-in user: they only report on this site until codesafe decides on them again.', $stepped, 'ovos-codesafe'),
+				/* translators: %d: number of rules a signed-in user stopped blocking on this site */
+				_n('%d stopped here by a signed-in user who confirmed it: it only reports on this site until codesafe sets it again.',
+					'%d stopped here by signed-in users who confirmed them: they only report on this site until codesafe sets them again.', $stepped, 'ovos-codesafe'),
 				$stepped);
 		}
 		if($ruleset->usable === false)
@@ -1772,6 +1797,357 @@ final class Adapter
 		}
 		
 		return $line;
+	}
+	
+	/**
+	 * The token of the browser session that sent the request, as the layers
+	 * before WordPress make it (Prepend::whoOf()): the login cookie by the
+	 * name WordPress gives it (LOGGED_IN_COOKIE), under the seal key the
+	 * store is sealed with. Unchecked here: a refusal keeps an offer for it,
+	 * and only a session WordPress proved shows or confirms one
+	 * (offersHere()). Null without that cookie, without a key, and beside a
+	 * kernel that keeps no offers
+	 *
+	 * @param array<string, mixed> $server
+	 * @param array<string, mixed> $cookies
+	 */
+	public function who(
+		array $server,
+		array $cookies,
+	): ?string
+	{
+		try
+		{
+			if(Prepend::offers() === false || defined('LOGGED_IN_COOKIE') === false)
+			{
+				return null;
+			}
+			
+			return Prepend::whoOf($cookies, $server, Kernel::sealKey($this->config->apiKey()), [(string)LOGGED_IN_COOKIE]);
+		}
+		catch(Throwable)
+		{
+			return null;
+		}
+	}
+	
+	/**
+	 * The offers this request's user is shown and may confirm: those the
+	 * kernel keeps for the browser session the request came from (who(),
+	 * Kernel::offersFor()), only where WordPress proved that session by the
+	 * login cookie (cookieSession(): an application password or a token
+	 * shows none), each naming a capability the user holds here and refused
+	 * on this site (offerHere()). [] for anything else, while the Shield is
+	 * off, beside a kernel too old for this adapter, and on any error
+	 *
+	 * @param array<string, mixed> $server
+	 * @param array<string, mixed> $cookies
+	 * @return list<array{rule: int, at: int, method: string, path: string, ts: int, can: string, cve: string, finding: string}>
+	 */
+	public function offersHere(
+		array $server,
+		array $cookies,
+	): array
+	{
+		try
+		{
+			if($this->isEnabled() === false || self::tooOld() !== '' || self::cookieSession(function_exists('is_user_logged_in') && is_user_logged_in()) === false)
+			{
+				return [];
+			}
+			$who = $this->who($server, $cookies);
+			$here = [];
+			foreach($who === null ? [] : $this->kernel()->offersFor($who) as $offer)
+			{
+				if($offer['can'] !== '' && current_user_can($offer['can']) === true && self::offerHere($offer, $server))
+				{
+					$here[] = $offer;
+				}
+			}
+			
+			return $here;
+		}
+		catch(Throwable)
+		{
+			return [];
+		}
+	}
+	
+	/**
+	 * Whether an offer is this site's: on a network, the site WordPress
+	 * routes the refused request's path to on this request's host
+	 * (get_site_by_path(), as ms-settings.php reads the host) is the one this
+	 * request runs on, so the capability asked is the user's where the
+	 * refusal was — the token ties the offer to that host
+	 * (Prepend::whoOf()). Every offer on a single site; none on a network
+	 * where WordPress cannot say
+	 *
+	 * @param array{path: string} $offer
+	 * @param array<string, mixed> $server
+	 */
+	protected static function offerHere(
+		array $offer,
+		array $server,
+	): bool
+	{
+		if(function_exists('is_multisite') === false || is_multisite() === false)
+		{
+			return true;
+		}
+		if(function_exists('get_site_by_path') === false || function_exists('get_current_blog_id') === false)
+		{
+			return false;
+		}
+		$host = (string)preg_replace('~:(?:80|443)$~D', '', strtolower(is_string($server['HTTP_HOST'] ?? null) ? $server['HTTP_HOST'] : ''));
+		$site = get_site_by_path($host, $offer['path']);
+		
+		return is_object($site) && (int)($site->blog_id ?? 0) === (int)get_current_blog_id();
+	}
+	
+	/**
+	 * admin_notices, and the network admin's: what an offer's button did,
+	 * read back from the redirect (offerResult()), then one notice with this
+	 * user's offers (offersHere(), offerRows()). The plugin's settings page
+	 * shows them in its own section instead (Settings::renderShieldOffers()).
+	 * Never throws
+	 */
+	public function offersNotice(): void
+	{
+		try
+		{
+			// phpcs:disable WordPress.Security.NonceVerification.Recommended -- an outcome word our own redirect set, and which admin page this is: compared with fixed words, display only
+			$outcome = $_GET[self::OFFER_RESULT] ?? '';
+			$settings = ($GLOBALS['pagenow'] ?? '') === 'options-general.php' && ($_GET['page'] ?? null) === Settings::PAGE;
+			// phpcs:enable WordPress.Security.NonceVerification.Recommended
+			$rows = $settings ? '' : self::offerRows($this->offersHere($_SERVER, $_COOKIE));
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by offerResult() and offerRows()
+			echo self::offerResult(is_string($outcome) ? $outcome : '') . ($rows === '' ? '' : '<div class="notice notice-warning">' . $rows . '</div>');
+		}
+		catch(Throwable)
+		{
+			// fail open: the admin page renders without the notice
+		}
+	}
+	
+	/**
+	 * What an offer's button did, in plain words, as a notice
+	 * (confirmOffer()'s outcome); '' for none or a word it does not know
+	 */
+	public static function offerResult(
+		string $outcome,
+	): string
+	{
+		[$class, $message] = match($outcome)
+		{
+			'stepped' => ['notice-success', __('The Shield no longer blocks that request on this site, for anyone. codesafe is told, and the block returns when codesafe sets the rule again.', 'ovos-codesafe')],
+			'dismissed' => ['notice-info', __('Dismissed. The Shield keeps blocking that request.', 'ovos-codesafe')],
+			'gone' => ['notice-warning', __('That refusal is no longer offered: it was answered already, it expired after an hour, or codesafe decided on its rule again. The Shield keeps blocking it.', 'ovos-codesafe')],
+			'refused' => ['notice-error', __('Nothing was changed: only you can answer a refusal of your own browser, from a page of this site, signed in, and with the right to override that rule here. The Shield keeps blocking it.', 'ovos-codesafe')],
+			default => ['', ''],
+		};
+		
+		return $message === '' ? '' : '<div class="notice ' . esc_attr($class) . ' is-dismissible"><p>' . esc_html($message) . '</p></div>';
+	}
+	
+	/**
+	 * The offers as the admin shows them, a row each: what the Shield
+	 * refused — the method and the path as the offer keeps them, the path
+	 * cut at OFFER_PATH_SHOWN; when, in the site's time zone; the rule, its
+	 * CVE and its finding as codesafe names them — the sentence that says
+	 * what it means and what to do, and two forms (offerForm()): stop the
+	 * rule blocking here, or dismiss. The small print says what a stop does
+	 * and how it ends. '' for none. Every value from the request or from
+	 * codesafe is escaped
+	 *
+	 * @param list<array{rule: int, at: int, method: string, path: string, ts: int, can: string, cve: string, finding: string}> $offers
+	 */
+	public static function offerRows(
+		array $offers,
+	): string
+	{
+		if($offers === [])
+		{
+			return '';
+		}
+		$html = '';
+		foreach($offers as $offer)
+		{
+			$path = strlen($offer['path']) > self::OFFER_PATH_SHOWN ? substr($offer['path'], 0, self::OFFER_PATH_SHOWN) . '…' : $offer['path'];
+			$named = array_filter([
+				sprintf(
+					/* translators: %d: the Shield rule's number in codesafe */
+					__('rule %d', 'ovos-codesafe'), $offer['rule']),
+				$offer['cve'],
+				$offer['finding'],
+			], static fn(string $part): bool => $part !== '');
+			$html .= '<div class="ovos-codesafe-shield-offer">'
+				. '<p><code>' . esc_html($offer['method'] . ' ' . $path) . '</code> — ' . esc_html(wp_date('Y-m-d H:i', $offer['ts'])) . ' · ' . esc_html(implode(' · ', $named)) . '</p>'
+				. '<p>' . esc_html__('codesafe\'s Shield refused this request from your browser. If this was your own work on this site, you can stop the Shield blocking it here. If you did not do this, dismiss it: someone may have made your browser send it.', 'ovos-codesafe') . '</p>'
+				. '<div>' . self::offerForm($offer, self::ACTION_STEP_BACK, __('Stop blocking this here', 'ovos-codesafe'), 'button-primary')
+				. self::offerForm($offer, self::ACTION_DISMISS, __('Dismiss', 'ovos-codesafe'), 'button-secondary') . '</div>'
+				. '</div>';
+		}
+		
+		return $html . '<p class="description">' . esc_html__('Stopping a block lets that request through on this site for everyone, the rule only reporting it. codesafe is told who stopped it, and the block returns when codesafe sets the rule again; there is no undo here. A request you did not send is a reason to dismiss, not to stop.', 'ovos-codesafe') . '</p>';
+	}
+	
+	/**
+	 * One button of an offer's row: a form posted to admin-post.php with the
+	 * action, the offer's rule and decision, and a nonce WordPress makes for
+	 * this user, this action and this offer (offerNonce()); no referer field,
+	 * so the post carries nothing of the page it was on
+	 *
+	 * @param array{rule: int, at: int} $offer
+	 */
+	protected static function offerForm(
+		array $offer,
+		string $action,
+		string $label,
+		string $class,
+	): string
+	{
+		return '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="display: inline-block; margin: 0 8px 8px 0;">'
+			. '<input type="hidden" name="action" value="' . esc_attr($action) . '">'
+			. '<input type="hidden" name="rule" value="' . esc_attr((string)$offer['rule']) . '">'
+			. '<input type="hidden" name="at" value="' . esc_attr((string)$offer['at']) . '">'
+			. wp_nonce_field(self::offerNonce($action, $offer['rule'], $offer['at']), '_wpnonce', false, false)
+			. '<button type="submit" class="button ' . esc_attr($class) . '">' . esc_html($label) . '</button>'
+			. '</form>';
+	}
+	
+	/** the action an offer's nonce is made for: the button's action, the rule and the decision it was offered under */
+	public static function offerNonce(
+		string $action,
+		int $rule,
+		int $at,
+	): string
+	{
+		return $action . ':' . $rule . ':' . $at;
+	}
+	
+	/** admin-post: the rule of the offer the form names stopped from blocking here (confirmOffer()), then back */
+	public function handleStepBack(): void
+	{
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- confirmOffer() checks the offer's own nonce first
+		$this->answered($this->confirmOffer(true, $_SERVER, $_POST, $_COOKIE));
+	}
+	
+	/** admin-post: the offer the form names dismissed (confirmOffer()), then back */
+	public function handleDismiss(): void
+	{
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- confirmOffer() checks the offer's own nonce first
+		$this->answered($this->confirmOffer(false, $_SERVER, $_POST, $_COOKIE));
+	}
+	
+	/** back to the admin page the button was on, its outcome in the query (offerResult()) */
+	protected function answered(
+		string $outcome,
+	): never
+	{
+		$back = wp_get_referer();
+		wp_safe_redirect(add_query_arg(self::OFFER_RESULT, $outcome, is_string($back) && $back !== '' ? $back : admin_url()));
+		
+		exit;
+	}
+	
+	/**
+	 * What a press of an offer's button did (offerRows()): `stepped` where
+	 * the kernel stopped the rule blocking on this site (Kernel::stepBack()),
+	 * `dismissed` where it dropped the offer (Kernel::dismiss()), `gone`
+	 * where no such offer holds for this browser session or the kernel would
+	 * not take it, `refused` for a request that may not answer it. Only a
+	 * form post — never a link — that carries the nonce WordPress made for
+	 * this user, this action and this offer (offerNonce(), checked by
+	 * check_admin_referer(), which ends any other request as WordPress
+	 * does), sent from this site's own page (Sec-Fetch-Site same-origin), by
+	 * a user the login cookie signed in (cookieSession(): no application
+	 * password, no token), whose browser session the offer was kept for
+	 * (who()), who holds the capability the rule names on the site that
+	 * refused the request (offerHere()). The kernel checks the offer, the
+	 * session and the capability again before it writes. Never throws, but
+	 * for WordPress ending a request whose nonce does not hold
+	 *
+	 * @param array<string, mixed> $server
+	 * @param array<string, mixed> $post
+	 * @param array<string, mixed> $cookies
+	 */
+	public function confirmOffer(
+		bool $stepBack,
+		array $server,
+		array $post,
+		array $cookies,
+	): string
+	{
+		$action = $stepBack ? self::ACTION_STEP_BACK : self::ACTION_DISMISS;
+		$rule = self::digits($post['rule'] ?? null);
+		$at = self::digits($post['at'] ?? null);
+		// the form's own fields, posted to admin-post.php: a link or a query names nothing, and no other door answers an offer
+		if($rule === null || $at === null || ($server['REQUEST_METHOD'] ?? null) !== 'POST' || self::postedToAdmin() === false)
+		{
+			return 'refused';
+		}
+		check_admin_referer(self::offerNonce($action, $rule, $at));
+		try
+		{
+			$signedIn = function_exists('is_user_logged_in') && is_user_logged_in();
+			if(Prepend::offers() === false || ($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || self::cookieSession($signedIn) === false
+				|| $this->isEnabled() === false || self::tooOld() !== '')
+			{
+				return 'refused';
+			}
+			$who = $this->who($server, $cookies);
+			$held = null;
+			foreach($who === null ? [] : $this->kernel()->offersFor($who) as $offer)
+			{
+				if($offer['rule'] === $rule && $offer['at'] === $at)
+				{
+					$held = $offer;
+					
+					break;
+				}
+			}
+			if($held === null)
+			{
+				return 'gone';
+			}
+			if($held['can'] === '' || current_user_can($held['can']) !== true || self::offerHere($held, $server) === false)
+			{
+				return 'refused';
+			}
+			if($stepBack === false)
+			{
+				return $this->kernel()->dismiss($rule, (string)$who) ? 'dismissed' : 'gone';
+			}
+			// the confirming request as the kernel checks it again: its user, that user's capability, the session and its token
+			$facts = self::facts($server, [], $post, $cookies, [], self::caller($server, [], $post, $signedIn, false), $this->sender->clientIp(), self::restPrefix(),
+				who: $who);
+			
+			return $this->kernel()->stepBack($rule, $at, $facts) ? 'stepped' : 'gone';
+		}
+		catch(Throwable)
+		{
+			return 'refused';
+		}
+	}
+	
+	/**
+	 * Whether this request is a browser's post to wp-admin/admin-post.php,
+	 * the one door an offer is answered at: never the command line, cron,
+	 * an Ajax call, a REST request or an XML-RPC call, whatever a plugin
+	 * fires there
+	 */
+	protected static function postedToAdmin(): bool
+	{
+		return PHP_SAPI !== 'cli' && ($GLOBALS['pagenow'] ?? null) === 'admin-post.php' && defined('XMLRPC_REQUEST') === false && self::servingRest() === false
+			&& (function_exists('wp_doing_cron') && wp_doing_cron()) === false && (function_exists('wp_doing_ajax') && wp_doing_ajax()) === false;
+	}
+	
+	/** a form field that holds a whole number as digits alone, at most 18 of them; null for anything else */
+	protected static function digits(
+		mixed $value,
+	): ?int
+	{
+		return is_string($value) && preg_match('~^[0-9]{1,18}\z~', $value) === 1 ? (int)$value : null;
 	}
 	
 	/**
@@ -2257,10 +2633,9 @@ final class Adapter
 	 * never the key: syncPrepend() compares it on every request, so a new
 	 * key — a settings save, a Connect, a constant — reaches the file on the
 	 * next one, whose shutdown pull seals the store under that key. On a
-	 * network it also names the must-use directory (networkMu()), and on
-	 * every site the one WordPress loads the must-use plugins from (muDir())
+	 * network it also names the must-use directory (networkMu())
 	 *
-	 * @return array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads_guard: bool, entries: bool, proxy_header: string, proxies: list<string>, seal: string, network_mu?: string, mu_dir?: string}
+	 * @return array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads_guard: bool, entries: bool, proxy_header: string, proxies: list<string>, seal: string, network_mu?: string}
 	 */
 	public static function consentOf(
 		Config $config,
@@ -2268,7 +2643,6 @@ final class Adapter
 	{
 		$connected = $config->enabled() && $config->url() !== '' && $config->apiKey() !== '';
 		$mu = self::networkMu();
-		$muDir = self::muDir();
 		
 		return [
 			'detect' => $config->shieldDetect() && $connected,
@@ -2290,19 +2664,7 @@ final class Adapter
 			// the key kernel() seals the store under: the layer reads the record with it and the same modules (Prepend::platforms());
 			// another plugin's kernel without sealKey() (this plugin's 1.0.1, php-library's up to v8.5.50) seals nothing
 			'seal' => $connected && class_exists(Kernel::class, false) && method_exists(Kernel::class, 'sealKey') ? Kernel::sealKey($config->apiKey()) : '',
-		] + ($mu === '' ? [] : ['network_mu' => $mu]) + ($muDir === '' ? [] : ['mu_dir' => $muDir]);
-	}
-	
-	/**
-	 * The must-use directory WordPress loads the must-use plugins from, on
-	 * any site: the layer before WordPress leaves a block a capable user may
-	 * step back to the must-use stage only while the plugin's must-use file
-	 * is in place there (Prepend::muStageRuns()). '' where WordPress has not
-	 * defined it
-	 */
-	public static function muDir(): string
-	{
-		return defined('WPMU_PLUGIN_DIR') ? (string)constant('WPMU_PLUGIN_DIR') : '';
+		] + ($mu === '' ? [] : ['network_mu' => $mu]);
 	}
 	
 	/**
@@ -2640,11 +3002,11 @@ final class Adapter
 	 * @param array<string, mixed> $post
 	 * @param array<string, mixed> $cookies
 	 * @param array<string, mixed> $files
-	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool, session?: bool, nonceVerified?: ?bool} $caller
-	 *     its `session` handed to a kernel that reads it (sessionReady()); a caller without one is no browser session; its
-	 *     `nonceVerified` likewise (nonceReady()), none where no nonce was checked
+	 * @param array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known?: bool, session?: bool} $caller
+	 *     its `session` handed to a kernel that reads it (sessionReady()); a caller without one is no browser session
 	 * @param ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool, session: bool} $standing whom code outside
 	 *     a handler runs as (standing()), handed to a kernel that reads it (standsReady()); null where that is the caller itself
+	 * @param ?string $who the browser session that sent the request (who()), handed to a kernel that keeps offers (Prepend::offers())
 	 */
 	public static function facts(
 		array $server,
@@ -2657,6 +3019,7 @@ final class Adapter
 		string $restPrefix = 'wp-json',
 		?array $request = null,
 		?array $standing = null,
+		?string $who = null,
 	): Facts
 	{
 		return Facts::fromServer(
@@ -2666,10 +3029,10 @@ final class Adapter
 			$caller['authed'],
 			// an older kernel has no such argument: named to it, the call would throw
 			...($standing !== null && self::standsReady() ? ['standing' => $standing] : []),
-			// only a browser session WordPress proved by the login cookie may step a machine's block back
+			// only a browser session WordPress proved by the login cookie may confirm a step back (Kernel::stepBack())
 			...(self::sessionReady() ? ['session' => ($caller['session'] ?? false) === true] : []),
-			// a GET steps a block back only with a nonce this adapter verified for that session's user (withNonce())
-			...(self::nonceReady() ? ['nonceVerified' => is_bool($caller['nonceVerified'] ?? null) ? $caller['nonceVerified'] : null] : []),
+			// a refusal keeps an offer for that session, and only that session confirms it
+			...($who !== null && Prepend::offers() ? ['who' => $who] : []),
 			ip: $ip,
 			user: $caller['user'],
 			get: $get,
@@ -2713,16 +3076,13 @@ final class Adapter
 	 * call, whose credentials are checked inside each method — and one that
 	 * cannot be told are unknown (`known` false): a rule that asks waits.
 	 * `session` says whether the caller is the user the login cookie signed
-	 * in (cookieSession()), on a REST request only with the wp_rest nonce
-	 * WordPress asks of it: an application password's user, one an unknown
-	 * caller may be and no one are none. `nonceVerified` is the request's
-	 * wp_rest nonce as checked here for that user (withNonce()): only on a
-	 * REST request, null where none was checked
+	 * in (cookieSession()): an application password's user, one an unknown
+	 * caller may be and no one are none
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $get
 	 * @param array<string, mixed> $post
-	 * @return array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known: bool, session: bool, nonceVerified: ?bool}
+	 * @return array{authed: bool, user: string, can: ?Closure(string): bool, nonce: ?Closure(string, string): bool, known: bool, session: bool}
 	 */
 	public static function caller(
 		array $server,
@@ -2733,7 +3093,7 @@ final class Adapter
 		bool $xmlrpc = false,
 	): array
 	{
-		$current = self::withNonce([
+		$current = [
 			'authed' => $signedIn,
 			'user' => self::userOf($signedIn, $server, $post),
 			'can' => function_exists('current_user_can') ? static fn(string $capability): bool => current_user_can($capability) : null,
@@ -2741,8 +3101,8 @@ final class Adapter
 			'nonce' => function_exists('wp_verify_nonce') ? static fn(string $action, string $value): bool => wp_verify_nonce($value, $action) !== false : null,
 			'known' => true,
 			'session' => self::cookieSession($signedIn),
-		], $server, $get, $post, $rest && $xmlrpc === false);
-		$unknown = ['authed' => true, 'user' => '', 'can' => null, 'nonce' => null, 'known' => false, 'session' => false, 'nonceVerified' => null];
+		];
+		$unknown = ['authed' => true, 'user' => '', 'can' => null, 'nonce' => null, 'known' => false, 'session' => false];
 		if($xmlrpc)
 		{
 			return $unknown;
@@ -2760,17 +3120,12 @@ final class Adapter
 				{
 					return $current;
 				}
-				// none: WordPress runs the request as user 0
-				if(self::restNonceOf($server, $get, $post) === null)
-				{
-					return self::anonymous();
-				}
 				
-				return match($current['nonceVerified'])
+				return match(self::restNonce($server, $get, $post))
 				{
 					true => $current,
-					// WordPress refuses it: a nonce is checked for user 0 then, not for the current user
-					false => ['nonceVerified' => false] + self::anonymous(),
+					// WordPress runs it as user 0, or refuses it: a nonce is checked for user 0 then, not for the current user
+					false => self::anonymous(),
 					null => ['user' => $current['user']] + $unknown,
 				};
 			}
@@ -2794,7 +3149,6 @@ final class Adapter
 				'known' => true,
 				// a password the client sends itself, whatever its Sec-Fetch-Site says
 				'session' => false,
-				'nonceVerified' => null,
 			];
 		}
 		catch(Throwable)
@@ -2807,12 +3161,11 @@ final class Adapter
 	 * The caller WordPress runs a request as when no one is signed in:
 	 * lacking every capability, no nonce answered for them
 	 *
-	 * @return array{authed: bool, user: string, can: Closure(string): bool, nonce: null, known: bool, session: bool, nonceVerified: null}
+	 * @return array{authed: bool, user: string, can: Closure(string): bool, nonce: null, known: bool, session: bool}
 	 */
 	protected static function anonymous(): array
 	{
-		return ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true, 'session' => false,
-			'nonceVerified' => null];
+		return ['authed' => false, 'user' => '', 'can' => static fn(string $capability): bool => false, 'nonce' => null, 'known' => true, 'session' => false];
 	}
 	
 	/**
@@ -2881,81 +3234,6 @@ final class Adapter
 	}
 	
 	/**
-	 * $caller with the request's wp_rest nonce as checked here
-	 * (`nonceVerified`, nonceVerified()); on a REST request ($rest) its
-	 * browser session counts only where that nonce held: WordPress runs a
-	 * login cookie without it as no one
-	 *
-	 * @param array<string, mixed> $caller
-	 * @param array<string, mixed> $server
-	 * @param array<string, mixed> $get
-	 * @param array<string, mixed> $post
-	 * @return array<string, mixed>
-	 */
-	protected static function withNonce(
-		array $caller,
-		array $server,
-		array $get,
-		array $post,
-		bool $rest,
-	): array
-	{
-		$verified = self::nonceVerified($server, $get, $post, $rest);
-		
-		return ['nonceVerified' => $verified, 'session' => ($caller['session'] ?? false) === true && ($rest === false || $verified === true)] + $caller;
-	}
-	
-	/**
-	 * Whether a REST request's wp_rest nonce holds for the user WordPress
-	 * holds, checked here as rest_cookie_check_errors() checks it
-	 * (restNonceOf(), wp_verify_nonce()): true for one that holds, false for
-	 * one that does not. Null where none was checked: a request WordPress
-	 * does not serve from its REST API ($rest false: admin-ajax.php and the
-	 * admin's nonces belong to their own actions), one the login cookie did
-	 * not sign in (WordPress then asks no nonce), one without a nonce, or
-	 * where WordPress cannot check one
-	 *
-	 * @param array<string, mixed> $server
-	 * @param array<string, mixed> $get
-	 * @param array<string, mixed> $post
-	 */
-	protected static function nonceVerified(
-		array $server,
-		array $get,
-		array $post,
-		bool $rest,
-	): ?bool
-	{
-		if($rest === false || ($GLOBALS['wp_rest_auth_cookie'] ?? null) !== true)
-		{
-			return null;
-		}
-		$nonce = self::restNonceOf($server, $get, $post);
-		if($nonce === null)
-		{
-			return null;
-		}
-		// an array is no nonce WordPress accepts
-		if(is_string($nonce) === false)
-		{
-			return false;
-		}
-		if(function_exists('wp_verify_nonce') === false)
-		{
-			return null;
-		}
-		try
-		{
-			// 1 or 2 is a valid nonce (its age), false an invalid one
-			return wp_verify_nonce($nonce, 'wp_rest') !== false;
-		}
-		catch(Throwable)
-		{
-			return null;
-		}
-	}
-	
-	/**
 	 * Whom code outside a REST or XML-RPC handler runs as — every plugin's
 	 * init hook: the user WordPress holds at plugins_loaded ($signedIn, read
 	 * by is_user_logged_in() there), who stays until the REST server
@@ -2964,15 +3242,12 @@ final class Adapter
 	 * answered as first asked — WordPress checks one for its current user,
 	 * who may change before the request is judged again. No one lacks every
 	 * capability. Null where WordPress cannot say who that is: what asks who
-	 * calls then waits for WordPress to sign the caller in. That user is a
-	 * browser session only where $session allows it: on a REST request, the
-	 * request's wp_rest nonce held (withNonce())
+	 * calls then waits for WordPress to sign the caller in
 	 *
 	 * @return ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool, session: bool}
 	 */
 	public static function standing(
 		bool $signedIn,
-		bool $session = true,
 	): ?array
 	{
 		try
@@ -3000,33 +3275,8 @@ final class Adapter
 					return $nonces[$action . "\0" . $value] ??= wp_verify_nonce($value, $action) !== false;
 				}
 				: null,
-			'session' => $session && self::cookieSession($signedIn),
+			'session' => self::cookieSession($signedIn),
 		];
-	}
-	
-	/**
-	 * The standing caller judge() hands a REST request or an XML-RPC call
-	 * (standing()), null for any other: on a REST request that user's browser
-	 * session counts only where the request's wp_rest nonce held for the
-	 * caller WordPress settled ($caller's `nonceVerified`, withNonce()), as
-	 * WordPress runs a login cookie without it as no one
-	 *
-	 * @param array<string, mixed> $caller
-	 * @return ?array{authed: bool, can: Closure(string): ?bool, nonce: ?Closure(string, string): bool, session: bool}
-	 */
-	public static function standingOf(
-		array $caller,
-		bool $signedIn,
-		bool $rest,
-		bool $xmlrpc,
-	): ?array
-	{
-		if($rest === false && $xmlrpc === false)
-		{
-			return null;
-		}
-		
-		return self::standing($signedIn, $rest === false || ($caller['nonceVerified'] ?? null) === true);
 	}
 	
 	/**
@@ -3054,29 +3304,8 @@ final class Adapter
 		string $facts = Facts::class,
 	): bool
 	{
-		return self::takes($facts, 'session');
-	}
-	
-	/**
-	 * Whether the kernel loaded takes Facts' `nonceVerified`, as
-	 * sessionReady() asks of `session`: a kernel without it steps no block
-	 * back on a GET. Read once a request
-	 */
-	public static function nonceReady(
-		string $facts = Facts::class,
-	): bool
-	{
-		return self::takes($facts, 'nonceVerified');
-	}
-	
-	/** whether Facts::fromServer() of $facts has the argument $name: read once a request */
-	protected static function takes(
-		string $facts,
-		string $name,
-	): bool
-	{
-		return self::$sessions[$facts . '|' . $name] ??= method_exists($facts, 'fromServer')
-			&& in_array($name, array_map(static fn(ReflectionParameter $parameter): string => $parameter->getName(),
+		return self::$sessions[$facts] ??= method_exists($facts, 'fromServer')
+			&& in_array('session', array_map(static fn(ReflectionParameter $parameter): string => $parameter->getName(),
 				(new ReflectionMethod($facts, 'fromServer'))->getParameters()), true);
 	}
 	
@@ -3275,22 +3504,34 @@ final class Adapter
 	}
 	
 	/**
-	 * The wp_rest nonce a REST request carries, read where
+	 * The wp_rest nonce of a cookie-signed REST request, read where
 	 * rest_cookie_check_errors() reads it — _wpnonce from the request (the
 	 * form's over the query's, as WordPress merges $_REQUEST), else
-	 * X-WP-Nonce — as sent, unchecked; null for none
+	 * X-WP-Nonce: true when valid, false when absent or invalid, null when
+	 * it cannot be checked
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $get
 	 * @param array<string, mixed> $post
 	 */
-	protected static function restNonceOf(
+	protected static function restNonce(
 		array $server,
 		array $get,
 		array $post,
-	): mixed
+	): ?bool
 	{
-		return $post['_wpnonce'] ?? $get['_wpnonce'] ?? $server['HTTP_X_WP_NONCE'] ?? null;
+		$nonce = $post['_wpnonce'] ?? $get['_wpnonce'] ?? $server['HTTP_X_WP_NONCE'] ?? null;
+		// none: WordPress runs the request anonymous; an array is no nonce it accepts
+		if(is_string($nonce) === false)
+		{
+			return false;
+		}
+		if(function_exists('wp_verify_nonce') === false)
+		{
+			return null;
+		}
+		
+		return wp_verify_nonce($nonce, 'wp_rest') !== false;
 	}
 	
 	/**

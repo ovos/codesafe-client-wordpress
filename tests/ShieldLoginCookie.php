@@ -14,14 +14,10 @@ use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
-use RuntimeException;
 
-use function array_column;
-use function array_fill_keys;
 use function array_intersect_key;
 use function array_key_exists;
 use function array_map;
-use function array_slice;
 use function base64_encode;
 use function basename;
 use function bin2hex;
@@ -125,28 +121,7 @@ class ShieldLoginCookie extends Test
 	/** a virtual patch for anyone on ?action=fx_sweep: it refuses whoever asks, as every sweep guard does */
 	protected const array SWEEP_GUARD = ['id' => 43, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven',
 		'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_sweep']]];
-	
-	/** the second the machine decided the block below */
-	protected const int AT = 1789990000;
-	
-	/** a block the machine set on ?action=fx_trial for anyone: a signed-in user who may edit posts steps it back */
-	protected const array TRIAL_GUARD = ['id' => 44, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven',
-		'expires_at' => null, 'who' => 'anyone', 'trial' => ['at' => self::AT, 'can' => 'edit_posts'],
-		'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
-	
-	/** a person's block on the same request: it carries no trial */
-	protected const array TRIAL_TWIN = ['id' => 45, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven',
-		'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
-	
-	/** the site's roles as WordPress keeps them in wp_user_roles: an editor may edit posts, a subscriber only read */
-	protected const array ROLES = [
-		'editor' => ['name' => 'Editor', 'capabilities' => ['read' => true, 'edit_posts' => true]],
-		'subscriber' => ['name' => 'Subscriber', 'capabilities' => ['read' => true]],
-	];
-	
-	/** a nonce where WordPress reads its REST nonce: whether it holds only WordPress can tell, after the early layers */
-	protected const string NONCE = '0123456789';
-	
+		
 	/** the users table the check reads: login => [ID, user_pass] */
 	protected const array USERS = [
 		'editor' => [8, self::PHPASS],
@@ -1047,416 +1022,6 @@ class ShieldLoginCookie extends Test
 			&& $run($stub, $valid) === [true, [[43, null, false, false]]];
 	}
 	
-	/**
-	 * RULE: before WordPress, a block the machine set that a capable user may
-	 * step back (rule 44, its trial naming edit_posts) is left to the
-	 * must-use stage for a request carrying a login cookie by name that a
-	 * user may have sent on purpose from the site's own page — Sec-Fetch-Site
-	 * same-origin, and a form post or a GET carrying a nonce where WordPress
-	 * reads its REST nonce (`_wpnonce`, X-WP-Nonce) — while that stage's file
-	 * is in place in the must-use directory the consent names (`mu_dir`, or a
-	 * network's `network_mu`) and no one else's code runs before it: no
-	 * drop-in in the content directory, no must-use plugin whose name sorts
-	 * before ours in byte order (a file that is no PHP, and one sorting
-	 * after ours, do not count). Nothing judged, counted or reported here.
-	 * Refused here as ever: the request without the cookie; a GET or a HEAD
-	 * without a nonce (a link or an image on the site's own page), one opened
-	 * from a mail (`none`) even with a nonce, a post from another site or
-	 * saying nothing of where it came from; a person's block (rule 43), the
-	 * machine's block beside a person's on the same request (rule 45); a
-	 * direct hit on a plugin file, which never loads WordPress; an XML-RPC
-	 * call; the cookie where a drop-in or an earlier must-use plugin is
-	 * there, where the consent names no content directory, where the
-	 * must-use file is not in place, where it is left in a directory
-	 * WordPress no longer loads, or where the consent names no must-use
-	 * directory. Falsify: leave every block with a cookie — a person's block
-	 * no longer refuses before the plugins load; leave a GET without a nonce
-	 * — a link planted anywhere on the site walks a junk cookie past this
-	 * layer; leave the plugin file's hit — the exploit runs before anything
-	 * judges it; leave without the must-use file, for one WordPress does not
-	 * load, or past a drop-in or an earlier must-use plugin — a junk cookie
-	 * takes the block into someone else's code.
-	 */
-	public function aMachinesBlockWithALoginCookieGoesOnToTheMustUseStage(): bool
-	{
-		$this->ruleset(self::TRIAL_GUARD, self::SWEEP_GUARD);
-		$muDir = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
-		$mu = Prepend::ensureMuPlugin($this->dir, $muDir);
-		$content = $this->root . '/wp-content';
-		$site = ['mu_dir' => $muDir, 'content' => $content] + $this->consent();
-		Prepend::writeConsent($this->dir, $site);
-		$plugin = $content . '/plugins/fx/ajax.php';
-		mkdir(dirname($plugin), 0700, true);
-		file_put_contents($plugin, "<?php\n");
-		file_put_contents($this->root . '/xmlrpc.php', "<?php\n");
-		$forged = [self::name() => 'editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32))];
-		// before WordPress: the rule that refused (0 for none), whether the request was left for its cookie, and whether for a step back;
-		// a form posted from the site's own page, but for what $server and $site say
-		$before = function(array $cookies, string $query = 'action=fx_trial', array $server = [], string $site = 'same-origin'): array
-		{
-			$left = null;
-			$trial = null;
-			$judged = Prepend::judge($this->dir, $server + $this->deliberate($query, $site), [], $cookies, null, null, $ran, null, [], null, null, null, $left, null,
-				$waits, $trial);
-			
-			return [($judged['verdict'] ?? null)?->isBlock() === true ? (int)$judged['verdict']->rule['id'] : 0, $left, $trial];
-		};
-		$get = ['REQUEST_METHOD' => 'GET'];
-		$cases = [
-			'cookie' => $before($forged),
-			'nonce' => $before($forged, 'action=fx_trial&_wpnonce=' . self::NONCE, $get),
-			'header' => $before($forged, 'action=fx_trial', ['HTTP_X_WP_NONCE' => self::NONCE] + $get),
-			'link' => $before($forged, 'action=fx_trial', $get),
-			'image' => $before($forged, 'action=fx_trial', ['HTTP_SEC_FETCH_DEST' => 'image'] + $get),
-			'head' => $before($forged, 'action=fx_trial', ['REQUEST_METHOD' => 'HEAD']),
-			'mail' => $before($forged, 'action=fx_trial&_wpnonce=' . self::NONCE, $get, 'none'),
-			'cross' => $before($forged, 'action=fx_trial', [], 'cross-site'),
-			'unsaid' => $before($forged, 'action=fx_trial', [], ''),
-			'none' => $before([]),
-			'person' => $before($forged, 'action=fx_sweep'),
-			'plugin' => $before($forged, 'action=fx_trial', ['REQUEST_URI' => '/wp-content/plugins/fx/ajax.php?action=fx_trial', 'SCRIPT_FILENAME' => $plugin]),
-			'xmlrpc' => $before($forged, 'action=fx_trial', ['REQUEST_URI' => '/xmlrpc.php?action=fx_trial', 'SCRIPT_FILENAME' => $this->root . '/xmlrpc.php']),
-		];
-		// the person's block judged after the machine's: the verdict is the machine's, the request still refused
-		$this->ruleset(self::TRIAL_GUARD, self::TRIAL_TWIN);
-		$cases['beside'] = $before($forged);
-		$this->ruleset(self::TRIAL_GUARD);
-		// a must-use plugin that sorts after ours, and a file before it that is no PHP: WordPress runs neither first
-		file_put_contents($muDir . DIRECTORY_SEPARATOR . 'zz-idle.php', "<?php\n");
-		file_put_contents($muDir . DIRECTORY_SEPARATOR . '0-notes.txt', "notes\n");
-		$cases['after'] = $before($forged);
-		// one that sorts before ours, in byte order: capitals before small letters
-		foreach(['aaa-loader.php', 'Zeta.php'] as $name)
-		{
-			file_put_contents($muDir . DIRECTORY_SEPARATOR . $name, "<?php\n");
-			$cases[$name] = $before($forged);
-			unlink($muDir . DIRECTORY_SEPARATOR . $name);
-		}
-		// each drop-in WordPress may load before the must-use plugins
-		$dropIns = ['advanced-cache.php', 'db.php', 'fatal-error-handler.php', 'maintenance.php', 'object-cache.php', 'sunrise.php'];
-		foreach($dropIns as $name)
-		{
-			file_put_contents($content . '/' . $name, "<?php\n");
-			$cases[$name] = $before($forged);
-			unlink($content . '/' . $name);
-		}
-		Prepend::writeConsent($this->dir, ['network_mu' => $muDir, 'content' => $content] + $this->consent());
-		$cases['network'] = $before($forged);
-		// a consent that names no content directory, as an older version wrote it
-		Prepend::writeConsent($this->dir, ['mu_dir' => $muDir] + $this->consent());
-		$cases['uncontained'] = $before($forged);
-		Prepend::writeConsent($this->dir, $site);
-		unlink($mu);
-		$cases['unplaced'] = $before($forged);
-		Prepend::ensureMuPlugin($this->dir, $muDir);
-		// the file left below the content directory, while WordPress loads the must-use plugins from another one
-		$elsewhere = $this->dir . DIRECTORY_SEPARATOR . 'mu-elsewhere';
-		mkdir($elsewhere);
-		Prepend::writeConsent($this->dir, ['mu_dir' => $elsewhere, 'content' => $content] + $this->consent());
-		$cases['stale'] = $before($forged);
-		// a consent that names no must-use directory, as an older version wrote it
-		Prepend::writeConsent($this->dir, ['content' => $content] + $this->consent());
-		$cases['unnamed'] = $before($forged);
-		$left = [0, true, true];
-		$refused = [44, false, false];
-		
-		return $cases === [
-			'cookie' => $left,
-			'nonce' => $left,
-			'header' => $left,
-			'link' => $refused,
-			'image' => $refused,
-			'head' => $refused,
-			'mail' => $refused,
-			'cross' => $refused,
-			'unsaid' => $refused,
-			'none' => $refused,
-			'person' => [43, false, false],
-			'plugin' => $refused,
-			'xmlrpc' => $refused,
-			'beside' => $refused,
-			'after' => $left,
-			'aaa-loader.php' => $refused,
-			'Zeta.php' => $refused,
-			...array_fill_keys($dropIns, $refused),
-			'network' => $left,
-			'uncontained' => $refused,
-			'unplaced' => $refused,
-			'stale' => $refused,
-			'unnamed' => $refused,
-		];
-	}
-	
-	/**
-	 * RULE: the code of others WordPress runs before the must-use stage is
-	 * named as found (Prepend::loadsBefore()): a drop-in in the content
-	 * directory, else the first must-use plugin whose name sorts before ours
-	 * in byte order; '' for none, a file that is no PHP and one sorting after
-	 * ours included; null where the consent names no content or must-use
-	 * directory, or the directory cannot be listed. The settings line says
-	 * that no one steps such a block back on this site while the
-	 * auto_prepend_file stub runs (Adapter::trialLine()); nothing where it
-	 * does not or where no such file is there. Falsify: sort the names as a
-	 * person reads them — a must-use plugin named in capitals runs before
-	 * ours unseen; or read a directory that cannot be listed as empty.
-	 */
-	public function theCodeThatRunsBeforeTheMustUseStageIsNamed(): bool
-	{
-		$content = $this->root . '/wp-content';
-		$muDir = $content . '/mu-plugins';
-		mkdir($muDir, 0700, true);
-		Prepend::ensureMuPlugin($this->dir, $muDir);
-		$consent = ['content' => $content, 'mu_dir' => $muDir];
-		$named = ['clean' => Prepend::loadsBefore($consent)];
-		file_put_contents($muDir . '/zz-late.php', "<?php\n");
-		file_put_contents($muDir . '/0-notes.txt', "notes\n");
-		$named['after'] = Prepend::loadsBefore($consent);
-		file_put_contents($muDir . '/b-loader.php', "<?php\n");
-		file_put_contents($muDir . '/Z-first.php', "<?php\n");
-		$named['before'] = Prepend::loadsBefore($consent);
-		$named['network'] = Prepend::loadsBefore(['content' => $content, 'network_mu' => $muDir]);
-		$named['unlisted'] = Prepend::loadsBefore(['content' => $content, 'mu_dir' => $content . '/missing']);
-		file_put_contents($content . '/object-cache.php', "<?php\n");
-		$named['dropin'] = Prepend::loadsBefore($consent);
-		$named['uncontained'] = Prepend::loadsBefore(['mu_dir' => $muDir]);
-		$named['unnamed'] = Prepend::loadsBefore(['content' => $content]);
-		$lines = [Adapter::trialLine('active', 'wp-content/object-cache.php'), Adapter::trialLine('legacy', 'mu-plugins/Z-first.php'),
-			Adapter::trialLine('inactive', 'wp-content/object-cache.php'), Adapter::trialLine('other', 'wp-content/object-cache.php'),
-			Adapter::trialLine('active', ''), Adapter::trialLine('active', null)];
-		
-		return $named === ['clean' => '', 'after' => '', 'before' => 'mu-plugins/Z-first.php', 'network' => 'mu-plugins/Z-first.php', 'unlisted' => null,
-			'dropin' => 'wp-content/object-cache.php', 'uncontained' => null, 'unnamed' => null]
-			&& str_contains($lines[0], 'cannot be stepped back on this site: wp-content/object-cache.php runs before')
-			&& str_contains($lines[1], ': mu-plugins/Z-first.php runs before')
-			&& array_slice($lines, 2) === ['', '', '', ''];
-	}
-	
-	/**
-	 * RULE: at the must-use stage a block the machine set that a capable
-	 * user may step back (rule 44, edit_posts) goes on to the adapter only for
-	 * a login cookie this stage proves, on a request sent on purpose from the
-	 * site's own page (a form post here), where the adapter runs, and only
-	 * where that cookie's user may hold edit_posts on this site as WordPress
-	 * keeps it before any plugin loads: the roles their `wp_capabilities`
-	 * names, read from the site's `wp_user_roles` (wp-config's
-	 * $wp_user_roles over it), their own capabilities over the roles'; on a
-	 * network a super admin holds every capability. Unjudged then, nothing
-	 * counted or reported, whether the judge makes the check or is handed its
-	 * answer with the user it proved. Refused here as rule 44 refuses
-	 * anyone: a forged cookie, one this stage cannot check (the adapter named
-	 * no cookie), a proven one handed in without its user, one on a GET
-	 * without a nonce, a subscriber, an editor whose own edit_posts is
-	 * switched off or whom wp-config's roles give none, a user whose roles
-	 * cannot be read (a filter on the option throws, the database cannot say
-	 * the site's prefix), on a network a user with no role on the site who is
-	 * no super admin, and a proven one while the plugin is switched off, as
-	 * while it updates; a person's block (rule 43) refuses the proven cookie
-	 * too, the refusal naming its user. Falsify: leave a cookie this stage
-	 * could not prove — a junk cookie gets every plugin's include-time code
-	 * past the block; leave it for any proven user — anyone who registered on
-	 * the site does; leave it where no adapter runs — no one judges it at all.
-	 */
-	public function atTheMustUseStageOnlyAProvenCookieGoesOnToTheAdapter(): bool
-	{
-		$this->ruleset(self::TRIAL_GUARD, self::SWEEP_GUARD);
-		$active = ['ovos-codesafe/' . Prepend::MAIN_FILE];
-		$GLOBALS['wp']['options']['active_plugins'] = $active;
-		$GLOBALS['wp']['options']['wp_user_roles'] = self::ROLES;
-		$roles = static function(array $capabilities): void
-		{
-			$GLOBALS['wp']['user_meta'][8]['wp_capabilities'] = $capabilities;
-		};
-		$roles(['editor' => true]);
-		$valid = [self::name() => $this->signedIn(time() + 3600)];
-		$forged = [self::name() => 'editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32))];
-		// inside WordPress: the rule that refused, the user it names, whether left for the cookie, whether for a step back, whether
-		// judged; a form posted from the site's own page, but for what $server says
-		$inside = function(array $cookies, string $query = 'action=fx_trial', ?bool $signedIn = null, ?int $userId = null, array $server = []): array
-		{
-			$ran = null;
-			$left = null;
-			$trial = null;
-			$judged = Prepend::judge($this->dir, $server + $this->deliberate($query), [], $cookies, null, null, $ran, null, [], true, null, $signedIn, $left, null,
-				$waits, $trial, $userId);
-			
-			return [($judged['verdict'] ?? null)?->isBlock() === true ? (int)$judged['verdict']->rule['id'] : 0, $judged['user'] ?? null, $left, $trial, $ran];
-		};
-		$cases = [
-			'proven' => $inside($valid),
-			'told' => $inside($valid, 'action=fx_trial', true, 8),
-			'toldAlone' => $inside($valid, 'action=fx_trial', true),
-			'forged' => $inside($forged),
-			'person' => $inside($valid, 'action=fx_sweep'),
-			'link' => $inside($valid, 'action=fx_trial', null, null, ['REQUEST_METHOD' => 'GET']),
-		];
-		// the user's own capabilities over the role's: none to edit posts, granted to a subscriber, taken from an editor
-		$roles(['subscriber' => true]);
-		$cases['subscriber'] = $inside($valid);
-		$roles(['subscriber' => true, 'edit_posts' => true]);
-		$cases['granted'] = $inside($valid);
-		$roles(['editor' => true, 'edit_posts' => false]);
-		$cases['revoked'] = $inside($valid);
-		$roles(['editor' => true]);
-		// wp-config's own roles over the option's
-		$GLOBALS['wp_user_roles'] = ['editor' => ['name' => 'Editor', 'capabilities' => ['read' => true]]];
-		$cases['configured'] = $inside($valid);
-		unset($GLOBALS['wp_user_roles']);
-		// the roles cannot be read: a filter on the option throws, then the database cannot say the site's prefix
-		$GLOBALS['wp']['filters']['option_wp_user_roles'][] = static fn(): never => throw new RuntimeException('unreadable roles');
-		$cases['unreadable'] = $inside($valid);
-		unset($GLOBALS['wp']['filters']['option_wp_user_roles']);
-		$GLOBALS['wpdb']->blogPrefix = null;
-		$cases['noPrefix'] = $inside($valid);
-		$GLOBALS['wpdb']->blogPrefix = 'wp_';
-		// a network's main site, which alone runs the adapter: its own editors, and a super admin with no role on it; the network
-		// keeps the site URL and the salts the cookie is checked by
-		$GLOBALS['wp']['multisite'] = true;
-		$GLOBALS['wp']['site_options'] = ['siteurl' => self::SITE] + self::OPTIONS;
-		$cases['networkEditor'] = $inside($valid);
-		$roles([]);
-		$cases['networkNoRole'] = $inside($valid);
-		$GLOBALS['wp']['site_options']['site_admins'] = ['editor'];
-		$cases['superAdmin'] = $inside($valid);
-		$GLOBALS['wp']['multisite'] = false;
-		$roles(['editor' => true]);
-		$GLOBALS['wp']['options']['active_plugins'] = [];
-		$cases['inactive'] = $inside($valid);
-		$cases['inactiveTold'] = $inside($valid, 'action=fx_trial', true, 8);
-		$GLOBALS['wp']['options']['active_plugins'] = $active;
-		Prepend::writeConsent($this->dir, ['login_cookie' => ''] + $this->consent());
-		$cases['unchecked'] = $inside($valid);
-		$left = [0, null, true, true, false];
-		$refused = [44, 8, false, false, true];
-		
-		return $cases === [
-			'proven' => $left,
-			'told' => $left,
-			'toldAlone' => [44, null, false, false, true],
-			'forged' => [44, null, false, false, true],
-			'person' => [43, 8, false, false, true],
-			'link' => $refused,
-			'subscriber' => $refused,
-			'granted' => $left,
-			'revoked' => $refused,
-			'configured' => $refused,
-			'unreadable' => $refused,
-			'noPrefix' => $refused,
-			'networkEditor' => $left,
-			'networkNoRole' => $refused,
-			'superAdmin' => $left,
-			'inactive' => $refused,
-			'inactiveTold' => $refused,
-			'unchecked' => [44, null, false, false, true],
-		]
-			&& $GLOBALS['wpdb']->named === [8, 8, 8];
-	}
-	
-	/**
-	 * RULE: through php-cgi, as a site runs it, the plugin active and its
-	 * must-use file in WordPress's default directory: a block the machine set
-	 * that a capable user may step back (rule 44), each request a GET from
-	 * the site's own page carrying `_wpnonce`. An editor's proven login
-	 * cookie passes both early layers unjudged and waits for the adapter, the
-	 * cookie checked once. Refused at the must-use stage, one block queued: a
-	 * forged cookie, one that stage cannot check, a subscriber's proven one,
-	 * and a proven one while the plugin is switched off. The prepend refuses
-	 * even the proven cookie, the caller not told: a GET without the nonce,
-	 * the must-use file not in place, left in a directory WordPress no longer
-	 * loads the must-use plugins from, or a drop-in in the content directory.
-	 * The must-use stage alone leaves the proven cookie and refuses the
-	 * forged one. Once the adapter judged an editor who may edit posts, who
-	 * posted from the site's own page, the record keeps the step back, and
-	 * both early layers pass the next request, a plain GET with a forged
-	 * cookie or none, observed. Falsify: leave the block in recheck() for any
-	 * cookie the prepend left — the forged one reaches every plugin
-	 * unjudged; leave it for any proven cookie — a subscriber's does; or keep
-	 * the early layers from reading the step back — the site refuses everyone
-	 * after the editor.
-	 */
-	public function aMachinesBlockWaitsThroughBothStagesForAProvenCookieAlone(): bool
-	{
-		$cgi = $this->cgiBinary();
-		$this->ruleset(self::TRIAL_GUARD);
-		$stub = Prepend::ensureStub($this->dir);
-		$muDir = $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins';
-		$mu = Prepend::ensureMuPlugin($this->dir, $muDir);
-		// a must-use plugin that does nothing, sorting after ours: where WordPress loads it alone the prepend stands alone
-		$idle = $muDir . DIRECTORY_SEPARATOR . 'zz-idle.php';
-		file_put_contents($idle, "<?php\n");
-		$content = $this->root . '/wp-content';
-		mkdir($content);
-		Prepend::writeConsent($this->dir, ['mu_dir' => $muDir, 'content' => $content] + $this->consent());
-		$entry = $this->root . '/index.php';
-		file_put_contents($entry, "<?php\nrequire " . var_export(__DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'mu-stage.file.php', true) . ";\n");
-		$live = [hash('sha256', self::TOKEN) => ['expiration' => time() + 3600]];
-		$valid = self::name() . '=' . rawurlencode($this->editor(time() + 3600));
-		$forged = self::name() . '=' . rawurlencode('editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32)));
-		// one request: the stub unless the must-use stage stands alone, the must-use plugin WordPress loads, whether this plugin is
-		// active, the editor's roles, the query and the browser's Sec-Fetch-Site ('' for none); each queued report's kind, rule, what it
-		// says of whether the caller was told, and the step back it names
-		$run = function(string $cookie, bool $stubbed = true, string $muPlugin = '', bool $active = true, array $roles = ['editor' => true],
-			string $query = 'action=fx_trial&_wpnonce=' . self::NONCE, string $site = 'same-origin') use ($cgi, $stub, $mu, $entry, $live): array
-		{
-			$state = $this->dir . DIRECTORY_SEPARATOR . 'state-' . uniqid() . '.json';
-			file_put_contents($state, json_encode(['options' => ['siteurl' => self::SITE, 'active_plugins' => $active ? ['ovos-codesafe/' . Prepend::MAIN_FILE] : [],
-				'wp_user_roles' => self::ROLES], 'user_meta' => ['8' => ['session_tokens' => $live, 'wp_capabilities' => $roles]], 'users' => self::USERS,
-				'constants' => self::CONSTANTS, 'root' => $this->root, 'mu_plugin' => $muPlugin !== '' ? $muPlugin : $mu]));
-			$output = $this->runCgi($cgi, $stubbed ? $stub : '', $entry, $query, $cookie, $state, $site === '' ? [] : ['HTTP_SEC_FETCH_SITE' => $site]);
-			
-			return [$output, array_map(static fn(array $one): array => [$one[0], $one[1]['rule'] ?? 0, $one[1]['known'] ?? null, $one[1]['stepped'] ?? null],
-				$this->drainedQueue())];
-		};
-		$refused = static fn(array $run, ?bool $known = null): bool => str_contains($run[0], 'Status: 403') && str_contains($run[0], 'X-Shield-Rule: 44')
-			&& $run[1] === [[Verdict::KIND_BLOCK, 44, $known, null]];
-		$waits = static fn(array $run): bool => str_contains($run[0], '{"plugins":true,"judged":false,"mark":false,"stash":null,"reports":0,"queries":1}')
-			&& $run[1] === [];
-		$cases = [
-			'valid' => $waits($run($valid)),
-			'forged' => $refused($run($forged)),
-			'inactive' => $refused($run($valid, true, '', false)),
-			'subscriber' => $refused($run($valid, true, '', true, ['subscriber' => true])),
-			'alone' => $waits($run($valid, false)),
-			'aloneForged' => $refused($run($forged, false)),
-			'link' => $refused($run($valid, true, '', true, ['editor' => true], 'action=fx_trial'), false),
-		];
-		// a drop-in in the content directory runs before the must-use stage
-		file_put_contents($content . '/db.php', "<?php\n");
-		$cases['dropin'] = $refused($run($valid), false);
-		unlink($content . '/db.php');
-		// the must-use file not in place: the prepend stands alone
-		unlink($mu);
-		$cases['unplaced'] = $refused($run($valid, true, $idle), false);
-		Prepend::ensureMuPlugin($this->dir, $muDir);
-		// the file still there, while WordPress loads the must-use plugins from another directory, which holds none
-		$elsewhere = $this->dir . DIRECTORY_SEPARATOR . 'mu-elsewhere';
-		mkdir($elsewhere);
-		Prepend::writeConsent($this->dir, ['mu_dir' => $elsewhere, 'content' => $content] + $this->consent());
-		$cases['stale'] = $refused($run($valid, true, $idle), false);
-		Prepend::writeConsent($this->dir, ['mu_dir' => $muDir, 'content' => $content, 'login_cookie' => ''] + $this->consent());
-		$cases['unchecked'] = $refused($run($valid), false);
-		Prepend::writeConsent($this->dir, ['mu_dir' => $muDir, 'content' => $content] + $this->consent());
-		// plugins_loaded: the editor signed in and allowed to edit posts, the request posted from the site's own page
-		$reports = [];
-		$GLOBALS['wp']['logged_in'] = true;
-		$GLOBALS['wp']['user_id'] = 8;
-		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
-		// signed in by the login cookie, as WordPress records a cookie it checked
-		$GLOBALS['wp_rest_auth_cookie'] = true;
-		$request = [$this->deliberate('action=fx_trial'), ['action' => 'fx_trial'], [], [], []];
-		$stepped = $this->adapter($reports)->judgeRequest($request, Adapter::caller($request[0], $request[1], [], true, false), '203.0.113.9', 'wp-json');
-		$kept = array_column((new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->read()['stepped'] ?? [], 'rule');
-		// no adapter in the fixture to claim the stash: the observe is queued at shutdown, naming the step back
-		$observed = static fn(array $run): bool => str_contains($run[0], 'Status: 403') === false && str_contains($run[0], '"mark":true,"stash":"observe","reports":1')
-			&& $run[1] === [[Verdict::KIND_OBSERVE, 44, null, self::AT]];
-		$after = [$observed($run($forged, query: 'action=fx_trial', site: '')), $observed($run('', query: 'action=fx_trial', site: ''))];
-		
-		return $cases === ['valid' => true, 'forged' => true, 'inactive' => true, 'subscriber' => true, 'alone' => true, 'aloneForged' => true, 'link' => true,
-			'dropin' => true, 'unplaced' => true, 'stale' => true, 'unchecked' => true]
-			&& $stepped?->outcome === Verdict::OBSERVE && $stepped->reason === Verdict::REASON_STEPPED && $kept === [44]
-			&& count($reports) === 1 && ($reports[0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED]
-			&& $after === [true, true];
-	}
-	
 	// ---- helpers --------------------------------------------------------------
 	
 	/**
@@ -1504,18 +1069,6 @@ class ShieldLoginCookie extends Test
 			'REMOTE_ADDR' => '203.0.113.9',
 			'SCRIPT_FILENAME' => $this->root . '/index.php',
 		];
-	}
-	
-	/**
-	 * A form posted to the front end's index.php from the site's own page,
-	 * the query given: Sec-Fetch-Site as $site says, none for ''
-	 */
-	protected function deliberate(
-		string $query = 'action=fx_save',
-		string $site = 'same-origin',
-	): array
-	{
-		return ['REQUEST_METHOD' => 'POST'] + ($site === '' ? [] : ['HTTP_SEC_FETCH_SITE' => $site]) + $this->server($query);
 	}
 	
 	/** the must-use stage's check of these cookies, with these wp-config constants */
@@ -1608,11 +1161,7 @@ class ShieldLoginCookie extends Test
 		return $this->cookie('editor', $expiration, substr(self::PHPASS, 8, 4), $salt);
 	}
 	
-	/**
-	 * A users table behind $wpdb that records every prepared lookup it
-	 * answers, the site's table prefix (none: the database cannot say), and
-	 * the ids whose login it was asked by
-	 */
+	/** a users table behind $wpdb that records every prepared lookup it answers */
 	protected function users(
 		array $rows,
 	): object
@@ -1624,11 +1173,6 @@ class ShieldLoginCookie extends Test
 			public string $last_error = '';
 			
 			public array $asked = [];
-			
-			public ?string $blogPrefix = 'wp_';
-			
-			/** @var list<int> */
-			public array $named = [];
 			
 			public function __construct(
 				protected array $rows,
@@ -1656,32 +1200,6 @@ class ShieldLoginCookie extends Test
 				$row = $this->rows[$prepared[1][0] ?? ''] ?? null;
 				
 				return $row === null ? null : (object)['ID' => (string)$row[0], 'user_pass' => $row[1]];
-			}
-			
-			public function get_blog_prefix(): string
-			{
-				return $this->blogPrefix ?? throw new RuntimeException('no table prefix');
-			}
-			
-			/** a user's login by their id, as the must-use stage asks it on a network */
-			public function get_var(
-				array $prepared,
-			): ?string
-			{
-				if($prepared[0] !== 'SELECT user_login FROM wp_users WHERE ID = %d LIMIT 1')
-				{
-					return null;
-				}
-				$this->named[] = $prepared[1][0];
-				foreach($this->rows as $login => $row)
-				{
-					if($row[0] === $prepared[1][0])
-					{
-						return (string)$login;
-					}
-				}
-				
-				return null;
 			}
 		};
 	}

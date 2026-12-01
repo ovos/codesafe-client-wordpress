@@ -18,7 +18,6 @@ use function array_filter;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
-use function array_merge;
 use function array_pop;
 use function array_replace;
 use function array_reverse;
@@ -39,7 +38,6 @@ use function dirname;
 use function explode;
 use function fclose;
 use function fflush;
-use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
 use function filemtime;
@@ -52,8 +50,6 @@ use function function_exists;
 use function fwrite;
 use function get_option;
 use function get_site_option;
-use function get_super_admins;
-use function get_user_meta;
 use function glob;
 use function has_filter;
 use function hash_equals;
@@ -94,7 +90,6 @@ use function realpath;
 use function register_shutdown_function;
 use function rename;
 use function rtrim;
-use function scandir;
 use function sort;
 use function sprintf;
 use function stat;
@@ -103,7 +98,6 @@ use function str_ends_with;
 use function str_ireplace;
 use function str_replace;
 use function str_starts_with;
-use function strcmp;
 use function strcspn;
 use function stream_get_meta_data;
 use function strlen;
@@ -383,13 +377,6 @@ final class Prepend
 	 */
 	public const TOKEN_LEFT = 'CODESAFE_SHIELD_TOKEN_LEFT';
 	
-	/**
-	 * defined by run() before WordPress beside DEFERRED when the login cookie left a block the machine set to the
-	 * must-use stage, which only a capable user may step back (steppable()): refused there unless the cookie is proven
-	 * and the adapter runs
-	 */
-	public const TRIAL_LEFT = 'CODESAFE_SHIELD_TRIAL_LEFT';
-	
 	/** the plugin's main file, beside src/: WordPress's lists of active plugins name it after the plugin's directory */
 	public const MAIN_FILE = 'ovos-codesafe.php';
 	
@@ -403,15 +390,6 @@ final class Prepend
 	public const MU_MARKER = 'ovos codesafe shield mu-plugin';
 	
 	public const MU_VERSION = 1;
-	
-	/**
-	 * The drop-ins wp-settings.php may load from the content directory before
-	 * the must-use plugins (loadsBefore()): the fatal error handler on every
-	 * request, maintenance.php while the site is in maintenance, the page
-	 * cache under WP_CACHE, the database and object cache classes, and a
-	 * network's sunrise.php
-	 */
-	public const DROP_INS = ['advanced-cache.php', 'db.php', 'fatal-error-handler.php', 'maintenance.php', 'object-cache.php', 'sunrise.php'];
 	
 	/** the global the stash rides in: ['verdict' => Verdict, 'reports' => list of [kind, message, extra], 'claimed' => bool] */
 	public const STASH = 'ovos_codesafe_shield_prepend';
@@ -428,6 +406,9 @@ final class Prepend
 	
 	/** WordPress's login cookie prefix — a request carrying one is the adapter's to judge */
 	public const LOGIN_COOKIE = 'wordpress_logged_in_';
+	
+	/** what whoOf() hashes before the host and the cookie: its token is of no use as another HMAC under the seal key */
+	public const WHO_WORD = 'codesafe-shield-who:';
 	
 	/** wp-config's constants the login cookie's check reads: its name, then the ten wp_salt() reads */
 	public const COOKIE_CONSTANTS = ['LOGGED_IN_COOKIE', 'COOKIEHASH', 'AUTH_KEY', 'AUTH_SALT', 'SECURE_AUTH_KEY', 'SECURE_AUTH_SALT',
@@ -631,11 +612,7 @@ final class Prepend
 	 * load the plugin, or this is a network's site other than the main one
 	 * (adapterRuns()). Nothing for a request a layer
 	 * judged already, or one the cookie signs in: the adapter judges that one
-	 * as its user. A machine's block the prepend left for its cookie
-	 * (TRIAL_LEFT) is judged again here (judge()): the adapter's only for a
-	 * cookie proven here whose user may hold the capability the block names,
-	 * where an adapter runs; decided here otherwise, the cookie it could not
-	 * check included
+	 * as its user
 	 */
 	protected static function recheck(
 		string $dir,
@@ -655,22 +632,11 @@ final class Prepend
 		}
 		$consent = self::consent($dir);
 		// the switches read again before the database: one may have changed after the prepend read them
-		if($consent === null || $consent['kill'] || $consent['detect'] === false)
+		if($consent === null || $consent['kill'] || $consent['detect'] === false || ($deferred && self::loginCookieSignsIn($_COOKIE, $_SERVER, $consent) !== false))
 		{
 			return;
 		}
-		$userId = null;
-		$signs = $deferred ? self::loginCookieSignsIn($_COOKIE, $_SERVER, $consent, userId: $userId) : null;
-		// a cookie that signs its user in waits for the adapter, and so does one this stage cannot check; a block only a
-		// capable user may step back is judged again, so the judge asks who that user is and what they may hold
-		if($deferred && $signs !== false && defined(self::TRIAL_LEFT) === false)
-		{
-			return;
-		}
-		// a cookie that signs no one in is anonymous, a proven one is its user; any other is checked again by the judge, which
-		// names the user it proves
-		self::decide($dir, $consent, self::clientIp($_SERVER, $consent['proxy_header'], $consent['proxies']), $deferred && $signs !== null ? $signs : null,
-			$token ? false : null, $userId);
+		self::decide($dir, $consent, self::clientIp($_SERVER, $consent['proxy_header'], $consent['proxies']), $deferred ? false : null, $token ? false : null);
 	}
 	
 	/**
@@ -680,8 +646,7 @@ final class Prepend
 	 * made already; inside WordPress the judge makes it otherwise, and before
 	 * WordPress a request left to WordPress for its login cookie, or for a
 	 * token, is marked for the must-use stage. $adapter is whether the
-	 * plugin's adapter will judge the request, asked already (judge()), and
-	 * $userId the user a $signedIn true proved
+	 * plugin's adapter will judge the request, asked already (judge())
 	 *
 	 * @param array{proxy_header: string, proxies: list<string>, login_cookie: string} $consent
 	 */
@@ -691,7 +656,6 @@ final class Prepend
 		string $ip,
 		?bool $signedIn = null,
 		?bool $adapter = null,
-		?int $userId = null,
 	): void
 	{
 		// the mu-plugin stage runs inside WordPress, which defined ABSPATH; the prepend layer runs before it
@@ -702,9 +666,7 @@ final class Prepend
 		$ran = false;
 		$left = false;
 		$waits = false;
-		$trial = false;
-		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $loads, $_REQUEST, $signedIn, $left, $adapter, $waits, $trial,
-			$userId);
+		$judged = self::judge($dir, $_SERVER, $_POST, $_COOKIE, null, $consent, $ran, $_GET, $_FILES, $loads, $_REQUEST, $signedIn, $left, $adapter, $waits);
 		if($judged === null)
 		{
 			if($ran)
@@ -715,11 +677,6 @@ final class Prepend
 			if($left && $wordpress === false)
 			{
 				self::attempt(static fn(): bool => defined(self::DEFERRED) || define(self::DEFERRED, true));
-			}
-			// and refuses the block left for it unless the cookie is proven
-			if($trial && $wordpress === false)
-			{
-				self::attempt(static fn(): bool => defined(self::TRIAL_LEFT) || define(self::TRIAL_LEFT, true));
 			}
 			// and whether WordPress loads the plugin, which only the files tell here
 			if($waits && $wordpress === false)
@@ -749,13 +706,8 @@ final class Prepend
 	 * the kernel not ready(), no ruleset it can read (the adapter then judges
 	 * the request whole), anything but a block for a request carrying a
 	 * login cookie that may sign its caller in or a REST request with Basic
-	 * credentials, and for such a cookie a block only a capable user may step
-	 * back (steppable()) on a request sent on purpose (deliberate()), where
-	 * the next stage will judge it: before WordPress the must-use stage,
-	 * where no one else's code runs first (loadsBefore()); inside it a cookie
-	 * proven to sign in a user who may hold the capability (userHolds()) and
-	 * an adapter that runs); otherwise the verdict and the reports the kernel
-	 * would have sent, `report` the first of them — the adapter sends them, or the
+	 * credentials); otherwise the verdict and the reports the kernel would
+	 * have sent, `report` the first of them — the adapter sends them, or the
 	 * queue holds them — and `user`, the id of the user a refused request's
 	 * login cookie signs in where this stage proved it (runsAs()), else null.
 	 * A refusal's reports say what this stage proved of the caller (told())
@@ -779,9 +731,6 @@ final class Prepend
 	 *     one here; null asks adapterRuns(), only for a request with a token, inside WordPress where $wordpress is true,
 	 *     else before it, with the consent's must-use directory on a network
 	 * @param ?bool $waits set: whether a token left the request to the adapter, judged here by the rules for anyone alone
-	 * @param ?bool $trial set: whether the login cookie left a block to the next stage that only a capable user may step back
-	 * @param ?int $userId the user a given $signedIn true proved the cookie signs in; null where not told, which leaves no block
-	 *     a capable user may step back to the adapter
 	 * @return ?array{verdict: Verdict, report: ?array{0: string, 1: string, 2: array}, reports: list<array{0: string, 1: string, 2: array}>, user: ?int}
 	 */
 	public static function judge(
@@ -800,14 +749,11 @@ final class Prepend
 		?bool &$left = null,
 		?bool $adapter = null,
 		?bool &$waits = null,
-		?bool &$trial = null,
-		?int $userId = null,
 	): ?array
 	{
 		$judged = false;
 		$left = false;
 		$waits = false;
-		$trial = false;
 		$consent ??= self::consent($dir);
 		if($consent === null || $consent['kill'] || $consent['detect'] === false || self::ready() === false)
 		{
@@ -841,7 +787,7 @@ final class Prepend
 		}
 		$cookie = self::carriesLoginCookie($cookies);
 		// the user the login cookie signs in, where this stage checked it and it does
-		$cookieUser = $signedIn === true ? $userId : null;
+		$cookieUser = null;
 		// inside WordPress the cookie is checked as WordPress will check it: a database read, made only now that
 		// the request has rules to be judged by
 		if($cookie && $signedIn === null && $wordpress === true)
@@ -851,8 +797,7 @@ final class Prepend
 		// a login cookie, or Basic credentials on a REST request (an application password, which WordPress
 		// checks only after this layer), signs a caller in where WordPress runs: the adapter names that user.
 		// Anyone can send either by NAME, and plugin files run before the adapter, so this layer refuses what
-		// holds whoever asks, but for a block a capable user may step back (below), and leaves the rest to the
-		// adapter (deferred); where no adapter runs it judges
+		// holds whoever asks and leaves the rest to the adapter (deferred); where no adapter runs it judges
 		// the request whole — a direct hit on a plugin file is the request it exists for. A login cookie the
 		// must-use stage found to sign no one in defers nothing: the caller is anonymous
 		$cookie = $cookie && $signedIn !== false;
@@ -873,42 +818,26 @@ final class Prepend
 		// an XML-RPC call is no one until a method signs its caller in, a cookie or Basic credentials included: what runs
 		// before the method — every plugin's init hook — runs as no one, and a rule naming no XML-RPC method is judged so here
 		$standing = $xmlrpc && self::stands() ? ['standing' => ['authed' => false, 'can' => static fn(string $capability): bool => false]] : [];
+		// the browser session a refusal keeps an offer for, by the login cookie's value whether or not it signs anyone in: the
+		// offer is shown only to the user whose proven cookie gives the same token (Adapter::offers())
+		$who = self::offers()
+			? self::attempt(static fn(): ?string => self::whoOf($cookies, $server, $seal, self::loginCookieNames($consent['login_cookie'] ?? null)))
+			: null;
 		// before WordPress: no user (the request is anonymous here) and no nonce check — a
 		// virtual patch that needs one only observes
 		$facts = Facts::fromServer($server, $post, static fn(): string => (string)file_get_contents('php://input'), false, ...$standing,
+			...($who === null ? [] : ['who' => $who]),
 			ip: self::clientIp($server, (string)($consent['proxy_header'] ?? ''), (array)($consent['proxies'] ?? [])),
 			user: self::loginName($server, $post), get: $get, cookies: $cookies, files: $files, callerKnown: $known, platforms: $counting->platforms(),
 			options: [Wordpress::OPTION_REST_PREFIX => $restPrefix], request: $request);
 		// a deferred request the adapter judges again whole: judged here on the file tier alone, which counts no rate rule
-		$judging = $deferred ? $kernel(new Store($store->file, '', false)) : $counting;
-		$verdict = $judging->judge($facts, new Consent(true, $consent['enforce'], false), $now);
+		$verdict = ($deferred ? $kernel(new Store($store->file, '', false)) : $counting)->judge($facts, new Consent(true, $consent['enforce'], false), $now);
 		// a deferred request is refused here, or left to the adapter whole: counted and reported there, with its user
 		if($deferred && $verdict->isBlock() === false)
 		{
 			$left = $cookie;
 			
 			return null;
-		}
-		// a block the machine set that a capable user may step back, which only the adapter can ask, goes on with a login
-		// cookie on a request the user may have sent on purpose from the site's own page (deliberate()): before WordPress to
-		// the must-use stage, which checks the cookie, where no one else's code runs first (loadsBefore()); there to the
-		// adapter, where it runs, for a proven cookie whose user may hold every capability the blocking rules name
-		// (userHolds()); refused otherwise, as an unknown answer is. An XML-RPC call is no one until its method, and a token
-		// or Basic credentials alone are not told by then: those are refused as ever. The file and database reads come last,
-		// on this path alone
-		if($deferred && $cookie && $xmlrpc === false && self::attempt(static fn(): bool => self::deliberate($server, $query, $post)) === true)
-		{
-			$capabilities = self::attempt(static fn(): ?array => self::steppable($judging, $verdict, $facts, $now));
-			$goesOn = is_array($capabilities) && self::attempt(static fn(): bool => $wordpress === true
-				? $signedIn === true && $cookieUser !== null && ($adapter ?? $runs()) === true && self::userHolds($cookieUser, $capabilities) === true
-				: self::muStageRuns($consent) && self::loadsBefore($consent) === '') === true;
-			if($goesOn)
-			{
-				$left = true;
-				$trial = true;
-				
-				return null;
-			}
 		}
 		// a blocking vpatch this layer could not answer (a nonce it cannot check): where
 		// WordPress loads, the adapter judges it with wp_verify_nonce — left to it, counted
@@ -1015,13 +944,10 @@ final class Prepend
 	 * as it always did), and on a network only `network_mu`, the must-use
 	 * directory the plugin keeps its must-use file in (adapterRuns()); not
 	 * there on a single site, nor in a consent an older version wrote, which
-	 * reads as no network. `mu_dir` is that directory on every site, the one
-	 * WordPress loads the must-use plugins from (muStageRuns()); not there in
-	 * a consent an older version wrote. A file that is there but does not
-	 * decode is read again (read()): a writer of another version may be in
-	 * the middle of it
+	 * reads as no network. A file that is there but does not decode is read
+	 * again (read()): a writer of another version may be in the middle of it
 	 *
-	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string, network_mu?: string, mu_dir?: string}
+	 * @return ?array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads: list<string>, uploads_guard: bool, entries: bool, rules: string, proxy_header: string, proxies: list<string>, rest_prefix: string, seal: string, login_cookie: string, network_mu?: string}
 	 */
 	public static function consent(
 		string $dir,
@@ -1055,7 +981,7 @@ final class Prepend
 			'rest_prefix' => self::restPrefixKnown($decoded['rest_prefix'] ?? null),
 			'seal' => self::sealOf($decoded['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($decoded['login_cookie'] ?? null),
-		] + self::networkMuOf($decoded['network_mu'] ?? null) + self::muDirOf($decoded['mu_dir'] ?? null);
+		] + self::networkMuOf($decoded['network_mu'] ?? null);
 	}
 	
 	/**
@@ -1071,20 +997,6 @@ final class Prepend
 	): array
 	{
 		return is_string($dir) && $dir !== '' ? ['network_mu' => $dir] : [];
-	}
-	
-	/**
-	 * The consent's `mu_dir` as it is kept: a string that is not empty; anything
-	 * else leaves the field out, as a consent an older version wrote has it.
-	 * Reading and writing both use this, as for networkMuOf()
-	 *
-	 * @return array{mu_dir?: string}
-	 */
-	protected static function muDirOf(
-		mixed $dir,
-	): array
-	{
-		return is_string($dir) && $dir !== '' ? ['mu_dir' => $dir] : [];
 	}
 	
 	/**
@@ -1336,7 +1248,7 @@ final class Prepend
 			'rest_prefix' => self::restPrefixKnown($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
 			'seal' => self::sealOf($consent['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
-		] + self::networkMuOf($consent['network_mu'] ?? null) + self::muDirOf($consent['mu_dir'] ?? null);
+		] + self::networkMuOf($consent['network_mu'] ?? null);
 	}
 	
 	/**
@@ -1750,6 +1662,69 @@ final class Prepend
 	): bool
 	{
 		return method_exists($facts, 'stood') && method_exists($module, 'behindSignIn');
+	}
+	
+	/**
+	 * Whether the kernel loaded keeps a refusal's offer for the browser
+	 * session that sent it (Facts::$who, Kernel::offersFor()): a copy older
+	 * than this file, mid-upgrade or another plugin's, takes no `who`, and
+	 * named to it the call would throw. $kernel stands in for the class loaded
+	 */
+	public static function offers(
+		string $kernel = Kernel::class,
+	): bool
+	{
+		return method_exists($kernel, 'offersFor') && method_exists($kernel, 'stepBack');
+	}
+	
+	/**
+	 * The token of the browser session that sent a request (Facts::$who): a
+	 * keyed hash of the login cookie's value and the host the request named,
+	 * under the seal key the store is sealed with ($seal, the consent's
+	 * `seal`) and WHO_WORD — never the cookie, which signs its user in, and
+	 * nothing anyone without that key can make for someone else's cookie. The
+	 * cookie is read by its name, unchecked: a refusal keeps an offer for the
+	 * token, which the admin shows only to the user whose proven cookie gives
+	 * the same one on the same host. Of $names, the site's login cookie names,
+	 * the first the request carries; where none is named, the first cookie by
+	 * WordPress's login cookie prefix. Null without such a cookie, for a value
+	 * that is no string or is empty, and without a seal key
+	 *
+	 * @param array<string, mixed> $cookies
+	 * @param array<string, mixed> $server
+	 * @param list<string> $names
+	 */
+	public static function whoOf(
+		array $cookies,
+		array $server,
+		string $seal,
+		array $names = [],
+	): ?string
+	{
+		if($seal === '')
+		{
+			return null;
+		}
+		$value = null;
+		// the names in the consent's order, newest first; else the cookies as sent
+		foreach($names === [] ? array_keys($cookies) : $names as $name)
+		{
+			$name = (string)$name;
+			if(($names !== [] || str_starts_with($name, self::LOGIN_COOKIE)) && array_key_exists($name, $cookies))
+			{
+				$value = $cookies[$name];
+				
+				break;
+			}
+		}
+		if(is_string($value) === false || $value === '')
+		{
+			return null;
+		}
+		// the host as a browser keeps a cookie for it: lower case, no port, no trailing dot
+		$host = rtrim(strtolower((string)preg_replace('~:[0-9]*$~D', '', trim(is_string($server['HTTP_HOST'] ?? null) ? $server['HTTP_HOST'] : ''))), '.');
+		
+		return hash_hmac('sha256', self::WHO_WORD . strlen($host) . ':' . $host . $value, $seal);
 	}
 	
 	/**
@@ -4178,246 +4153,6 @@ final class Prepend
 		$text = (string)@file_get_contents($path);
 		
 		return str_contains($text, self::MU_MARKER) && str_contains($text, self::source());
-	}
-	
-	/**
-	 * Whether the must-use stage runs after the layer before WordPress: the
-	 * plugin's must-use file is in place (muInPlace()) in the must-use
-	 * directory WordPress loads, as the consent names it — `mu_dir`, or a
-	 * network's `network_mu` where a consent names only that. A consent that
-	 * names neither proves no stage, and a file anywhere else is one
-	 * WordPress does not load: false, and the layer refuses as it always did
-	 *
-	 * @param array{mu_dir?: string, network_mu?: string} $consent
-	 */
-	public static function muStageRuns(
-		array $consent,
-	): bool
-	{
-		$dir = self::stageDir($consent);
-		
-		return $dir !== '' && self::muInPlace($dir);
-	}
-	
-	/**
-	 * The must-use directory the consent names: `mu_dir`, or a network's
-	 * `network_mu` where it names only that; '' for none
-	 *
-	 * @param array{mu_dir?: string, network_mu?: string} $consent
-	 */
-	protected static function stageDir(
-		array $consent,
-	): string
-	{
-		$named = static fn(string $key): string => is_string($consent[$key] ?? null) ? $consent[$key] : '';
-		
-		return $named('mu_dir') !== '' ? $named('mu_dir') : $named('network_mu');
-	}
-	
-	/**
-	 * The first file of someone else's code WordPress runs before this
-	 * layer's must-use stage, named as found: a drop-in in the content
-	 * directory (DROP_INS, each counted wherever it is there, switched on or
-	 * not), else a must-use plugin whose name sorts before MU_PLUGIN
-	 * (wp_get_mu_plugins() loads every `.php` name there in byte order); ''
-	 * for none. Null where that cannot be told: a consent naming no content
-	 * or must-use directory, or a must-use directory that cannot be listed. A
-	 * login cookie anyone can send by name buys no request past this layer
-	 * into such code. Read afresh each time it is asked, which is only for a
-	 * request this layer would leave: nothing kept that a file added later
-	 * would make wrong
-	 *
-	 * @param array{content?: string, mu_dir?: string, network_mu?: string} $consent
-	 */
-	public static function loadsBefore(
-		array $consent,
-	): ?string
-	{
-		$content = is_string($consent['content'] ?? null) ? $consent['content'] : '';
-		$muDir = self::stageDir($consent);
-		if($content === '' || $muDir === '')
-		{
-			return null;
-		}
-		foreach(self::DROP_INS as $name)
-		{
-			// what wp-settings.php asks before it loads each
-			if(file_exists($content . DIRECTORY_SEPARATOR . $name))
-			{
-				return basename($content) . '/' . $name;
-			}
-		}
-		$names = @scandir($muDir);
-		if($names === false)
-		{
-			return null;
-		}
-		$first = '';
-		foreach($names as $name)
-		{
-			// sort() on the paths: one directory, so the names in byte order
-			if(str_ends_with($name, '.php') && strcmp($name, self::MU_PLUGIN) < 0 && ($first === '' || strcmp($name, $first) < 0))
-			{
-				$first = $name;
-			}
-		}
-		
-		return $first === '' ? '' : basename($muDir) . '/' . $first;
-	}
-	
-	/**
-	 * Whether a request may be one a user sent on purpose from this site's
-	 * own page, the only kind that steps a block back (Kernel::trips()): the
-	 * browser says Sec-Fetch-Site same-origin (Kernel::STEP_SITE), and its
-	 * method is one no link, image or other planted element sends
-	 * (Kernel::LINK_METHODS), or it carries a nonce where WordPress reads its
-	 * REST nonce (_wpnonce, X-WP-Nonce), which only the adapter can check.
-	 * The method as sent, never the one an app runs it as. A request that is
-	 * not can never step a block back: refused at the first stage, never left
-	 *
-	 * @param array<string, mixed> $server
-	 * @param array<string, mixed> $get
-	 * @param array<string, mixed> $post
-	 */
-	protected static function deliberate(
-		array $server,
-		array $get,
-		array $post,
-	): bool
-	{
-		if(($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::STEP_SITE)
-		{
-			return false;
-		}
-		$method = is_string($server['REQUEST_METHOD'] ?? null) ? strtoupper($server['REQUEST_METHOD']) : 'GET';
-		
-		return in_array($method, Kernel::LINK_METHODS, true) === false || isset($post['_wpnonce']) || isset($get['_wpnonce']) || isset($server['HTTP_X_WP_NONCE']);
-	}
-	
-	/**
-	 * The capabilities that may step back the block this layer reached at
-	 * plugins_loaded (Kernel::trips()), which only the adapter can ask: the
-	 * one its rule's trial names and that of every other rule the request
-	 * matches that would block it, each of which must carry one. $kernel
-	 * judges again with blocking off, so each such rule is heard: on the file
-	 * tier, which counts nothing, and for a caller not told yet, which steps
-	 * nothing back. Null where any of them carries none, and beside an older
-	 * kernel without trials
-	 *
-	 * @return ?list<string>
-	 */
-	protected static function steppable(
-		Kernel $kernel,
-		Verdict $verdict,
-		Facts $facts,
-		?int $now,
-	): ?array
-	{
-		if(method_exists(Ruleset::class, 'trialOf') === false)
-		{
-			return null;
-		}
-		$heard = $kernel->judge($facts, new Consent(true, false, false), $now);
-		$capabilities = [];
-		foreach([$verdict, $heard, ...$heard->also] as $one)
-		{
-			if($one->rule === null || Ruleset::blocks($one->rule['mode'] ?? '') === false)
-			{
-				continue;
-			}
-			$can = Ruleset::trialOf($one->rule)['can'] ?? null;
-			// a person's block, a machine's naming no capability, a listed address: refused here as ever
-			if(is_string($can) === false)
-			{
-				return null;
-			}
-			$capabilities[$can] = true;
-		}
-		
-		return array_keys($capabilities);
-	}
-	
-	/**
-	 * Whether the user the must-use stage proved the login cookie signs in
-	 * may hold every capability in $capabilities on this site, as WordPress
-	 * keeps them before any plugin loads: a network's super admin
-	 * (get_super_admins()) holds them all; anyone else those of the roles
-	 * their `{prefix}capabilities` names, read from the site's roles
-	 * (`{prefix}user_roles`, or $wp_user_roles where wp-config sets it), their
-	 * own overlaid, as WP_User::get_role_caps() merges them — `{prefix}` the
-	 * current site's. No filter of a plugin is asked: none has loaded, and
-	 * the adapter asks WordPress itself. Null where that cannot be read here,
-	 * which refuses as false does: a self-registered subscriber is refused
-	 * before the plugins load, as every visitor is
-	 *
-	 * @param list<string> $capabilities
-	 */
-	protected static function userHolds(
-		int $userId,
-		array $capabilities,
-	): ?bool
-	{
-		try
-		{
-			$wpdb = $GLOBALS['wpdb'] ?? null;
-			if(is_object($wpdb) === false || method_exists($wpdb, 'get_blog_prefix') === false || function_exists('get_user_meta') === false
-				|| function_exists('get_option') === false)
-			{
-				return null;
-			}
-			if(function_exists('is_multisite') && is_multisite())
-			{
-				if(function_exists('get_super_admins') === false)
-				{
-					return null;
-				}
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- the login of the user the cookie proved, by the users table's key, before the user functions exist
-				$login = $wpdb->get_var($wpdb->prepare('SELECT user_login FROM ' . $wpdb->users . ' WHERE ID = %d LIMIT 1', $userId));
-				if(is_string($login) === false)
-				{
-					return null;
-				}
-				if(in_array($login, (array)get_super_admins(), true))
-				{
-					return true;
-				}
-			}
-			$prefix = (string)$wpdb->get_blog_prefix();
-			$own = get_user_meta($userId, $prefix . 'capabilities', true);
-			$own = is_array($own) ? $own : [];
-			// WP_Roles::get_roles_data(): wp-config's own roles over the site's option
-			$roles = is_array($GLOBALS['wp_user_roles'] ?? null) && $GLOBALS['wp_user_roles'] !== [] ? $GLOBALS['wp_user_roles'] : get_option($prefix . 'user_roles', []);
-			if(is_array($roles) === false)
-			{
-				return null;
-			}
-			$held = [];
-			foreach(array_keys($own) as $name)
-			{
-				// a key that names a role brings that role's capabilities, whatever its value
-				if(is_array($roles[$name] ?? null))
-				{
-					$held = array_merge($held, (array)($roles[$name]['capabilities'] ?? []));
-				}
-			}
-			$held = array_merge($held, $own);
-			// WP_User::has_cap(): every user holds `exist`, no one `do_not_allow`
-			$held['exist'] = true;
-			unset($held['do_not_allow']);
-			foreach($capabilities as $capability)
-			{
-				if(empty($held[$capability]))
-				{
-					return false;
-				}
-			}
-			
-			return true;
-		}
-		catch(Throwable)
-		{
-			return null;
-		}
 	}
 	
 	/**

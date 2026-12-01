@@ -24,6 +24,7 @@ use ReflectionClass;
 use function apcu_delete;
 use function array_column;
 use function array_diff;
+use function array_filter;
 use function array_splice;
 use function basename;
 use function chmod;
@@ -253,23 +254,18 @@ class Shield extends Test
 	}
 	
 	/**
-	 * RULE: the adapter hands the kernel what a step back needs: the caller
-	 * WordPress signed in, current_user_can() as its `can`, and the browser's
-	 * Sec-Fetch-Site. A block the machine set that names edit_posts (rule 51)
-	 * lets an editor through by a form post from the site's own page,
-	 * observed as stepped back, its one report tagged and naming the
-	 * decision, and the record keeps the step back; a visitor after them is
-	 * only observed, the report naming the decision too. Refused, nothing
-	 * kept: a subscriber, who may not edit posts, the editor's browser sent
-	 * from another site's page or saying nothing of where it came from, a GET
-	 * from the site's own page (a link or an image there), one with a nonce
-	 * no one checked (`_wpnonce` outside REST), a link opened from a mail
-	 * (Sec-Fetch-Site none), and a person's block (rule 52). Falsify: hand
-	 * the kernel no `can`, or one that answers true — no one steps a block
-	 * back, or every subscriber does; hand it a GET's nonce as verified; or
-	 * step a person's block back.
+	 * RULE: a block the machine set that names edit_posts (rule 51) refuses
+	 * at plugins_loaded whoever sends the request: an editor the login
+	 * cookie signed in, by a form post from the site's own page, is refused
+	 * as a subscriber is, and so is every other request — from another
+	 * site's page, saying nothing of where it came from, a GET with or
+	 * without a nonce, a link opened from a mail — as a person's block
+	 * (rule 52) refuses. Nothing is stepped back: the record keeps none, and
+	 * no report is tagged stepped. A step back is a button the editor
+	 * presses afterwards (ShieldOffer). Falsify: let the judge step a block
+	 * back for a user who holds the capability — the editor's post passes.
 	 */
-	public function aCapableEditorStepsAMachinesBlockBackAtPluginsLoaded(): bool
+	public function aCapableEditorsOwnPostIsRefusedAtPluginsLoaded(): bool
 	{
 		wp_shim_reset();
 		$path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-step-' . uniqid() . '.json';
@@ -335,18 +331,17 @@ class Shield extends Test
 		try
 		{
 			$refused = [];
+			$tagged = false;
 			$GLOBALS['wp']['nonces'] = ['wp_rest' => 'n0nce'];
 			foreach([['fx_trial', ['read']], ['fx_trial', ['edit_posts'], 'cross-site'], ['fx_trial', ['edit_posts'], ''],
 				['fx_trial', ['edit_posts'], 'same-origin', 'GET'], ['fx_trial', ['edit_posts'], 'same-origin', 'GET', 'n0nce'],
-				['fx_trial', ['edit_posts'], 'none', 'GET'], ['fx_person', ['edit_posts']]] as $request)
+				['fx_trial', ['edit_posts'], 'none', 'GET'], ['fx_person', ['edit_posts']], ['fx_trial', ['edit_posts']], ['fx_trial', null]] as $request)
 			{
-				$verdict = $judged(...$request)[0];
+				[$verdict, $reports] = $judged(...$request);
 				$refused[] = $verdict?->isBlock() === true ? (int)$verdict->rule['id'] : 0;
+				$tagged = $tagged || array_filter($reports, static fn(array $report): bool => isset($report[2]['tags']) || isset($report[2]['stepped'])) !== [];
 			}
 			$untouched = $kept();
-			[$stepped, $steppedReports] = $judged('fx_trial', ['edit_posts']);
-			$keeps = $kept();
-			[$later, $laterReports] = $judged('fx_trial', null);
 		}
 		finally
 		{
@@ -357,13 +352,7 @@ class Shield extends Test
 			wp_shim_reset();
 		}
 		
-		return $refused === [51, 51, 51, 51, 51, 51, 52] && $untouched === []
-			&& $stepped?->outcome === Verdict::OBSERVE && $stepped->reason === Verdict::REASON_STEPPED && $keeps === [51]
-			&& count($steppedReports) === 1 && $steppedReports[0][0] === Verdict::KIND_OBSERVE && str_contains($steppedReports[0][1], 'shield rule 51 stepped back POST /')
-			&& ($steppedReports[0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED] && ($steppedReports[0][2]['stepped'] ?? null) === $at
-			&& ($steppedReports[0][2]['authed'] ?? null) === true
-			&& $later?->outcome === Verdict::OBSERVE && $later->reason === ''
-			&& count($laterReports) === 1 && ($laterReports[0][2]['stepped'] ?? null) === $at && isset($laterReports[0][2]['tags']) === false;
+		return $refused === [51, 51, 51, 51, 51, 51, 52, 51, 51] && $untouched === [] && $tagged === false;
 	}
 	
 	/**
@@ -919,23 +908,22 @@ class Shield extends Test
 	}
 	
 	/**
-	 * RULE: the consent the plugin keeps names the must-use directory
-	 * WordPress loads on every site (`mu_dir`), which the layer before
-	 * WordPress reads before it leaves a block a capable user may step back
-	 * to the must-use stage, and as `network_mu` on a network's main site
-	 * alone: a single site's consent has no `network_mu`, and loses it when
-	 * the site stops being a network. Written once, the same consent is not
-	 * rewritten, and the settings line does not call it behind. Through
-	 * php-cgi, where the sync runs. Falsify: leave `mu_dir` out — the layer
-	 * before WordPress refuses every such block it could leave; leave a field
-	 * out of what the consent reads back — the settings line says on every
-	 * request that the early layers judge by old switches.
+	 * RULE: the consent the plugin keeps names WordPress's must-use
+	 * directory on a network's main site, where the layer before WordPress
+	 * needs it, and on no single site: a single site's consent keeps the
+	 * fields it always had, is not written again for the field, and loses it
+	 * when the site stops being a network. Written once, the same consent is
+	 * not rewritten, and the settings line does not call it behind. Through
+	 * php-cgi, where the sync runs. Falsify: name the directory on every
+	 * site — every single site's consent is rewritten once for nothing;
+	 * leave the field out of what the consent reads back — the settings line
+	 * says on every request that the early layers judge by old switches.
 	 */
-	public function a6TheConsentNamesTheMustUseDirectoryOnEverySite(): bool
+	public function a6OnlyANetworksConsentNamesItsMustUseDirectory(): bool
 	{
 		$answer = json_decode($this->stage('network-consent', $this->cgiBinary()), true);
 		
-		return $answer === ['single' => [null, false, true], 'network' => [true, false, false, true], 'back' => [null, false, true]];
+		return $answer === ['single' => [null, false], 'network' => [true, false, false], 'back' => [null, false]];
 	}
 	
 	/**

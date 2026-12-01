@@ -15,10 +15,7 @@ use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Test;
 use Ovos\Test\Internal;
-use stdClass;
 
-use function array_column;
-use function array_key_exists;
 use function array_fill;
 use function array_filter;
 use function array_map;
@@ -34,6 +31,7 @@ use function is_user_logged_in;
 use function mkdir;
 use function rmdir;
 use function scandir;
+use function str_repeat;
 use function str_split;
 use function sys_get_temp_dir;
 use function time;
@@ -815,188 +813,64 @@ class ShieldRest extends Test
 	}
 	
 	/**
-	 * RULE: on a REST request a block the machine set that names edit_posts
-	 * (rule 23) steps back only for the user WordPress runs the request as.
-	 * The editor's login cookie with a valid wp_rest nonce, sent from the
-	 * site's own page, steps it back: one observe through the Sender, tagged
-	 * and naming the decision, the editor as its user, and the record keeps
-	 * the step back. Refused, nothing kept: the same cookie without the
-	 * nonce, which WordPress runs as no one, and the editor's application
-	 * password from a client that says nothing of where it came from.
-	 * Falsify: take a nonce-less cookie for its user — a request WordPress
-	 * runs as no one switches the block off for everyone.
+	 * RULE: only a browser session WordPress proved by the login cookie may
+	 * confirm a step back, whatever Sec-Fetch-Site its request sends. With an
+	 * offer of rule 23 kept for one browser session, the kernel takes the
+	 * step back from the editor the login cookie signed in, and from no one
+	 * proven otherwise: the editor's application password, the editor
+	 * another plugin signs in by a token, a login cookie WordPress's own word
+	 * calls `expired` or `bad_hash`, and a login cookie that names another
+	 * user than the one WordPress holds, or no one. The cookie's check is
+	 * WordPress's own (wp_validate_auth_cookie() for logged_in) and leaves
+	 * $wp_rest_auth_cookie as the sign-in left it. Falsify: read an
+	 * application password's or a token's user as a session, take any word
+	 * in $wp_rest_auth_cookie for the cookie's, skip the comparison of the
+	 * users, or leave the check's own word behind.
 	 */
-	public function aRestRequestStepsAMachinesBlockBackOnlyAsTheUserWordPressRunsItAs(): bool
+	public function aStepBackTakesOnlyABrowserSessionTheLoginCookieProves(): bool
 	{
-		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
 		$at = 1789990000;
 		$machine = $this->vpatch(23, 'block', 'anyone') + ['trial' => ['at' => $at, 'can' => 'edit_posts']];
-		$same = ['HTTP_SEC_FETCH_SITE' => 'same-origin'];
-		// one request through an adapter of its own: the verdict, what the Sender was handed, the user each event names, what the record keeps
-		$run = function(array $server, bool $signedIn) use ($machine): array
+		$who = str_repeat('c', 64);
+		$post = ['HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->server();
+		// one confirmation through an adapter of its own, the offer kept for the browser session first: whether the kernel took it
+		$confirm = function(array $server, bool $signedIn, bool $rest = false) use ($machine, $who, $post, $at): bool
 		{
-			$sender = $this->recordingSender();
-			$adapter = $this->ownAdapter($sender, [$machine]);
-			$verdict = $adapter->judgeRequest([$server, [], [], [], []], Adapter::caller($server, [], [], $signedIn, true), '203.0.113.9', 'wp-json');
+			$adapter = $this->ownAdapter($this->recordingSender(), [$machine]);
+			$refused = Adapter::facts($post, [], [], [], [], Adapter::caller($post, [], [], false, false), '203.0.113.9', who: $who);
+			$adapter->kernel()->judge($refused, $adapter->consent());
 			
-			return [$verdict, $sender->handed, array_column($sender->sentContexts(), 2), array_column($adapter->kernel()->store()->read()['stepped'] ?? [], 'rule')];
+			return $adapter->kernel()->stepBack(23, $at, Adapter::facts($server, [], [], [], [], Adapter::caller($server, [], [], $signedIn, $rest), '203.0.113.9',
+				who: $who));
 		};
-		$password = $run($this->basic('editor', self::PASSWORD), false);
-		// by login cookie, which WordPress holds from plugins_loaded on
+		$results = ['password' => $confirm(['HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->basic('editor', self::PASSWORD), false, true)];
+		// the editor, whom WordPress holds from plugins_loaded on: by a token, no login cookie checked
 		$GLOBALS['wp']['logged_in'] = true;
 		$GLOBALS['wp']['user_id'] = 8;
 		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
-		$GLOBALS['wp_rest_auth_cookie'] = true;
-		$bare = $run($same + $this->server(), true);
-		$nonce = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $same + $this->server(), true);
-		unset($GLOBALS['wp_rest_auth_cookie']);
-		$refused = static fn(array $run): bool => $run[0]?->isBlock() === true && (int)$run[0]->rule['id'] === 23 && $run[3] === [];
-		
-		return $refused($password) && $refused($bare) && $bare[2] === [null]
-			&& $nonce[0]?->outcome === Verdict::OBSERVE && $nonce[0]->reason === Verdict::REASON_STEPPED && $nonce[3] === [23]
-			&& count($nonce[1]) === 1 && $nonce[1][0][0] === Verdict::KIND_OBSERVE
-			&& ($nonce[1][0][2]['tags'] ?? null) === [Verdict::TAG_STEPPED] && ($nonce[1][0][2]['stepped'] ?? null) === $at
-			&& $nonce[2] === ['8'];
-	}
-	
-	/**
-	 * RULE: only a browser session WordPress proved by the login cookie
-	 * steps a machine's block back. A caller proven by a credential the
-	 * client sends itself is refused, nothing kept, whatever Sec-Fetch-Site
-	 * it sends: the editor's application password on a REST route with
-	 * `same-origin` and with `none`, and an editor another plugin signs in on
-	 * a page request by a token, with no login cookie checked. The editor
-	 * the login cookie signed in, with the REST nonce, steps it back. Falsify:
-	 * read an application password's user as a session, or any signed-in
-	 * user as one — a client that sets one header switches the block off for
-	 * everyone.
-	 */
-	public function aCallerProvenByItsOwnCredentialStepsNothingBack(): bool
-	{
-		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
-		$machine = $this->vpatch(23, 'block', 'anyone') + ['trial' => ['at' => 1789990000, 'can' => 'edit_posts']];
-		$page = ['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial'];
-		$machinePage = ['id' => 24, 'conditions' => [$page]] + $machine;
-		// one request through an adapter of its own: the rule that answered, whether refused, what the record keeps
-		$run = function(array $server, array $get, bool $signedIn, bool $rest) use ($machine, $machinePage): array
-		{
-			$adapter = $this->ownAdapter($this->recordingSender(), [$machine, $machinePage]);
-			$verdict = $adapter->judgeRequest([$server, $get, [], [], []], Adapter::caller($server, $get, [], $signedIn, $rest), '203.0.113.9', 'wp-json');
-			
-			return [(int)($verdict?->rule['id'] ?? 0), $verdict?->isBlock(), array_column($adapter->kernel()->store()->read()['stepped'] ?? [], 'rule')];
-		};
-		$results = [];
-		foreach(['same-origin', 'none'] as $site)
-		{
-			$results['password ' . $site] = $run(['HTTP_SEC_FETCH_SITE' => $site] + $this->basic('editor', self::PASSWORD), [], false, true);
-		}
-		// a page request: the editor signed in by another plugin's token, no login cookie checked
-		$GLOBALS['wp']['logged_in'] = true;
-		$GLOBALS['wp']['user_id'] = 8;
-		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
-		$results['token'] = $run(['HTTP_SEC_FETCH_SITE' => 'same-origin', 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_trial',
-			'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9'], ['action' => 'fx_trial'], true, false);
-		// the login cookie checked, with the REST nonce
-		$GLOBALS['wp_rest_auth_cookie'] = true;
-		$results['cookie'] = $run(['HTTP_X_WP_NONCE' => self::NONCE, 'HTTP_SEC_FETCH_SITE' => 'same-origin'] + $this->server(), [], true, true);
-		unset($GLOBALS['wp_rest_auth_cookie']);
-		
-		return $results === ['password same-origin' => [23, true, []], 'password none' => [23, true, []], 'token' => [24, true, []],
-			'cookie' => [23, false, [23]]];
-	}
-	
-	/**
-	 * RULE: on a REST request the adapter hands the kernel the wp_rest nonce
-	 * as it verified it for the user the login cookie signed in
-	 * (`nonceVerified`: true, false for one that failed, null for none
-	 * checked), and a step back needs that nonce or a method no link sends.
-	 * The editor's REST GET from the site's own page with a valid X-WP-Nonce
-	 * steps rule 23 back. Refused, nothing kept: the GET without a nonce, with
-	 * a wrong one, or with one WordPress cannot check; a POST with a valid
-	 * nonce where WordPress's word on the login cookie ($wp_rest_auth_cookie)
-	 * is `expired` or `bad_hash`, the user signed in by other means, on a page
-	 * too (rule 24), where a form post from the editor steps a block back; and
-	 * where the login cookie names another user than the one WordPress holds,
-	 * or no one. The cookie's check is WordPress's own (wp_validate_auth_cookie() for
-	 * logged_in) and leaves $wp_rest_auth_cookie as the sign-in left it. Code
-	 * outside a handler is a browser session only with that nonce verified
-	 * (standingOf()). Falsify: hand the kernel a nonce as verified that was
-	 * only sent; take any word in $wp_rest_auth_cookie for the cookie's; skip
-	 * the comparison of the users; leave the check's own word behind; or hand
-	 * code outside a handler the session whatever the nonce.
-	 */
-	public function aStepBackOnRestNeedsTheNonceTheAdapterVerified(): bool
-	{
-		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
-		$machine = $this->vpatch(23, 'block', 'anyone') + ['trial' => ['at' => 1789990000, 'can' => 'edit_posts']];
-		$machinePage = ['id' => 24, 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]] + $machine;
-		$same = ['HTTP_SEC_FETCH_SITE' => 'same-origin'];
-		$get = ['REQUEST_METHOD' => 'GET'] + $same + $this->server();
-		$post = $same + $this->server();
-		$page = ['REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0'] + $post;
-		// one request through an adapter of its own, a REST one unless a page's query is given: the rule that answered, whether
-		// refused, what the record keeps, the nonce handed in
-		$run = function(array $server, ?array $query = null) use ($machine, $machinePage): array
-		{
-			$adapter = $this->ownAdapter($this->recordingSender(), [$machine, $machinePage]);
-			$caller = Adapter::caller($server, $query ?? [], [], true, $query === null);
-			$verdict = $adapter->judgeRequest([$server, $query ?? [], [], [], []], $caller, '203.0.113.9', 'wp-json');
-			
-			return [(int)($verdict?->rule['id'] ?? 0), $verdict?->isBlock(), array_column($adapter->kernel()->store()->read()['stepped'] ?? [], 'rule'),
-				array_key_exists('nonceVerified', $caller) ? $caller['nonceVerified'] : 'unset'];
-		};
-		// the editor, whom WordPress holds from plugins_loaded on
-		$GLOBALS['wp']['logged_in'] = true;
-		$GLOBALS['wp']['user_id'] = 8;
-		$GLOBALS['wp']['current_caps'] = ['edit_posts'];
-		$GLOBALS['wp_rest_auth_cookie'] = true;
-		$results = [
-			'get nonce' => $run(['HTTP_X_WP_NONCE' => self::NONCE] + $get),
-			'get bare' => $run($get),
-			'get wrong' => $run(['HTTP_X_WP_NONCE' => 'ffffffffff'] + $get),
-		];
-		$GLOBALS['wp']['nonces'] = new stdClass();
-		$results['get unchecked'] = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $get);
-		$GLOBALS['wp']['nonces'] = ['wp_rest' => self::NONCE];
-		$results['page'] = $run($page, ['action' => 'fx_trial']);
+		$results['token'] = $confirm($post, true);
 		// the login cookie names the editor, while WordPress's own word on it says it failed
 		$GLOBALS['wp']['cookie_user'] = 8;
 		foreach(['expired', 'bad_hash'] as $word)
 		{
 			$GLOBALS['wp_rest_auth_cookie'] = $word;
-			$results['post ' . $word] = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $post);
-			$results['page ' . $word] = $run($page, ['action' => 'fx_trial']);
+			$results[$word] = $confirm($post, true);
 		}
-		unset($GLOBALS['wp']['cookie_user']);
 		$GLOBALS['wp_rest_auth_cookie'] = true;
-		$checks = $GLOBALS['wp']['cookie_checks'];
 		// the login cookie names user 9, then no one, while WordPress holds the editor
 		$GLOBALS['wp']['cookie_user'] = 9;
-		$results['other user'] = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $post);
+		$results['other user'] = $confirm($post, true);
 		$GLOBALS['wp']['cookie_user'] = false;
-		$results['no one'] = $run(['HTTP_X_WP_NONCE' => self::NONCE] + $post);
+		$results['no one'] = $confirm($post, true);
 		$word = $GLOBALS['wp_rest_auth_cookie'];
 		unset($GLOBALS['wp']['cookie_user']);
-		// code outside a handler, as judge() hands it in: a REST request, an XML-RPC call, a page
-		$session = static fn(?bool $verified, bool $rest = true, bool $xmlrpc = false): ?bool
-			=> Adapter::standingOf(['nonceVerified' => $verified], true, $rest, $xmlrpc)['session'] ?? null;
-		$standing = [$session(true), $session(null), $session(false), $session(null, false, true), $session(true, false)];
+		$results['cookie'] = $confirm($post, true);
+		$checks = $GLOBALS['wp']['cookie_checks'];
+		unset($GLOBALS['wp_rest_auth_cookie']);
 		
-		return $results === [
-			'get nonce' => [23, false, [23], true],
-			'get bare' => [23, true, [], null],
-			'get wrong' => [23, true, [], false],
-			'get unchecked' => [23, true, [], null],
-			'page' => [24, false, [24], null],
-			'post expired' => [23, true, [], null],
-			'page expired' => [24, true, [], null],
-			'post bad_hash' => [23, true, [], null],
-			'page bad_hash' => [24, true, [], null],
-			'other user' => [23, true, [], true],
-			'no one' => [23, true, [], true],
-		]
-			&& $checks !== [] && $checks === array_fill(0, count($checks), ['', 'logged_in']) && $word === true
-			&& $standing === [true, false, false, true, null];
+		return $results === ['password' => false, 'token' => false, 'expired' => false, 'bad_hash' => false, 'other user' => false, 'no one' => false,
+			'cookie' => true]
+			&& $checks !== [] && $checks === array_fill(0, count($checks), ['', 'logged_in']) && $word === true;
 	}
 	
 	/**
