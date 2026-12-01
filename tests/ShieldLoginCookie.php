@@ -784,9 +784,11 @@ class ShieldLoginCookie extends Test
 	 * capabilities and nonces; no one where it holds none, for an XML-RPC
 	 * call, whose method signs its caller in later, and for a REST request
 	 * the login cookie signed in without a valid wp_rest nonce, which
-	 * WordPress runs as no one. Falsify: take an XML-RPC call's cookie user —
-	 * a rule for anonymous callers spares a method that runs as no one; or a
-	 * REST request's without its nonce — the same for every REST handler.
+	 * WordPress runs as no one — under a prefix the consent does not know
+	 * too, as WordPress routes by it now. Falsify: take an XML-RPC call's
+	 * cookie user — a rule for anonymous callers spares a method that runs as
+	 * no one; or a REST request's without its nonce, or under the prefix
+	 * WordPress routes by alone — the same for every REST handler.
 	 */
 	public function theCallerAtPluginsLoadedIsTheUserWordPressHolds(): bool
 	{
@@ -806,6 +808,10 @@ class ShieldLoginCookie extends Test
 			$GLOBALS['wp_rest_auth_cookie'] = true;
 			$bare = Prepend::holder($rest, [], [], 'wp-json');
 			$nonced = Prepend::holder($rest + ['HTTP_X_WP_NONCE' => 'n0nce'], [], [], 'wp-json');
+			// a prefix the consent does not know, which WordPress routes by on this request
+			$GLOBALS['wp']['filters']['rest_url_prefix'] = [static fn(): string => 'api'];
+			$custom = Prepend::holder(['REQUEST_URI' => '/api/fx/v1/save'] + $rest, [], [], 'wp-json');
+			$customNonced = Prepend::holder(['REQUEST_URI' => '/api/fx/v1/save', 'HTTP_X_WP_NONCE' => 'n0nce'] + $rest, [], [], 'wp-json');
 			$GLOBALS['wp']['logged_in'] = false;
 			$nobody = Prepend::holder($page, [], [], 'wp-json');
 		}
@@ -819,7 +825,7 @@ class ShieldLoginCookie extends Test
 		$none = [false, null, false, null];
 		
 		return $as($user) === [true, 8, true, true] && $as($call) === $none && $as($bare) === $none && $as($nonced) === [true, 8, true, true]
-			&& $as($nobody) === $none;
+			&& $as($custom) === $none && $as($customNonced) === [true, 8, true, true] && $as($nobody) === $none;
 	}
 	
 	/**

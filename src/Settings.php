@@ -28,6 +28,7 @@ use function get_option;
 use function implode;
 use function in_array;
 use function is_array;
+use function is_multisite;
 use function max;
 use function mb_substr;
 use function min;
@@ -782,6 +783,8 @@ class Settings
 		{
 			$line .= ' ' . __('The executed-file watch below rides the same layer.', 'ovos-codesafe');
 		}
+		$network = Shield\Adapter::networkOfferLine(function_exists('is_multisite') && is_multisite(), $status['state']);
+		$line .= $network === '' ? '' : ' ' . $network;
 		echo '<tr><th scope="row">' . esc_html__('Shield coverage', 'ovos-codesafe') . '</th><td>'
 			. '<p class="description" style="margin: 0;">' . esc_html($line) . '</p>';
 		if($status['state'] !== 'unavailable' && $status['state'] !== 'active')

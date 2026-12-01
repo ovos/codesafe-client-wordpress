@@ -67,8 +67,9 @@ final class Lifecycle
 	/**
 	 * Every option the plugin writes — Config::OPTION and the state the
 	 * features keep. Enumerated from the code: Config, Inventory, Plugin,
-	 * ScanRunner, Entries, Hello, Rollup, CoreUpdate (a site option — on a
-	 * single site the same row; on a network SITE_OPTIONS removes it once)
+	 * ScanRunner, Entries, Hello, Rollup, CoreUpdate and the Shield's
+	 * sessions (site options — on a single site the same row; on a network
+	 * SITE_OPTIONS removes them once)
 	 */
 	public const OPTIONS = [
 		Config::OPTION,
@@ -84,12 +85,14 @@ final class Lifecycle
 		Rollup::OPTION_REFUSED,
 		CoreUpdate::OPTION,
 		Inventory::OURS,
+		Adapter::SESSIONS,
 	];
 	
 	/** the network's own options a multisite uninstall removes once, after every site's */
 	public const SITE_OPTIONS = [
 		CoreUpdate::OPTION,
 		Inventory::OURS,
+		Adapter::SESSIONS,
 	];
 	
 	/**
@@ -214,13 +217,15 @@ final class Lifecycle
 				return;
 			}
 			$there = static fn(string $name): bool => is_file($dir . DIRECTORY_SEPARATOR . $name);
+			// the consent's lock, which a must-use stage loaded before an update to this version knows nothing of
+			$locked = static fn(): bool => Adapter::prependHas('CONSENT_LOCK') && $there(Prepend::CONSENT_LOCK);
 			try
 			{
 				// the hook wrote the consent wherever the store can be written; if it is gone now, something removed it since (an
 				// uninstall). A request that checked the database before WordPress saved may hold the lock while it writes one: the
 				// file is looked for again once that request lets go
 				if($there(Prepend::CONSENT)
-					|| ($there(Prepend::CONSENT_LOCK) && Prepend::consentLocked($dir, static fn(): bool => $there(Prepend::CONSENT), Prepend::CONSENT_OFF_WAIT_MS)))
+					|| ($locked() && Prepend::consentLocked($dir, static fn(): bool => $there(Prepend::CONSENT), Prepend::CONSENT_OFF_WAIT_MS)))
 				{
 					self::disable($dir);
 				}
@@ -229,7 +234,7 @@ final class Lifecycle
 			{
 				// a request that checked the database before WordPress saved and holds the lock writes the file first; without the
 				// lock file no request holds the lock
-				if($there(Prepend::CONSENT_LOCK))
+				if($locked())
 				{
 					Prepend::consentLocked($dir, self::removeMuPlugin(...), Prepend::CONSENT_OFF_WAIT_MS);
 				}
@@ -289,6 +294,7 @@ final class Lifecycle
 	{
 		$current = Prepend::consent($dir);
 		
+		// a must-use stage loaded before an update to this version writes without waiting
 		return Prepend::writeConsent($dir, [
 			'detect' => false,
 			'enforce' => false,
@@ -296,7 +302,7 @@ final class Lifecycle
 			'prefix' => (string)($current['prefix'] ?? ''),
 			'root' => (string)($current['root'] ?? ''),
 			'entries' => false,
-		], null, Prepend::CONSENT_OFF_WAIT_MS);
+		], null, Adapter::prependHas('CONSENT_OFF_WAIT_MS') ? Prepend::CONSENT_OFF_WAIT_MS : null);
 	}
 	
 	/** the Shield's mu-plugin stage goes with the plugin (Prepend::ensureMuPlugin) */

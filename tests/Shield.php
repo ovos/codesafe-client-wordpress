@@ -39,6 +39,8 @@ use function explode;
 use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function flock;
+use function fopen;
 use function function_exists;
 use function get_option;
 use function getenv;
@@ -75,6 +77,9 @@ use function wp_shim_reset;
 
 use const BASE_DIR;
 use const DIRECTORY_SEPARATOR;
+use const LOCK_EX;
+use const LOCK_NB;
+use const LOCK_UN;
 use const PHP_BINARY;
 use const PHP_OS_FAMILY;
 
@@ -1139,15 +1144,16 @@ class Shield extends Test
 	/**
 	 * RULE: a Prepend.php older than the adapter, met while an upgrade copies
 	 * the plugin file by file, has claim() alone, answering its one report:
-	 * the adapter sends it, once. Falsify: call claimAll() whatever Prepend
-	 * is loaded — the Error is caught at plugins_loaded, and the layer's
-	 * report and the request's tally are lost.
+	 * the adapter registers beside it and sends that report, once. Falsify:
+	 * call claimAll() whatever Prepend is loaded — the Error is caught at
+	 * plugins_loaded, and the layer's report and the request's tally are
+	 * lost; or read Prepend::ADAPTER at register() — the plugin's start dies.
 	 */
 	public function anOlderPrependsOneReportReachesTheSender(): bool
 	{
 		$answer = json_decode($this->stage('older-prepend', PHP_BINARY), true);
 		
-		return $answer === ['claimAll' => false, 'sent' => [1, 0], 'said' => [[Verdict::KIND_OBSERVE, ['rule' => 8, 'layer' => 'prepend']]]];
+		return $answer === ['claimAll' => false, 'registered' => true, 'sent' => [1, 0], 'said' => [[Verdict::KIND_OBSERVE, ['rule' => 8, 'layer' => 'prepend']]]];
 	}
 	
 	/**
@@ -1194,6 +1200,35 @@ class Shield extends Test
 	{
 		return $this->kernel->pull(new Consent(true, false, false), time() + Kernel::INTERVAL) === Kernel::PULL_UNCHANGED
 			&& $this->pulls === 1;
+	}
+	
+	/**
+	 * RULE: a due pull whose write the record's lock held off — another
+	 * process holds it past the wait — counts as a failed pull: the next one
+	 * waits RETRY, and the door is asked once. Falsify: count it as no
+	 * failure — every request asks the door again while the lock is held.
+	 */
+	public function aPullTheRecordsLockHeldOffWaitsTheRetry(): bool
+	{
+		$lock = fopen($this->path . '.lock', 'c');
+		$held = $lock !== false && flock($lock, LOCK_EX | LOCK_NB);
+		try
+		{
+			$due = time() + Kernel::INTERVAL;
+			$first = $this->kernel->pull(new Consent(true, false, false), $due);
+			$second = $this->kernel->pull(new Consent(true, false, false), $due + 1);
+		}
+		finally
+		{
+			if($lock !== false)
+			{
+				flock($lock, LOCK_UN);
+				fclose($lock);
+			}
+			unlink($this->path . '.lock');
+		}
+		
+		return $held && $first === Kernel::PULL_LOCKED && $second === Kernel::PULL_SKIPPED && $this->pulls === 1;
 	}
 	
 	public function rollupCarriesTheShieldHitsAndEvidenceAsTheirSections(): bool

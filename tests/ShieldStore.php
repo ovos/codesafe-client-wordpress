@@ -1641,7 +1641,7 @@ class ShieldStore extends Test
 			'trial' => ['at' => $at, 'can' => 'edit_posts'], 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
 		// a form posted from the site's own page, as an offer needs
 		$server = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9',
-			'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate'];
+			'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate', 'HTTP_SEC_FETCH_DEST' => 'document'];
 		$apcu = function_exists('apcu_enabled') && apcu_enabled();
 		$results = [];
 		foreach($apcu ? [true, false] : [false] as $tiered)

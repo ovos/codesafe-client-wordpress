@@ -23,6 +23,7 @@ use function array_values;
 use function count;
 use function hash;
 use function implode;
+use function in_array;
 use function intdiv;
 use function ksort;
 use function is_dir;
@@ -834,7 +835,7 @@ class ShieldRest extends Test
 		$at = 1789990000;
 		$machine = $this->vpatch(23, 'block', 'anyone') + ['trial' => ['at' => $at, 'can' => 'edit_posts']];
 		$who = str_repeat('c', 64);
-		$post = ['HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'cors'] + $this->server();
+		$post = ['HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'cors', 'HTTP_SEC_FETCH_DEST' => 'empty'] + $this->server();
 		// one confirmation through an adapter of its own, the offer kept for the browser session first: whether the kernel took it
 		$confirm = function(array $server, bool $signedIn, bool $rest = false) use ($machine, $who, $post, $at): bool
 		{
@@ -891,6 +892,30 @@ class ShieldRest extends Test
 		$hooked = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'plugins_loaded'));
 		
 		return Adapter::HOOK_PRIORITY === PHP_INT_MIN && $hooked === [['plugins_loaded', [$adapter, 'judge'], PHP_INT_MIN, 1]];
+	}
+	
+	/**
+	 * RULE: the adapter hears a sign-out, a user deleted or removed from the
+	 * site, and a role changed, each by its own callback, which takes the
+	 * session's vouch back. Falsify: leave one unhooked — that session's
+	 * offers stay until its vouch lapses.
+	 */
+	public function theAdapterHearsASignOutADeletedUserAndARoleChanged(): bool
+	{
+		$reports = [];
+		$adapter = $this->adapter($reports);
+		$adapter->register();
+		$heard = [];
+		foreach($GLOBALS['wp']['hooked'] as [$hook, $callback])
+		{
+			if(in_array($hook, ['clear_auth_cookie', 'deleted_user', 'remove_user_from_blog', 'set_user_role'], true))
+			{
+				$heard[$hook] = $callback;
+			}
+		}
+		
+		return $heard === ['clear_auth_cookie' => [$adapter, 'signedOut'], 'deleted_user' => [$adapter, 'userGone'],
+			'remove_user_from_blog' => [$adapter, 'userGone'], 'set_user_role' => [$adapter, 'roleChanged']];
 	}
 	
 	// ---- helpers --------------------------------------------------------------

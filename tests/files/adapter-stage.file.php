@@ -16,7 +16,8 @@ declare(strict_types=1);
  *   settled: refused once WordPress has an anonymous caller, observed when
  *   settled at shutdown;
  * - `older-prepend`: an older Prepend, without claimAll() —
- *   claim() answering the one stashed report — and the adapter claiming twice;
+ *   claim() answering the one stashed report — the adapter registered, and
+ *   claiming twice;
  * - `older-verdict`: the plugin's kernel shaped as one before 1.0.3 — no
  *   Verdict::$also or $rated, no rejudge() or routed() — and its module
  *   without OPTION_ROUTE: a block, an observe, a held request and the
@@ -55,6 +56,10 @@ declare(strict_types=1);
  * - `mu-line` (php-cgi): the settings line with the must-use file the plugin
  *   wrote, then with another plugin's file by its name: whether it says
  *   wp-activate.php is judged by nothing.
+ * - `released-prepend` (php-cgi): a released Prepend.php loaded first with
+ *   its own kernel and module, as a request that began before an update:
+ *   the plugin's start, the settings line, a request a rule refuses, and
+ *   a deactivation at its shutdown;
  * - `drain-throws` (php-cgi): a report queued before WordPress, the Sender
  *   throwing at the first report it is handed, and a request the prepend
  *   layer marked with two observes: what reached the Sender;
@@ -118,6 +123,7 @@ namespace Tests\Files;
 use ArrayObject;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Lifecycle;
+use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
@@ -154,8 +160,10 @@ use function get_included_files;
 use function getenv;
 use function getmypid;
 use function glob;
+use function has_action;
 use function implode;
 use function in_array;
+use function ini_set;
 use function intdiv;
 use function interface_exists;
 use function is_array;
@@ -172,6 +180,7 @@ use function proc_close;
 use function proc_open;
 use function property_exists;
 use function realpath;
+use function register_shutdown_function;
 use function restore_error_handler;
 use function rmdir;
 use function scandir;
@@ -200,6 +209,60 @@ $given = json_decode((string)getenv('OVOS_ADAPTER_STAGE'), true);
 // the site a stage that syncs the early layers writes under, unless the test keeps one of its own
 $given['site'] ??= $given['dir'] . DIRECTORY_SEPARATOR . 'site';
 $src = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
+
+if($given['mode'] === 'released-prepend')
+{
+	// a request that loaded a released must-use stage (`prepend`: the release's Prepend.php, Kernel.php and Wordpress.php in one
+	// folder) before an update replaced the plugin: that Prepend requires its own kernel and module, the rest is this version's
+	require $given['prepend'] . DIRECTORY_SEPARATOR . 'Prepend.php';
+	spl_autoload_register(static function(string $class) use ($src): void
+	{
+		$file = $src . str_replace('\\', '/', substr($class, 14)) . '.php';
+		if(str_starts_with($class, 'Ovos\\Codesafe\\') && is_file($file))
+		{
+			require $file;
+		}
+	});
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	define('WP_CONTENT_DIR', $given['site'] . DIRECTORY_SEPARATOR . 'wp-content');
+	define('WPMU_PLUGIN_DIR', WP_CONTENT_DIR . DIRECTORY_SEPARATOR . 'mu-plugins');
+	mkdir(WPMU_PLUGIN_DIR, 0700, true);
+	// the refusal's page ends the request, as WordPress's does
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wp-die.file.php';
+	$answer = [];
+	// the answer once the request ended: a deactivation's own shutdown first, the off switch it writes
+	register_shutdown_function(static function() use (&$answer): void
+	{
+		Lifecycle::deactivated(Adapter::storeDir());
+		// what the plugin's own shutdown handlers raise after this one is not the stage's
+		ini_set('display_errors', '0');
+		echo json_encode($answer + ['refused' => $GLOBALS['stage_refused'] ?? '', 'off' => Prepend::consent(Adapter::storeDir())['detect'] ?? null,
+			'mu' => is_file(WPMU_PLUGIN_DIR . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN)]);
+	});
+	$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key', 'shield_detect' => true,
+		'shield_enforce' => true];
+	Plugin::boot(dirname($src) . DIRECTORY_SEPARATOR . 'ovos-codesafe.php');
+	$adapter = null;
+	foreach($GLOBALS['wp']['hooked'] as [$hook, $callback])
+	{
+		if($hook === 'plugins_loaded' && is_array($callback) && $callback[0] instanceof Adapter)
+		{
+			$adapter = $callback[0];
+		}
+	}
+	// the rule the request breaks, where the adapter's kernel reads it, sealed as the released kernel seals it
+	(new Store($adapter->file()))->write(Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'stage', 'rules' => [['id' => 41,
+		'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anyone',
+		'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_evil']]]]], time(), version: str_repeat('a', 64),
+		platforms: Prepend::platforms())->toRecord(Kernel::sealKey('stage-key')));
+	$answer = ['told' => defined('CODESAFE_SHIELD_ADAPTER'), 'synced' => [is_file(WPMU_PLUGIN_DIR . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN),
+		Prepend::consent(Adapter::storeDir())['detect'] ?? null], 'status' => $adapter->status()];
+	$_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_evil', 'HTTP_USER_AGENT' => 'fx/2.1', 'REMOTE_ADDR' => '203.0.113.9'] + $_SERVER;
+	$_GET = ['action' => 'fx_evil'];
+	$adapter->judge();
+	
+	return;
+}
 
 if($given['mode'] === 'older-kernel')
 {
@@ -1135,10 +1198,13 @@ elseif($given['mode'] === 'no-platform')
 }
 else
 {
+	// the plugin's start registers the adapter: told nothing an older stage cannot hold
+	$adapter->register();
 	$GLOBALS[Prepend::STASH] = ['report' => [Verdict::KIND_OBSERVE, 'shield rule 8 observed GET /x.php', ['rule' => 8]], 'claimed' => false];
 	$first = $adapter->sendClaimed();
 	$again = $adapter->sendClaimed();
-	echo json_encode(['claimAll' => method_exists(Prepend::class, 'claimAll'), 'sent' => [$first, $again], 'said' => $sender->said]);
+	echo json_encode(['claimAll' => method_exists(Prepend::class, 'claimAll'), 'registered' => has_action('plugins_loaded'), 'sent' => [$first, $again],
+		'said' => $sender->said]);
 }
 if(is_file($store->file))
 {

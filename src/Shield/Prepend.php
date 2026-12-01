@@ -93,6 +93,7 @@ use function rawurlencode;
 use function realpath;
 use function register_shutdown_function;
 use function rename;
+use function rest_get_url_prefix;
 use function rtrim;
 use function sort;
 use function sprintf;
@@ -4166,8 +4167,9 @@ final class Prepend
 	 * and nonces; no one where it holds none, for an XML-RPC call, whose
 	 * method signs its caller in later, and for a REST request the login
 	 * cookie signed in without a valid wp_rest nonce, which WordPress runs as
-	 * no one (rest_cookie_check_errors()). Basic credentials WordPress has not
-	 * read yet are no one
+	 * no one (rest_cookie_check_errors()): REST by $restPrefix, the
+	 * consent's, or by the prefix WordPress routes by now. Basic credentials
+	 * WordPress has not read yet are no one
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $get
@@ -4186,8 +4188,11 @@ final class Prepend
 		{
 			return self::nobody();
 		}
-		// the login cookie's word, kept as is_user_logged_in() checked it (rest_cookie_collect_status())
-		if(($GLOBALS['wp_rest_auth_cookie'] ?? null) === true && self::isRest($server, $get, $post, $restPrefix))
+		// the login cookie's word, kept as is_user_logged_in() checked it (rest_cookie_collect_status()); the prefix WordPress
+		// routes by now as well as the consent's, which a site of a network or a filter the consent never saw may change
+		$rest = self::isRest($server, $get, $post, $restPrefix)
+			|| (function_exists('rest_get_url_prefix') && self::isRest($server, $get, $post, (string)rest_get_url_prefix()));
+		if(($GLOBALS['wp_rest_auth_cookie'] ?? null) === true && $rest)
 		{
 			$nonce = $post['_wpnonce'] ?? $get['_wpnonce'] ?? $server['HTTP_X_WP_NONCE'] ?? null;
 			if(is_string($nonce) === false || wp_verify_nonce($nonce, 'wp_rest') === false)

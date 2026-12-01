@@ -13,8 +13,11 @@ declare(strict_types=1);
  * login cookie's value, how many seconds ago), the offers to seed (`seed`:
  * rule, the login cookie's value, its age in seconds, and where given its
  * method, path, query, body, matched and from; each session vouched for as
- * its offer is kept), the admin's URL (`admin`) and the steps, each one `op`
- * with its request:
+ * its offer is kept), the site's accounts (`users`, as the shim keeps them),
+ * whose browser session each login cookie is (`owners`: the cookie's value
+ * => the user's id, a session WordPress holds for that user and the one the
+ * plugin noted at the vouch), sessions noted besides (`noted`), the admin's
+ * URL (`admin`) and the steps, each one `op` with its request:
  *
  * - `prepend`: the layer before WordPress, or the must-use stage
  *   (`wordpress`), judges the request: the rule and whether it refused;
@@ -38,7 +41,17 @@ declare(strict_types=1);
  * - `decide`: codesafe serves rule `rule` under decision `at` now, the
  *   offers kept;
  * - `state`: the rules stepped back in the record, and its offers' rules;
- * - `who`: the adapter's token for the request's browser session.
+ * - `who`: the adapter's token for the request's browser session;
+ * - `signout`: the request's session signs out (clear_auth_cookie);
+ * - `hold`: the record's lock held, as by another process;
+ * - `end`: the session of login cookie `cookie` ends without the plugin
+ *   told (its token gone from WordPress);
+ * - `gone`, `role`: user `user` deleted, or given capabilities `caps`;
+ * - `sessions`: the users of the sessions the plugin noted, by key's order;
+ * - `coverage`: the settings page's Shield coverage row.
+ *
+ * The database lists the plugin as active unless the shim's `listed` is
+ * false.
  *
  * Each step's `wp` is merged into the shim's state; `auth_cookie` is what
  * WordPress's sign-in left in $wp_rest_auth_cookie (null: unset);
@@ -54,18 +67,33 @@ namespace
 {
 	use Tests\Files\StageEnded;
 	
+	// as WordPress's: an entity already in the text is left as it is, so a browser reads it (_wp_specialchars())
 	function esc_html(
 		mixed $text,
 	): string
 	{
-		return htmlspecialchars((string)$text, ENT_QUOTES, 'UTF-8');
+		return htmlspecialchars((string)$text, ENT_QUOTES, 'UTF-8', false);
 	}
 	
 	function esc_attr(
 		mixed $text,
 	): string
 	{
-		return htmlspecialchars((string)$text, ENT_QUOTES, 'UTF-8');
+		return htmlspecialchars((string)$text, ENT_QUOTES, 'UTF-8', false);
+	}
+	
+	// the roles' names WordPress shows, and their translation, which the stage leaves as it is
+	function wp_roles(): object
+	{
+		return (object)['role_names' => ['administrator' => 'Administrator', 'editor' => 'Editor', 'contributor' => 'Contributor', 'subscriber' => 'Subscriber']];
+	}
+	
+	function translate_user_role(
+		string $name,
+		string $domain = 'default',
+	): string
+	{
+		return $name;
 	}
 	
 	function esc_url(
@@ -221,17 +249,25 @@ namespace Tests\Files
 	
 	use function addslashes;
 	use function array_column;
+	use function array_fill_keys;
+	use function array_filter;
 	use function array_key_exists;
 	use function array_map;
 	use function array_replace;
+	use function array_values;
 	use function count;
 	use function define;
 	use function defined;
 	use function dirname;
+	use function explode;
 	use function file_get_contents;
+	use function flock;
+	use function fopen;
+	use function get_site_option;
 	use function getenv;
 	use function hash;
 	use function hash_equals;
+	use function implode;
 	use function in_array;
 	use function is_array;
 	use function is_file;
@@ -241,7 +277,9 @@ namespace Tests\Files
 	use function json_encode;
 	use function ob_get_clean;
 	use function ob_start;
+	use function serialize;
 	use function spl_autoload_register;
+	use function str_contains;
 	use function str_replace;
 	use function str_starts_with;
 	use function substr;
@@ -250,6 +288,8 @@ namespace Tests\Files
 	use function wp_create_nonce;
 	
 	use const DIRECTORY_SEPARATOR;
+	use const LOCK_EX;
+	use const LOCK_NB;
 	use const LOGGED_IN_COOKIE;
 	
 	/** how a step ended the request: WordPress's nonce check, wp_die(), a redirect */
@@ -301,6 +341,41 @@ namespace Tests\Files
 		&& hash_equals(wp_create_nonce($action), $nonce) ? 1 : false;
 	
 	$GLOBALS['stage'] = ['checked' => [], 'reports' => [], 'died' => []] + (isset($given['admin']) ? ['admin' => $given['admin']] : []);
+	// the database's lists of active plugins as activeInDatabase() reads them: this plugin in the site's, unless the shim says otherwise
+	$GLOBALS['wpdb'] = new class
+	{
+		public string $options = 'wp_options';
+		
+		public string $sitemeta = 'wp_sitemeta';
+		
+		public int $siteid = 1;
+		
+		public string $last_error = '';
+		
+		public function prepare(
+			string $query,
+			mixed ...$arguments,
+		): string
+		{
+			return $query . ' ' . implode(' ', $arguments);
+		}
+		
+		public function get_var(
+			string $query,
+		): string
+		{
+			$listed = ($GLOBALS['wp']['listed'] ?? true) ? ['ovos-codesafe/ovos-codesafe.php'] : [];
+			
+			return str_contains($query, 'active_sitewide_plugins') ? serialize(array_fill_keys($listed, 1)) : serialize($listed);
+		}
+	};
+	// the site's accounts, and each owner's browser session as WordPress keeps it: by the sha256 of the login cookie's token
+	$GLOBALS['wp']['users'] = $given['users'] ?? [];
+	$tokenOf = static fn(string $cookie): string => explode('|', $cookie)[2] ?? '';
+	foreach($given['owners'] ?? [] as $cookie => $user)
+	{
+		$GLOBALS['wp']['user_meta'][$user]['session_tokens'][hash('sha256', $tokenOf((string)$cookie))] = time() + 86400;
+	}
 	$dir = $given['dir'];
 	define('CODESAFE_STORE_DIR', $dir);
 	// the name WordPress gives the login cookie on this site
@@ -379,8 +454,15 @@ namespace Tests\Files
 		$events[] = [time() - $offer['age'], ['cookie' => $offer['cookie']], $offer];
 	}
 	usort($events, static fn(array $one, array $other): int => $one[0] <=> $other[0]);
+	// whose session each vouch was, as the adapter notes it at the vouch: a single site's option, the network's on a network
+	$sessions = [];
 	foreach($events as [$second, $vouch, $offer])
 	{
+		if(isset($given['owners'][$vouch['cookie']]))
+		{
+			$sessions[$keyOf($vouch['cookie'])] = ['user' => $given['owners'][$vouch['cookie']], 'verifier' => hash('sha256', $tokenOf($vouch['cookie'])),
+				'until' => $second + Ruleset::VOUCH_LIFE];
+		}
 		$ruleset = $ruleset->withVouch($keyOf($vouch['cookie']), $second);
 		if($offer !== null)
 		{
@@ -390,7 +472,14 @@ namespace Tests\Files
 				'matched' => $offer['matched'] ?? [], 'from' => $offer['from'] ?? null, 'ts' => $second], $second);
 		}
 	}
+	// sessions noted besides: [login cookie or key, user, seconds left]
+	foreach($given['noted'] ?? [] as [$noted, $user, $left])
+	{
+		$sessions[str_contains($noted, '|') ? $keyOf($noted) : $noted] = ['user' => $user, 'verifier' => hash('sha256', $tokenOf($noted)), 'until' => time() + $left];
+	}
 	$store->write($ruleset->toRecord($seal));
+	$GLOBALS['wp']['options'][Adapter::SESSIONS] = $sessions;
+	$GLOBALS['wp']['site_options'][Adapter::SESSIONS] = $sessions;
 	$kernel = new Kernel('https://console.invalid', 'stage-key', $store, static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''],
 		static function(string $kind, string $message, array $extra): void
 		{
@@ -502,6 +591,17 @@ namespace Tests\Files
 					
 					return (string)ob_get_clean();
 				})(),
+				// the settings page's Shield coverage row
+				'coverage' => (static function() use ($config, $sender, $dir): string
+				{
+					// the stub's directory under the stage's own wp-content, where nothing before WordPress runs
+					defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', $dir . DIRECTORY_SEPARATOR . 'wp-content');
+					$settings = new Settings($config, $sender, __FILE__, (new ReflectionClass(ScanRunner::class))->newInstanceWithoutConstructor());
+					ob_start();
+					(new ReflectionMethod($settings, 'prependStatusRow'))->invoke($settings);
+					
+					return (string)ob_get_clean();
+				})(),
 				'confirm' => $adapter->confirmOffer($step['step'], $_SERVER, $_POST, $_COOKIE),
 				'handle' => $step['step'] ? $adapter->handleStepBack() : $adapter->handleDismiss(),
 				'decide' => (static function() use ($store, $seal, $payload, $platforms, $step, $given): bool
@@ -531,6 +631,35 @@ namespace Tests\Files
 					return ['stepped' => array_column($record['stepped'] ?? [], 'rule'), 'offers' => array_column($record['offers'] ?? [], 'rule')];
 				})(),
 				'who' => $adapter->who($_SERVER, $_COOKIE),
+				'signout' => $adapter->signedOut(),
+				// the record's lock taken as another process takes it, held to the stage's end
+				'hold' => (static function() use ($dir): bool
+				{
+					$GLOBALS['stage']['lock'] = fopen(Prepend::rules($dir) . '.lock', 'c');
+					
+					return flock($GLOBALS['stage']['lock'], LOCK_EX | LOCK_NB);
+				})(),
+				// the session the cookie names ended as WordPress ends one: its token gone from the user's meta
+				'end' => (static function() use ($given, $tokenOf, $step): void
+				{
+					unset($GLOBALS['wp']['user_meta'][$given['owners'][$step['cookie']]]['session_tokens'][hash('sha256', $tokenOf($step['cookie']))]);
+				})(),
+				// the account deleted, then the hook WordPress fires after
+				'gone' => (static function() use ($adapter, $step): void
+				{
+					$GLOBALS['wp']['users'] = array_filter($GLOBALS['wp']['users'], static fn(array $account): bool => $account[0] !== $step['user']);
+					$adapter->userGone($step['user']);
+				})(),
+				// the account given the capabilities `caps`, then the hook WordPress fires after
+				'role' => (static function() use ($adapter, $step): void
+				{
+					foreach($GLOBALS['wp']['users'] as $login => $account)
+					{
+						$GLOBALS['wp']['users'][$login][2] = $account[0] === $step['user'] ? $step['caps'] : $account[2];
+					}
+					$adapter->roleChanged($step['user']);
+				})(),
+				'sessions' => array_values(array_column((array)get_site_option(Adapter::SESSIONS, []), 'user')),
 			};
 		}
 		catch(StageEnded $ended)
@@ -539,5 +668,5 @@ namespace Tests\Files
 		}
 	}
 	echo json_encode(['results' => $results, 'checked' => $GLOBALS['stage']['checked'], 'reports' => $GLOBALS['stage']['reports'],
-		'died' => $GLOBALS['stage']['died']]);
+		'died' => $GLOBALS['stage']['died'], 'writes' => $GLOBALS['wp']['writes'] ?? []]);
 }

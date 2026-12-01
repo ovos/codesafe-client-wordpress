@@ -404,7 +404,7 @@ class ShieldSeal extends Test
 			$GLOBALS['wp']['current_caps'] = $caps;
 			// signed in by the login cookie, as WordPress records a cookie it checked
 			$GLOBALS['wp_rest_auth_cookie'] = true;
-			$server = ['REQUEST_METHOD' => 'POST', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate'] + $this->bot();
+			$server = ['REQUEST_METHOD' => 'POST', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate', 'HTTP_SEC_FETCH_DEST' => 'document'] + $this->bot();
 			
 			return Adapter::facts($server, [], [], [], [], Adapter::caller($server, [], [], true, false), '203.0.113.9', who: str_repeat('a', 64));
 		};

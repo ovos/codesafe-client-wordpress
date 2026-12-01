@@ -9,6 +9,7 @@ use Ovos\Codesafe\Hello;
 use Ovos\Codesafe\Inventory;
 use Ovos\Codesafe\Lifecycle as BaseLifecycle;
 use Ovos\Codesafe\Sender;
+use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Codesafe\Shield\Ruleset;
@@ -249,18 +250,18 @@ class Lifecycle extends Test
 	}
 	
 	/**
-	 * RULE: codesafe's kept switch-on of core's minor releases is a site
-	 * option: a single site forgets it with its own options, a network's
-	 * uninstall removes it once, after every site's. Falsify: list it with
-	 * the per-site options only — a network keeps the override after the
-	 * plugin is gone.
+	 * RULE: codesafe's kept switch-on of core's minor releases, and the
+	 * Shield's sessions, are site options: a single site forgets them with
+	 * its own options, a network's uninstall removes them once, after every
+	 * site's. Falsify: list one with the per-site options only — a network
+	 * keeps it after the plugin is gone.
 	 */
 	public function theNetworksOwnOptionGoesOnce(): bool
 	{
 		// core's kept switch-on and the automatic updates codesafe switched on: the network's, removed once
-		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS]
+		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS, Adapter::SESSIONS]
 			&& in_array(CoreUpdate::OPTION, BaseLifecycle::OPTIONS, true)
-			&& in_array(Inventory::OURS, BaseLifecycle::OPTIONS, true);
+			&& in_array(Inventory::OURS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true);
 	}
 	
 	/**

@@ -30,6 +30,7 @@ use WP_Application_Passwords;
 use WP_Error;
 use WP_REST_Request;
 use WP_REST_Response;
+use WP_Session_Tokens;
 use WP_User;
 
 use function __;
@@ -37,11 +38,15 @@ use function _n;
 use function add_action;
 use function add_filter;
 use function admin_url;
+use function array_column;
+use function array_diff_key;
 use function array_filter;
+use function array_flip;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
 use function array_slice;
+use function array_sum;
 use function array_values;
 use function call_user_func;
 use function ceil;
@@ -60,20 +65,24 @@ use function esc_attr;
 use function esc_html;
 use function esc_html__;
 use function esc_url;
+use function explode;
 use function file_get_contents;
 use function file_put_contents;
 use function function_exists;
+use function get_current_blog_id;
 use function get_current_user_id;
 use function get_option;
 use function get_site_by_path;
 use function get_site_option;
 use function get_transient;
 use function get_user_by;
+use function get_userdata;
 use function has_filter;
 use function hash;
 use function hash_equals;
 use function header;
 use function headers_sent;
+use function htmlspecialchars;
 use function implode;
 use function in_array;
 use function intdiv;
@@ -107,6 +116,7 @@ use function preg_replace;
 use function realpath;
 use function register_shutdown_function;
 use function rest_get_url_prefix;
+use function restore_current_blog;
 use function rtrim;
 use function sanitize_text_field;
 use function set_transient;
@@ -122,10 +132,15 @@ use function strtolower;
 use function strtoupper;
 use function strtr;
 use function substr;
+use function switch_to_blog;
 use function sys_get_temp_dir;
 use function time;
+use function translate_user_role;
 use function trim;
+use function uasort;
 use function unserialize;
+use function update_option;
+use function update_site_option;
 use function user_can;
 use function var_export;
 use function wp_cache_get;
@@ -149,6 +164,7 @@ use function wp_remote_get;
 use function wp_remote_retrieve_body;
 use function wp_remote_retrieve_headers;
 use function wp_remote_retrieve_response_code;
+use function wp_roles;
 use function wp_safe_redirect;
 use function wp_salt;
 use function wp_unslash;
@@ -158,6 +174,8 @@ use function wp_verify_nonce;
 
 use const ABSPATH;
 use const DIRECTORY_SEPARATOR;
+use const ENT_QUOTES;
+use const ENT_SUBSTITUTE;
 use const LOGGED_IN_COOKIE;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
@@ -317,11 +335,26 @@ final class Adapter
 	/** what the user of a proven browser session must hold for the session to be vouched for (vouchFor()) */
 	public const VOUCH_CAPABILITY = 'edit_posts';
 	
-	/** what confirmOffer() answers: stopped, dismissed, no longer offered, refused */
+	/**
+	 * What confirmOffer() answers and the next admin page tells: stopped,
+	 * dismissed, no longer offered, refused. A request that is no button's
+	 * form at all is `ignored`, which is kept for no one
+	 */
 	public const OFFER_OUTCOMES = ['stepped', 'dismissed', 'gone', 'refused'];
 	
-	/** the characters of a refused path an offer's row shows; the kernel keeps up to Ruleset::OFFER_PATH_MAX bytes */
+	/** the characters of a refused path, or of the page it was sent from, an offer's row shows; the kernel keeps more */
 	public const OFFER_PATH_SHOWN = 120;
+	
+	/**
+	 * The site option — the network's on a network — that names the user of
+	 * each browser session the adapter vouched for (rememberSession()):
+	 * session key => that user's id, the session's verifier as WordPress keys
+	 * its sessions, and until when. Never the session's token
+	 */
+	public const SESSIONS = 'ovos_codesafe_shield_sessions';
+	
+	/** the entries the admin notice shows before it points at the settings page, and the rows of one user shown unfolded (offerRows()) */
+	public const OFFER_ROWS_SHOWN = 3;
 	
 	/**
 	 * The rollup field prefix of each outcome the kernel store counts: the
@@ -425,8 +458,9 @@ final class Adapter
 	
 	public function register(): void
 	{
-		// the must-use stage leaves to this adapter what it may: told here that one will judge it (Prepend::orphan())
-		if(defined(Prepend::ADAPTER) === false)
+		// the must-use stage leaves to this adapter what it may: told here that one will judge it (Prepend::orphan()); an older stage
+		// loaded before an update has no such constant and leaves nothing
+		if(self::prependHas('ADAPTER') && defined(Prepend::ADAPTER) === false)
 		{
 			define(Prepend::ADAPTER, true);
 		}
@@ -442,6 +476,11 @@ final class Adapter
 		add_action('network_admin_notices', [$this, 'offersNotice']);
 		add_action('admin_post_' . self::ACTION_STEP_BACK, [$this, 'handleStepBack']);
 		add_action('admin_post_' . self::ACTION_DISMISS, [$this, 'handleDismiss']);
+		// a session signed out, a user deleted, removed from the site or left without edit_posts: no longer vouched for (withdraw())
+		add_action('clear_auth_cookie', [$this, 'signedOut']);
+		add_action('deleted_user', [$this, 'userGone']);
+		add_action('remove_user_from_blog', [$this, 'userGone']);
+		add_action('set_user_role', [$this, 'roleChanged']);
 	}
 	
 	/** the software version on the pull's answer goes to $hook — the inventory's nudge */
@@ -1594,6 +1633,26 @@ final class Adapter
 	}
 	
 	/**
+	 * Whether the Prepend class this request loaded has $member, a constant
+	 * or a method. A request that loaded an older version's must-use stage
+	 * goes on, while an update replaces the plugin, with this version's
+	 * classes autoloaded beside it: a member that class lacks is an Error,
+	 * fatal wherever no try catches it
+	 */
+	public static function prependHas(
+		string $member,
+	): bool
+	{
+		return defined(Prepend::class . '::' . $member) || method_exists(Prepend::class, $member);
+	}
+	
+	/** whether the kernel loaded keeps offers (Prepend::offers()), asked of a Prepend class that can tell */
+	protected static function offersKept(): bool
+	{
+		return self::prependHas('offers') && Prepend::offers();
+	}
+	
+	/**
 	 * The class of the kernel loaded that lacks a member this adapter reads
 	 * without asking first — Facts::fromServer()'s `request` argument
 	 * (facts()), Facts::normalPath() (servesRest(), through
@@ -1775,7 +1834,7 @@ final class Adapter
 			{
 				$blocks++;
 				// a machine's block that names the capability a user must hold to stop it here; a kernel without trials offers none
-				if(Prepend::offers() && isset(Ruleset::trialOf($rule)['can']))
+				if(self::offersKept() && isset(Ruleset::trialOf($rule)['can']))
 				{
 					$offered++;
 				}
@@ -1912,7 +1971,7 @@ final class Adapter
 	{
 		try
 		{
-			if(Prepend::offers() === false || defined('LOGGED_IN_COOKIE') === false)
+			if(self::offersKept() === false || defined('LOGGED_IN_COOKIE') === false)
 			{
 				return null;
 			}
@@ -1934,7 +1993,8 @@ final class Adapter
 	 * this site; the kernel writes once an hour per session. Not asked on
 	 * the calls a page sends by itself and often — REST and XML-RPC ($api),
 	 * Ajax (the heartbeat among them), cron: a page the user opens vouches.
-	 * Never throws
+	 * Whose session it is is kept beside it (rememberSession()), never in
+	 * the record. Never throws
 	 *
 	 * @param array{session?: bool} $caller
 	 * @param array<string, mixed> $server
@@ -1949,14 +2009,20 @@ final class Adapter
 	{
 		try
 		{
-			if($api || ($caller['session'] ?? false) !== true || Prepend::offers() === false || (function_exists('wp_doing_ajax') && wp_doing_ajax())
+			if($api || ($caller['session'] ?? false) !== true || self::offersKept() === false || (function_exists('wp_doing_ajax') && wp_doing_ajax())
 				|| (function_exists('wp_doing_cron') && wp_doing_cron()) || current_user_can(self::VOUCH_CAPABILITY) !== true)
 			{
 				return false;
 			}
 			$who = $this->who($server, $cookies);
+			if($who === null || $this->kernel()->vouch($who) === false)
+			{
+				return false;
+			}
+			// the row of a later refusal names this user, and shows a button only while this session holds (offerStanding())
+			self::rememberSession(hash('sha256', $who), (int)get_current_user_id(), self::sessionToken($cookies), time());
 			
-			return $who !== null && $this->kernel()->vouch($who);
+			return true;
 		}
 		catch(Throwable)
 		{
@@ -2009,12 +2075,14 @@ final class Adapter
 	 * (Kernel::offers()), from whichever browser it came, each `own` where it
 	 * came from this one; any other such user sees the offers of their own
 	 * browser session alone (Kernel::offersFor()), to read. On a network each
-	 * names the site its path is under (siteOf()). Nothing while the Shield
-	 * is off, beside a kernel too old for this adapter, and on any error
+	 * names the site its path is under (siteOf()). Each says whose refusal
+	 * it is and why no button may stop it (offerStanding()). Nothing while the
+	 * Shield is off, beside a kernel too old for this adapter, and on any
+	 * error
 	 *
 	 * @param array<string, mixed> $server as the browser sent it: unslashed (who())
 	 * @param array<string, mixed> $cookies as the browser sent them: unslashed
-	 * @return array{answer: bool, offers: list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string, own: bool, site: string}>}
+	 * @return array{answer: bool, offers: list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string, own: bool, site: string, user: int, name: string, login: string, roles: string, held: string}>}
 	 */
 	public function offersShown(
 		array $server,
@@ -2024,7 +2092,7 @@ final class Adapter
 		$none = ['answer' => false, 'offers' => []];
 		try
 		{
-			if($this->isEnabled() === false || self::tooOld() !== '' || Prepend::offers() === false
+			if($this->isEnabled() === false || self::tooOld() !== '' || self::offersKept() === false
 				|| self::cookieSession(function_exists('is_user_logged_in') && is_user_logged_in()) === false)
 			{
 				return $none;
@@ -2035,9 +2103,14 @@ final class Adapter
 			$keys = array_map(static fn(array $offer): string => $offer['key'], $mine);
 			$answer = self::mayAnswer();
 			$offers = [];
+			$sessions = self::sessions(time());
+			$pinned = null;
 			foreach($answer ? $this->kernel()->offers() : $mine as $offer)
 			{
-				$offers[] = $offer + ['own' => in_array($offer['key'], $keys, true), 'site' => self::siteOf($offer['path'], $server)];
+				// asked of the database once, where there is an offer to show
+				$pinned ??= $this->pinned();
+				$offers[] = $offer + ['own' => in_array($offer['key'], $keys, true), 'site' => self::siteOf($offer['path'], $server)]
+					+ self::offerStanding($offer, $sessions[$offer['key']] ?? null, $pinned, self::blogOf($offer['path'], $server));
 			}
 			
 			return ['answer' => $answer, 'offers' => $offers];
@@ -2072,11 +2145,363 @@ final class Adapter
 	}
 	
 	/**
+	 * What the settings page's coverage row adds on a network ($multisite)
+	 * with BASIC coverage, nothing of the plugin running before WordPress
+	 * ($prepend: Prepend::status()'s state): the must-use stage of a site
+	 * other than the main one keeps no offer, so a block refused there is
+	 * never offered to stop. '' otherwise, and where the Shield is not
+	 * available at all
+	 */
+	public static function networkOfferLine(
+		bool $multisite,
+		string $prepend,
+	): string
+	{
+		return $multisite && in_array($prepend, ['active', 'legacy', 'unavailable'], true) === false
+			? __('On this network, a request refused on a site other than the main one is never offered to stop: with BASIC coverage only the main site keeps such offers.', 'ovos-codesafe')
+			: '';
+	}
+	
+	/**
+	 * On a network, the id of the site an offer's path is under, as siteOf()
+	 * finds it: where the rule's capability is asked (userCan()). 0 on a
+	 * single site and where WordPress finds none
+	 *
+	 * @param array<string, mixed> $server
+	 */
+	protected static function blogOf(
+		string $path,
+		array $server,
+	): int
+	{
+		if(function_exists('is_multisite') === false || is_multisite() === false || function_exists('get_site_by_path') === false)
+		{
+			return 0;
+		}
+		$host = (string)preg_replace('~:(?:80|443)$~D', '', strtolower(is_string($server['HTTP_HOST'] ?? null) ? $server['HTTP_HOST'] : ''));
+		$site = get_site_by_path($host, $path);
+		
+		return is_object($site) ? (int)($site->blog_id ?? 0) : 0;
+	}
+	
+	/**
+	 * Whose refusal $offer is, as its row names them, and why no button may
+	 * stop it. `user` is the id of the user WordPress holds for the offer's
+	 * session ($session, sessions()), 0 where it knows none: a session never
+	 * vouched for here, one past its vouch, a user deleted since; `name`,
+	 * `login` and `roles` as the row shows them. `held` says in plain words
+	 * why no button is shown, '' where they are: the user is still there,
+	 * the session WordPress signed them in with still holds, they still hold
+	 * the capability the rule names on the site the path is under ($blog),
+	 * and nothing pins the Shield on here ($pinned, pinned())
+	 *
+	 * @param array{can: string} $offer
+	 * @param ?array{user: int, verifier: string, until: int} $session
+	 * @return array{user: int, name: string, login: string, roles: string, held: string}
+	 */
+	protected static function offerStanding(
+		array $offer,
+		?array $session,
+		string $pinned,
+		int $blog,
+	): array
+	{
+		$user = $session === null || function_exists('get_userdata') === false ? false : get_userdata($session['user']);
+		if($user instanceof WP_User === false)
+		{
+			return ['user' => 0, 'name' => '', 'login' => '', 'roles' => '',
+				'held' => __('Not offered to stop: WordPress no longer knows the signed-in session that sent it.', 'ovos-codesafe')];
+		}
+		$named = ['user' => (int)$user->ID, 'name' => (string)$user->display_name, 'login' => (string)$user->user_login, 'roles' => self::roleNames($user)];
+		$held = match(true)
+		{
+			self::sessionHolds($named['user'], $session['verifier']) === false
+				=> __('Not offered to stop: the session that sent it has ended, signed out or its login expired.', 'ovos-codesafe'),
+			self::userCan($named['user'], $offer['can'], $blog) === false => sprintf(
+				/* translators: 1: a user's login name, 2: a WordPress capability, such as edit_posts */
+				__('Not offered to stop: %1$s does not hold %2$s, which this rule asks of whoever sent the request.', 'ovos-codesafe'), $named['login'], $offer['can']),
+			default => $pinned,
+		};
+		
+		return $named + ['held' => $held];
+	}
+	
+	/** a user's roles on this site by the names WordPress shows them, comma-separated; a role it does not name by its slug */
+	protected static function roleNames(
+		WP_User $user,
+	): string
+	{
+		$names = function_exists('wp_roles') ? wp_roles()->role_names : [];
+		$named = [];
+		foreach((array)$user->roles as $role)
+		{
+			$name = is_string($names[$role] ?? null) ? $names[$role] : (string)$role;
+			$named[] = function_exists('translate_user_role') ? translate_user_role($name) : $name;
+		}
+		
+		return implode(', ', $named);
+	}
+	
+	/**
+	 * Whether WordPress still holds user $user's session that $verifier names
+	 * (WP_Session_Tokens, whichever store the site uses), not expired: a
+	 * session that signed out, or whose sessions were destroyed, holds no
+	 * longer. False where it cannot tell
+	 */
+	protected static function sessionHolds(
+		int $user,
+		string $verifier,
+	): bool
+	{
+		if(class_exists(WP_Session_Tokens::class) === false)
+		{
+			return false;
+		}
+		// the store's own reading, protected: asked as WP_Session_Tokens::verify() asks it, by the verifier alone
+		$session = (fn(string $verifier): ?array => $this->get_session($verifier))->call(WP_Session_Tokens::get_instance($user), $verifier);
+		
+		return is_array($session) && is_int($session['expiration'] ?? null) && $session['expiration'] >= time();
+	}
+	
+	/** whether user $user holds $capability on site $blog (0: this one), as a block's step back asks it of the user whose refusal it is */
+	protected static function userCan(
+		int $user,
+		string $capability,
+		int $blog,
+	): bool
+	{
+		if($capability === '' || function_exists('user_can') === false)
+		{
+			return false;
+		}
+		$switch = $blog > 0 && function_exists('switch_to_blog') && function_exists('get_current_blog_id') && $blog !== get_current_blog_id();
+		if($switch)
+		{
+			switch_to_blog($blog);
+		}
+		try
+		{
+			return user_can($user, $capability) === true;
+		}
+		finally
+		{
+			if($switch)
+			{
+				restore_current_blog();
+			}
+		}
+	}
+	
+	/**
+	 * Why no one here could switch the Shield off, in plain words, so that no
+	 * button stops a block: the plugin loaded otherwise than from the plugins
+	 * list (activeInDatabase() false, or a database that cannot tell), or a
+	 * CODESAFE_* constant holding detection or blocking on. '' where an
+	 * administrator could
+	 */
+	protected function pinned(): string
+	{
+		foreach(['shield_detect', 'shield_enforce'] as $key)
+		{
+			if($this->config->isConstant($key) && (bool)$this->config->get($key))
+			{
+				return __('Not offered to stop: this site\'s configuration pins the Shield on. Change it there.', 'ovos-codesafe');
+			}
+		}
+		try
+		{
+			$listed = self::activeInDatabase();
+		}
+		catch(Throwable)
+		{
+			$listed = false;
+		}
+		
+		return $listed ? '' : __('Not offered to stop: this plugin is not switched on in the plugins list, a must-use plugin or this site\'s configuration loads it, so it cannot be switched off here. Change it there.', 'ovos-codesafe');
+	}
+	
+	/**
+	 * The sessions vouched for here and whose they are (SESSIONS), those
+	 * still within their vouch at $now; an entry of another shape is left out
+	 *
+	 * @return array<string, array{user: int, verifier: string, until: int}>
+	 */
+	protected static function sessions(
+		int $now,
+	): array
+	{
+		$stored = function_exists('get_site_option') ? get_site_option(self::SESSIONS, []) : [];
+		$sessions = [];
+		foreach(is_array($stored) ? $stored : [] as $key => $entry)
+		{
+			if(is_string($key) && is_array($entry) && is_int($entry['user'] ?? null) && is_string($entry['verifier'] ?? null) && is_int($entry['until'] ?? null)
+				&& $entry['until'] > $now)
+			{
+				$sessions[$key] = ['user' => $entry['user'], 'verifier' => $entry['verifier'], 'until' => $entry['until']];
+			}
+		}
+		
+		return $sessions;
+	}
+	
+	/**
+	 * Session $key, just vouched for, as user $user's session that $token
+	 * names: kept for Ruleset::VOUCH_LIFE, the VOUCHED_MAX vouched for last,
+	 * as the record keeps its vouches. Written once a VOUCH_AGAIN at most,
+	 * as the kernel writes its vouch; nothing for a user or a token that is
+	 * none
+	 *
+	 * @param array<string, array{user: int, verifier: string, until: int}>|null $sessions what sessions() read, null to read it
+	 */
+	protected static function rememberSession(
+		string $key,
+		int $user,
+		string $token,
+		int $now,
+		?array $sessions = null,
+	): void
+	{
+		if($user <= 0 || $token === '')
+		{
+			return;
+		}
+		$verifier = hash('sha256', $token);
+		$sessions ??= self::sessions($now);
+		$held = $sessions[$key] ?? null;
+		if($held !== null && $held['user'] === $user && $held['verifier'] === $verifier && $held['until'] - $now > Ruleset::VOUCH_LIFE - Ruleset::VOUCH_AGAIN)
+		{
+			return;
+		}
+		$sessions[$key] = ['user' => $user, 'verifier' => $verifier, 'until' => $now + Ruleset::VOUCH_LIFE];
+		uasort($sessions, static fn(array $one, array $other): int => $other['until'] <=> $one['until']);
+		self::writeSessions(array_slice($sessions, 0, Ruleset::VOUCHED_MAX, true));
+	}
+	
+	/** the sessions option written: the network's on a network, else the site's, never autoloaded */
+	protected static function writeSessions(
+		array $sessions,
+	): void
+	{
+		if(function_exists('is_multisite') && is_multisite())
+		{
+			update_site_option(self::SESSIONS, $sessions);
+			
+			return;
+		}
+		update_option(self::SESSIONS, $sessions, false);
+	}
+	
+	/**
+	 * The session token of the login cookie as the browser sent it, its third
+	 * field as WordPress writes it (wp_parse_auth_cookie()); '' for none
+	 *
+	 * @param array<string, mixed> $cookies unslashed
+	 */
+	protected static function sessionToken(
+		array $cookies,
+	): string
+	{
+		$cookie = defined('LOGGED_IN_COOKIE') ? ($cookies[(string)constant('LOGGED_IN_COOKIE')] ?? null) : null;
+		
+		return is_string($cookie) ? (explode('|', $cookie)[2] ?? '') : '';
+	}
+	
+	/** clear_auth_cookie: the session the login cookie of this request names, signed out, no longer vouched for (withdraw()). Never throws */
+	public function signedOut(): void
+	{
+		try
+		{
+			$who = $this->who(wp_unslash($_SERVER), wp_unslash($_COOKIE));
+			if($who !== null)
+			{
+				$this->withdraw([hash('sha256', $who)]);
+			}
+		}
+		catch(Throwable)
+		{
+			// the vouch lapses by itself, and the row shows no button once the session is gone
+		}
+	}
+	
+	/** deleted_user, remove_user_from_blog: every session of user $user no longer vouched for (withdraw()). Never throws */
+	public function userGone(
+		mixed $user,
+	): void
+	{
+		try
+		{
+			$this->withdraw(self::sessionsOf((int)$user));
+		}
+		catch(Throwable)
+		{
+			// the row names no one and shows no button once the user is gone
+		}
+	}
+	
+	/** set_user_role: user $user's sessions no longer vouched for where the role leaves them without VOUCH_CAPABILITY. Never throws */
+	public function roleChanged(
+		mixed $user,
+	): void
+	{
+		try
+		{
+			if(function_exists('user_can') && user_can((int)$user, self::VOUCH_CAPABILITY) !== true)
+			{
+				$this->withdraw(self::sessionsOf((int)$user));
+			}
+		}
+		catch(Throwable)
+		{
+			// the row shows no button while the user lacks the rule's capability
+		}
+	}
+	
+	/** the keys of user $user's sessions vouched for (sessions()) */
+	protected static function sessionsOf(
+		int $user,
+	): array
+	{
+		return array_keys(array_filter(self::sessions(time()), static fn(array $session): bool => $session['user'] === $user));
+	}
+	
+	/**
+	 * Sessions $keys no longer vouched for: left out of the sessions option,
+	 * and out of the record with every offer kept for them (Kernel::unvouch())
+	 * where the kernel loaded can; beside one that cannot they stay vouched
+	 * until their vouch lapses, their rows naming no one and showing no
+	 * button
+	 *
+	 * @param list<string> $keys
+	 */
+	protected function withdraw(
+		array $keys,
+	): void
+	{
+		if($keys === [])
+		{
+			return;
+		}
+		$sessions = self::sessions(time());
+		$left = array_diff_key($sessions, array_flip($keys));
+		if(count($left) !== count($sessions))
+		{
+			self::writeSessions($left);
+		}
+		if(self::offersKept() && method_exists(Kernel::class, 'unvouch'))
+		{
+			foreach($keys as $key)
+			{
+				$this->kernel()->unvouch($key);
+			}
+		}
+	}
+	
+	/**
 	 * admin_notices, and the network admin's: what this user's last button
 	 * did (outcome(), offerResult()), then one notice with the offers this
-	 * user is shown (offersShown(), offerRows()). The plugin's settings page
-	 * shows them in its own section instead (Settings::renderShieldOffers()).
-	 * Never throws
+	 * user is shown (offersShown(), offerRows()), OFFER_ROWS_SHOWN entries
+	 * of them. The plugin's settings page shows them all in its own section
+	 * instead (Settings::renderShieldOffers()). Never throws
 	 */
 	public function offersNotice(): void
 	{
@@ -2085,7 +2510,7 @@ final class Adapter
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- which admin page this is, compared with fixed words
 			$settings = ($GLOBALS['pagenow'] ?? '') === 'options-general.php' && ($_GET['page'] ?? null) === Settings::PAGE;
 			$shown = $settings ? ['answer' => false, 'offers' => []] : $this->offersShown(wp_unslash($_SERVER), wp_unslash($_COOKIE));
-			$rows = self::offerRows($shown['offers'], $shown['answer']);
+			$rows = self::offerRows($shown['offers'], $shown['answer'], self::OFFER_ROWS_SHOWN);
 			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by offerResult() and offerRows()
 			echo self::offerResult(self::outcome()) . ($rows === '' ? '' : '<div class="notice notice-warning">' . $rows . '</div>');
 		}
@@ -2141,82 +2566,183 @@ final class Adapter
 	}
 	
 	/**
-	 * The offers as the admin shows them, a row each: what the Shield
-	 * refused — the method and the path as the offer keeps them, the path cut
-	 * at OFFER_PATH_SHOWN, whether it carried a query or a form body, the
-	 * names of the fields the rule read, the page of the site it was sent
-	 * from — then when, in the site's time zone, the rule, its CVE and its
-	 * finding as codesafe names them, on a network the site, and for a user
-	 * who may answer ($answer) whose browser sent it. For that user the
-	 * sentence says what stopping does — the request goes through for
-	 * everyone, visitors who are not signed in included — and when to
-	 * dismiss, and two forms follow (offerForm()), Dismiss first; anyone else
-	 * reads that an administrator can stop it. '' for none. Every value from
-	 * the request or from codesafe is escaped
+	 * The offers as the admin shows them (offerRow()). For a user who may
+	 * answer ($answer), grouped by the user each was refused for, in the
+	 * order of each one's oldest: a user with more than OFFER_ROWS_SHOWN rows
+	 * gets one line that counts them, the rows folded under it, so a flood
+	 * reads as one; $shown above 0 shows that many entries — a row, or such a
+	 * line — then how many rows more the settings page lists, 0 all of them;
+	 * a closing line says what a press tells codesafe. Anyone else reads the
+	 * rows of their own browser, as many as the kernel keeps for one session
+	 * (Ruleset::OFFERS_PER_SESSION). '' for none
 	 *
-	 * @param list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string, own?: bool, site?: string}> $offers
+	 * @param list<array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string, own?: bool, site?: string, user?: int, name?: string, login?: string, roles?: string, held?: string}> $offers
 	 */
 	public static function offerRows(
 		array $offers,
 		bool $answer,
+		int $shown = 0,
 	): string
 	{
 		if($offers === [])
 		{
 			return '';
 		}
-		$network = function_exists('is_multisite') && is_multisite();
-		$html = '';
+		$groups = [];
 		foreach($offers as $offer)
 		{
-			$path = strlen($offer['path']) > self::OFFER_PATH_SHOWN ? substr($offer['path'], 0, self::OFFER_PATH_SHOWN) . '…' : $offer['path'];
-			// what the request carried, by kind and by name alone: the kernel keeps no value
-			$carried = array_filter([
-				$offer['query'] ? __('with a query', 'ovos-codesafe') : '',
-				$offer['body'] ? __('with a form body', 'ovos-codesafe') : '',
-				$offer['matched'] === [] ? '' : sprintf(
-					/* translators: %s: the names of the request's fields the rule read, such as "query:action, body:content" */
-					__('the rule read %s', 'ovos-codesafe'), implode(', ', $offer['matched'])),
-				$offer['from'] === null ? '' : sprintf(
-					/* translators: %s: the path of the site's page the request was sent from, such as /wp-admin/edit-comments.php */
-					__('sent from %s', 'ovos-codesafe'), $offer['from']),
-			], static fn(string $part): bool => $part !== '');
-			$named = array_filter([
-				wp_date('Y-m-d H:i', $offer['ts']),
-				sprintf(
-					/* translators: %d: the Shield rule's number in codesafe */
-					__('rule %d', 'ovos-codesafe'), $offer['rule']),
-				$offer['cve'],
-				$offer['finding'],
-				($offer['site'] ?? '') === '' ? '' : sprintf(
-					/* translators: %s: a site of the network, its domain and path, such as example.com/shop/ */
-					__('on %s', 'ovos-codesafe'), $offer['site']),
-				match(true)
-				{
-					$answer === false => '',
-					($offer['own'] ?? false) === true => __('from your browser', 'ovos-codesafe'),
-					default => __('from another signed-in user\'s browser', 'ovos-codesafe'),
-				},
-			], static fn(string $part): bool => $part !== '');
-			$html .= '<div class="ovos-codesafe-shield-offer">'
-				. '<p><code>' . esc_html($offer['method'] . ' ' . $path) . '</code>' . ($carried === [] ? '' : ' ' . esc_html(implode(' · ', $carried))) . '</p>'
-				. '<p>' . esc_html(implode(' · ', $named)) . '</p>';
-			if($answer === false)
+			$groups[$answer ? (int)($offer['user'] ?? 0) : 0][] = $offer;
+		}
+		$shown = $answer ? $shown : 0;
+		// each entry the rows it holds, and its markup
+		$entries = [];
+		foreach($groups as $group)
+		{
+			$count = count($group);
+			if($count <= self::OFFER_ROWS_SHOWN || $answer === false)
 			{
-				$html .= '<p>' . esc_html__('codesafe\'s Shield refused this request from your browser. An administrator of this site can stop this block if it was your own work.', 'ovos-codesafe') . '</p></div>';
+				foreach($group as $offer)
+				{
+					$entries[] = [1, self::offerRow($offer, $answer)];
+				}
 				
 				continue;
 			}
-			$html .= '<p>' . esc_html($network
-					? __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on every site of this network for everyone, visitors who are not signed in included, and the rule only reports it. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe')
-					: __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on this site for everyone, visitors who are not signed in included, and the rule only reports it. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe'))
-				. '</p>'
-				. '<div>' . self::offerForm($offer, self::ACTION_DISMISS, __('Dismiss', 'ovos-codesafe'), 'button-primary')
-				. self::offerForm($offer, self::ACTION_STEP_BACK, $network ? __('Stop blocking this on every site', 'ovos-codesafe') : __('Stop blocking this here', 'ovos-codesafe'), 'button-secondary')
-				. '</div></div>';
+			/* translators: 1: how many refusals, 2: the user they were refused for */
+			$summary = sprintf(esc_html(_n('%1$d refusal for %2$s in the last hour', '%1$d refusals for %2$s in the last hour', $count, 'ovos-codesafe')), $count,
+				self::named($group[0]));
+			$entries[] = [$count, '<details class="ovos-codesafe-shield-offers"><summary>' . $summary . '</summary>'
+				. implode('', array_map(static fn(array $offer): string => self::offerRow($offer, $answer), $group)) . '</details>'];
+		}
+		$left = $shown > 0 ? array_slice($entries, $shown) : [];
+		$html = implode('', array_column($shown > 0 ? array_slice($entries, 0, $shown) : $entries, 1));
+		$more = array_sum(array_column($left, 0));
+		if($more > 0)
+		{
+			$html .= '<p>' . sprintf(
+				/* translators: 1: how many refusals more, 2: a link to the plugin's settings page */
+				esc_html(_n('and %1$d more: see %2$s', 'and %1$d more: see %2$s', $more, 'ovos-codesafe')), $more,
+				'<a href="' . esc_url(admin_url('options-general.php?page=' . Settings::PAGE)) . '">' . esc_html__('Settings → ovos codesafe', 'ovos-codesafe') . '</a>') . '</p>';
 		}
 		
 		return $html . ($answer ? '<p class="description">' . esc_html__('codesafe is told who stopped a block, and the block returns when codesafe sets the rule again; there is no undo here.', 'ovos-codesafe') . '</p>' : '');
+	}
+	
+	/**
+	 * One offer's row: whose refusal it is (named()) or that it came from
+	 * this browser, when in the site's time zone, the rule, its CVE and its
+	 * finding as codesafe names them, on a network the site; then what the
+	 * browser sent, labelled as such and quoted, never set as the plugin's
+	 * own words — the method and the path, the path cut at OFFER_PATH_SHOWN,
+	 * whether it carried a query or a form body, the names of the fields the
+	 * rule read, the page it was sent from, cut alike. For a user who may
+	 * answer ($answer), what stopping does — the request goes through for
+	 * everyone, visitors who are not signed in included — and when to
+	 * dismiss, then the two forms (offerForm()), Dismiss first; where no
+	 * button may stop it, why (offerStanding()). Anyone else reads that an
+	 * administrator can stop it, where one could. Every word of the offer is
+	 * escaped as written (offerText()), each free text isolated from the
+	 * line's direction
+	 *
+	 * @param array{rule: int, at: int, key: string, method: string, path: string, query: bool, body: bool, matched: list<string>, from: ?string, ts: int, can: string, cve: string, finding: string, own?: bool, site?: string, user?: int, name?: string, login?: string, roles?: string, held?: string} $offer
+	 */
+	protected static function offerRow(
+		array $offer,
+		bool $answer,
+	): string
+	{
+		$network = function_exists('is_multisite') && is_multisite();
+		$held = (string)($offer['held'] ?? '');
+		$named = array_filter([
+			match(true)
+			{
+				$answer === false => '',
+				($offer['own'] ?? false) === true => esc_html__('From your browser', 'ovos-codesafe'),
+				/* translators: %s: the user a request was refused for, their name, login and role */
+				default => sprintf(esc_html__('Refused for %s', 'ovos-codesafe'), self::named($offer)),
+			},
+			esc_html(wp_date('Y-m-d H:i', $offer['ts'])),
+			/* translators: %d: the Shield rule's number in codesafe */
+			sprintf(esc_html__('rule %d', 'ovos-codesafe'), $offer['rule']),
+			self::offerText($offer['cve']),
+			self::offerText($offer['finding']),
+			/* translators: %s: a site of the network, its domain and path, such as example.com/shop/ */
+			($offer['site'] ?? '') === '' ? '' : sprintf(esc_html__('on %s', 'ovos-codesafe'), self::offerText($offer['site'])),
+		], static fn(string $part): bool => $part !== '');
+		// what the request carried, by kind and by name alone: the kernel keeps no value
+		$carried = array_filter([
+			$offer['query'] ? esc_html__('with a query', 'ovos-codesafe') : '',
+			$offer['body'] ? esc_html__('with a form body', 'ovos-codesafe') : '',
+			/* translators: %s: the names of the request's fields the rule read, such as "query:action, body:content" */
+			$offer['matched'] === [] ? '' : sprintf(esc_html__('the rule read %s', 'ovos-codesafe'), self::offerText(implode(', ', $offer['matched']))),
+		], static fn(string $part): bool => $part !== '');
+		$html = '<div class="ovos-codesafe-shield-offer"><p>' . implode(' · ', $named) . '</p>'
+			/* translators: %s: the refused request's method and path, as the browser sent them */
+			. '<p>' . sprintf(esc_html__('Request, as the browser sent it: “%s”', 'ovos-codesafe'), '<bdi>' . self::offerText($offer['method'] . ' ' . self::cut($offer['path'])) . '</bdi>')
+			. ($carried === [] ? '' : ' · ' . implode(' · ', $carried)) . '</p>'
+			/* translators: %s: the path of the page the refused request was sent from, as the browser named it */
+			. ($offer['from'] === null ? '' : '<p>' . sprintf(esc_html__('Sent from, as the browser sent it: “%s”', 'ovos-codesafe'), '<bdi>' . self::offerText(self::cut($offer['from'])) . '</bdi>') . '</p>');
+		if($answer === false)
+		{
+			$stoppable = $held === '' ? ' ' . esc_html($network
+				? __('A network administrator can stop this block if it was your own work.', 'ovos-codesafe')
+				: __('An administrator of this site can stop this block if it was your own work.', 'ovos-codesafe')) : '';
+			
+			return $html . '<p>' . esc_html__('codesafe\'s Shield refused this request from your browser.', 'ovos-codesafe') . $stoppable . '</p></div>';
+		}
+		if($held !== '')
+		{
+			return $html . '<p>' . esc_html($held) . '</p></div>';
+		}
+		
+		return $html . '<p>' . esc_html($network
+				? __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on every site of this network for everyone, visitors who are not signed in included, and the rule only reports it. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe')
+				: __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on this site for everyone, visitors who are not signed in included, and the rule only reports it. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe'))
+			. '</p>'
+			. '<div>' . self::offerForm($offer, self::ACTION_DISMISS, __('Dismiss', 'ovos-codesafe'), 'button-primary')
+			. self::offerForm($offer, self::ACTION_STEP_BACK, $network ? __('Stop blocking this on every site', 'ovos-codesafe') : __('Stop blocking this here', 'ovos-codesafe'), 'button-secondary')
+			. '</div></div>';
+	}
+	
+	/**
+	 * Whom an offer was refused for, as its row names them: their display
+	 * name, their login and their roles, each isolated from the line's
+	 * direction; a session WordPress no longer knows as such
+	 *
+	 * @param array{user?: int, name?: string, login?: string, roles?: string} $offer
+	 */
+	protected static function named(
+		array $offer,
+	): string
+	{
+		if(($offer['user'] ?? 0) <= 0)
+		{
+			return esc_html__('a signed-in session WordPress no longer knows', 'ovos-codesafe');
+		}
+		$roles = (string)($offer['roles'] ?? '');
+		
+		return '<bdi>' . esc_html((string)($offer['name'] ?? '')) . '</bdi> (<bdi>' . esc_html((string)($offer['login'] ?? '')) . '</bdi>'
+			. ($roles === '' ? '' : ', ' . esc_html($roles)) . ')';
+	}
+	
+	/**
+	 * An offer's words as a row prints them: every character escaped, an
+	 * entity written into them shown as written, never read as one (unlike
+	 * esc_html(), which leaves an entity as it is)
+	 */
+	protected static function offerText(
+		string $text,
+	): string
+	{
+		return htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true);
+	}
+	
+	/** a text of the request cut after OFFER_PATH_SHOWN characters, with an ellipsis; one of exactly that many whole */
+	protected static function cut(
+		string $text,
+	): string
+	{
+		return strlen($text) > self::OFFER_PATH_SHOWN ? substr($text, 0, self::OFFER_PATH_SHOWN) . '…' : $text;
 	}
 	
 	/**
@@ -2281,7 +2807,8 @@ final class Adapter
 	): never
 	{
 		$user = function_exists('get_current_user_id') ? (int)get_current_user_id() : 0;
-		if($user > 0)
+		// `ignored`: a link anyone can make, which no one is told of
+		if($user > 0 && in_array($outcome, self::OFFER_OUTCOMES, true))
 		{
 			set_transient(self::OUTCOME . $user, $outcome, self::OUTCOME_LIFE);
 		}
@@ -2355,8 +2882,12 @@ final class Adapter
 	 * checked by check_admin_referer(), which ends any other request as
 	 * WordPress does), Sec-Fetch-Site same-origin, Sec-Fetch-Mode navigate.
 	 * The offer is the one of the session the form names by its key, as
-	 * Kernel::offers() lists it. Never throws, but for WordPress ending a
-	 * request whose nonce does not hold
+	 * Kernel::offers() lists it, and a step back holds only while the row
+	 * shows its button (offerStanding()). A request that is no such form at all —
+	 * no rule, decision or key, not a post to admin-post.php — is `ignored`
+	 * before its nonce is asked, and tells no one anything (answered()).
+	 * Never throws, but for WordPress ending a request whose nonce does not
+	 * hold
 	 *
 	 * @param array<string, mixed> $server unslashed
 	 * @param array<string, mixed> $post unslashed
@@ -2376,7 +2907,7 @@ final class Adapter
 		// the form's own fields, posted to admin-post.php: a link or a query names nothing, and no other door answers an offer
 		if($rule === null || $at === null || $key === null || ($server['REQUEST_METHOD'] ?? null) !== 'POST' || self::postedToAdmin() === false)
 		{
-			return 'refused';
+			return 'ignored';
 		}
 		check_admin_referer(self::offerNonce($action, $rule, $at, $key));
 		try
@@ -2384,7 +2915,7 @@ final class Adapter
 			$signedIn = function_exists('is_user_logged_in') && is_user_logged_in();
 			// the Fetch headers are a cheap extra, never the protection: a script on a page of the site sends them as a person's press
 			// does; what keeps it from answering is the capability, which only a user who could switch the plugin off holds
-			if(Prepend::offers() === false || ($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || ($server['HTTP_SEC_FETCH_MODE'] ?? null) !== 'navigate'
+			if(self::offersKept() === false || ($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || ($server['HTTP_SEC_FETCH_MODE'] ?? null) !== 'navigate'
 				|| self::cookieSession($signedIn) === false || $this->isEnabled() === false || self::tooOld() !== '' || self::mayAnswer() === false)
 			{
 				return 'refused';
@@ -2407,7 +2938,9 @@ final class Adapter
 			{
 				return $this->kernel()->dismiss($rule, key: $key) ? 'dismissed' : 'gone';
 			}
-			if(current_user_can($held['can']) !== true)
+			// the user whose refusal it is, their session and their capability, as the row asks them before it shows the button
+			$standing = self::offerStanding($held, self::sessions(time())[$key] ?? null, $this->pinned(), self::blogOf($held['path'], $server));
+			if($standing['held'] !== '' || current_user_can($held['can']) !== true)
 			{
 				return 'refused';
 			}
@@ -3333,7 +3866,7 @@ final class Adapter
 			// only a browser session WordPress proved by the login cookie may confirm a step back (Kernel::stepBack())
 			...(self::sessionReady() ? ['session' => ($caller['session'] ?? false) === true] : []),
 			// a refusal keeps an offer for that session, and only that session confirms it
-			...($who !== null && Prepend::offers() ? ['who' => $who] : []),
+			...($who !== null && self::offersKept() ? ['who' => $who] : []),
 			ip: $ip,
 			user: $caller['user'],
 			get: $get,

@@ -56,7 +56,7 @@ function wp_shim_reset(): void
 		'filters' => [],
 		// add_filter() and add_action() calls in order: [hook, callback, priority, accepted args] — recorded, never run
 		'hooked' => [],
-		// the accounts get_user_by() finds: login => [ID, email, capabilities]
+		// the accounts get_user_by() and get_userdata() find: login => [ID, email, capabilities], and optionally the display name and the roles
 		'users' => [],
 		// the ids is_super_admin() answers true for
 		'super_admins' => [],
@@ -137,6 +137,9 @@ class WP_User
 		public string $user_email = '',
 		/** the capabilities user_can() grants, by name */
 		public array $caps = [],
+		public string $display_name = '',
+		/** the user's roles on the site, by slug */
+		public array $roles = [],
 	)
 	{
 	}
@@ -147,23 +150,53 @@ function get_user_by(
 	string $value,
 ): WP_User|false
 {
-	foreach($GLOBALS['wp']['users'] as $login => [$id, $email, $caps])
+	foreach($GLOBALS['wp']['users'] as $login => $account)
 	{
-		if(($field === 'login' && $login === $value) || ($field === 'email' && $email === $value))
+		if(($field === 'login' && $login === $value) || ($field === 'email' && $account[1] === $value))
 		{
-			return new WP_User($id, $login, $email, $caps);
+			return wp_shim_user($login, $account);
 		}
 	}
 	
 	return false;
 }
 
+/** an account of the shim's users as WordPress builds it: [ID, email, capabilities], and where given the display name and the roles */
+function wp_shim_user(
+	string $login,
+	array $account,
+): WP_User
+{
+	return new WP_User($account[0], $login, $account[1], $account[2], $account[3] ?? $login, $account[4] ?? []);
+}
+
+/** the account of id $id, false for none */
+function get_userdata(
+	int $id,
+): WP_User|false
+{
+	foreach($GLOBALS['wp']['users'] as $login => $account)
+	{
+		if($account[0] === $id)
+		{
+			return wp_shim_user($login, $account);
+		}
+	}
+	
+	return false;
+}
+
+/** a user's capability, the user given as the account or its id; an id no account has holds none */
 function user_can(
-	WP_User $user,
+	WP_User|int $user,
 	string $capability,
 ): bool
 {
-	return in_array($capability, $user->caps, true);
+	$user = is_int($user) ? get_userdata($user) : $user;
+	// a site of the network may give the user other capabilities: blog_caps[site id][login]
+	$caps = $user === false ? [] : $GLOBALS['wp']['blog_caps'][$GLOBALS['wp']['blog_id'] ?? 1][$user->user_login] ?? $user->caps;
+	
+	return in_array($capability, $caps, true);
 }
 
 class WP_Role
@@ -390,6 +423,25 @@ function get_current_blog_id(): int
 	return $GLOBALS['wp']['blog_id'];
 }
 
+/** another site of the network as the current one, until restore_current_blog(): each switch noted */
+function switch_to_blog(
+	int $id,
+): bool
+{
+	$GLOBALS['wp']['switched'][] = $id;
+	$GLOBALS['wp']['blog_stack'][] = $GLOBALS['wp']['blog_id'];
+	$GLOBALS['wp']['blog_id'] = $id;
+	
+	return true;
+}
+
+function restore_current_blog(): bool
+{
+	$GLOBALS['wp']['blog_id'] = array_pop($GLOBALS['wp']['blog_stack']) ?? $GLOBALS['wp']['blog_id'];
+	
+	return true;
+}
+
 /** the network's site ids, cut to `number` as core cuts them (0 = every site) */
 function get_sites(
 	array $args = [],
@@ -505,6 +557,7 @@ function update_option(
 ): bool
 {
 	$GLOBALS['wp']['options'][$name] = $value;
+	$GLOBALS['wp']['writes'][$name] = ($GLOBALS['wp']['writes'][$name] ?? 0) + 1;
 	
 	return true;
 }

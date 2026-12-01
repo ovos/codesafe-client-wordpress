@@ -52,6 +52,7 @@ use function mkdir;
 use function parse_url;
 use function proc_close;
 use function proc_open;
+use function rename;
 use function rest_send_allow_header;
 use function rmdir;
 use function scandir;
@@ -820,6 +821,43 @@ class ShieldRoute extends Test
 			&& $read($answers['v1.0.1 own']) === self::sorted(['kernel' => 'older', 'module' => 'older', 'sealed' => false] + $blocked) && $judged($answers['v1.0.1 own'])
 			&& $read($answers['v1.0.2']) === self::sorted(['kernel' => 'older', 'module' => 'plugin', 'sealed' => true] + $blocked) && $judged($answers['v1.0.2'])
 			&& $read($answers['v1.0.3']) === self::sorted(['kernel' => 'older', 'module' => 'plugin', 'sealed' => true] + $blocked) && $judged($answers['v1.0.3']);
+	}
+	
+	/**
+	 * RULE: a request that loaded 1.0.3's must-use stage — its Prepend.php,
+	 * which requires its own kernel and module — before an update replaced
+	 * the plugin runs this version's classes beside it and does not die: the
+	 * plugin starts, telling that stage nothing it cannot hold, the settings
+	 * line reads, a request a rule refuses is answered 403, and a
+	 * deactivation at its shutdown still writes the early layers' consent off
+	 * and removes the must-use file. The release is taken from git; skipped
+	 * without it. Falsify: read a member 1.0.3's Prepend lacks without
+	 * asking — Prepend::ADAPTER at the start, the offers on the settings
+	 * line, the consent's lock or its wait on deactivation: the request dies,
+	 * or the layers stay on.
+	 */
+	public function aRequestThatLoadedTheReleasedPrependRunsThisVersionBesideIt(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-prepend-' . uniqid();
+		mkdir($dir . DIRECTORY_SEPARATOR . 'v1.0.3', 0700, true);
+		try
+		{
+			// the release's three files in one folder: its Prepend requires the other two beside it
+			foreach(['Prepend', 'Kernel', 'Wordpress'] as $name)
+			{
+				rename($this->released('v1.0.3', 'src/Shield/' . $name . '.php', $dir), $dir . DIRECTORY_SEPARATOR . 'v1.0.3' . DIRECTORY_SEPARATOR . $name . '.php');
+			}
+			$answer = $this->stage('released-prepend', $cgi, ['prepend' => $dir . DIRECTORY_SEPARATOR . 'v1.0.3'], $dir . DIRECTORY_SEPARATOR . 'stage');
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		
+		return is_array($answer) && $answer['told'] === false && $answer['synced'] === [true, true]
+			&& str_starts_with($answer['status'], '1 rule live, 1 of them set to BLOCK — ') && $answer['refused'] === '403' && $answer['off'] === false
+			&& $answer['mu'] === false;
 	}
 	
 	/**
