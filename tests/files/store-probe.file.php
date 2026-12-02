@@ -20,6 +20,7 @@ use function fstat;
 use function ftell;
 use function ftruncate;
 use function fwrite;
+use function getmypid;
 use function intdiv;
 use function is_dir;
 use function max;
@@ -32,9 +33,11 @@ use function stat;
 use function str_contains;
 use function strlen;
 use function substr;
+use function sys_get_temp_dir;
 use function unlink;
 
 use const DIRECTORY_SEPARATOR;
+use const LOCK_EX;
 use const LOCK_NB;
 use const LOCK_UN;
 
@@ -44,6 +47,9 @@ use const LOCK_UN;
  * every flock() fails with no one holding the lock, as on a network file
  * system that cannot lock, and the next $torn reads of a file find only its
  * first half, as a reader meets a file a writer is in the middle of. Where
+ * $busy names a file, a lock asked for on it fails as one another process
+ * holds fails (EWOULDBLOCK); $onOpen and $onLock run another process's
+ * work as a file is next opened, or its lock next asked for. Where
  * $throws names part of a file name, every open and stat of such a file
  * throws; $onRead runs another
  * process's work when a file is next opened to be read. Where $readOnly is
@@ -81,6 +87,18 @@ class StoreProbe
 	
 	/** @var array<string, callable(): void> run once when the real path given is next opened to be read: another process at work meanwhile */
 	public static array $onRead = [];
+	
+	/** @var array<string, callable(): void> run once when the real path given is next opened, in any mode */
+	public static array $onOpen = [];
+	
+	/** @var array<string, callable(): void> run once when a lock on the real path given is next asked for, before it is taken */
+	public static array $onLock = [];
+	
+	/** a file name whose lock reads as held by another process, as a writer at work holds it; '' for none */
+	public static string $busy = '';
+	
+	/** @var list<resource> a side file's handles: the one that holds its lock, and those refused it */
+	protected static array $sides = [];
 	
 	/** whether the directories here read as ones the web server cannot write, their files still its own */
 	public static bool $readOnly = false;
@@ -142,6 +160,12 @@ class StoreProbe
 		if(self::$throws !== '' && str_contains($this->real, self::$throws))
 		{
 			throw new RuntimeException('the store threw on ' . $path);
+		}
+		if(isset(self::$onOpen[$this->real]))
+		{
+			$meanwhile = self::$onOpen[$this->real];
+			unset(self::$onOpen[$this->real]);
+			$meanwhile();
 		}
 		if($reads)
 		{
@@ -268,10 +292,21 @@ class StoreProbe
 		int $operation,
 	): bool
 	{
-		if($operation !== 0 && ($operation & ~LOCK_NB) !== LOCK_UN)
+		$asks = $operation !== 0 && ($operation & ~LOCK_NB) !== LOCK_UN;
+		if($asks && isset(self::$onLock[$this->real]))
+		{
+			$meanwhile = self::$onLock[$this->real];
+			unset(self::$onLock[$this->real]);
+			$meanwhile();
+		}
+		if($asks)
 		{
 			$name = basename($this->real);
 			self::$asked[$name] = (self::$asked[$name] ?? 0) + 1;
+		}
+		if($asks && self::$busy !== '' && basename($this->real) === self::$busy)
+		{
+			return self::held();
 		}
 		if(self::$locks)
 		{
@@ -382,6 +417,49 @@ class StoreProbe
 		closedir($this->listing);
 		
 		return true;
+	}
+	
+	/**
+	 * False, with the error a lock another process holds leaves (EWOULDBLOCK),
+	 * which flock() reads to tell a held lock: a second handle on a side file
+	 * is refused the lock the first one holds, the last call before the answer
+	 */
+	protected static function held(): bool
+	{
+		// this process's own: another process holding it would hold up the first lock below
+		$side = self::side();
+		if(self::$sides === [])
+		{
+			$holder = fopen($side, 'c');
+			flock($holder, LOCK_EX);
+			self::$sides[] = $holder;
+		}
+		$asker = fopen($side, 'c');
+		self::$sides[] = $asker;
+		flock($asker, LOCK_EX | LOCK_NB);
+		
+		return false;
+	}
+	
+	/** the side file's handles closed, its lock let go first */
+	public static function release(): void
+	{
+		if(self::$sides !== [])
+		{
+			flock(self::$sides[0], LOCK_UN);
+		}
+		foreach(self::$sides as $handle)
+		{
+			fclose($handle);
+		}
+		self::$sides = [];
+		@unlink(self::side());
+	}
+	
+	/** the side file held() locks, this process's own */
+	protected static function side(): string
+	{
+		return sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-store-probe-held-' . getmypid() . '.lock';
 	}
 	
 	/** $what added to $events where that is a list */

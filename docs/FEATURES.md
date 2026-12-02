@@ -1008,38 +1008,41 @@ is read alone, and the settings line says so. Anywhere else — a direct hit on 
 plugin's PHP file, or WordPress's installer pages (`wp-admin/install.php`,
 `upgrade.php`, `setup-config.php`, `wp-activate.php`), which load no
 plugins — no adapter will ever run and the cookie's name proves nothing, so
-this layer judges the request whole, like any other. A refused request
-writes its reports into a file of its own beside the queue, one of 100
-slots (`shield-reports-00.php` to `shield-reports-99.php`) that only the
-request which makes it writes: it never waits for the queue's lock, never
-reads or rewrites what other requests queued, and no two requests share a
-file, so none loses or cuts another's reports. With every slot waiting for
-the plugin's next request a refusal's report is given up, and the hit counts
-keep every refusal. A refusal with nothing to report — a rate rule past its
+this layer judges the request whole, like any other. A request the layer
+refused or observed appends its reports, one line, to one of 16 slots beside
+the queue (`shield-reports-00.php` to `shield-reports-15.php`): `00` if no
+other request is writing or draining it at that moment, so a quiet site keeps
+one file, else the first free one on from a slot drawn at random, so refusals
+at once spread over the slots. It never waits for a lock and never reads what
+other requests queued, and no two requests write one slot at once, so none
+loses or cuts another's reports. A slot takes refusals up to 64 KB and
+observed requests up to half that, so a full queue gives the observes up
+first; with every slot full (about 1 MB: some 320 refusals of the largest
+kind, over 2,000 of a usual one) a report is given up, and the hit counts keep
+every refusal. A refusal with nothing to report — a rate rule past its
 window's first refusal, a blocked address — touches no file of the queue at
-all. A report the layer only observed is added to the queue under its lock,
-asked once and given up while another request holds it. Pages draining at
-once take the queue by rename under that lock and read the refusals' files
-with it, oldest first, removing them once handed on, so none is sent twice;
-one still being written is left for the next page. One page in five seconds
-drains at most, and every other page pays one stat: PHP's `rename()` and
-`unlink()` empty the realpath cache of the process or thread that runs them,
-and the page that drains resolves every path of the rest of its run again —
-on Windows about as long as the page itself. A refused request writes no
-file it must rename or remove, so the next page its thread serves keeps the
-cache too.
-Wherever queueing fails the refusal goes out all the same. A store that
-cannot lock at all (some network file systems) has its reports queued
-without the lock and without a wait; where the store's directory cannot be
-listed, a refusal's reports go onto the queue as an observe's, and past a
-held lock without it. A page finding the lock held drains nothing and waits
-for nothing. Where PHP cannot release the visitor
-before the reports are posted (mod_php, CGI), or APCu cannot keep what one
-post does not carry, a page drains one batch of 50 reports and leaves the
-rest to the next page. A file of the store that cannot be read costs a
-request at most four reads over 12 ms, once; a file that cannot be written
-whole (a full disk, a quota) is left as it was, never written half, and the
-settings page's Shield line says when the layers before WordPress cannot
+all. One page a second drains at most, and every other page pays one stat:
+under the queue's lock, asked once, it reads each slot under that slot's own
+lock and empties it in place before it hands the reports on, oldest first, so
+none is sent twice; a slot still being written is left for the next page, and
+a line a writer left cut is dropped. Neither a refused request nor a draining
+page renames or removes a file: PHP's `rename()` and `unlink()` empty the
+realpath cache of the process or thread that runs them, and the page that does
+it resolves every path of the rest of its run again — on Windows about as long
+as the page itself. The slots stay, emptied in place, until the plugin is
+deactivated, which removes the empty ones; a file of the queue that only a
+removal clears goes at the end of a WP-Cron run or a wp-admin page.
+Wherever queueing fails the refusal goes out all the same. A store that cannot
+lock at all (some network file systems) has its reports appended without the
+lock and without a wait; where the store's directory cannot be listed, the
+drain finds the slots by their names. A page finding the lock held drains
+nothing and waits for nothing. Where PHP cannot release the visitor before the
+reports are posted (mod_php, CGI), or APCu cannot keep what one post does not
+carry, a page drains one batch of 50 reports and leaves the rest to the next
+second's page: 50 reports a second keep up. A file of the store that cannot be
+read costs a request at most four reads over 12 ms, once; a file that cannot
+be written whole (a full disk, a quota) is left as it was, never written half,
+and the settings page's Shield line says when the layers before WordPress cannot
 read their consent file or no store directory can be written. Where the
 blocking box or detection is switched off and the consent file cannot take
 it, the plugin removes or empties the file, so those layers judge nothing

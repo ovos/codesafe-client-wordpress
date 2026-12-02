@@ -897,18 +897,41 @@ class Shield extends Test
 	}
 	
 	/**
-	 * RULE: a page drains the reports queued before WordPress once in
-	 * DRAIN_EVERY at most: of two pages a moment apart only the first hands
-	 * the queued refusal on, and the one queued after it waits for the next
-	 * interval. Through php-cgi. Falsify: drain without the interval — the
-	 * second page hands its refusal on, and empties its realpath cache
-	 * doing so.
+	 * RULE: a page drains the reports queued before WordPress once a second
+	 * at most (DRAIN_EVERY): of two pages in one second only the first hands
+	 * the queued refusal on, and the one queued after it waits for a later
+	 * page. Through php-cgi; run again where the clock's second turned
+	 * between the two pages. Falsify: drain without the interval — the
+	 * second page hands its refusal on.
 	 */
-	public function aPageDrainsTheQueueOnceInItsInterval(): bool
+	public function aPageDrainsTheQueueOnceASecondAtMost(): bool
 	{
-		$answer = json_decode($this->stage('drain-every', $this->cgiBinary()), true);
+		for($try = 0; $try < 3; $try++)
+		{
+			$answer = (array)json_decode($this->stage('drain-every', $this->cgiBinary()), true);
+			$oneSecond = ($answer['seconds'][0] ?? 0) === ($answer['seconds'][1] ?? 1);
+			if($oneSecond)
+			{
+				break;
+			}
+		}
 		
-		return Adapter::DRAIN_EVERY > 1 && $answer === ['handed' => [1, 1]];
+		return Adapter::DRAIN_EVERY === 1 && $oneSecond && ($answer['handed'] ?? null) === [1, 1];
+	}
+	
+	/**
+	 * RULE: the queue's files that only a removal clears go at the end of a
+	 * WP-Cron run or a wp-admin page, never at a page a visitor waits for
+	 * nor at an AJAX call: unlink() empties PHP's realpath cache. An earlier
+	 * build's empty slot, made again before each request. Through php-cgi.
+	 * Falsify: tidy at every request's end — the front page removes it;
+	 * take is_admin() alone — the AJAX call does.
+	 */
+	public function theQueueIsTidiedOnlyWhereNoVisitorWaits(): bool
+	{
+		$answer = json_decode($this->stage('tidy-where', $this->cgiBinary()), true);
+		
+		return $answer === ['kept' => [true, true, false, false]];
 	}
 	
 	/**

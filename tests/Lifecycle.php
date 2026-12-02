@@ -34,12 +34,14 @@ use function in_array;
 use function is_dir;
 use function is_file;
 use function json_decode;
+use function json_encode;
 use function mkdir;
 use function preg_match_all;
 use function rmdir;
 use function scandir;
 use function serialize;
 use function sort;
+use function sprintf;
 use function str_contains;
 use function str_replace;
 use function strlen;
@@ -517,6 +519,36 @@ class Lifecycle extends Test
 		
 		return $seen === ['saved' => [false, false, false], 'listed' => [true, true, true], 'no-row' => [false, false, false],
 			'failed' => [false, false, false], 'no-database' => [false, false, false]];
+	}
+	
+	/**
+	 * RULE: the end of the deactivating request removes every slot of the
+	 * report queue that holds no record, whatever its age, and every one an
+	 * earlier build left past the fixed set, so a version rolled back to
+	 * finds none of them; a slot that holds a record stays and the queue
+	 * file is marked, so the next version's drain hands it on. Falsify:
+	 * leave the tidy out — the empty slots stay; take every slot — the
+	 * record is lost.
+	 */
+	public function theEndOfTheDeactivatingRequestRemovesTheEmptySlots(): bool
+	{
+		$slot = fn(int $number): string => $this->dir . DIRECTORY_SEPARATOR . sprintf('%s%02d.php', Prepend::QUEUE_PART, $number);
+		file_put_contents($slot(0), Prepend::GUARD);
+		file_put_contents($slot(1), Prepend::GUARD . "\n" . json_encode([['kind' => 'shield_block', 'message' => 'kept', 'extra' => [], 'context' => [],
+			'at' => time() - 1]]));
+		file_put_contents($slot(20), Prepend::GUARD);
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$atEnd = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'shutdown'))[0][1];
+		// no database to ask: the deactivation counts as done
+		$GLOBALS['wpdb'] = null;
+		$atEnd();
+		$handed = [];
+		Prepend::drain($this->dir, static function(string $kind, string $message) use (&$handed): void
+		{
+			$handed[] = $message;
+		});
+		
+		return is_file($slot(0)) === false && is_file($slot(20)) === false && $handed === ['kept'];
 	}
 	
 	/**

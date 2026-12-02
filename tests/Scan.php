@@ -283,8 +283,8 @@ class Scan extends Test
 	 * files and the mu-plugin are silent and counted verified. One byte appended to the stub or the mu-plugin is
 	 * URGENT (both run on every request), a data file without its guard is
 	 * HIGH, a stranger in the store stays content_php HIGH; a write's temp
-	 * file, a drainer's claim and a refusal's own queue file
-	 * (Prepend::QUEUE_PART_PATTERN) are data files, a temp file named after
+	 * file, a drainer's claim and a slot of the report queue, records and
+	 * all (Prepend::QUEUE_PART_PATTERN), are data files, a temp file named after
 	 * anything else, or a name the pattern does not match, a stranger.
 	 * Falsify: know the
 	 * stub by one name only (the other reads as a stranger); judge the
@@ -326,7 +326,7 @@ class Scan extends Test
 		$this->write($temp, (string)file_get_contents($moved['store'] . '/' . Prepend::CONSENT));
 		$this->write($moved['store'] . '/' . Prepend::QUEUE_CLAIM, Prepend::GUARD . '[]');
 		$part = Prepend::QUEUE_PART . '42.php';
-		$this->write($moved['store'] . '/' . $part, Prepend::GUARD . '[]');
+		$this->write($moved['store'] . '/' . $part, Prepend::GUARD . "\n[]\n[]");
 		$this->write($moved['store'] . '/' . $part . '.0123456789abcdef.tmp.php', Prepend::GUARD . '[]');
 		
 		$relocated = $this->walk($moved);

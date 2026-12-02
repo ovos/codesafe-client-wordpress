@@ -17,7 +17,7 @@ use WP_Session_Tokens;
 
 use function add_action;
 use function array_filter;
-use function array_flip;
+use function array_is_list;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
@@ -26,7 +26,6 @@ use function array_replace;
 use function array_reverse;
 use function array_shift;
 use function array_slice;
-use function array_splice;
 use function array_unique;
 use function array_values;
 use function basename;
@@ -49,6 +48,8 @@ use function filemtime;
 use function filesize;
 use function flock;
 use function fopen;
+use function fseek;
+use function fstat;
 use function fsync;
 use function ftruncate;
 use function function_exists;
@@ -68,6 +69,7 @@ use function implode;
 use function in_array;
 use function inet_pton;
 use function ini_get;
+use function intdiv;
 use function interface_exists;
 use function is_array;
 use function is_dir;
@@ -94,6 +96,7 @@ use function preg_replace;
 use function preg_replace_callback;
 use function random_bytes;
 use function random_int;
+use function range;
 use function rawurldecode;
 use function rawurlencode;
 use function readdir;
@@ -111,6 +114,7 @@ use function str_ireplace;
 use function str_replace;
 use function str_starts_with;
 use function strcspn;
+use function stream_get_contents;
 use function stream_get_meta_data;
 use function strlen;
 use function strpos;
@@ -138,6 +142,7 @@ use const LOCK_UN;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
 use const PHP_SAPI;
+use const SEEK_END;
 use const SORT_STRING;
 
 // the kernel is one vendored multi-class file; a plain class binds at compile
@@ -299,8 +304,18 @@ final class Prepend
 	/** how long each of a deactivation's writes waits for that lock, ms: the off switch is the write that must not be lost */
 	public const CONSENT_OFF_WAIT_MS = 2000;
 	
-	/** the blocks this layer refused before the plugin could report them */
+	/**
+	 * The queue file: the drain's sign that reports wait in the slots
+	 * (QUEUE_IDLE, QUEUE_WAITING), and where 1.0.3 queued its reports as a
+	 * list, which the drain still reads
+	 */
 	public const QUEUE = 'shield-reports.php';
+	
+	/** the queue file with nothing waiting: an empty list, as 1.0.3 reads it */
+	public const QUEUE_IDLE = self::GUARD . '[]';
+	
+	/** the queue file while a slot holds reports: still an empty list to 1.0.3, one byte longer than QUEUE_IDLE */
+	public const QUEUE_WAITING = self::GUARD . "[]\n";
 	
 	/** the names before 1.0.3 — plain JSON, served wherever .htaccess is not read — and what each became */
 	public const LEGACY_FILES = [
@@ -310,10 +325,7 @@ final class Prepend
 		'entries-seen.json' => self::SEEN,
 	];
 	
-	/** at most this many queued reports — a flood is counted by the hits, not narrated */
-	public const QUEUE_MAX = 100;
-	
-	/** the file queue() and drain() hold an exclusive lock on around their read and write of the queue; empty */
+	/** the file the drain and tidyQueue() hold an exclusive lock on, asked once; empty, its time the last drain's */
 	public const QUEUE_LOCK = 'shield-reports.lock';
 	
 	/** the file record() and forget() hold an exclusive lock on around their read and write of the seen list; empty */
@@ -322,21 +334,28 @@ final class Prepend
 	/** how long a record waits for the seen list's lock, ms, once a request: past it the record is written without it */
 	public const SEEN_WAIT_MS = 50;
 	
-	/** the queue a drainer took by rename, read and removed while it holds the lock */
+	/** the queue an earlier build's drainer took by rename: tidyQueue() carries what it holds into a slot */
 	public const QUEUE_CLAIM = 'shield-reports-claimed.php';
 	
 	/**
-	 * A refusal's reports, in a file of their own beside the queue until the
-	 * next drain takes them (enqueuePart()): the prefix, then one of
-	 * QUEUE_MAX slots, 00 to 99
+	 * The slots requests append their reports to (appended()): the prefix,
+	 * then 00 to QUEUE_SLOTS - 1. An earlier build wrote up to 99, which the
+	 * drain still reads
 	 */
 	public const QUEUE_PART = 'shield-reports-';
 	
-	/** the name of a file enqueuePart() writes */
+	/** the name of a slot, this build's or an earlier one's */
 	public const QUEUE_PART_PATTERN = '~^shield-reports-[0-9]{2}\.php$~';
 	
-	/** how many slots a refusal tries, the first drawn without a list, before its reports are given up */
-	protected const PART_TRIES = 3;
+	/** how many slots requests append to: one request's write never keeps another waiting, and a drain opens few files */
+	public const QUEUE_SLOTS = 16;
+	
+	/**
+	 * A slot takes a refusal's record while it holds fewer bytes than this,
+	 * an observe's while it holds fewer than half: past that a report is
+	 * given up, the observes first, and the hits still count every refusal
+	 */
+	public const SLOT_MAX = 65536;
 	
 	/**
 	 * A file write() renames over its target: the target's name, 16 hex and
@@ -2639,22 +2658,19 @@ final class Prepend
 			@unlink($path);
 			$moved++;
 		}
-		// the refusals' own reports (enqueuePart()) with the queue, and the queue file the drain looks for beside them
-		$parts = $to === $from ? [] : (self::parts($from) ?? []);
-		foreach($parts as $path)
+		// each slot's records carried along as one record into the new store's slots, and its queue file marked
+		$carried = false;
+		foreach($to === $from ? [] : (self::parts($from) ?? []) as $path)
 		{
-			$data = self::read($path);
-			$target = $to . DIRECTORY_SEPARATOR . basename($path);
-			if(is_array($data) && is_file($target) === false)
-			{
-				self::write($target, $data);
-			}
+			$entries = self::takenSlot($path, 0)['entries'];
+			$json = $entries === [] ? false : json_encode($entries, JSON_INVALID_UTF8_SUBSTITUTE);
+			$carried = (is_string($json) && self::appended($to, $json, PHP_INT_MAX)) || $carried;
 			@unlink($path);
 			$moved++;
 		}
-		if($parts !== [] && is_file($to . DIRECTORY_SEPARATOR . self::QUEUE) === false)
+		if($carried)
 		{
-			self::writeWhole($to . DIRECTORY_SEPARATOR . self::QUEUE, self::GUARD . '[]', false);
+			self::mark($to);
 		}
 		$rules = self::rules($to);
 		$old = self::listed($from . DIRECTORY_SEPARATOR . 'shield*.json');
@@ -3460,15 +3476,13 @@ final class Prepend
 	
 	/**
 	 * A report, kept for the plugin's next request — the layer has no
-	 * Sender. A refusal's report ($refusal) goes into a file of its own
-	 * (enqueuePart()): no lock, no wait, nothing another request queued read
-	 * or written again, QUEUE_MAX such files at most. An observe's is read,
-	 * added to and written under the queue's lock (lockedQueue()), asked
-	 * once: while another holds it the report is given up. The queue file is
-	 * capped: past QUEUE_MAX the oldest report that is no block goes, a block
-	 * only when the queue holds nothing else — codesafe's alarm reads the
-	 * blocks, a request may queue several observes, and the hits keep the
-	 * count of every one. Never throws
+	 * Sender: appended as a record to one of the queue's slots (appended()),
+	 * with no wait for a lock, no read of what others queued and no file
+	 * renamed or removed. A refusal's ($refusal) fills a slot up to
+	 * SLOT_MAX, an observe's up to half, so a full queue gives the observes
+	 * up first: codesafe's alarm reads the blocks, a request may queue
+	 * several observes, and the hits keep the count of every one. Never
+	 * throws
 	 *
 	 * @param array{0: string, 1: string, 2: array} $report
 	 * @param array<string, int|string> $context the request's facts (contextOf())
@@ -3553,11 +3567,9 @@ final class Prepend
 	}
 	
 	/**
-	 * $entries queued: a refusal's in a file of its own (enqueuePart()), an
-	 * observe's onto the queue under its lock, asked once and given up while
-	 * another holds it. A store whose directory cannot be listed takes a
-	 * refusal's onto the queue as an observe's, and past a held lock without
-	 * it, as on a store that cannot lock
+	 * $entries queued: appended as one record to a slot (appended()), a
+	 * refusal's up to SLOT_MAX, an observe's up to half, and the queue file
+	 * marked once the record is there (mark())
 	 *
 	 * @param list<array<string, mixed>> $entries
 	 */
@@ -3567,121 +3579,185 @@ final class Prepend
 		bool $refusal,
 	): void
 	{
-		if($refusal && self::enqueuePart($dir, $entries) !== null)
+		// a request's bytes that are no valid UTF-8 (a User-Agent, a Referer) read as U+FFFD
+		$json = json_encode($entries, JSON_INVALID_UTF8_SUBSTITUTE);
+		// after the record, never before: a drain clears the mark before it reads the slots (drain())
+		if(is_string($json) && self::appended($dir, $json, $refusal ? self::SLOT_MAX : intdiv(self::SLOT_MAX, 2)))
 		{
-			return;
-		}
-		$write = static fn(): bool => self::writeQueue($dir, [...self::queued($dir . DIRECTORY_SEPARATOR . self::QUEUE), ...$entries]);
-		// asked once, never waited for: a refusal answers at once, and a page's shutdown keeps no visitor waiting
-		if(self::lockedQueue($dir, $write, 0) === null && $refusal)
-		{
-			// a holder that does not let go (a frozen process) never costs a refusal its report
-			$write();
+			self::mark($dir);
 		}
 	}
 	
 	/**
-	 * A refusal's $entries in a file of their own, one of QUEUE_MAX slots
-	 * (QUEUE_PART_PATTERN) this request alone makes ('xb') and writes: a
-	 * refusal never waits for a lock, never reads or writes again what
-	 * others queued, and no two writers share a file, so none loses or cuts
-	 * another's reports. The directory is listed only where the slot drawn
-	 * first was taken. With every slot taken, or PART_TRIES taken one after
-	 * another, the reports are given up: a flood keeps QUEUE_MAX reports at
-	 * most between two drains, and the hits count every refusal. The queue
-	 * file is the drain's sign that reports wait: made empty, never over one
-	 * that is there, once the part is written. Whether the part was written;
-	 * null where the drawn slot was taken and the directory cannot be
-	 * listed, and the caller queues the old way
-	 *
-	 * @param list<array<string, mixed>> $entries
+	 * $json, one request's entries, appended as a record ("\n" and the JSON)
+	 * to the first slot that this request locks without waiting, that still
+	 * has its name (tidyQueue() may have removed it since it was opened) and
+	 * that holds fewer than $cap bytes: slot 00 first, so a quiet site keeps
+	 * one file, then the others from one drawn at random, so refusals at once
+	 * spread over them instead of each trying the slots the others hold. A
+	 * slot that is new, or cut inside its GUARD, starts with the GUARD.
+	 * Nothing another request queued is read, nothing waited for, renamed or
+	 * removed: PHP's unlink() and rename() empty the realpath cache of the
+	 * process or thread that runs them, and the next request it serves
+	 * resolves every path again. A write cut short is cut back off, so no
+	 * partial record stays. False where every slot is full, busy or cannot
+	 * be written: the report is given up
 	 */
-	protected static function enqueuePart(
+	protected static function appended(
 		string $dir,
-		array $entries,
-	): ?bool
+		string $json,
+		int $cap,
+	): bool
 	{
-		// a request's bytes that are no valid UTF-8 (a User-Agent, a Referer) read as U+FFFD, as write() writes them
-		$json = json_encode($entries, JSON_INVALID_UTF8_SUBSTITUTE);
-		if(is_string($json) === false)
+		$from = self::drawn(self::QUEUE_SLOTS - 1);
+		for($try = 0; $try < self::QUEUE_SLOTS; $try++)
 		{
-			return false;
-		}
-		$body = self::GUARD . $json;
-		// a slot drawn at random first: where few reports wait it is free, and no list is read
-		$first = sprintf('%s%02d.php', self::QUEUE_PART, self::drawn(self::QUEUE_MAX));
-		$written = self::writePart($dir . DIRECTORY_SEPARATOR . $first, $body);
-		if($written === null)
-		{
-			$waiting = self::parts($dir);
-			if($waiting === null)
+			// 00, then 01 to the last from the one drawn, round
+			$slot = $try === 0 ? 0 : 1 + ($from + $try - 1) % (self::QUEUE_SLOTS - 1);
+			// appending: on a store that cannot lock, two writers never write over each other
+			$handle = @fopen(self::slotPath($dir, $slot), 'ab');
+			if($handle === false)
 			{
-				return null;
+				continue;
 			}
-			$taken = array_flip([$first, ...array_map(basename(...), $waiting)]);
-			$free = [];
-			for($slot = 0; $slot < self::QUEUE_MAX; $slot++)
+			$locked = null;
+			try
 			{
-				$name = sprintf('%s%02d.php', self::QUEUE_PART, $slot);
-				if(isset($taken[$name]) === false)
+				$locked = self::lockedNow($handle);
+				$stat = $locked === null ? false : @fstat($handle);
+				// another request writes or drains it, it was removed since it was opened (tidyQueue()), or it is full: the next
+				if(is_array($stat) === false || (int)$stat['nlink'] === 0 || (int)$stat['size'] >= $cap)
 				{
-					$free[] = $name;
+					continue;
 				}
+				$size = (int)$stat['size'];
+				$record = "\n" . $json;
+				if($size < strlen(self::GUARD))
+				{
+					// new, or cut inside its GUARD by a writer that died: the GUARD first, so the file prints nothing
+					$size = 0;
+					$record = self::GUARD . $record;
+					if(@ftruncate($handle, 0) === false)
+					{
+						continue;
+					}
+				}
+				if(@fwrite($handle, $record) === strlen($record) && @fflush($handle))
+				{
+					return true;
+				}
+				// a full disk: the part that went in goes again, never a partial record left for the drain
+				@ftruncate($handle, $size);
+				
+				return false;
 			}
-			// a slot another refusal took since the list is never opened: another free one is tried, a few at most
-			for($try = 1; $written === null && $free !== [] && $try < self::PART_TRIES; $try++)
+			finally
 			{
-				$name = array_splice($free, self::drawn(count($free)), 1)[0];
-				$written = self::writePart($dir . DIRECTORY_SEPARATOR . $name, $body);
+				self::released($handle, $locked === true);
 			}
-		}
-		if($written !== true)
-		{
-			return false;
-		}
-		// after the part, never before: a drain that took the queue file before this line lists the part, or finds the file made here
-		$queue = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
-		if(is_file($queue) === false)
-		{
-			self::writeWhole($queue, self::GUARD . '[]', false);
 		}
 		
-		return true;
+		return false;
 	}
 	
 	/**
-	 * $body into a new file at $path that this request alone makes: null
-	 * where the name is there already (another refusal's) or cannot be
-	 * made; false where the bytes did not all go in, the cut file removed.
-	 * A drain that meets the file before it is whole leaves it (drain())
+	 * The queue file set to QUEUE_WAITING in place where it says nothing
+	 * waits (QUEUE_IDLE, not there yet, or cut short), after a record went
+	 * into a slot; one that says reports wait already costs one stat, no
+	 * lock and no write. While another request holds its lock it is left
+	 * as it is: a drain holds it to clear it before it reads the slots, so it
+	 * reads this record too, and a writer holds it to mark it. Anything
+	 * longer is an earlier version's queue, which says already that reports
+	 * wait. Never throws
 	 */
-	protected static function writePart(
-		string $path,
-		string $body,
-	): ?bool
+	protected static function mark(
+		string $dir,
+	): void
 	{
-		$handle = @fopen($path, 'xb');
-		if($handle === false)
-		{
-			return null;
-		}
 		try
 		{
-			$whole = @fwrite($handle, $body) === strlen($body) && @fflush($handle);
+			$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
+			// the size on disk: a drain sets the file idle before it reads the slots, so the record written before this stat is
+			// read by that drain; clearstatcache() without a path keeps the realpath cache
+			clearstatcache();
+			$size = @filesize($path);
+			if(is_int($size) && $size > strlen(self::QUEUE_IDLE))
+			{
+				return;
+			}
+			$handle = @fopen($path, 'cb');
+			if($handle === false)
+			{
+				return;
+			}
+			$locked = null;
+			try
+			{
+				$locked = self::lockedNow($handle);
+				$stat = $locked === null ? false : @fstat($handle);
+				if(is_array($stat) && (int)$stat['size'] <= strlen(self::QUEUE_IDLE))
+				{
+					// at the start, where 'cb' opens: QUEUE_IDLE's bytes, then the one byte that marks it
+					@fwrite($handle, self::QUEUE_WAITING);
+					@fflush($handle);
+				}
+			}
+			finally
+			{
+				self::released($handle, $locked === true);
+			}
 		}
-		finally
+		catch(Throwable)
 		{
-			self::close($handle);
+			// the records wait for the next writer's mark, or tidyQueue()'s
 		}
-		if($whole === false)
-		{
-			self::unlinked($path);
-		}
-		
-		return $whole;
 	}
 	
-	/** one of $count at random, so refusals listing at once try different slots; the first where no random number can be had */
+	/**
+	 * $handle's exclusive lock, asked once: true when taken; null while
+	 * another holds it; false where this store cannot lock (no flock(), or
+	 * one that fails with nobody holding it, as on some network file
+	 * systems), and the caller goes on without
+	 *
+	 * @param resource $handle
+	 */
+	protected static function lockedNow(
+		mixed $handle,
+	): ?bool
+	{
+		if(function_exists('flock') === false)
+		{
+			return false;
+		}
+		if(@flock($handle, LOCK_EX | LOCK_NB, $held))
+		{
+			return true;
+		}
+		
+		return $held === 1 ? null : false;
+	}
+	
+	/** a handle's lock let go where this request took it ($locked), then the handle closed; never throws */
+	protected static function released(
+		mixed $handle,
+		bool $locked,
+	): void
+	{
+		try
+		{
+			if($locked && function_exists('flock'))
+			{
+				@flock($handle, LOCK_UN);
+			}
+		}
+		catch(Throwable)
+		{
+			// closed below all the same
+		}
+		self::close($handle);
+	}
+	
+	/** one of $count at random; the first where no random number can be had */
 	protected static function drawn(
 		int $count,
 	): int
@@ -3696,15 +3772,23 @@ final class Prepend
 		}
 	}
 	
+	/** the path of slot $slot (QUEUE_PART) in $dir */
+	protected static function slotPath(
+		string $dir,
+		int $slot,
+	): string
+	{
+		return sprintf('%s%s%s%02d.php', $dir, DIRECTORY_SEPARATOR, self::QUEUE_PART, $slot);
+	}
+	
 	/**
-	 * The paths of the parts enqueuePart() wrote in $dir that wait for a
-	 * drain, by slot, $max at most; null where the directory cannot be read
+	 * The paths of the queue's slots in $dir (QUEUE_PART_PATTERN), by name;
+	 * null where the directory cannot be read
 	 *
 	 * @return ?list<string>
 	 */
 	protected static function parts(
 		string $dir,
-		int $max = PHP_INT_MAX,
 	): ?array
 	{
 		try
@@ -3717,7 +3801,7 @@ final class Prepend
 			$found = [];
 			try
 			{
-				while(count($found) < $max && is_string($name = readdir($handle)))
+				while(is_string($name = readdir($handle)))
 				{
 					if(preg_match(self::QUEUE_PART_PATTERN, $name) === 1)
 					{
@@ -3753,21 +3837,6 @@ final class Prepend
 		return is_array($queued) ? array_values(array_filter($queued, 'is_array')) : [];
 	}
 	
-	/** the queue written, capped at QUEUE_MAX as queue() caps it (evicted()); with no entry left the file goes */
-	protected static function writeQueue(
-		string $dir,
-		array $queued,
-	): bool
-	{
-		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
-		while(count($queued) > self::QUEUE_MAX)
-		{
-			array_splice($queued, self::evicted($queued), 1);
-		}
-		
-		return $queued === [] ? @unlink($path) || is_file($path) === false : self::write($path, $queued);
-	}
-	
 	/**
 	 * $work run under the exclusive lock on the lock file $name in $dir, its
 	 * answer: the queue's QUEUE_LOCK, unless another is named, as the
@@ -3775,8 +3844,8 @@ final class Prepend
 	 * held the lock past $waitMs (0: asked once): the caller goes on
 	 * without. Where the store cannot lock at all (the lock file cannot be
 	 * opened, or flock() fails with no one holding it, as on some network
-	 * file systems) $work runs without the lock, at once. Every queue() and
-	 * drain() of this version reads and writes the queue only in here
+	 * file systems) $work runs without the lock, at once: the drain and
+	 * tidyQueue() run in here
 	 *
 	 * @template T
 	 * @param callable(): T $work
@@ -3970,28 +4039,6 @@ final class Prepend
 		{
 			return 'shield-' . substr(md5(uniqid('', true) . microtime()), 0, 24) . '.json';
 		}
-	}
-	
-	/**
-	 * The report a full queue gives up: the oldest that is no block, the one
-	 * just added among them, else the oldest block
-	 *
-	 * @param list<array<string, mixed>> $queued
-	 */
-	protected static function evicted(
-		array $queued,
-	): int
-	{
-		foreach($queued as $at => $entry)
-		{
-			// the kind restated, as the guard's: this runs where the kernel did not load
-			if(($entry['kind'] ?? '') !== self::GUARD_KINDS['block'])
-			{
-				return $at;
-			}
-		}
-		
-		return 0;
 	}
 	
 	/**
@@ -4206,22 +4253,24 @@ final class Prepend
 	
 	/**
 	 * The plugin's half: the queued reports through the Sender, the oldest
-	 * first — all of them, or $limit where it is above 0, the rest left
-	 * queued in their order for the next drain. Returns how many were handed
-	 * on. The report's fourth argument is the refused request's own facts
-	 * (contextOf()) — the Sender's row for a report it sends from a later
-	 * request must not wear that request's. Under the queue's lock the queue
-	 * is taken by rename (QUEUE_CLAIM), read and removed, and the refusals'
-	 * own files (enqueuePart()) read with it and removed once handed on, so
-	 * pages draining at once never hand a report on twice; where another
-	 * request holds the lock nothing is drained this time, nothing lost, and
-	 * the page waits for nothing. Where $every is above 0, a drain that took
-	 * the lock less than $every seconds ago (the lock file's time, which
-	 * each such drain sets) leaves the reports for a later page, after one
-	 * stat: a drain renames and removes files, and PHP's rename() and
-	 * unlink() empty the realpath cache of the process or thread running
-	 * them, so the request that drains resolves every path of the rest of
-	 * its run again; every other page pays the stat alone
+	 * first — all of them, or about $limit where it is above 0: the slot
+	 * that reaches it keeps its records past it, the slots after it are not
+	 * opened, and the queue file is marked for the next drain. Returns how
+	 * many were handed on. The report's fourth argument is the refused
+	 * request's own facts (contextOf()) — the Sender's row for a report it
+	 * sends from a later request must not wear that request's. A request
+	 * with nothing to drain pays one stat, the queue file's size. Under the
+	 * queue's lock, asked once (another drain holds it: nothing is drained
+	 * this time, nothing lost, nothing waited for), the queue file is read
+	 * and set to QUEUE_IDLE in place, then each slot is read and emptied in
+	 * place under its own lock, so no record is handed on twice; a slot
+	 * another request holds is left, and its writer marks the queue file
+	 * after. Records leave their slot before they are handed on, so a drain
+	 * that dies between loses them and never sends them twice; a record a
+	 * writer left cut is dropped. Nothing is renamed or removed, so the page
+	 * that drains keeps PHP's realpath cache. Where $every is above 0, a
+	 * drain that took the lock less than $every seconds ago (the lock file's
+	 * time, which each drain sets) leaves the reports for a later page
 	 *
 	 * @param callable(string $kind, string $message, array $extra, array $context): mixed $report
 	 */
@@ -4233,69 +4282,49 @@ final class Prepend
 	): int
 	{
 		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
-		$claim = $dir . DIRECTORY_SEPARATOR . self::QUEUE_CLAIM;
-		// the request with nothing to drain pays two stats, never the lock: a claim a drainer left counts too, and a refusal's
-		// own file makes the queue file where there is none (enqueuePart())
-		if(is_file($path) === false && is_file($claim) === false)
+		// the size on disk, never one this process noted before; clearstatcache() without a path keeps the realpath cache
+		clearstatcache();
+		$size = @filesize($path);
+		if($size === false || $size === strlen(self::QUEUE_IDLE))
 		{
 			return 0;
 		}
 		$lock = $dir . DIRECTORY_SEPARATOR . self::QUEUE_LOCK;
-		// drained within $every seconds: the reports wait, and this request's realpath cache stays
 		if($every > 0 && (int)@filemtime($lock) > time() - $every)
 		{
 			return 0;
 		}
 		$handed = 0;
-		self::lockedQueue($dir, static function() use ($dir, $path, $claim, $limit, $report, $lock, &$handed): bool
+		self::lockedQueue($dir, static function() use ($dir, $path, $limit, $report, $lock, &$handed): bool
 		{
-			// this drain's time, which the next one's $every counts from; touch() keeps the realpath cache
+			// this drain's time, which the next one's $every counts from
 			@touch($lock);
-			// a claim a drainer left behind, dying between its rename and its last step: the oldest reports, read whatever it holds
-			$queued = self::attempt(static fn(): array => self::queued($claim)) ?? [];
-			$inPlace = false;
-			if(is_file($path))
+			// the queue file first, the slots after: a record written once this has cleared it marks it again (enqueue())
+			$queued = self::takenQueue($path);
+			$left = false;
+			// a directory that cannot be listed still holds this build's slots
+			$slots = self::parts($dir) ?? array_map(static fn(int $slot): string => self::slotPath($dir, $slot), range(0, self::QUEUE_SLOTS - 1));
+			foreach($slots as $slot)
 			{
-				if(self::moved($path, $claim))
+				if($limit > 0 && count($queued) >= $limit)
 				{
-					$queued = [...$queued, ...self::queued($claim)];
+					$left = true;
+					
+					break;
 				}
-				else
-				{
-					// Windows refuses the rename while another process holds the file open: read and emptied in place, under the same lock
-					$queued = [...$queued, ...self::queued($path)];
-					$inPlace = true;
-				}
+				$taken = self::takenSlot($slot, $limit > 0 ? $limit - count($queued) : 0);
+				$queued = [...$queued, ...$taken['entries']];
+				$left = $left || $taken['left'];
 			}
-			// the refusals' own files, read after the queue was taken: one written later finds no queue file and makes one
-			$parts = [];
-			foreach(self::parts($dir) ?? [] as $part)
+			if($left)
 			{
-				$read = self::attempt(static fn(): mixed => self::read($part));
-				// one that does not read and is young may be one a refusal is still writing (writePart()): left for the next drain
-				if(is_array($read) || (int)@filemtime($part) < time() - self::TEMP_AGE)
-				{
-					$parts[] = $part;
-					$queued = [...$queued, ...(is_array($read) ? array_values(array_filter($read, 'is_array')) : [])];
-				}
+				self::mark($dir);
 			}
 			// the oldest first, wherever each was kept; a sort that keeps the order of equals
 			usort($queued, static fn(array $one, array $two): int => self::queuedAt($one) <=> self::queuedAt($two));
-			$rest = $limit > 0 && count($queued) > $limit ? array_slice($queued, $limit) : [];
-			$queued = $rest === [] ? $queued : array_slice($queued, 0, $limit);
-			// the rest goes back first, behind what an older copy of this file, which takes no lock, queued meanwhile;
-			// where it cannot, every report is handed on now rather than lost with the claim
-			if($inPlace || $rest !== [])
-			{
-				$back = $inPlace ? $rest : [...$rest, ...self::queued($path)];
-				if(self::writeQueue($dir, $back) === false)
-				{
-					$queued = [...$queued, ...$rest];
-				}
-			}
 			foreach($queued as $entry)
 			{
-				if(is_array($entry) && is_string($entry['kind'] ?? null) && is_string($entry['message'] ?? null))
+				if(is_string($entry['kind'] ?? null) && is_string($entry['message'] ?? null))
 				{
 					$extra = is_array($entry['extra'] ?? null) ? $entry['extra'] : [];
 					$extra['layer'] = 'prepend';
@@ -4303,22 +4332,252 @@ final class Prepend
 					$handed++;
 				}
 			}
-			// handed on first, then removed, an unusable claim too
-			self::unlinked($claim);
-			foreach($parts as $part)
-			{
-				self::unlinked($part);
-			}
-			// a part written after the list above, or one left young and cut, keeps the queue file: the drain's sign that reports wait
-			if((self::parts($dir, 1) ?? []) !== [] && is_file($path) === false)
-			{
-				self::writeWhole($path, self::GUARD . '[]', false);
-			}
 			
 			return true;
 		}, 0);
 		
 		return $handed;
+	}
+	
+	/**
+	 * What the queue file holds — an earlier version's queued entries, or
+	 * none — taken under its lock, asked once, and the file set to
+	 * QUEUE_IDLE in place. While another request holds the lock, or where
+	 * the file cannot be set, nothing is taken and the file stays as it is:
+	 * 1.0.3 writes its queue under the same lock
+	 *
+	 * @return list<array<string, mixed>>
+	 */
+	protected static function takenQueue(
+		string $path,
+	): array
+	{
+		try
+		{
+			$handle = @fopen($path, 'r+b');
+			if($handle === false)
+			{
+				return [];
+			}
+			$locked = null;
+			try
+			{
+				$locked = self::lockedNow($handle);
+				if($locked === null)
+				{
+					return [];
+				}
+				$raw = (string)@stream_get_contents($handle, -1, 0);
+				$decoded = json_decode(str_starts_with($raw, self::GUARD) ? substr($raw, strlen(self::GUARD)) : $raw, true);
+				// QUEUE_WAITING loses its last byte; an earlier version's list, or a file cut short, is written over
+				$idle = str_starts_with($raw, self::QUEUE_IDLE) ? @ftruncate($handle, strlen(self::QUEUE_IDLE))
+					: @ftruncate($handle, 0) && @fseek($handle, 0) === 0 && @fwrite($handle, self::QUEUE_IDLE) === strlen(self::QUEUE_IDLE);
+				@fflush($handle);
+				
+				// entries the file still holds would be handed on again by the next drain
+				return $idle && is_array($decoded) ? array_values(array_filter($decoded, 'is_array')) : [];
+			}
+			finally
+			{
+				self::released($handle, $locked === true);
+			}
+		}
+		catch(Throwable)
+		{
+			return [];
+		}
+	}
+	
+	/**
+	 * The entries a slot holds, taken under its lock, asked once, and the
+	 * slot emptied to its GUARD in place before any is handed on. With $max
+	 * above 0 the records past the one that reaches $max entries go back
+	 * into the slot (`left`); where they cannot, they are taken too rather
+	 * than lost. A record that does not decode — cut by a writer that died —
+	 * is dropped. Nothing while another request holds the slot, or where it
+	 * cannot be emptied: its records wait for a later drain
+	 *
+	 * @return array{entries: list<array<string, mixed>>, left: bool}
+	 */
+	protected static function takenSlot(
+		string $path,
+		int $max,
+	): array
+	{
+		$none = ['entries' => [], 'left' => false];
+		try
+		{
+			$handle = @fopen($path, 'r+b');
+			if($handle === false)
+			{
+				return $none;
+			}
+			$locked = null;
+			try
+			{
+				$locked = self::lockedNow($handle);
+				if($locked === null)
+				{
+					return $none;
+				}
+				$raw = (string)@stream_get_contents($handle, -1, 0);
+				$guarded = str_starts_with($raw, self::GUARD);
+				if($raw === self::GUARD)
+				{
+					return $none;
+				}
+				$entries = [];
+				$rest = [];
+				foreach(explode("\n", $guarded ? substr($raw, strlen(self::GUARD)) : $raw) as $line)
+				{
+					$record = $line === '' ? null : json_decode($line, true);
+					// an empty line, or a record cut short: never handed on
+					if(is_array($record) === false || array_is_list($record) === false)
+					{
+						continue;
+					}
+					if($max > 0 && count($entries) >= $max)
+					{
+						$rest[] = $line;
+						
+						continue;
+					}
+					$entries = [...$entries, ...array_values(array_filter($record, 'is_array'))];
+				}
+				// emptied before anything is handed on: a drain that dies after this line loses the records, never sends them twice
+				$emptied = @ftruncate($handle, $guarded ? strlen(self::GUARD) : 0) && @fseek($handle, 0, SEEK_END) === 0
+					&& ($guarded || @fwrite($handle, self::GUARD) === strlen(self::GUARD));
+				if($emptied === false)
+				{
+					return $none;
+				}
+				$back = "\n" . implode("\n", $rest);
+				if($rest !== [] && @fwrite($handle, $back) !== strlen($back))
+				{
+					@ftruncate($handle, strlen(self::GUARD));
+					foreach($rest as $line)
+					{
+						$entries = [...$entries, ...array_values(array_filter((array)json_decode($line, true), 'is_array'))];
+					}
+					$rest = [];
+				}
+				@fflush($handle);
+				
+				return ['entries' => $entries, 'left' => $rest !== []];
+			}
+			finally
+			{
+				self::released($handle, $locked === true);
+			}
+		}
+		catch(Throwable)
+		{
+			return $none;
+		}
+	}
+	
+	/**
+	 * The queue's files that only a removal clears, removed where no visitor
+	 * waits for the page (Adapter::tick() in WP-Cron or wp-admin, and the
+	 * deactivation), since unlink() empties the realpath cache: the claim an
+	 * earlier build's drainer left (QUEUE_CLAIM), once what it holds is in a
+	 * slot; every empty slot past QUEUE_SLOTS (an earlier build's); and with
+	 * $all, at the deactivation, every empty one. An empty slot of the
+	 * QUEUE_SLOTS stays otherwise: a writer would make it again, and the
+	 * next removal empty a realpath cache again. Each goes under its own
+	 * lock, and a writer that opened it before sees it nameless once it has
+	 * the lock and takes another (appended()). Where a slot still holds
+	 * records the queue file is marked, so the records of a writer that died
+	 * before its mark() are drained too. Under the drain's lock, asked once.
+	 * How many files went. Never throws
+	 */
+	public static function tidyQueue(
+		string $dir,
+		bool $all = false,
+	): int
+	{
+		try
+		{
+			$claim = $dir . DIRECTORY_SEPARATOR . self::QUEUE_CLAIM;
+			$slots = self::parts($dir) ?? [];
+			// nothing of the queue's to look at: not even the lock is asked
+			if($slots === [] && is_file($claim) === false)
+			{
+				return 0;
+			}
+			
+			return (int)self::lockedQueue($dir, static function() use ($dir, $claim, $slots, $all): int
+			{
+				$removed = 0;
+				$waiting = false;
+				if(is_file($claim))
+				{
+					$entries = self::queued($claim);
+					$json = json_encode($entries, JSON_INVALID_UTF8_SUBSTITUTE);
+					// kept where its entries found no slot: the next tidy tries again
+					if($entries === [] || (is_string($json) && self::appended($dir, $json, PHP_INT_MAX)))
+					{
+						$waiting = $entries !== [];
+						$removed += @unlink($claim) ? 1 : 0;
+					}
+				}
+				foreach($slots as $path)
+				{
+					$beyond = (int)substr(basename($path), strlen(self::QUEUE_PART), 2) >= self::QUEUE_SLOTS;
+					$state = self::tidiedSlot($path, $all || $beyond);
+					$removed += $state === 'removed' ? 1 : 0;
+					$waiting = $waiting || $state === 'waiting';
+				}
+				if($waiting)
+				{
+					self::mark($dir);
+				}
+				
+				return $removed;
+			}, 0);
+		}
+		catch(Throwable)
+		{
+			return 0;
+		}
+	}
+	
+	/**
+	 * One slot, for tidyQueue(): `removed` under its lock where it holds no
+	 * record and $now says so; `waiting` where it holds more than its GUARD;
+	 * `kept` otherwise, and while another request holds it
+	 */
+	protected static function tidiedSlot(
+		string $path,
+		bool $now,
+	): string
+	{
+		$handle = @fopen($path, 'r+b');
+		if($handle === false)
+		{
+			return 'kept';
+		}
+		$locked = null;
+		try
+		{
+			$locked = self::lockedNow($handle);
+			$stat = $locked === null ? false : @fstat($handle);
+			if(is_array($stat) === false)
+			{
+				return 'kept';
+			}
+			if((int)$stat['size'] > strlen(self::GUARD))
+			{
+				return 'waiting';
+			}
+			
+			// removed while its lock is held: a writer that opened it before finds it nameless once it has the lock
+			return $now && @unlink($path) ? 'removed' : 'kept';
+		}
+		finally
+		{
+			self::released($handle, $locked === true);
+		}
 	}
 	
 	/** when a queued entry was queued, in microseconds: its `us`, else its second's start (an older version's entry) */

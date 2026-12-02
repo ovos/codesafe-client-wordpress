@@ -38,6 +38,7 @@ use function chmod;
 use function clearstatcache;
 use function count;
 use function dirname;
+use function end;
 use function escapeshellarg;
 use function exec;
 use function explode;
@@ -1221,18 +1222,16 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: with an interval, a page drains the queued reports once in it at
-	 * most: the drain renames and removes files, which empties PHP's
-	 * realpath cache for the rest of its request, so a refusal queued within
-	 * the interval waits, and the page that finds it pays a stat and keeps
-	 * its cache; past the interval the next page hands it on. The interval
-	 * counts from the last drain that took the lock, not from the lock
-	 * file's making. Falsify: drain on every page — each page beside a
-	 * stream of refusals resolves its paths again, on Windows a front
-	 * page's time twice over; or count from the lock file's making — an old
-	 * store drains on every page again.
+	 * RULE: a drain renames and removes nothing, so the page that hands the
+	 * queued reports on keeps PHP's realpath cache; with an interval, a page
+	 * drains once in it at most, counted from the last drain that took the
+	 * lock, and a page within it pays a stat. Falsify: remove an emptied
+	 * slot, or write the queue file by rename — the draining page's cache is
+	 * emptied; count from the lock file's making — an old store drains on
+	 * every page again; leave the interval out — the second page hands its
+	 * refusal on.
 	 */
-	public function aPageDrainsOnceInItsIntervalAndKeepsItsRealpathCacheBetween(): bool
+	public function aDrainingPageKeepsItsRealpathCacheAndDrainsOnceInItsInterval(): bool
 	{
 		$refuse = function(string $uri): void
 		{
@@ -1244,18 +1243,18 @@ class Prepend extends Test
 		// a store whose last drain is long past
 		touch($lock, time() - 60);
 		$refuse('/a');
-		$first = $drain();
-		$refuse('/b');
 		// paths in the cache, as a page's run puts them there
 		realpath(__FILE__);
 		realpath(__DIR__);
 		$cached = realpath_cache_size();
-		$within = $drain();
+		$first = $drain();
 		$kept = $cached > 0 && realpath_cache_size() >= $cached;
+		$refuse('/b');
+		$within = $drain();
 		touch($lock, time() - 6);
 		$after = $drain();
 		
-		return $first === 1 && $within === 0 && $kept && $after === 1;
+		return $first === 1 && $kept && $within === 0 && $after === 1;
 	}
 	
 	public function contextOfLeavesStatusOutWhenNoneDecided(): bool
@@ -1288,16 +1287,6 @@ class Prepend extends Test
 			&& json_encode($umlaut) !== false;
 	}
 	
-	public function queueIsCappedAtQueueMaxOldestGoingFirst(): bool
-	{
-		for($i = 0; $i < BasePrepend::QUEUE_MAX + 5; $i++)
-		{
-			BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'shield rule 7 refused GET /' . $i, ['rule' => 7]]);
-		}
-		
-		return BasePrepend::drain($this->dir, static fn(): null => null) === BasePrepend::QUEUE_MAX;
-	}
-	
 	/**
 	 * RULE: requests refused at once, in processes of their own, each queue
 	 * their report and none is lost: every queue() reads, adds and writes the
@@ -1315,10 +1304,11 @@ class Prepend extends Test
 	
 	/**
 	 * RULE: pages draining the queue at once while requests keep queuing hand
-	 * every report on once: a drainer takes the queue by rename under the
-	 * lock, so a second finds nothing of it, and a report queued meanwhile
-	 * waits for the next drain. Falsify: drain by read and empty without the
-	 * lock — two drainers read the same queue and every report is sent twice.
+	 * every report on once: one drain at a time takes the drain's lock, and
+	 * each slot is read and emptied under its own lock, so a report queued
+	 * meanwhile waits for the next drain and none is handed on twice.
+	 * Falsify: drain without the drain's lock and read a slot without its
+	 * own — two drainers read the same slot and a report is sent twice.
 	 */
 	public function a28DrainersAtOnceHandEveryReportOnce(): bool
 	{
@@ -1363,28 +1353,30 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: a queue a drainer took by rename and never read — it died between
-	 * the two — is handed on first by the next drain, before what was queued
-	 * after it, and then removed. Falsify: leave the claim — its reports are
-	 * never sent.
+	 * RULE: a queue an earlier build's drainer took by rename and never read
+	 * — it died between the two — is carried into a slot by the tidy, where
+	 * no visitor waits, and handed on by the next drain before what was
+	 * queued after it; then it is gone. Falsify: leave the claim — its
+	 * reports are never sent.
 	 */
-	public function aClaimLeftBehindIsDrainedFirst(): bool
+	public function aClaimLeftBehindIsCarriedByTheTidy(): bool
 	{
 		BasePrepend::write($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_CLAIM, [
-			['kind' => Verdict::KIND_BLOCK, 'message' => 'claimed 1', 'extra' => ['rule' => 7], 'context' => [], 'at' => time()],
-			['kind' => Verdict::KIND_BLOCK, 'message' => 'claimed 2', 'extra' => ['rule' => 7], 'context' => [], 'at' => time()],
+			['kind' => Verdict::KIND_BLOCK, 'message' => 'claimed 1', 'extra' => ['rule' => 7], 'context' => [], 'at' => time() - 1],
+			['kind' => Verdict::KIND_BLOCK, 'message' => 'claimed 2', 'extra' => ['rule' => 7], 'context' => [], 'at' => time() - 1],
 		]);
 		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'queued', ['rule' => 7]]);
+		BasePrepend::tidyQueue($this->dir);
 		
 		return $this->drained() === ['claimed 1', 'claimed 2', 'queued'] && is_file($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_CLAIM) === false
 			&& $this->drained() === [];
 	}
 	
 	/**
-	 * RULE: a lock file this process may only read — another account's PHP,
-	 * or a CLI run, made it — still locks the queue: the report is queued.
-	 * Falsify: open it for writing alone — every report of such a site is
-	 * given up.
+	 * RULE: a drain lock file this process may only read — another
+	 * account's PHP, or a CLI run, made it — still locks the drain: the
+	 * report is queued and drained. Falsify: open it for writing alone — the
+	 * drain runs without its lock beside every other.
 	 */
 	public function aLockFileOfAnotherAccountStillLocks(): bool
 	{
@@ -1405,13 +1397,13 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: a lock another process holds never holds a request: a refusal's
-	 * queue() writes its report into a file of its own without asking for
-	 * the lock, and drain() asks once and hands on nothing this time, so
-	 * neither a refused visitor nor a page waits. Each bound is read off the
-	 * fastest of three tries, so a busy machine's pause in one try fails
-	 * nothing. Falsify: queue a refusal under the lock — a stuck process
-	 * costs every refusal its report; let drain() wait — every page waits.
+	 * RULE: a drain's lock another process holds never holds a request: a
+	 * refusal's queue() appends its report to a slot without asking for that
+	 * lock, and drain() asks once and hands on nothing this time, so neither
+	 * a refused visitor nor a page waits. Each bound is read off the fastest
+	 * of three tries, so a busy machine's pause in one try fails nothing.
+	 * Falsify: queue a refusal under the drain's lock — a stuck process costs
+	 * every refusal its report; let drain() wait — every page waits.
 	 */
 	public function aLockAnotherHoldsHoldsNoRequest(): bool
 	{
@@ -1426,7 +1418,7 @@ class Prepend extends Test
 			for($try = 0; $try < 3; $try++)
 			{
 				$started = microtime(true);
-				BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'given up', ['rule' => 7]]);
+				BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'meanwhile', ['rule' => 7]]);
 				$queued[] = microtime(true) - $started;
 				$started = microtime(true);
 				$drained[] = BasePrepend::drain($this->dir, static fn(): null => null);
@@ -1440,7 +1432,7 @@ class Prepend extends Test
 		}
 		
 		return $drained === [0, 0, 0] && min($queued) < 0.3 && min($drains) < 0.3
-			&& $this->drained() === ['kept', 'given up', 'given up', 'given up'];
+			&& $this->drained() === ['kept', 'meanwhile', 'meanwhile', 'meanwhile'];
 	}
 	
 	/**
@@ -1475,8 +1467,8 @@ class Prepend extends Test
 	
 	/**
 	 * RULE: a refusal never waits on its report: where queueing it throws
-	 * (here a PHP whose fflush() is disabled, met as the report's own file
-	 * is written), the guard's refusal and a rule's still answer 403 and the
+	 * (here a PHP whose fflush() is disabled, met as the report is appended
+	 * to its slot), the guard's refusal and a rule's still answer 403 and the
 	 * script never runs. Through php-cgi. Falsify: let queueRefused()'s
 	 * throw reach run()'s catch-all — the request that was to be refused is
 	 * served.
@@ -1577,41 +1569,28 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: past QUEUE_MAX the queue file — the observes', and what a drain
-	 * leaves there — gives up the oldest report that is no block, a block
-	 * only when it holds nothing else: two blocks, then a cap's worth of
-	 * observes — the blocks stay, the two oldest observes go; a queue full
-	 * of blocks drops an observe met there, and a block met there takes the
-	 * oldest block's place. Falsify: give up the oldest whatever its kind —
-	 * a request queues up to four observes, and a few dozen observed
-	 * requests between two drains push out the blocks Shield\Alarm reads.
+	 * RULE: an observe queued at a request's end takes a slot only while it
+	 * holds fewer than half SLOT_MAX bytes, a refusal while it holds fewer
+	 * than SLOT_MAX: with every slot past half, an observe's report is given
+	 * up and a refusal's kept. Falsify: give an observe the refusal's cap — a
+	 * few dozen observed requests between two drains fill the room the
+	 * blocks Shield\Alarm reads need.
 	 */
 	public function a21AFullQueueGivesUpObservesBeforeBlocks(): bool
 	{
-		$block = static fn(string $path): array => [Verdict::KIND_BLOCK, 'shield rule 7 refused GET /' . $path, ['rule' => 7]];
-		$observe = static fn(string $path): array => [Verdict::KIND_OBSERVE, 'shield rule 8 observed GET /' . $path, ['rule' => 8]];
-		BasePrepend::queue($this->dir, $block('a'), [], false);
-		BasePrepend::queue($this->dir, $block('b'), [], false);
-		for($i = 0; $i < BasePrepend::QUEUE_MAX; $i++)
+		for($slot = 0; $slot < BasePrepend::QUEUE_SLOTS; $slot++)
 		{
-			BasePrepend::queue($this->dir, $observe((string)$i), [], false);
+			file_put_contents(sprintf('%s%s%s%02d.php', $this->dir, DIRECTORY_SEPARATOR, BasePrepend::QUEUE_PART, $slot), BasePrepend::GUARD . "\n"
+				. (string)json_encode([['kind' => Verdict::KIND_BLOCK, 'message' => 'half ' . $slot, 'extra' => ['pad' => str_repeat('x', intdiv(BasePrepend::SLOT_MAX, 2))],
+					'context' => [], 'at' => time() - 1]]));
 		}
-		$mixed = $this->drained();
-		$late = [];
-		foreach([$observe, $block] as $report)
-		{
-			for($i = 0; $i < BasePrepend::QUEUE_MAX; $i++)
-			{
-				BasePrepend::queue($this->dir, $block((string)$i), [], false);
-			}
-			BasePrepend::queue($this->dir, $report('late'), [], false);
-			$late[] = $this->drained();
-		}
-		$messages = static fn(Closure $report, array $paths): array => array_map(static fn(int|string $path): string => $report((string)$path)[1], $paths);
+		BasePrepend::queue($this->dir, [Verdict::KIND_OBSERVE, 'shield rule 8 observed GET /late', ['rule' => 8]], [], false);
+		BasePrepend::queueRefused($this->dir, [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET /late', ['rule' => 7]]], $this->server(self::BOT, '/late'), 403,
+			'203.0.113.9');
+		$drained = $this->drained();
 		
-		return $mixed === [...$messages($block, ['a', 'b']), ...$messages($observe, range(2, BasePrepend::QUEUE_MAX - 1))]
-			&& $late[0] === $messages($block, range(0, BasePrepend::QUEUE_MAX - 1))
-			&& $late[1] === [...$messages($block, range(1, BasePrepend::QUEUE_MAX - 1)), ...$messages($block, ['late'])];
+		return count($drained) === BasePrepend::QUEUE_SLOTS + 1 && end($drained) === 'shield rule 7 refused GET /late'
+			&& in_array('shield rule 8 observed GET /late', $drained, true) === false;
 	}
 	
 	public function claimHandsTheStashOnceAndSettleThenQueuesNothing(): bool
@@ -2088,8 +2067,8 @@ class Prepend extends Test
 	
 	/**
 	 * CODESAFE_STORE_DIR: the data carried to the new directory, the stub's
-	 * directory emptied of it — the consent, the queue file, a refusal's own
-	 * file (enqueuePart()) and the ruleset
+	 * directory emptied of it — the consent, the queue file, a slot's records
+	 * and the ruleset
 	 */
 	public function migrateCarriesTheStoreToAnotherDirectory(): bool
 	{

@@ -415,13 +415,13 @@ final class Adapter
 	
 	/**
 	 * Seconds between two pages' drains of the reports queued before
-	 * WordPress (drain()): the page that drains renames and removes files,
-	 * which empties PHP's realpath cache for the rest of its run, and on
-	 * Windows a front page resolving its paths again takes about twice as
-	 * long. Beside a stream of refusals one page in this time pays it, not
-	 * every page; a report waits this long at most before a page hands it on
+	 * WordPress (drain()): beside a stream of refusals one page in this time
+	 * hands a batch on, not every page, and a page within it pays one stat.
+	 * With a batch of Sender::MAX_BATCH a drain each second keeps up with
+	 * that many refusals a second; a report waits about this long before a
+	 * page hands it on
 	 */
-	public const DRAIN_EVERY = 5;
+	public const DRAIN_EVERY = 1;
 	
 	/**
 	 * the kinds a pull names (Kernel::KINDS) for the record to hold what this
@@ -1564,11 +1564,24 @@ final class Adapter
 			{
 				Prepend::pruneTemps($dir);
 			}
+			// the queue's files a removal alone clears, where no visitor waits for the page: unlink() empties PHP's realpath cache;
+			// a Prepend.php older than this file, met while an update copies the files, has no tidy
+			if($dir !== '' && self::unattended() && method_exists(Prepend::class, 'tidyQueue'))
+			{
+				Prepend::tidyQueue($dir);
+			}
 		}
 		catch(Throwable)
 		{
 			// never break the host site
 		}
+	}
+	
+	/** whether this request is one no visitor waits for: a WP-Cron run, or a wp-admin page that is no AJAX call */
+	protected static function unattended(): bool
+	{
+		return (function_exists('wp_doing_cron') && wp_doing_cron())
+			|| (function_exists('is_admin') && is_admin() && (function_exists('wp_doing_ajax') && wp_doing_ajax()) === false);
 	}
 	
 	/**

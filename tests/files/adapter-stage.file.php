@@ -70,6 +70,9 @@ declare(strict_types=1);
  * - `drain-throws` (php-cgi): a report queued before WordPress, the Sender
  *   throwing at the first report it is handed, and a request the prepend
  *   layer marked with two observes: what reached the Sender;
+ * - `tidy-where` (php-cgi, since tick() does nothing on the CLI): an empty
+ *   slot of an earlier build, and tick() as a front page, an AJAX call, a
+ *   WP-Cron run and a wp-admin page, each saying whether the slot stayed;
  * - `sync-steps` (php-cgi, run with a function disabled): syncPrepend() with
  *   the Shield on: which of the must-use file, the consent and the stub are
  *   there after it;
@@ -1337,6 +1340,8 @@ elseif($given['mode'] === 'drain-every')
 	// a store whose last drain is long past
 	touch($given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_LOCK, time() - 60);
 	$handed = [];
+	// the clock's second before the first page and after the second: one second if they are the same
+	$seconds = [time()];
 	// two pages a moment apart, each after a refusal
 	foreach(['/a.php', '/b.php'] as $uri)
 	{
@@ -1345,7 +1350,23 @@ elseif($given['mode'] === 'drain-every')
 		$adapter->drain();
 		$handed[] = count($sender->said);
 	}
-	echo json_encode(['handed' => $handed]);
+	$seconds[] = time();
+	echo json_encode(['handed' => $handed, 'seconds' => $seconds]);
+}
+elseif($given['mode'] === 'tidy-where')
+{
+	define('CODESAFE_STORE_DIR', $given['dir']);
+	$slot = $given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_PART . '42.php';
+	$kept = [];
+	// an earlier build's empty slot, made again before each request: a front page, an AJAX call, a WP-Cron run, a wp-admin page
+	foreach([[false, false, false], [true, false, true], [false, true, false], [true, false, false]] as [$admin, $cron, $ajax])
+	{
+		file_put_contents($slot, Prepend::GUARD);
+		[$GLOBALS['wp']['admin'], $GLOBALS['wp']['doing_cron'], $GLOBALS['wp']['doing_ajax']] = [$admin, $cron, $ajax];
+		$adapter->tick();
+		$kept[] = is_file($slot);
+	}
+	echo json_encode(['kept' => $kept]);
 }
 elseif($given['mode'] === 'sync-steps')
 {

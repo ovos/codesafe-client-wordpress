@@ -2078,7 +2078,7 @@ class Scan
 		return [Prepend::CONSENT, Prepend::QUEUE, Prepend::QUEUE_CLAIM, Prepend::ENTRIES, Prepend::SEEN];
 	}
 	
-	/** whether $name is one of the store's data files: a name storeDataNames() lists, or a refusal's own queued reports */
+	/** whether $name is one of the store's data files: a name storeDataNames() lists, or a slot of the report queue */
 	protected static function isStoreData(
 		string $name,
 	): bool

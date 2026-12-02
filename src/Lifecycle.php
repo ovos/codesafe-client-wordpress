@@ -257,6 +257,11 @@ final class Lifecycle
 					self::removeMuPlugin();
 				}
 			}
+			// the layers queue nothing now: every slot without a record goes, so a version rolled back to finds none
+			if(self::prependHas('tidyQueue'))
+			{
+				Prepend::tidyQueue($dir, true);
+			}
 		}
 		catch(Throwable)
 		{
