@@ -259,24 +259,25 @@ class Lifecycle extends Test
 	public function theNetworksOwnOptionGoesOnce(): bool
 	{
 		// core's kept switch-on and the automatic updates codesafe switched on: the network's, removed once
-		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS, Adapter::SESSIONS, Adapter::STEPPED]
+		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS, Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED]
 			&& in_array(CoreUpdate::OPTION, BaseLifecycle::OPTIONS, true)
 			&& in_array(Inventory::OURS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true)
-			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true);
+			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::PULLED, BaseLifecycle::OPTIONS, true);
 	}
 	
 	/**
 	 * RULE: the Shield's option and transient prefixes the uninstall removes
 	 * are written out, never read off the Adapter — an opcode cache may keep
 	 * an Adapter from before an update while this file is new — and are the
-	 * Adapter's own: its sessions, its step backs, the answer to an offer's
-	 * button, the vouch not taken. Falsify: leave one out or misspell it —
+	 * Adapter's own: its sessions, its step backs, the version it last
+	 * pulled with, the answer to an offer's button, the vouch not taken. Falsify: leave one out or misspell it —
 	 * the uninstall leaves it behind.
 	 */
 	public function theShieldsNamesAreTheAdaptersOwn(): bool
 	{
 		return in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::SITE_OPTIONS, true)
 			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::STEPPED, BaseLifecycle::SITE_OPTIONS, true)
+			&& in_array(Adapter::PULLED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::PULLED, BaseLifecycle::SITE_OPTIONS, true)
 			&& in_array(Adapter::OUTCOME, BaseLifecycle::TRANSIENT_PREFIXES, true) && in_array(Adapter::VOUCH_FAILED, BaseLifecycle::TRANSIENT_PREFIXES, true);
 	}
 	

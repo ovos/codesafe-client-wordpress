@@ -94,7 +94,7 @@ class CoreUpdate
 	{
 		if($this->askedHere())
 		{
-			add_filter('allow_minor_auto_core_updates', [$this, 'allowMinor'], PHP_INT_MAX);
+			add_filter('allow_minor_auto_core_updates', new Guard([$this, 'allowMinor']), PHP_INT_MAX);
 			$this->hooked = true;
 		}
 	}

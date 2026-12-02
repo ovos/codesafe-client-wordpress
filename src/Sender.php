@@ -413,7 +413,7 @@ class Sender
 		}
 		try
 		{
-			register_shutdown_function([$this, 'handleShutdown']);
+			register_shutdown_function(new Guard([$this, 'handleShutdown']));
 		}
 		catch(Throwable)
 		{

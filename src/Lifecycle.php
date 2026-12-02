@@ -9,6 +9,7 @@ use Throwable;
 
 use function add_action;
 use function array_map;
+use function class_exists;
 use function constant;
 use function defined;
 use function delete_option;
@@ -87,9 +88,10 @@ final class Lifecycle
 		Rollup::OPTION_REFUSED,
 		CoreUpdate::OPTION,
 		Inventory::OURS,
-		// Adapter::SESSIONS and Adapter::STEPPED by their values: an opcode cache may keep an Adapter from before them
+		// Adapter::SESSIONS, Adapter::STEPPED and Adapter::PULLED by their values: an opcode cache may keep an Adapter from before them
 		'ovos_codesafe_shield_sessions',
 		'ovos_codesafe_shield_stepped',
+		'ovos_codesafe_shield_pulled',
 	];
 	
 	/** the network's own options a multisite uninstall removes once, after every site's */
@@ -98,6 +100,7 @@ final class Lifecycle
 		Inventory::OURS,
 		'ovos_codesafe_shield_sessions',
 		'ovos_codesafe_shield_stepped',
+		'ovos_codesafe_shield_pulled',
 	];
 	
 	/**
@@ -171,10 +174,12 @@ final class Lifecycle
 			// WordPress saves its active plugins after this hook, and a request that runs the plugin until then may switch the
 			// layers on again: the end of this request switches them off once more, early at shutdown, before other plugins'
 			// shutdown work can delay or stop it
-			add_action('shutdown', static function() use ($dir): void
+			$atEnd = static function() use ($dir): void
 			{
 				self::deactivated($dir);
-			}, 1, 0);
+			};
+			// guarded where the Guard loads, hooked even where it does not: the deactivation must never lose its end
+			add_action('shutdown', class_exists(Guard::class) ? new Guard($atEnd) : $atEnd, 1, 0);
 			try
 			{
 				self::disable($dir);

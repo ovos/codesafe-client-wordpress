@@ -15,6 +15,7 @@ use Ovos\Test\Internal;
 use function array_diff;
 use function array_fill;
 use function array_fill_keys;
+use function array_filter;
 use function array_intersect;
 use function array_keys;
 use function array_map;
@@ -55,6 +56,7 @@ use function stream_get_contents;
 use function substr;
 use function substr_count;
 use function sys_get_temp_dir;
+use function time;
 use function uniqid;
 use function unlink;
 use function wp_shim_reset;
@@ -1146,6 +1148,81 @@ class ShieldOffer extends Test
 	}
 	
 	/**
+	 * RULE: the scan's notice says how the pass stands as the settings page
+	 * renders, not the word its round redirected with alone: a round another
+	 * request held while this page goes on with a manual pass by itself
+	 * reads as that pass in progress, never "try again in a minute"; a round
+	 * that left a pass running which ended meanwhile reads as finished, and
+	 * as nothing where no pass ever ended; a busy round with no manual pass,
+	 * a running one with its pass in progress, and a finished one read as
+	 * they came. Falsify: print the word alone — the busy notice flashes
+	 * while the page continues 400 ms later, and "Scan in progress" stands
+	 * above a page with no pass to continue.
+	 */
+	public function theScanNoticeSaysHowThePassStandsAsThePageRenders(): bool
+	{
+		$admin = $this->admin(['edit_posts', 'activate_plugins', 'manage_options']);
+		$pass = ['phases' => [['uploads']], 'phase' => 0, 'areas' => [['files' => 3]], 'findings' => []];
+		$last = ['finished' => time() - 60, 'sent' => -1, 'report' => ['scan' => ['counts' => []], 'findings' => []]];
+		// the word the round redirected with, and the scan's option as the page reads it
+		$cases = [
+			['busy', ['state' => $pass + ['mode' => 'manual']]],
+			['busy', ['state' => $pass + ['mode' => 'background']]],
+			['busy', []],
+			['running', ['last' => $last]],
+			['running', []],
+			['running', ['state' => $pass + ['mode' => 'manual']]],
+			['done', ['last' => $last]],
+		];
+		$pages = $this->stage(array_map(static fn(array $case): array => ['op' => 'page', 'scan' => $case[1], 'get' => ['ovos-codesafe-scan' => $case[0]]] + $admin,
+			$cases));
+		$sentences = ['running' => 'Scan in progress — this page continues it until the pass is complete.',
+			'busy' => 'Another request is scanning right now — try again in a minute.', 'done' => 'Scan finished — the findings are below.'];
+		$read = [];
+		foreach($pages as $page)
+		{
+			$read[] = array_keys(array_filter($sentences, static fn(string $sentence): bool => str_contains((string)$page, '<p>' . $sentence . '</p>')));
+		}
+		
+		return $read === [['running'], ['busy'], ['busy'], ['done'], [], ['running'], ['done']]
+			&& str_contains((string)($pages[0] ?? ''), 'id="ovos-codesafe-scan-continue"') && str_contains((string)($pages[0] ?? ''), '.submit();');
+	}
+	
+	/**
+	 * RULE: a block an administrator stopped here that refuses again under
+	 * the decision it was stopped under — the record that kept the step back
+	 * replaced, as a pull whole replaces it — is named in the admin notice of
+	 * those who may answer a refusal, on every admin page but the plugin's
+	 * settings, whose status line says it; not to an editor, not while the
+	 * record keeps the step back, nor once codesafe decides on the rule
+	 * again. Falsify: say it on the settings page alone — an administrator
+	 * on the dashboard never learns the block is back; or to anyone signed
+	 * in — an editor reads of rules they cannot stop.
+	 */
+	public function anAdministratorsNoticeNamesABlockStoppedHereThatRefusesAgain(): bool
+	{
+		$admin = $this->admin();
+		$settings = ['pagenow' => 'options-general.php', 'get' => ['page' => Settings::PAGE]];
+		// each notice a request of its own, as a page is: the kernel reads the record once a request
+		$notices = $this->stage([
+			$this->press(true, $admin),
+			['op' => 'notice', 'fresh' => true] + $admin,
+			// pulled whole: rule 81 under the same decision, the step back gone
+			['op' => 'decide', 'rule' => 81, 'at' => self::AT],
+			['op' => 'notice', 'fresh' => true] + $admin,
+			['op' => 'notice', 'fresh' => true] + $settings + $admin,
+			['op' => 'notice', 'fresh' => true] + $this->session(),
+			['op' => 'decide', 'rule' => 81, 'at' => self::AT + 5],
+			['op' => 'notice', 'fresh' => true] + $admin,
+		], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]]);
+		$again = '<div class="notice notice-warning"><p>Rule 81, which an administrator stopped here, blocks again: the record that kept the step back was replaced (lost, or pulled whole from codesafe) and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.</p></div>';
+		$named = array_map(static fn(mixed $view): bool => str_contains((string)$view, $again), array_slice($notices, 1));
+		
+		return ($notices[0] ?? null) === 'stepped' && $named === [false, false, true, false, false, false, false]
+			&& str_contains((string)($notices[4] ?? ''), 'blocks again') === false && str_contains((string)($notices[5] ?? ''), 'blocks again') === false;
+	}
+	
+	/**
 	 * RULE: a vouch waits for the record's lock another process holds, and
 	 * past the wait writes nothing: the session is not vouched for, and a
 	 * refusal keeps no offer. Falsify: take the lock as held whatever
@@ -1166,9 +1243,11 @@ class ShieldOffer extends Test
 	 * list (a must-use plugin or the configuration loads it), or a
 	 * CODESAFE_SHIELD_* constant holds the Shield on; a press of the step
 	 * back changes nothing and is told the row's reason (`held`), and the
-	 * editor is not told an administrator can stop it. Falsify: offer the
-	 * buttons whatever loads the plugin — an administrator stops a block
-	 * they could not switch off.
+	 * editor is not told an administrator can stop it; nor do the rows close
+	 * with what a press of Stop tells codesafe. Falsify: offer the buttons
+	 * whatever loads the plugin — an administrator stops a block they could
+	 * not switch off; or close every administrator's rows alike — the line
+	 * speaks of a press no row offers.
 	 */
 	public function noRowHasAButtonWhereTheShieldIsPinnedOn(): bool
 	{
@@ -1189,7 +1268,8 @@ class ShieldOffer extends Test
 		$kept = ['stepped' => [], 'offers' => [81, 83]];
 		// each row says why, with Dismiss alone
 		$why = static fn(mixed $view, string $words): bool => substr_count((string)$view, '<p>' . $words . '</p><div><form') === 2
-			&& substr_count((string)$view, '<form') === 2 && str_contains((string)$view, 'Stop blocking') === false;
+			&& substr_count((string)$view, '<form') === 2 && str_contains((string)$view, 'Stop blocking') === false
+			&& str_contains((string)$view, 'there is no undo here') === false;
 		
 		return $why($unlisted[0] ?? '', 'Not offered to stop: this plugin is not switched on in the plugins list, a must-use plugin or this site&#039;s configuration loads it, so it cannot be switched off here. Change it there.')
 			&& ($unlisted[1] ?? null) === 'held' && str_contains((string)($unlisted[2] ?? ''), 'can be stopped') === false
@@ -1242,34 +1322,50 @@ class ShieldOffer extends Test
 	
 	/**
 	 * RULE: a row names its user login first, then the display name — which
-	 * a user chooses for themselves — without its bidi controls, as
-	 * characters or as entities (an override, an isolate, the three marks),
-	 * any other entity shown as its characters, cut after 120 characters as
-	 * the path is, then the role, in the notice and on the settings page
-	 * alike. Falsify: print the name with esc_html(), which leaves an entity
-	 * as it is — a right-to-left mark in a nickname turns the line around;
-	 * keep a control character — an override inside the name's own brackets
-	 * makes it read as another, "…(admin)"; keep a control's entity — core's
-	 * own screens print it as the control; leave the name whole — a long one
-	 * reads as "Site Administrator" and pushes the login out of sight; or cut
-	 * it by bytes — a name in another script ends in half a character.
+	 * a user chooses for themselves — as core's own screens show what
+	 * WordPress stored: its entities read once ("Tom & Jerry" is stored as
+	 * `Tom &amp; Jerry`), its bidi controls left out, as characters or as
+	 * entities (an override, an isolate, the three marks), an entity the
+	 * reading leaves shown as written, cut after 120 characters as the path
+	 * is, escaped once; then the role, in the notice and on the settings
+	 * page alike. Falsify: escape the name as stored — "Tom & Jerry" reads
+	 * `Tom &amp; Jerry`; escape it leaving its entities — the `&amp;rlm;` a
+	 * user typed turns the line around; read the entities twice — that
+	 * `&amp;rlm;` is lost; leave the controls out before the entities are
+	 * read — a `&rlm;` turns the line; keep a control character — an
+	 * override inside the name's own brackets makes it read as another,
+	 * "…(admin)"; leave the name whole — a long one reads as "Site
+	 * Administrator" and pushes the login out of sight; or cut it by bytes —
+	 * a name in another script ends in half a character.
 	 */
 	public function aRowNamesItsUserByLoginThenTheirNameAsWrittenAndCut(): bool
 	{
-		// an override, an entity, every spelling of a control's entity, an isolate, the marks, and an entity that is no control
-		$name = "Site\u{202E}&lt;b&gt;Admin&rlm;&#x202e;&#8238;&#X0202E\u{2066}\u{200F}\u{061C}istrator&#82345;" . str_repeat('ñ', 150);
-		$users = ["o'brien" => [7, 'pat@site.example', ['edit_posts'], $name, ['editor']]] + self::USERS;
-		$results = $this->stage([['op' => 'notice'] + $this->admin(), ['op' => 'settings'] + $this->admin()], [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]],
-			users: $users);
-		// 120 characters: the name's 34 left before the ñ's
-		$named = '<p>Refused for <bdi>o&#039;brien</bdi> (<bdi>Site&amp;lt;b&amp;gt;Administrator&amp;#82345;' . str_repeat('ñ', 86) . '…</bdi>, Editor) · ';
+		// the name as WordPress stored it => the row's HTML of it
+		$names = [
+			// an override, an entity, every spelling of a control's entity, an isolate, the marks, an entity no semicolon ends (text in a
+			// browser as on core's screens), and an entity that is no control; 120 characters: the name's 29 left before the ñ's
+			"Site\u{202E}&lt;b&gt;Admin&rlm;&#x202e;&#8238;&#X0202E\u{2066}\u{200F}\u{061C}istrator&#82345;" . str_repeat('ñ', 150)
+				=> "Site&lt;b&gt;Admin&amp;#X0202Eistrator\u{141A9}" . str_repeat('ñ', 91) . '…',
+			// what WordPress stores of what a user typed: "Tom & Jerry", then `&lt;b&gt;` and `&amp;rlm;` as text, shown as `<b>` and
+			// `&rlm;`, never a tag or a mark
+			'Tom &amp; Jerry' => 'Tom &amp; Jerry',
+			'&lt;b&gt;' => '&lt;b&gt;',
+			'&amp;rlm;' => '&amp;rlm;',
+		];
 		$shown = [];
-		foreach($results as $view)
+		foreach($names as $name => $html)
 		{
-			$shown[] = str_contains((string)$view, $named) && preg_match(Adapter::BIDI, (string)$view) === 0;
+			$users = ["o'brien" => [7, 'pat@site.example', ['edit_posts'], (string)$name, ['editor']]] + self::USERS;
+			$results = $this->stage([['op' => 'notice'] + $this->admin(), ['op' => 'settings'] + $this->admin()],
+				[['rule' => 81, 'cookie' => self::EDITOR, 'age' => 60]], users: $users);
+			$named = '<p>Refused for <bdi>o&#039;brien</bdi> (<bdi>' . $html . '</bdi>, Editor) · ';
+			foreach($results as $view)
+			{
+				$shown[] = str_contains((string)$view, $named) && preg_match(Adapter::BIDI, (string)$view) === 0;
+			}
 		}
 		
-		return $shown === [true, true];
+		return $shown === array_fill(0, 8, true);
 	}
 	
 	/**

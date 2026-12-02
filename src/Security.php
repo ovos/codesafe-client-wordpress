@@ -6,19 +6,29 @@ namespace Ovos\Codesafe;
 use WP_Error;
 use WP_User;
 
+use function add_action;
+use function add_filter;
 use function current_user_can;
+use function delete_transient;
 use function get_option;
 use function get_role;
+use function get_transient;
+use function get_user_by;
 use function implode;
 use function in_array;
 use function is_array;
 use function is_object;
 use function is_scalar;
+use function is_super_admin;
 use function max;
 use function md5;
 use function method_exists;
+use function sanitize_text_field;
+use function set_transient;
 use function str_contains;
 use function strtolower;
+use function user_can;
+use function wp_unslash;
 
 /**
  * Security-event hooks — reports what WordPress REFUSED, beside what broke,
@@ -81,19 +91,19 @@ class Security
 	
 	public function register(): void
 	{
-		add_action('wp_login_failed', [$this, 'reportLoginFailed'], 10, 2);
-		add_action('wp_login', [$this, 'reportLoginAfterFailures'], 10, 2);
-		add_action('application_password_failed_authentication', [$this, 'reportAppPasswordFailed']);
-		add_action('check_admin_referer', [$this, 'reportNonceFailure'], 10, 2);
-		add_action('check_ajax_referer', [$this, 'reportNonceFailure'], 10, 2);
-		add_filter('rest_request_after_callbacks', [$this, 'inspectRestResponse'], 10, 3);
-		add_action('set_user_role', [$this, 'reportRoleChange'], 10, 3);
-		add_action('activated_plugin', [$this, 'reportPluginActivated']);
-		add_action('upgrader_process_complete', [$this, 'reportUpgrade'], 10, 2);
-		add_action('updated_option', [$this, 'reportOptionChange']);
+		add_action('wp_login_failed', new Guard([$this, 'reportLoginFailed']), 10, 2);
+		add_action('wp_login', new Guard([$this, 'reportLoginAfterFailures']), 10, 2);
+		add_action('application_password_failed_authentication', new Guard([$this, 'reportAppPasswordFailed']));
+		add_action('check_admin_referer', new Guard([$this, 'reportNonceFailure']), 10, 2);
+		add_action('check_ajax_referer', new Guard([$this, 'reportNonceFailure']), 10, 2);
+		add_filter('rest_request_after_callbacks', new Guard([$this, 'inspectRestResponse']), 10, 3);
+		add_action('set_user_role', new Guard([$this, 'reportRoleChange']), 10, 3);
+		add_action('activated_plugin', new Guard([$this, 'reportPluginActivated']));
+		add_action('upgrader_process_complete', new Guard([$this, 'reportUpgrade']), 10, 2);
+		add_action('updated_option', new Guard([$this, 'reportOptionChange']));
 		// priority 0: observe the save attempt before core's handler wp_dies
-		add_action('wp_ajax_edit-theme-plugin-file', [$this, 'reportFileEditorSave'], 0);
-		add_action('wp_create_application_password', [$this, 'reportApplicationPassword'], 10, 2);
+		add_action('wp_ajax_edit-theme-plugin-file', new Guard([$this, 'reportFileEditorSave']), 0);
+		add_action('wp_create_application_password', new Guard([$this, 'reportApplicationPassword']), 10, 2);
 	}
 	
 	/**

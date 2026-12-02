@@ -221,13 +221,13 @@ class Inventory
 	{
 		foreach(self::CHANGE_HOOKS as $hook)
 		{
-			add_action($hook, [$this, 'markDirty']);
+			add_action($hook, new Guard([$this, 'markDirty']));
 		}
 		
 		// after the Sender's, the Shield's and the Rollup's handlers — a
 		// nudge heard by any of them is sent in this same shutdown, and
 		// inventory is the least urgent thing a shutdown does
-		register_shutdown_function([$this, 'maybeSend']);
+		register_shutdown_function(new Guard([$this, 'maybeSend']));
 	}
 	
 	/** core's automatic updates — the one the plugin hooked, else its own */

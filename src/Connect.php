@@ -86,8 +86,8 @@ class Connect
 	
 	public function register(): void
 	{
-		add_action('admin_post_' . self::ACTION_START, [$this, 'handleStart']);
-		add_action('admin_post_' . self::ACTION_RETURN, [$this, 'handleReturn']);
+		add_action('admin_post_' . self::ACTION_START, new Guard([$this, 'handleStart']));
+		add_action('admin_post_' . self::ACTION_RETURN, new Guard([$this, 'handleReturn']));
 	}
 	
 	/** whether the settings page offers CONNECT: not while the wp-config holds the connection */

@@ -8,6 +8,7 @@ use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Platform;
+use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Wordpress;
 use stdClass;
@@ -877,6 +878,11 @@ final class Prepend
 			files: $files, callerKnown: $known, platforms: $counting->platforms(), options: [Wordpress::OPTION_REST_PREFIX => $restPrefix], request: $request);
 		// a deferred request the adapter judges again whole: judged here on the file tier alone, which counts no rate rule
 		$verdict = ($deferred ? $kernel(new Store($store->file, '', false)) : $counting)->judge($facts, new Consent(true, $consent['enforce'], false), $now);
+		// the offer a deferred refusal keeps went to the file alone: the pool's copy is brought up to it
+		if($deferred && $who !== null && $verdict->isBlock())
+		{
+			self::attempt(static fn(): bool => self::caughtUp($store, $seal));
+		}
 		// a deferred request is refused here, or left to the adapter whole: counted and reported there, with its user
 		if($deferred && $verdict->isBlock() === false)
 		{
@@ -911,6 +917,49 @@ final class Prepend
 		}
 		
 		return ['verdict' => $verdict, 'report' => $reports[0] ?? null, 'reports' => $reports, 'user' => $user];
+	}
+	
+	/**
+	 * The pool's copy of the record — APCu under the consent's prefix, what
+	 * the adapter judges by and lists from, and what a write falls back to
+	 * where the file is damaged (Kernel::sharedRecord()) — brought up to the
+	 * file after a deferred refusal: judge() judges it on the file tier
+	 * alone, so the offer it keeps is written to the file only, and a copy
+	 * left behind would lose that row with a damaged file. Copied while
+	 * holding the record's lock, as the kernel's own writes do, so no writer
+	 * stores between the reads and the copy; only a file record that reads
+	 * under $seal with this stage's modules and is a later revision than the
+	 * copy, never a damaged or foreign one. It asks for APCu, the store's
+	 * lock file and the kernel's classes alone, nothing of WordPress. True
+	 * where the copy took it
+	 */
+	protected static function caughtUp(
+		Store $store,
+		string $seal,
+	): bool
+	{
+		if($store->file === '' || $store->hasApcu() === false || $store->hold() === false)
+		{
+			return false;
+		}
+		try
+		{
+			$file = (new Store($store->file, '', false))->read();
+			// the copy alone: a store without a file reads and writes APCu only
+			$memory = new Store('', $store->prefix);
+			$copy = $memory->read();
+			$names = array_map(static fn(Platform $platform): string => $platform->name(), self::platforms());
+			if(Ruleset::fromRecord($file, $seal, $names) === null || (is_array($copy) && Ruleset::revisionOf($copy) >= Ruleset::revisionOf((array)$file)))
+			{
+				return false;
+			}
+			
+			return $memory->write((array)$file, false);
+		}
+		finally
+		{
+			$store->release();
+		}
 	}
 	
 	/**

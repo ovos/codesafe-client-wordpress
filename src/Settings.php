@@ -99,12 +99,12 @@ class Settings
 		$this->connect = new Connect($this->config, $this->sender, $this);
 		$this->connect->register();
 		
-		add_action('admin_menu', [$this, 'addPage']);
-		add_action('admin_init', [$this, 'registerSetting']);
-		add_action('admin_post_ovos_codesafe_test', [$this, 'handleTest']);
+		add_action('admin_menu', new Guard([$this, 'addPage']));
+		add_action('admin_init', new Guard([$this, 'registerSetting']));
+		add_action('admin_post_ovos_codesafe_test', new Guard([$this, 'handleTest']));
 		add_filter('plugin_action_links_' . plugin_basename($this->file),
-			[$this, 'actionLinks']);
-		add_filter('plugin_row_meta', [$this, 'rowMeta'], 10, 2);
+			new Guard([$this, 'actionLinks']));
+		add_filter('plugin_row_meta', new Guard([$this, 'rowMeta']), 10, 2);
 	}
 	
 	/**
@@ -151,13 +151,14 @@ class Settings
 			__('ovos codesafe', 'ovos-codesafe'),
 			'manage_options',
 			self::PAGE,
-			[$this, 'renderPage']);
+			new Guard([$this, 'renderPage']));
 	}
 	
 	public function registerSetting(): void
 	{
 		register_setting('ovos_codesafe', Config::OPTION, [
 			'type' => 'array',
+			// never guarded (Guard): a filter it ended would store the input as it came, unsanitized
 			'sanitize_callback' => [$this, 'sanitize'],
 			'default' => Config::DEFAULTS,
 		]);
@@ -1031,7 +1032,11 @@ class Settings
 	}
 	
 	/**
-	 * The outcome of a manual scan round, read back from our own redirect
+	 * The outcome of a manual scan round, read back from our own redirect,
+	 * as the pass stands when the page renders: `running` for a pass that
+	 * ended meanwhile is `done`, nothing where no pass ever ended; `busy` for
+	 * a manual pass in progress is `running`, as this page continues it by
+	 * itself (renderScanProgress())
 	 */
 	protected function renderScanNotice(): void
 	{
@@ -1043,6 +1048,13 @@ class Settings
 		
 		$outcome = sanitize_key((string)$_GET['ovos-codesafe-scan']);
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		$state = $this->runner->state();
+		$outcome = match(true)
+		{
+			$outcome === 'running' && $state === null => $this->runner->last() === null ? '' : 'done',
+			$outcome === 'busy' && ($state['mode'] ?? '') === 'manual' => 'running',
+			default => $outcome,
+		};
 		
 		[$class, $message] = match($outcome)
 		{

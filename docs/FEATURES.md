@@ -402,10 +402,12 @@ rule only observes it.
 
 **Where the rules live:** the kernel pulls `GET /api/v1/shield` from codesafe
 every five minutes as a conditional request (a `304` costs nothing) — at the end
-of the first request after an update when the stored record lacks a field this
-version's kernel writes into every record (an older version pulled it without
-the kinds this one asks for, such as the trials and the sign-in forms' fields),
-a minute after each failure, as any pull — and caches
+of the first request after an update, where the plugin's note of the version
+whose pull codesafe last answered (`ovos_codesafe_shield_pulled`) names another
+version or none: an older version pulled the record without the kinds this one
+asks for, such as the trials and the sign-in forms' fields, and a write of this
+version (a vouch) may have saved it with every field since; a minute after each
+failure, as any pull — and caches
 the ruleset in APCu and in a file under `wp-content/ovos-codesafe/` behind a
 deny `.htaccess` — the file alone on a host without APCu. The file's name is
 drawn at random and every other file in the directory begins with a PHP
@@ -539,7 +541,10 @@ than the main one keeps none, since no adapter runs there to show it; before
 WordPress, where the site is not known yet, such an offer is listed with its
 site for the network administrator. With BASIC coverage on a network, nothing
 running before WordPress, a refusal on a site other than the main one is
-therefore never offered: the settings page's coverage row says so.
+therefore never offered: the settings page's coverage row says so. The layers
+before the plugin write the offer to the record file, then, under the record's
+lock, to its copy in memory (APCu) where that copy is older, so the list and
+the next pull keep it even where the file is damaged after.
 
 **Who answers.** Only a user who could switch the plugin off anyway:
 `activate_plugins` on a single site; on a network `manage_network_plugins`,
@@ -560,9 +565,11 @@ a real press, so no header is the protection.
 (`admin_notices`, and `network_admin_notices`), only to a user WordPress signed
 in by the login cookie. A user who may answer sees every offer that holds, a
 row each, first whose it is — "From your browser", or "Refused for" and the
-user's login, display name (as written, an entity shown as its characters, its
+user's login, display name (as WordPress's own screens show it: the entities
+WordPress stored read once — "Tom & Jerry", stored as `Tom &amp; Jerry`; its
 direction controls — overrides, isolates, marks, as characters or entities —
-left out, its first 120 characters) and roles, or "a signed-in session WordPress no longer
+left out; an entity the reading leaves, such as a typed `&amp;rlm;`, shown as
+written; its first 120 characters) and roles, or "a signed-in session WordPress no longer
 knows" —, the time in the site's time zone, the rule's number, its CVE and its
 finding, on a network the site; then what the browser sent, labelled and quoted
 as that, never as the plugin's own words: "Request, as the browser sent it" with
@@ -654,7 +661,10 @@ keeps each step back in an option of its own too (the network's on a network):
 where a block stopped here refuses again under the very decision it was
 stopped under — the record that kept the step back was lost or pulled whole,
 and codesafe still serves the block — the line names the rule and says to stop
-it again from its next refusal, or in codesafe.
+it again from its next refusal, or in codesafe; a user who may answer offers
+reads the same sentence in the admin notice on every other admin page. A pull
+that brings the rule served to observe, or under a new decision, drops it from
+that option, as the record's own step back goes then.
 
 **What the must-use stage leaves to the plugin.** A request the must-use stage
 leaves for the plugin's adapter — one whose login cookie it proved, a token a
@@ -1657,7 +1667,7 @@ and install like any directory plugin, straight from the release zip.
 - The check is fire-and-forget: an offline host, a rate-limited GitHub API or a missing asset just means "no update visible right now", never an error on your dashboard.
 - A successful answer is cached for twelve hours. **Check again** on the updates screen bypasses core's own cache; to also drop the plugin's, `wp transient delete ovos_codesafe_latest_release`.
 - **Updates keep the plugin's folder.** The release zip unpacks into `ovos-codesafe/`; on a site where the plugin sits in another folder (a GitHub source zip, a clone, a renamed folder), the update is moved to that folder's name before WordPress installs it, so the plugin stays active and its auto-update toggle is kept — on the update screen, the Plugins list, bulk updates and auto-updates. A package without `ovos-codesafe.php`, or a move the filesystem refuses, installs nothing. The update offer names that folder as its slug, which is where the auto-updater looks for the version to restore when an update breaks the site.
-- **A request an update catches finishes.** A request that began on the old files and cannot load a class of the plugin any more — an update that deletes the old folder before it moves the new one in — finishes without the plugin's later work (the scan, the settings page), what the plugin registered before staying, and PHP's log says so; any other error of the plugin's start is not hidden.
+- **A request an update catches finishes.** A request that began on the old files and cannot load a class of the plugin any more — an update that deletes the old folder before it moves the new one in — finishes without the plugin's later work (the scan, the settings page), what the plugin registered before staying, and PHP's log says so; a hook or a shutdown function the plugin registered that meets such a class later in the request ends alone, a filter handing on the value it was given, with one line in PHP's log for the request. Any other error is not hidden. The update's download filter is the one callback left unguarded: it must fail rather than let WordPress fetch a package unverified.
 - **No update through a link.** While the plugin's folder is a link (a symlink, or a Windows junction) to a folder outside the plugins directory, no update is offered: WordPress moves the folder aside and deletes it after the update, and through the link that empties the folder it points at. Update such a copy where it lives, with git or by hand.
 
 **Every release is signed, and while the plugin is active it verifies the signature before WordPress installs a byte**. The release workflow signs the zip — Ed25519, over the whole file — with a key that lives in a GitHub environment admitting release tags only, and publishes the signature beside the zip (`ovos-codesafe.zip.sig`). On update the plugin downloads both, verifies with `sodium_crypto_sign_verify_detached()` (WordPress bundles it for its own update signing, so it exists on every install) and hands WordPress the verified file. A package that does not verify is refused with a message on the update screen and nothing is installed; a release without a signature is not offered at all. There is no degraded mode. The public key is in the source (`Updater::PUBLIC_KEY`, `0d91f295…919c04`) and in [`RELEASE.md`](RELEASE.md).

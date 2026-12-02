@@ -80,7 +80,7 @@ final class UpgradeDir
 	/** first on the hook: a filter that extracts by itself would open the window before this one ran */
 	public function register(): void
 	{
-		add_filter('pre_unzip_file', [$this, 'close'], PHP_INT_MIN, 3);
+		add_filter('pre_unzip_file', new Guard([$this, 'close']), PHP_INT_MIN, 3);
 	}
 	
 	/**

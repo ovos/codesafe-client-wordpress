@@ -131,12 +131,13 @@ class Updater
 	
 	public function register(): void
 	{
-		add_filter('update_plugins_github.com', [$this, 'check'], 10, 3);
+		add_filter('update_plugins_github.com', new Guard([$this, 'check']), 10, 3);
+		// never guarded (Guard): a filter it ended would let WordPress fetch the package itself, unverified
 		add_filter('upgrader_pre_download', [$this, 'download'], 10, 4);
 		// four arguments: the plugin being updated arrives in the fourth. Priority 11: after core's
 		// check_package(), which bulk updates hook at 10 and which globs the folder, so a folder name
 		// with a glob character (`ovos-codesafe[1]`) would hold no plugin there
-		add_filter('upgrader_source_selection', [$this, 'keepFolder'], 11, 4);
+		add_filter('upgrader_source_selection', new Guard([$this, 'keepFolder']), 11, 4);
 	}
 	
 	/**

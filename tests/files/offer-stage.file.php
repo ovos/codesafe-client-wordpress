@@ -297,6 +297,24 @@ namespace
 		throw new StageEnded('redirect', $location);
 	}
 	
+	// in the site's time zone, as WordPress's: the stage's is UTC
+	function date_i18n(
+		string $format,
+		int|bool $timestamp = false,
+		bool $gmt = false,
+	): string
+	{
+		return date($format, $timestamp === false ? time() : (int)$timestamp);
+	}
+	
+	// WordPress's: lower case, then only a-z, 0-9, _ and -
+	function sanitize_key(
+		string $key,
+	): string
+	{
+		return (string)preg_replace('~[^a-z0-9_\-]~', '', strtolower($key));
+	}
+	
 	function number_format_i18n(
 		float|int $number,
 		int $decimals = 0,

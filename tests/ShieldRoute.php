@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests;
 
 use Ovos\Codesafe\Config;
+use Ovos\Codesafe\Guard;
 use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
@@ -17,6 +18,7 @@ use Ovos\Codesafe\Shield\Wordpress;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
+use ReflectionProperty;
 use Error;
 use RuntimeException;
 use Throwable;
@@ -25,6 +27,7 @@ use WP_REST_Request;
 use WP_REST_Response;
 use WP_REST_Server;
 
+use function array_column;
 use function array_diff;
 use function array_intersect_key;
 use function array_key_exists;
@@ -41,8 +44,10 @@ use function file_put_contents;
 use function fwrite;
 use function filesize;
 use function getenv;
+use function glob;
 use function hash;
 use function in_array;
+use function ini_set;
 use function intdiv;
 use function is_array;
 use function is_dir;
@@ -52,6 +57,7 @@ use function is_string;
 use function json_decode;
 use function json_encode;
 use function ksort;
+use function md5;
 use function mkdir;
 use function parse_url;
 use function proc_close;
@@ -67,8 +73,10 @@ use function str_replace;
 use function str_starts_with;
 use function strlen;
 use function stream_get_contents;
+use function substr_count;
 use function sys_get_temp_dir;
 use function time;
+use function token_get_all;
 use function uniqid;
 use function unlink;
 use function wp_shim_reset;
@@ -79,6 +87,11 @@ use const PHP_INT_MAX;
 use const PHP_INT_MIN;
 use const PHP_OS_FAMILY;
 use const PHP_URL_QUERY;
+use const T_COMMENT;
+use const T_DOC_COMMENT;
+use const T_FUNCTION;
+use const T_STRING;
+use const T_WHITESPACE;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 // the kernel file holds Facts, Store and Ruleset beside Kernel: the adapter's require brings it
@@ -1923,16 +1936,60 @@ class ShieldRoute extends Test
 	}
 	
 	/**
+	 * RULE: a block stopped here, which the plugin keeps beside the record
+	 * (Adapter::STEPPED), is forgotten once a pull brings its rule served to
+	 * observe, or under a new decision of the machine, as the record's own
+	 * step back goes then; one the pull did not bring stays, should codesafe
+	 * serve it again under that decision, and a pull codesafe did not answer
+	 * changes nothing. Falsify: keep every entry — the option still names
+	 * the rule codesafe set to observe; or drop one the pull did not bring
+	 * — served again under that decision, its block returns unsaid.
+	 */
+	public function aBlockStoppedHereIsForgottenOnceCodesafeServesItOtherwise(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-steps-kept-' . uniqid();
+		$store = $dir . DIRECTORY_SEPARATOR . 'store';
+		mkdir($store, 0700, true);
+		$key = 'stage-key';
+		$at = 1789990000;
+		$rule = static fn(int $id, string $mode, int $at): array => ['id' => $id, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '',
+			'mode' => $mode, 'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_' . $id]],
+			'trial' => ['at' => $at, 'can' => 'edit_posts']];
+		$payload = static fn(array $rules): array => ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'stage', 'rules' => $rules];
+		try
+		{
+			Prepend::writeConsent($store, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => $dir, 'content' => '', 'plugins' => '',
+				'uploads' => [], 'uploads_guard' => true, 'entries' => false, 'proxy_header' => '', 'proxies' => [], 'rest_prefix' => 'wp-json',
+				'seal' => Kernel::sealKey($key), 'login_cookie' => '']);
+			// 61 still blocks under its decision, 62 is served to observe, 63 not at all; then 61 under a new decision; then no answer
+			$answer = $this->stage('steps-kept', $this->cgiBinary(), ['store' => $store, 'key' => $key, 'stepped' => [61 => $at, 62 => $at, 63 => $at],
+				'pulls' => [[200, $payload([$rule(61, 'block', $at), $rule(62, 'observe', $at)])], [200, $payload([$rule(61, 'block', $at + 60)])],
+				[503, $payload([])]]], $dir . DIRECTORY_SEPARATOR . 'stage');
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		
+		return ($answer['kept'] ?? null) === [[61 => $at, 63 => $at], [63 => $at], [63 => $at]] && ($answer['asked'] ?? null) === 3;
+	}
+	
+	/**
 	 * RULE: a record an older plugin's kernel wrote — 1.0.3's, pulled
 	 * without `trial` a minute ago — is pulled again at the end of the first
-	 * request this version serves, inside its interval: the sign-in its rule
-	 * refused passes right after, and the rule carries the trial an offer is
-	 * kept under. The record that pull wrote waits its interval. With
-	 * codesafe not answering, the first request asks once and the next waits
-	 * the minute a failed pull waits, the old record judging meanwhile.
-	 * Falsify: leave the record to its interval — the sign-in stays refused
-	 * and no offer is kept for up to five minutes after the update; or force
-	 * every request's pull — the door is asked on every page.
+	 * request this version serves, inside its interval, though that request
+	 * first vouched for an administrator's session, which saves the older
+	 * record with every field this kernel writes: the sign-in its rule
+	 * refused passes right after, and a refusal from the vouched session
+	 * keeps its offer. The same without the vouch. The record that pull
+	 * wrote waits its interval. With codesafe not answering, the first
+	 * request asks once, the next waits the minute a failed pull waits, the
+	 * old record judging meanwhile, and the first request after that minute
+	 * asks again. Falsify: tell an older record by its fields — the vouch
+	 * hides it and the sign-in stays refused for up to five minutes; leave
+	 * the record to its interval; note the version after a pull that failed
+	 * — codesafe is not asked again until the interval; or force every
+	 * request's pull — the door is asked on every page.
 	 */
 	public function aRecordAnOlderPluginWroteIsPulledAtTheFirstRequest(): bool
 	{
@@ -1940,12 +1997,16 @@ class ShieldRoute extends Test
 		mkdir($dir . DIRECTORY_SEPARATOR . 'site', 0700, true);
 		$root = str_replace('\\', '/', (string)realpath($dir . DIRECTORY_SEPARATOR . 'site'));
 		file_put_contents($root . '/wp-login.php', "<?php\n");
+		file_put_contents($root . '/index.php', "<?php\n");
 		$key = 'stage-key';
 		$trial = ['at' => 1789990000, 'can' => 'edit_posts'];
-		// the sign-in form's password with a quote in it, which the rule refuses where no sign-in list spares the form's own fields
+		// the sign-in form's password with a quote in it, which rule 61 refuses where no sign-in list spares the form's own fields, and a
+		// machine's block of a page an editor's work sends (62)
 		$rules = static fn(bool $trial): array => [['id' => 61, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block',
 			'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'path', 'test' => 'suffix', 'value' => '/wp-login.php'],
-			['target' => 'body:pwd', 'test' => 'has_quote']]] + ($trial ? ['trial' => ['at' => 1789990000, 'can' => 'edit_posts']] : [])];
+			['target' => 'body:pwd', 'test' => 'has_quote']]] + ($trial ? ['trial' => ['at' => 1789990000, 'can' => 'edit_posts']] : []),
+			['id' => 62, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anyone',
+			'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]] + ($trial ? ['trial' => ['at' => 1789990000, 'can' => 'edit_posts']] : [])];
 		// what the door answers a kernel that names `trial`, and what it answered 1.0.3's
 		$payload = static fn(bool $trial): array => ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'stage', 'rules' => $rules($trial)]
 			+ ($trial ? ['sign_in' => ['pass' => ['/wp-login.php'], 'fields' => ['log', 'pwd']]] : []);
@@ -1957,6 +2018,11 @@ class ShieldRoute extends Test
 			
 			return [(int)($verdict?->rule['id'] ?? 0), $verdict?->isBlock(), $verdict?->reason];
 		};
+		// the editor's page, sent from the site's own page by the browser session the administrator's request vouched for
+		$work = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_HOST' => 'site.example', 'HTTP_USER_AGENT' => 'Mozilla/5.0',
+			'REMOTE_ADDR' => '203.0.113.9', 'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate',
+			'HTTP_SEC_FETCH_DEST' => 'document'];
+		$cookies = ['wordpress_logged_in_' . md5('x') => 'editor|1999999999|token|hmac'];
 		$results = [];
 		try
 		{
@@ -1969,20 +2035,25 @@ class ShieldRoute extends Test
 			}
 			foreach([200, 503] as $door)
 			{
-				$store = $dir . DIRECTORY_SEPARATOR . 'store-' . $door;
-				mkdir($store, 0700, true);
-				Prepend::writeConsent($store, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => $root, 'content' => '', 'plugins' => '',
-					'uploads' => [], 'uploads_guard' => true, 'entries' => false, 'proxy_header' => '', 'proxies' => [], 'rest_prefix' => 'wp-json',
-					'seal' => Kernel::sealKey($key), 'login_cookie' => '']);
-				$file = Prepend::rules($store);
-				$written = $this->stage('released-record', PHP_BINARY, ['released' => $released, 'payload' => $payload(false), 'file' => $file, 'key' => $key,
-					'fetched' => 60], $dir . DIRECTORY_SEPARATOR . 'written-' . $door);
-				$before = $judged($store);
-				$asked = $this->stage('older-record', $this->cgiBinary(), ['store' => $store, 'key' => $key, 'door' => $door, 'payload' => $payload(true)],
-					$dir . DIRECTORY_SEPARATOR . 'served-' . $door);
-				$record = json_decode((string)file_get_contents($file), true);
-				$results[$door] = [is_array($written) && in_array('offers', $written, true) === false, $before, $asked, $judged($store),
-					$record['rules'][0]['trial'] ?? null, array_key_exists('offers', is_array($record) ? $record : [])];
+				foreach(['vouch', 'plain'] as $order)
+				{
+					$store = $dir . DIRECTORY_SEPARATOR . 'store-' . $door . '-' . $order;
+					mkdir($store, 0700, true);
+					Prepend::writeConsent($store, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => $root, 'content' => '',
+						'plugins' => '', 'uploads' => [], 'uploads_guard' => true, 'entries' => false, 'proxy_header' => '', 'proxies' => [], 'rest_prefix' => 'wp-json',
+						'seal' => Kernel::sealKey($key), 'login_cookie' => '']);
+					$file = Prepend::rules($store);
+					$written = $this->stage('released-record', PHP_BINARY, ['released' => $released, 'payload' => $payload(false), 'file' => $file, 'key' => $key,
+						'fetched' => 60], $dir . DIRECTORY_SEPARATOR . 'written-' . $door . '-' . $order);
+					$before = $judged($store);
+					$served = $this->stage('older-record', $this->cgiBinary(), ['store' => $store, 'key' => $key, 'door' => $door, 'payload' => $payload(true),
+						'order' => $order, 'who' => (string)Prepend::whoOf($cookies, $work, Kernel::sealKey($key))], $dir . DIRECTORY_SEPARATOR . 'served-' . $door . '-' . $order);
+					$after = $judged($store);
+					$refusal = Prepend::judge($store, $work, [], $cookies)['verdict'] ?? null;
+					$record = json_decode((string)file_get_contents($file), true);
+					$results[$door][$order] = [is_array($written) && in_array('offers', $written, true) === false, $before, $served, $after,
+						$record['rules'][0]['trial'] ?? null, $refusal?->isBlock(), array_column(is_array($record['offers'] ?? null) ? $record['offers'] : [], 'rule')];
+				}
 			}
 		}
 		finally
@@ -1990,9 +2061,10 @@ class ShieldRoute extends Test
 			self::clear($dir);
 		}
 		$refused = [61, true, ''];
+		$pulled = static fn(?bool $whole): array => [true, $refused, ['asked' => [1, 1, 1], 'whole' => $whole], [61, false, Verdict::REASON_SIGN_IN], $trial, true, [62]];
+		$unanswered = static fn(?bool $whole): array => [true, $refused, ['asked' => [1, 1, 2], 'whole' => $whole], $refused, null, true, []];
 		
-		return $results === [200 => [true, $refused, [1, 1], [61, false, Verdict::REASON_SIGN_IN], $trial, true],
-			503 => [true, $refused, [1, 1], $refused, null, false]];
+		return $results === [200 => ['vouch' => $pulled(true), 'plain' => $pulled(null)], 503 => ['vouch' => $unanswered(true), 'plain' => $unanswered(null)]];
 	}
 	
 	/**
@@ -2018,6 +2090,160 @@ class ShieldRoute extends Test
 			&& Plugin::lostClass(new Error('Class "Ovos\Codesafe\Database" not found'))
 			&& Plugin::lostClass(new Error('Call to undefined function Ovos\Codesafe\wp_missing()')) === false
 			&& Plugin::lostClass(new Error('Class "Other\Database" not found')) === false;
+	}
+	
+	/**
+	 * RULE: a class of the plugin that goes after the plugin started — an
+	 * update removed its folder under a request — ends only the callback
+	 * that loads it, the rest of the request goes on: a filter hands on the
+	 * value it was given, the hello's shutdown function returns, and PHP's
+	 * log holds one line for the request; every callback the plugin handed
+	 * WordPress at its start is guarded so, but the update's download
+	 * filter. Falsify: guard the start alone — the hello's shutdown function
+	 * ends the request in a fatal error; let a guarded filter return nothing
+	 * — the update check loses the answer it was handed; log every callback
+	 * that meets it — one line per hook; or guard the download filter.
+	 */
+	public function aClassAnUpdateTookAwayLaterEndsOnlyItsCallback(): bool
+	{
+		$answer = $this->stage('lost-later', $this->cgiBinary());
+		$log = (string)($answer['log'] ?? '');
+		
+		return ($answer['finished'] ?? false) === true && $answer['booted'] === true && $answer['filtered'] === 'kept'
+			&& substr_count($log, 'ovos codesafe: Class "Ovos\Codesafe\Clock" not found: its file went away under this request') === 1
+			&& str_contains($log, 'Fatal') === false && $answer['unguarded'] === ['upgrader_pre_download'];
+	}
+	
+	/**
+	 * RULE: a Guard hands its callback the arguments WordPress gives it and
+	 * hands back what it returns; an error naming a class of the plugin that
+	 * PHP cannot find ends the callback with one line in PHP's log for the
+	 * request, a filter handing on its first argument, an action nothing;
+	 * any other error, and an exception whatever it says, is thrown as it
+	 * came. Falsify: catch every error — a typo's undefined function goes
+	 * unseen; or hand back nothing — a filter empties the value it was
+	 * handed.
+	 */
+	public function aGuardEndsOnlyACallbackThatMissesAClassOfThePlugin(): bool
+	{
+		$log = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-guard-' . uniqid() . '.log';
+		$before = ini_set('error_log', $log);
+		$told = new ReflectionProperty(Plugin::class, 'lost');
+		$told->setValue(null, false);
+		$lost = static fn(): never => throw new Error('Class "Ovos\Codesafe\Clock" not found');
+		try
+		{
+			$passed = (new Guard(static fn(string $value, int $count): string => $value . $count))('kept', 2);
+			$filtered = (new Guard($lost))('value', 'other');
+			$acted = (new Guard($lost))();
+			$thrown = [];
+			foreach([new Error('Call to undefined function Ovos\Codesafe\wp_missing()'), new Error('Class "Other\Clock" not found'),
+				new RuntimeException('Class "Ovos\Codesafe\Clock" not found')] as $error)
+			{
+				try
+				{
+					(new Guard(static fn(): never => throw $error))();
+					$thrown[] = false;
+				}
+				catch(Throwable $caught)
+				{
+					$thrown[] = $caught === $error;
+				}
+			}
+			$logged = is_file($log) ? (string)file_get_contents($log) : '';
+		}
+		finally
+		{
+			ini_set('error_log', $before === false ? '' : $before);
+			$told->setValue(null, false);
+			if(is_file($log))
+			{
+				unlink($log);
+			}
+		}
+		
+		return $passed === 'kept2' && $filtered === 'value' && $acted === null && $thrown === [true, true, true]
+			&& substr_count($logged, 'ovos codesafe: Class "Ovos\Codesafe\Clock" not found: its file went away under this request') === 1;
+	}
+	
+	/**
+	 * RULE: every add_action(), add_filter(), add_options_page() and
+	 * register_shutdown_function() in the plugin's code hands WordPress or
+	 * PHP its callback in a Guard, those it makes only later in a request
+	 * too (a REST request held, the early stage's fields synced at init, a
+	 * deactivation's end) — but the update's download filter, which must
+	 * fail rather than let WordPress fetch the package unverified, and the
+	 * early stage's own (Prepend), which runs before the plugin and keeps
+	 * each step in a try of its own. Falsify: hand one callback bare — a
+	 * class an update took away ends that request in a fatal error.
+	 */
+	public function everyCallbackThePluginHandsWordPressIsGuarded(): bool
+	{
+		$src = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
+		$bare = [];
+		$calls = 0;
+		foreach([...glob($src . '*.php'), ...glob($src . 'Shield' . DIRECTORY_SEPARATOR . '*.php')] as $file)
+		{
+			if(in_array(basename($file), ['Prepend.php', 'Kernel.php'], true))
+			{
+				continue;
+			}
+			$tokens = token_get_all((string)file_get_contents($file));
+			foreach($tokens as $at => $token)
+			{
+				// a call by name: never the name in a `use function` line or a method of that name
+				if(is_array($token) === false || $token[0] !== T_STRING
+					|| in_array($token[1], ['add_action', 'add_filter', 'add_options_page', 'register_shutdown_function'], true) === false
+					|| ($tokens[$at + 1] ?? null) !== '(' || self::before($tokens, $at) === T_FUNCTION)
+				{
+					continue;
+				}
+				// the call's text up to its closing bracket
+				$depth = 0;
+				$text = '';
+				for($next = $at + 1; $next < count($tokens); $next++)
+				{
+					$piece = is_array($tokens[$next]) ? $tokens[$next][1] : $tokens[$next];
+					$text .= $piece;
+					$depth += match($piece)
+					{
+						'(' => 1,
+						')' => -1,
+						default => 0,
+					};
+					if($depth === 0)
+					{
+						break;
+					}
+				}
+				$calls++;
+				if(str_contains($text, 'new Guard(') === false)
+				{
+					$bare[] = basename($file) . ' ' . $text;
+				}
+			}
+		}
+		
+		return $calls > 60 && $bare === ["Updater.php ('upgrader_pre_download', [\$this, 'download'], 10, 4)"];
+	}
+	
+	/** the kind of the token before $at that is no white space or comment: T_FUNCTION before a name declared; 0 for a character */
+	protected static function before(
+		array $tokens,
+		int $at,
+	): int
+	{
+		for($back = $at - 1; $back >= 0; $back--)
+		{
+			if(is_array($tokens[$back]) && in_array($tokens[$back][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true))
+			{
+				continue;
+			}
+			
+			return is_array($tokens[$back]) ? $tokens[$back][0] : 0;
+		}
+		
+		return 0;
 	}
 	
 	/** a value a test's vpatch reads as the exploit */

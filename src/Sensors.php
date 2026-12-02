@@ -43,7 +43,7 @@ final class Sensors
 	/** core's update_option_{option} fires only on a real change, with the old and the new value */
 	public function register(): void
 	{
-		add_action('update_option_' . Config::OPTION, [$this, 'settingsChanged'], 10, 2);
+		add_action('update_option_' . Config::OPTION, new Guard([$this, 'settingsChanged']), 10, 2);
 	}
 	
 	/**

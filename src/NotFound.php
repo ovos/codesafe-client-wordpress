@@ -86,10 +86,10 @@ final class NotFound
 			return;
 		}
 		
-		add_action('template_redirect', [$this, 'reportPage']);
-		add_filter('rest_pre_serve_request', [$this, 'reportRest'], 0, 4);
+		add_action('template_redirect', new Guard([$this, 'reportPage']));
+		add_filter('rest_pre_serve_request', new Guard([$this, 'reportRest']), 0, 4);
 		// no argument: do_action('shutdown') would hand the callback an empty string
-		add_action('shutdown', [$this, 'reportAjax'], 10, 0);
+		add_action('shutdown', new Guard([$this, 'reportAjax']), 10, 0);
 	}
 	
 	/**

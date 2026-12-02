@@ -127,9 +127,9 @@ final class Legacy
 	/** admin only: the old plugin deactivated, and a notice while its directory is still there */
 	public static function register(): void
 	{
-		add_action('admin_init', [self::class, 'deactivateOld']);
-		add_action('admin_notices', [self::class, 'notice']);
-		add_action('network_admin_notices', [self::class, 'notice']);
+		add_action('admin_init', new Guard([self::class, 'deactivateOld']));
+		add_action('admin_notices', new Guard([self::class, 'notice']));
+		add_action('network_admin_notices', new Guard([self::class, 'notice']));
 	}
 	
 	/**

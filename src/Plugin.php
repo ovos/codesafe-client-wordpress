@@ -23,6 +23,9 @@ final class Plugin
 	
 	protected static ?self $instance = null;
 	
+	/** whether this request logged a class of the plugin gone already (lost()) */
+	protected static bool $lost = false;
+	
 	public readonly Config $config;
 	
 	public readonly Sender $sender;
@@ -59,7 +62,7 @@ final class Plugin
 				throw $error;
 			}
 			// what registered before the class went missing stays; the rest waits for the next request, which loads the new files whole
-			error_log('ovos codesafe: ' . $error->getMessage() . ': its file went away under this request (an update), the rest waits for the next one');
+			self::lost($error);
 		}
 	}
 	
@@ -74,6 +77,23 @@ final class Plugin
 	): bool
 	{
 		return preg_match('~^(?:Class|Interface|Trait|Enum) "Ovos\\\\Codesafe\\\\[^"]+" not found$~', $error->getMessage()) === 1;
+	}
+	
+	/**
+	 * One line in PHP's log for the request that met a class of this plugin
+	 * gone (lostClass()), at its start or in a callback (Guard), however
+	 * many of them met it
+	 */
+	public static function lost(
+		Error $error,
+	): void
+	{
+		if(self::$lost)
+		{
+			return;
+		}
+		self::$lost = true;
+		error_log('ovos codesafe: ' . $error->getMessage() . ': its file went away under this request (an update), the rest waits for the next one');
 	}
 	
 	/**
@@ -209,7 +229,7 @@ final class Plugin
 			
 			// the deploy step a WordPress site rarely has: a changed release
 			// label is announced to the console once, on the next admin request
-			add_action('admin_init', [$this, 'announceRelease']);
+			add_action('admin_init', new Guard([$this, 'announceRelease']));
 		}
 	}
 	

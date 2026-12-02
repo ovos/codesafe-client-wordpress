@@ -125,9 +125,23 @@ declare(strict_types=1);
  *   it, pulled `fetched` seconds ago under the project key `key`: the
  *   record's fields;
  * - `older-record` (php-cgi, since tick() does nothing on the CLI): the
- *   ends of two requests, each with an adapter of its own over the store
+ *   ends of three requests, each with an adapter of its own over the store
  *   CODESAFE_STORE_DIR names (`store`), codesafe answering a pull `door`
- *   with `payload`: how often the door was asked after each.
+ *   with `payload`, the third once a failed pull's minute has passed; with
+ *   `order` `vouch` the first request vouches for browser session `who`
+ *   before its end, as a page an administrator opens does, with `plain`
+ *   the session is vouched for after the three: how often the door was
+ *   asked after each, and whether the vouch saved the record with every
+ *   field this kernel writes;
+ * - `steps-kept` (php-cgi): the blocks stopped here (Adapter::STEPPED,
+ *   seeded `stepped`) after the end of each request, its pull forced and
+ *   answered by `pulls` in turn ([status, payload]): the option each time,
+ *   and how often the door was asked;
+ * - `lost-later` (php-cgi): a copy of the plugin boots whole as an admin
+ *   request, then its Clock.php goes, as an update removes the folder;
+ *   the updater's filter is run and the request ends: what the filter
+ *   handed back, the hooks handed a callback without a Guard, and PHP's
+ *   log once every shutdown function ran.
  *
  * Prints what reached the Sender, or the kernel's reporter, as JSON.
  *
@@ -161,6 +175,7 @@ use Throwable;
 use WP_REST_Request;
 
 use function array_diff;
+use function array_diff_key;
 use function array_filter;
 use function array_keys;
 use function array_map;
@@ -177,6 +192,7 @@ use function file_get_contents;
 use function file_put_contents;
 use function filesize;
 use function get_included_files;
+use function get_option;
 use function getenv;
 use function getmypid;
 use function glob;
@@ -271,6 +287,57 @@ if($given['mode'] === 'missing-class')
 	return;
 }
 
+if($given['mode'] === 'lost-later')
+{
+	// the plugin as a request finds it whose folder an update removed after the plugin started (php-cgi: the hello is never sent
+	// from the command line): the copy boots whole, then the file of Clock goes, which a filter and a shutdown function load later
+	$copy = $given['dir'] . DIRECTORY_SEPARATOR . 'plugin';
+	$copied = static function(string $from, string $to) use (&$copied): void
+	{
+		mkdir($to, 0700, true);
+		foreach(array_diff(scandir($from), ['.', '..']) as $name)
+		{
+			is_dir($from . DIRECTORY_SEPARATOR . $name) ? $copied($from . DIRECTORY_SEPARATOR . $name, $to . DIRECTORY_SEPARATOR . $name)
+				: copy($from . DIRECTORY_SEPARATOR . $name, $to . DIRECTORY_SEPARATOR . $name);
+		}
+	};
+	$copied(rtrim($src, '/\\'), $copy . DIRECTORY_SEPARATOR . 'src');
+	copy(dirname($src) . DIRECTORY_SEPARATOR . 'ovos-codesafe.php', $copy . DIRECTORY_SEPARATOR . 'ovos-codesafe.php');
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress-extra.file.php';
+	define('ABSPATH', $given['dir'] . DIRECTORY_SEPARATOR);
+	$GLOBALS['wp']['admin'] = true;
+	// the inventory left out: it reads wp-admin's plugin functions, which this request has not
+	$GLOBALS['wp']['options']['ovos_codesafe'] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key', 'inventory' => false];
+	// a hello told before, its next one due ahead (Clock), and a release the updater asked for a moment ago (Clock)
+	$GLOBALS['wp']['options']['ovos_codesafe_hello'] = ['sig' => '', 'at' => 0, 'next' => time() + 100];
+	$GLOBALS['wp']['transients']['ovos_codesafe_latest_release'] = ['at' => time(), 'version' => '9.9.9'];
+	ini_set('error_log', $given['dir'] . DIRECTORY_SEPARATOR . 'php.log');
+	$answer = [];
+	// registered during the shutdown, so it runs after every shutdown function the plugin registers
+	register_shutdown_function(static function() use (&$answer, $given): void
+	{
+		register_shutdown_function(static function() use (&$answer, $given): void
+		{
+			$log = $given['dir'] . DIRECTORY_SEPARATOR . 'php.log';
+			echo json_encode($answer + ['finished' => true, 'log' => is_file($log) ? (string)file_get_contents($log) : '']);
+		});
+	});
+	require $copy . DIRECTORY_SEPARATOR . 'ovos-codesafe.php';
+	unlink($copy . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Clock.php');
+	$filtered = null;
+	foreach($GLOBALS['wp']['handed'] as [$hook, $callback])
+	{
+		if($hook === 'update_plugins_github.com')
+		{
+			$filtered = $callback('kept', ['Version' => '1.0.0'], 'ovos-codesafe/ovos-codesafe.php');
+		}
+	}
+	$answer = ['booted' => Plugin::instance() !== null, 'filtered' => $filtered, 'unguarded' => array_values(array_unique($GLOBALS['wp']['unguarded']))];
+	
+	return;
+}
+
 if($given['mode'] === 'released-record')
 {
 	// the module after the kernel, which declares Platform
@@ -303,12 +370,64 @@ if($given['mode'] === 'older-record')
 	$GLOBALS['wp']['get_headers'] = [];
 	$GLOBALS['wp']['api'] = $given['payload'];
 	$asked = [];
-	foreach([1, 2] as $request)
+	$whole = null;
+	foreach([1, 2, 3] as $request)
 	{
-		(new Adapter(new Config(), new Sender(new Config())))->tick();
+		$adapter = new Adapter(new Config(), new Sender(new Config()));
+		// a pull that failed is a minute old by the third request
+		if($request === 3 && is_file($adapter->file() . '.failed'))
+		{
+			file_put_contents($adapter->file() . '.failed', (string)(time() - Kernel::RETRY - 1));
+		}
+		// the session vouched for before the end of the first request: the write saves the older record in this kernel's layout
+		if($request === 1 && $given['order'] === 'vouch')
+		{
+			$adapter->kernel()->vouch($given['who']);
+			$whole = array_diff_key(Ruleset::refused(0, [])->toRecord(''), (array)json_decode((string)file_get_contents($adapter->file()), true)) === [];
+		}
+		$adapter->tick();
 		$asked[] = count($GLOBALS['wp']['got']);
 	}
-	echo json_encode($asked);
+	if($given['order'] === 'plain')
+	{
+		(new Adapter(new Config(), new Sender(new Config())))->kernel()->vouch($given['who']);
+	}
+	echo json_encode(['asked' => $asked, 'whole' => $whole]);
+	
+	return;
+}
+
+if($given['mode'] === 'steps-kept')
+{
+	// the blocks stopped here (Adapter::STEPPED) after each pull the end of a request makes (php-cgi: tick() pulls nothing from the
+	// command line), the door answering `pulls` in turn: [status, payload]; the plugin's version noted, each pull forced past its interval
+	spl_autoload_register(static function(string $class) use ($src): void
+	{
+		$file = $src . str_replace('\\', '/', substr($class, 14)) . '.php';
+		if(str_starts_with($class, 'Ovos\\Codesafe\\') && is_file($file))
+		{
+			require $file;
+		}
+	});
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	require $src . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php';
+	define('CODESAFE_STORE_DIR', $given['store']);
+	$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => $given['key'], 'shield_detect' => true,
+		'shield_enforce' => true];
+	$GLOBALS['wp']['options'][Adapter::STEPPED] = $given['stepped'];
+	$GLOBALS['wp']['options'][Adapter::PULLED] = Plugin::VERSION;
+	$GLOBALS['wp']['get_headers'] = [];
+	$kept = [];
+	foreach($given['pulls'] as [$status, $payload])
+	{
+		$GLOBALS['wp']['get_status'] = $status;
+		$GLOBALS['wp']['api'] = $payload;
+		$adapter = new Adapter(new Config(), new Sender(new Config()));
+		$adapter->kernel()->store()->forcePull();
+		$adapter->tick();
+		$kept[] = get_option(Adapter::STEPPED, []);
+	}
+	echo json_encode(['kept' => $kept, 'asked' => count($GLOBALS['wp']['got'])]);
 	
 	return;
 }

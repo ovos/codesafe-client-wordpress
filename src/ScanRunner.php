@@ -98,12 +98,12 @@ class ScanRunner
 			// after the Sender, the Rollup and the Inventory: the walk is
 			// the least urgent thing a shutdown does, and it runs after the
 			// response is gone
-			register_shutdown_function([$this, 'maybeContinue']);
+			register_shutdown_function(new Guard([$this, 'maybeContinue']));
 		}
 		
 		if(is_admin())
 		{
-			add_action('admin_post_' . self::ACTION, [$this, 'handleManual']);
+			add_action('admin_post_' . self::ACTION, new Guard([$this, 'handleManual']));
 		}
 	}
 	

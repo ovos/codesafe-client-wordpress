@@ -7,11 +7,40 @@ declare(strict_types=1);
  * which records every write, and the main query's conditional tags
  * Rollup::routeFor() reads, answered from $GLOBALS['wp']['query'] as a test
  * sets it. wp_shim_reset() drops that key, and a flag it does not hold answers
- * as WordPress does for a query that is none of these.
+ * as WordPress does for a query that is none of these; and, where PHP runs
+ * without mbstring, the mb_substr() and mb_strlen() WordPress itself defines.
  *
  * Load it after wordpress.file.php. Under tests/files/, so the runner never
  * takes it for a test.
  */
+
+// WordPress's own mb_substr() and mb_strlen() (wp-includes/compat.php) where PHP runs without mbstring, as php-cgi -n does:
+// by UTF-8 character, the one encoding the plugin asks for
+if(function_exists('mb_substr') === false)
+{
+	function mb_substr(
+		string $string,
+		int $start,
+		?int $length = null,
+		?string $encoding = null,
+	): string
+	{
+		preg_match_all('~.~su', $string, $characters);
+		
+		return implode('', array_slice($characters[0], $start, $length));
+	}
+}
+
+if(function_exists('mb_strlen') === false)
+{
+	function mb_strlen(
+		string $string,
+		?string $encoding = null,
+	): int
+	{
+		return (int)preg_match_all('~.~su', $string);
+	}
+}
 
 /** one of the main query's flags as the test set it */
 function wp_extra_query_flag(

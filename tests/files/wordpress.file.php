@@ -12,6 +12,8 @@ declare(strict_types=1);
  * Under tests/files/, so the runner never takes it for a test.
  */
 
+use Ovos\Codesafe\Guard;
+
 const HOUR_IN_SECONDS = 3600;
 
 const DAY_IN_SECONDS = 86400;
@@ -54,8 +56,12 @@ function wp_shim_reset(): void
 		'options' => [],
 		// apply_filters() callbacks, by hook name
 		'filters' => [],
-		// add_filter() and add_action() calls in order: [hook, callback, priority, accepted args] — recorded, never run
+		// add_filter() and add_action() calls in order: [hook, callback, priority, accepted args] — recorded, never run; the callback a
+		// Guard wraps, so a test finds it by its name
 		'hooked' => [],
+		// the same calls as WordPress is handed them, [hook, callback], a Guard as it is, and the hooks handed a callback without one
+		'handed' => [],
+		'unguarded' => [],
 		// the accounts get_user_by() and get_userdata() find: login => [ID, email, capabilities], and optionally the display name and the roles
 		'users' => [],
 		// the ids is_super_admin() answers true for
@@ -237,14 +243,28 @@ function add_filter(
 	mixed ...$arguments,
 ): void
 {
-	$GLOBALS['wp']['hooked'][] = [$arguments[0] ?? '', $arguments[1] ?? null, $arguments[2] ?? 10, $arguments[3] ?? 1];
+	wp_shim_hook($arguments);
 }
 
 function add_action(
 	mixed ...$arguments,
 ): void
 {
-	$GLOBALS['wp']['hooked'][] = [$arguments[0] ?? '', $arguments[1] ?? null, $arguments[2] ?? 10, $arguments[3] ?? 1];
+	wp_shim_hook($arguments);
+}
+
+// add_filter() and add_action() recorded (wp_shim_reset(): hooked, handed, unguarded)
+function wp_shim_hook(
+	array $arguments,
+): void
+{
+	$callback = $arguments[1] ?? null;
+	$GLOBALS['wp']['hooked'][] = [$arguments[0] ?? '', $callback instanceof Guard ? $callback->callback : $callback, $arguments[2] ?? 10, $arguments[3] ?? 1];
+	$GLOBALS['wp']['handed'][] = [$arguments[0] ?? '', $callback];
+	if($callback instanceof Guard === false)
+	{
+		$GLOBALS['wp']['unguarded'][] = $arguments[0] ?? '';
+	}
 }
 
 // whether anything was hooked by that name, as add_action() recorded it

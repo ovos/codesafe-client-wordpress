@@ -8,16 +8,19 @@ use Closure;
 use ErrorException;
 use Ovos\Codesafe\Lifecycle;
 use Ovos\Codesafe\Shield\Adapter;
+use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend as BasePrepend;
 use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Verdict;
+use Ovos\Codesafe\Shield\Wordpress;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 use ReflectionFunction;
+use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 use Tests\Files\StoreProbe;
@@ -1687,6 +1690,77 @@ class ShieldStore extends Test
 		$each = [[71, 71], [[71], []], true, [71], -71, -71];
 		
 		return $results === ($apcu ? [$each, $each] : [$each]);
+	}
+	
+	/**
+	 * RULE: the offer a refusal before WordPress keeps for a signed-in
+	 * browser session — judged on the file tier alone, so written to the
+	 * file — reaches the pool's copy in APCu too: once a byte of the file is
+	 * flipped, so its seal fails, the adapter's kernel still lists the row
+	 * from that copy, and the next pull writes a sound file that keeps it.
+	 * A file that does not read under the key is never copied, of a later
+	 * revision too, nor one of an earlier revision than the copy: the copy
+	 * keeps the record it had. Falsify: leave the copy as the adapter last
+	 * wrote it — the damaged file lists no row and the pull rebuilds the
+	 * record without it; or copy whatever the file holds — a damaged file
+	 * replaces the good copy and nothing judges; or copy a file behind the
+	 * copy — a later write the file missed is lost.
+	 */
+	public function anOfferKeptBeforeWordPressSurvivesADamagedFile(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu is not enabled for this SAPI (apc.enable_cli).');
+		}
+		$root = $this->site();
+		$file = $this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME;
+		$prefix = 'tests:shield-store-copy:' . uniqid() . ':';
+		$machine = ['id' => 71, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anyone',
+			'trial' => ['at' => 1789990000, 'can' => 'edit_posts'], 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
+		$payload = ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'harness', 'rules' => [$machine]];
+		// a form posted from the site's own page, as an offer needs
+		$server = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9',
+			'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate', 'HTTP_SEC_FETCH_DEST' => 'document'];
+		$cookies = ['wordpress_logged_in_' . md5('x') => 'editor|1999999999|token|hmac'];
+		$who = (string)BasePrepend::whoOf($cookies, $server, Kernel::sealKey(self::KEY));
+		// the adapter's kernel over both tiers, a fresh one per request; codesafe answers its pull with the same rule
+		$adapter = static fn(): Kernel => new Kernel('https://codesafe.invalid', self::KEY, new Store($file, $prefix),
+			static fn(): array => ['status' => 200, 'headers' => [], 'body' => (string)json_encode($payload)], null, platforms: BasePrepend::platforms(),
+			sealKey: Kernel::sealKey(self::KEY));
+		$memory = new Store('', $prefix);
+		$caught = new ReflectionMethod(BasePrepend::class, 'caughtUp');
+		try
+		{
+			(new Store($file, $prefix))->write(Ruleset::fromPayload($payload, time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+			// the adapter's word on a page WordPress proved that session at
+			$adapter()->vouch($who);
+			BasePrepend::writeConsent($this->dir, ['prefix' => $prefix, 'root' => $root, 'content' => $root . '/wp-content'] + self::ENFORCE);
+			$refused = BasePrepend::judge($this->dir, $server, [], $cookies)['verdict'] ?? null;
+			$copied = [array_column($memory->read()['offers'] ?? [], 'rule'), Ruleset::revisionOf((array)$memory->read()),
+				Ruleset::revisionOf((array)(new Store($file, '', false))->read())];
+			// one byte of the file flipped inside a string, its revision past the copy's: still JSON, its seal fails
+			file_put_contents($file, str_replace(['"project":"harness"', '"revision":2,'], ['"project":"harnesz"', '"revision":3,'], (string)file_get_contents($file)));
+			$flipped = (int)(json_decode((string)file_get_contents($file), true)['revision'] ?? 0);
+			$listed = array_column($adapter()->offersFor($who), 'rule');
+			// a file that no longer reads under the key is never copied over the good copy
+			$damaged = $caught->invoke(null, new Store($file, $prefix), Kernel::sealKey(self::KEY));
+			$copy = $memory->read();
+			$kept = array_column($copy['offers'] ?? [], 'rule');
+			$pulled = $adapter()->pull(new Consent(true, true, false), null, true);
+			$sound = Ruleset::fromRecord((new Store($file, '', false))->read(), Kernel::sealKey(self::KEY), [Wordpress::NAME]);
+			$after = array_column($adapter()->offersFor($who), 'rule');
+			// a copy ahead of the file stays
+			$memory->write(['revision' => 9] + (array)$memory->read(), false);
+			$behind = $caught->invoke(null, new Store($file, $prefix), Kernel::sealKey(self::KEY));
+			$ahead = Ruleset::revisionOf((array)$memory->read());
+		}
+		finally
+		{
+			apcu_delete(new APCUIterator('~^' . preg_quote($prefix, '~') . '~'));
+		}
+		
+		return $refused?->isBlock() === true && $copied === [[71], 2, 2] && $flipped === 3 && $listed === [71] && $damaged === false && $kept === [71] && Ruleset::revisionOf((array)$copy) === 2
+			&& $pulled === Kernel::PULL_FRESH && array_column($sound?->offers ?? [], 'rule') === [71] && $after === [71] && $behind === false && $ahead === 9;
 	}
 	
 	/**

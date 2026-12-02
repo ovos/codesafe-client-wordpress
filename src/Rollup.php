@@ -262,7 +262,7 @@ class Rollup
 	 */
 	public function register(): void
 	{
-		register_shutdown_function([$this, 'observe']);
+		register_shutdown_function(new Guard([$this, 'observe']));
 	}
 	
 	/**

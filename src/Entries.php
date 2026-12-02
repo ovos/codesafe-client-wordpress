@@ -180,7 +180,7 @@ class Entries
 		}
 		
 		// the last shutdown handler: the drain posts by itself and needs nothing the others do
-		register_shutdown_function([$this, 'shutdown']);
+		register_shutdown_function(new Guard([$this, 'shutdown']));
 	}
 	
 	/**

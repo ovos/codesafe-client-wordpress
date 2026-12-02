@@ -3,8 +3,13 @@ declare(strict_types=1);
 
 namespace Ovos\Codesafe;
 
+use function add_action;
+use function esc_url;
 use function function_exists;
+use function get_current_user_id;
+use function plugins_url;
 use function rawurlencode;
+use function wp_json_encode;
 
 /**
  * Prints the async browser-client bootstrap: a pre-init stub that buffers
@@ -29,12 +34,12 @@ class JsClient
 	
 	public function register(): void
 	{
-		add_action('wp_head', [$this, 'printLoader'], 1);
+		add_action('wp_head', new Guard([$this, 'printLoader']), 1);
 		
 		if($this->config->jsAdmin())
 		{
-			add_action('admin_head', [$this, 'printLoader'], 1);
-			add_action('login_head', [$this, 'printLoader'], 1);
+			add_action('admin_head', new Guard([$this, 'printLoader']), 1);
+			add_action('login_head', new Guard([$this, 'printLoader']), 1);
 		}
 	}
 	

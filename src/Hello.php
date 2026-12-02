@@ -77,7 +77,7 @@ final class Hello
 	/** after the Sender's handler, so the response is out before the post */
 	public function register(): void
 	{
-		register_shutdown_function([$this, 'maybeSend']);
+		register_shutdown_function(new Guard([$this, 'maybeSend']));
 	}
 	
 	/**
