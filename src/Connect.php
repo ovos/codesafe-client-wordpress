@@ -24,6 +24,7 @@ use function http_build_query;
 use function in_array;
 use function is_array;
 use function is_bool;
+use function is_multisite;
 use function is_string;
 use function is_wp_error;
 use function json_decode;
@@ -40,6 +41,7 @@ use function strtr;
 use function trim;
 use function update_option;
 use function wp_die;
+use function wp_http_validate_url;
 use function wp_redirect;
 use function wp_remote_post;
 use function wp_remote_retrieve_body;
@@ -119,9 +121,10 @@ class Connect
 		check_admin_referer(self::ACTION_START, defined(Settings::class . '::NONCE') ? Settings::NONCE : '');
 		
 		$url = self::url((string)wp_unslash($_POST['url'] ?? ''));
-		if($url === '')
+		$refused = self::refusedStart($url);
+		if($refused !== null)
 		{
-			$this->back(['outcome' => 'url']);
+			$this->back(['outcome' => $refused]);
 		}
 		
 		$state = self::random(16);
@@ -237,6 +240,8 @@ class Connect
 			'timeout' => 10,
 			// the answer is codesafe's own, from the URL the admin typed
 			'redirection' => 0,
+			// a site's administrator on a network reaches public hosts alone, as wp_safe_remote_post() asks
+			'reject_unsafe_urls' => self::reachesPrivateHosts() === false,
 			'headers' => ['Content-Type' => 'application/json'],
 			'body' => (string)json_encode(['code' => $code, 'verifier' => $verifier]),
 			'sslverify' => (bool)Legacy::filter('ovos_codesafe_sslverify', true),
@@ -380,6 +385,32 @@ class Connect
 	): string
 	{
 		return rtrim(strtr(base64_encode($raw), '+/', '-_'), '=');
+	}
+	
+	/** the outcome a connect to $url (url()) ends at before anything is kept or posted; null where it may start */
+	protected static function refusedStart(
+		string $url,
+	): ?string
+	{
+		return match(true)
+		{
+			$url === '' => 'url',
+			// a site's administrator on a network names no host beside the server: the exchange would post there
+			self::reachesPrivateHosts() === false && wp_http_validate_url($url) === false => 'url_private',
+			default => null,
+		};
+	}
+	
+	/**
+	 * Whether this user may point codesafe's address at a private or
+	 * reserved host, or a port core's check refuses (wp_http_validate_url()):
+	 * on a single site its administrator, whose console may sit on the same
+	 * private network; on a network whoever manages the network alone, so a
+	 * site's administrator cannot make the server probe the hosts beside it
+	 */
+	protected static function reachesPrivateHosts(): bool
+	{
+		return is_multisite() === false || current_user_can('manage_network_options');
 	}
 	
 	/**

@@ -33,6 +33,7 @@ use function fclose;
 use function file_get_contents;
 use function file_put_contents;
 use function getenv;
+use function glob;
 use function hash;
 use function hash_hmac;
 use function implode;
@@ -1022,7 +1023,8 @@ class ShieldLoginCookie extends Test
 		$says = Prepend::loginCookieSignsIn($valid, $server, (array)Prepend::consent($this->dir), null, [], $userId);
 		$judged = $this->judged($valid, null, server: $server);
 		Prepend::queueRefused($this->dir, $judged['reports'] ?? [], $server, 403, '203.0.113.9', $judged['user'] ?? null);
-		$file = (string)file_get_contents($this->dir . DIRECTORY_SEPARATOR . Prepend::QUEUE);
+		// every file the queue keeps: the refusal's own one holds the report
+		$file = implode('', array_map(file_get_contents(...), glob($this->dir . DIRECTORY_SEPARATOR . 'shield-reports*.php') ?: []));
 		$queued = $this->drainedQueue();
 		
 		return $says === true && $userId === 8
@@ -1031,7 +1033,7 @@ class ShieldLoginCookie extends Test
 			&& ($judged['report'][2]['authed'] ?? null) === true && array_key_exists('known', $judged['report'][2]) === false
 			&& count($queued) === 1 && ($queued[0][2]['userId'] ?? null) === 8 && ($queued[0][1]['authed'] ?? null) === true
 			&& (Adapter::drained($queued[0][2])['userId'] ?? null) === '8'
-			&& str_contains($file, self::TOKEN) === false && str_contains($file, 'editor') === false;
+			&& str_contains($file, '"userId":8') && str_contains($file, self::TOKEN) === false && str_contains($file, 'editor') === false;
 	}
 	
 	/**

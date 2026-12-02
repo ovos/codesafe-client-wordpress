@@ -50,6 +50,7 @@ use function trim;
 use function wp_create_nonce;
 use function wp_date;
 use function wp_die;
+use function wp_http_validate_url;
 use function wp_print_inline_script_tag;
 use function wp_referer_field;
 use function wp_safe_redirect;
@@ -223,6 +224,14 @@ class Settings
 			{
 				$clean[$key] = $stored[$key] ?? Config::DEFAULTS[$key];
 			}
+		}
+		
+		// a changed address a site's administrator on a network may not point at a host beside the server: the old one kept
+		if($clean['url'] !== '' && $clean['url'] !== (string)($stored['url'] ?? '') && self::reachesPrivateHosts() === false
+			&& wp_http_validate_url($clean['url']) === false)
+		{
+			$clean['url'] = (string)($stored['url'] ?? '');
+			$this->notice('url_private', __('The codesafe address was not changed: on this network only a network administrator may name a private or reserved host, or a port other than 80, 443 or 8080.', 'ovos-codesafe'));
 		}
 		
 		// a range Config refuses on every read is not saved either, and the admin is told why
@@ -546,6 +555,7 @@ class Settings
 			$outcome === 'state' => ['notice-error', __('That answer from codesafe does not belong to a connect started here in the last ten minutes. Press Connect again.', 'ovos-codesafe')],
 			$outcome === 'failed' => ['notice-error', __('codesafe did not hand over the keys — its code expired or was already used, or this server could not reach codesafe. Press Connect again.', 'ovos-codesafe')],
 			$outcome === 'url' => ['notice-error', __('Type the codesafe address, starting with https://.', 'ovos-codesafe')],
+			$outcome === 'url_private' => ['notice-error', __('Nothing was connected: on this network only a network administrator may name a private or reserved host, or a port other than 80, 443 or 8080.', 'ovos-codesafe')],
 			default => ['', ''],
 		};
 		
@@ -1405,6 +1415,18 @@ class Settings
 			__('Upload scanner plugin', 'ovos-codesafe') . ': ' . ((string)($posture['upload_scanner'] ?? '') !== '' ? (string)$posture['upload_scanner'] : __('none detected', 'ovos-codesafe')),
 			__('debug.log under the site', 'ovos-codesafe') . ': ' . $word($posture['debug_log'] ?? null),
 		];
+	}
+	
+	/**
+	 * Whether this user may point codesafe's address at a private or
+	 * reserved host, or a port core's check refuses (wp_http_validate_url()):
+	 * on a single site its administrator, whose console may sit on the same
+	 * private network; on a network whoever manages the network alone, so a
+	 * site's administrator cannot make the server probe the hosts beside it
+	 */
+	protected static function reachesPrivateHosts(): bool
+	{
+		return is_multisite() === false || current_user_can('manage_network_options');
 	}
 	
 	/**

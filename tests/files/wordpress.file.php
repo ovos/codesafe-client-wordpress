@@ -75,6 +75,8 @@ function wp_shim_reset(): void
 		'posted' => [],
 		'post_status' => 202,
 		'post_body' => '',
+		// add_settings_error(): the notices the settings page shows, by code
+		'settings_errors' => [],
 		// application passwords: switched on, in use on the network, the users they are
 		// refused to, each user's by id, and a throw for a store that cannot be read
 		'app_passwords_available' => true,
@@ -425,6 +427,34 @@ function delete_option(
 function is_multisite(): bool
 {
 	return $GLOBALS['wp']['multisite'];
+}
+
+/** core's check of a URL the server is to fetch, the part the tests lean on: no private or reserved address, core's three ports */
+function wp_http_validate_url(
+	string $url,
+): string|false
+{
+	$parts = parse_url($url);
+	$host = strtolower((string)($parts['host'] ?? ''));
+	$address = $host === 'localhost' ? '127.0.0.1' : trim($host, '[]');
+	if($host === '' || (filter_var($address, FILTER_VALIDATE_IP) !== false
+		&& filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false))
+	{
+		return false;
+	}
+	
+	return isset($parts['port']) === false || in_array($parts['port'], [80, 443, 8080], true) ? $url : false;
+}
+
+/** the settings API's word to the page: kept by code, as the page lists them */
+function add_settings_error(
+	string $setting,
+	string $code,
+	string $message,
+	string $type = 'error',
+): void
+{
+	$GLOBALS['wp']['settings_errors'][$code] = $message;
 }
 
 function is_main_site(): bool

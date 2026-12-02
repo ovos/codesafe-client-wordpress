@@ -22,7 +22,6 @@ use function function_exists;
 use function get_option;
 use function get_sites;
 use function in_array;
-use function ini_get;
 use function is_array;
 use function is_dir;
 use function is_file;
@@ -45,7 +44,6 @@ use function unlink;
 use function update_option;
 
 use const DIRECTORY_SEPARATOR;
-use const PHP_SAPI;
 
 /**
  * What happens when the plugin stops (security audit 2026-10-03 M16).
@@ -374,9 +372,10 @@ final class Lifecycle
 		}
 		if($stubDir !== '')
 		{
-			// WP-CLI's configuration says nothing of the web server's: there the
-			// stub is kept, inert, whatever the CLI's ini names
-			self::removeStore($stubDir, PHP_SAPI === 'cli' ? null : (string)ini_get('auto_prepend_file'), PHP_SAPI === 'cli');
+			// neither WP-CLI's configuration nor this admin request's says what
+			// every request's is (the front end's own vhost or pool, a folder's
+			// .user.ini, one PHP has not read again yet): the stub is kept, inert
+			self::removeStore($stubDir, null, true);
 		}
 	}
 	

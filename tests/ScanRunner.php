@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use Closure;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Scan;
 use Ovos\Codesafe\ScanRunner as PluginScanRunner;
@@ -10,8 +11,14 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 use RuntimeException;
 
+use function addslashes;
 use function array_key_exists;
+use function array_map;
+use function in_array;
+use function preg_match;
+use function str_replace;
 use function time;
+use function vsprintf;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
@@ -245,6 +252,117 @@ class ScanRunner extends Test
 		
 		return $ended === ['done', 0, 0] && $never === ['', 0, 0] && $pressed === ['running', 1, 1] && $continued === ['running', 1, 2] && $free
 			&& $busy === ['busy', 'busy', 1, 2];
+	}
+	
+	/**
+	 * RULE: of two presses of Scan now in the same instant one takes the
+	 * lock: where the row is missing when read and another request inserts
+	 * it before this one does, or a stale row is taken over by another
+	 * first, this one holds nothing; a free lock, and a stale one no one
+	 * else took, are taken, the row dated now, and what WordPress cached of
+	 * the option forgotten. Against $wpdb, whose options table answers as
+	 * MySQL's does: an INSERT IGNORE of a name that is there changes no row.
+	 * Falsify: take the lock with add_option() — it inserts with ON
+	 * DUPLICATE KEY UPDATE, and both presses hold it; take a stale one over
+	 * without comparing the time read — both hold it.
+	 */
+	public function twoPressesAtOnceTakeTheLockOnce(): bool
+	{
+		$database = new class
+		{
+			public string $options = 'wp_options';
+			
+			/** @var array<string, string> option_name => option_value */
+			public array $rows = [];
+			
+			/** run once before the next write: another request at work meanwhile */
+			public ?Closure $meanwhile = null;
+			
+			public function prepare(
+				string $query,
+				string ...$values,
+			): string
+			{
+				return vsprintf(str_replace('%s', "'%s'", $query), array_map(addslashes(...), $values));
+			}
+			
+			public function get_var(
+				string $query,
+			): ?string
+			{
+				return preg_match("~^SELECT option_value FROM wp_options WHERE option_name = '([^']*)'$~D", $query, $name) === 1
+					? $this->rows[$name[1]] ?? null
+					: null;
+			}
+			
+			public function query(
+				string $query,
+			): int|false
+			{
+				if($this->meanwhile !== null)
+				{
+					$meanwhile = $this->meanwhile;
+					$this->meanwhile = null;
+					$meanwhile();
+				}
+				// the unique name: a plain INSERT of a name that is there fails, an INSERT IGNORE changes nothing
+				if(preg_match("~^INSERT (IGNORE )?INTO wp_options \(option_name, option_value, autoload\) VALUES \('([^']*)', '([^']*)', '[a-z]+'\)$~D", $query, $insert) === 1)
+				{
+					if(array_key_exists($insert[2], $this->rows))
+					{
+						return $insert[1] === '' ? false : 0;
+					}
+					$this->rows[$insert[2]] = $insert[3];
+					
+					return 1;
+				}
+				if(preg_match("~^UPDATE wp_options SET option_value = '([^']*)' WHERE option_name = '([^']*)'(?: AND option_value = '([^']*)')?$~D", $query, $update) === 1)
+				{
+					if(array_key_exists($update[2], $this->rows) === false || (isset($update[3]) && $this->rows[$update[2]] !== $update[3]))
+					{
+						return 0;
+					}
+					$this->rows[$update[2]] = $update[1];
+					
+					return 1;
+				}
+				
+				return false;
+			}
+		};
+		$GLOBALS['wpdb'] = $database;
+		try
+		{
+			$runner = $this->runner();
+			$now = time();
+			$free = [$runner->take(), $database->rows[PluginScanRunner::LOCK] ?? null];
+			$held = $runner->take();
+			// another press inserts the row between this one's read and its insert
+			$database->rows = [];
+			$database->meanwhile = static function() use ($database, $now): void
+			{
+				$database->rows[PluginScanRunner::LOCK] = (string)$now;
+			};
+			$racedFree = $runner->take();
+			// a stale lock, taken over by another press between this one's read and its update
+			$database->rows = [PluginScanRunner::LOCK => (string)($now - 91)];
+			$database->meanwhile = static function() use ($database, $now): void
+			{
+				$database->rows[PluginScanRunner::LOCK] = (string)$now;
+			};
+			$racedStale = $runner->take();
+			$database->rows = [PluginScanRunner::LOCK => (string)($now - 91)];
+			$stale = [$runner->take(), (int)($database->rows[PluginScanRunner::LOCK] ?? 0) >= $now];
+		}
+		finally
+		{
+			unset($GLOBALS['wpdb']);
+		}
+		
+		return $free[0] === true && (int)$free[1] >= $now && $held === false && $racedFree === false && $racedStale === false
+			&& $stale === [true, true]
+			&& in_array([PluginScanRunner::LOCK, 'options'], $GLOBALS['wp']['cache_deleted'] ?? [], true)
+			&& array_key_exists(PluginScanRunner::LOCK, $GLOBALS['wp']['options']) === false;
 	}
 	
 	/**

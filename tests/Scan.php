@@ -283,8 +283,10 @@ class Scan extends Test
 	 * files and the mu-plugin are silent and counted verified. One byte appended to the stub or the mu-plugin is
 	 * URGENT (both run on every request), a data file without its guard is
 	 * HIGH, a stranger in the store stays content_php HIGH; a write's temp
-	 * file and a drainer's claim are data files, a temp file named after
-	 * anything else a stranger. Falsify: know the
+	 * file, a drainer's claim and a refusal's own queue file
+	 * (Prepend::QUEUE_PART_PATTERN) are data files, a temp file named after
+	 * anything else, or a name the pattern does not match, a stranger.
+	 * Falsify: know the
 	 * stub by one name only (the other reads as a stranger); judge the
 	 * stub by its marker as ensureStub() keeps it (the appended byte passes);
 	 * expect `__DIR__` wherever a stub stands (the moved store's stub reads
@@ -323,6 +325,9 @@ class Scan extends Test
 		$temp = $moved['store'] . '/' . Prepend::CONSENT . '.0123456789abcdef.tmp.php';
 		$this->write($temp, (string)file_get_contents($moved['store'] . '/' . Prepend::CONSENT));
 		$this->write($moved['store'] . '/' . Prepend::QUEUE_CLAIM, Prepend::GUARD . '[]');
+		$part = Prepend::QUEUE_PART . '42.php';
+		$this->write($moved['store'] . '/' . $part, Prepend::GUARD . '[]');
+		$this->write($moved['store'] . '/' . $part . '.0123456789abcdef.tmp.php', Prepend::GUARD . '[]');
 		
 		$relocated = $this->walk($moved);
 		
@@ -333,6 +338,8 @@ class Scan extends Test
 		$this->write($moved['store'] . '/x.php', "<?php system(\$_GET['c']);");
 		$this->write($temp, "<?php system(\$_GET['c']);");
 		$this->write($moved['store'] . '/x.php.0123456789abcdef.tmp.php', Prepend::GUARD . '[]');
+		$this->write($moved['store'] . '/' . $part, "<?php system(\$_GET['c']);");
+		$this->write($moved['store'] . '/' . Prepend::QUEUE_PART . '1.php', Prepend::GUARD . '[]');
 		
 		$tampered = $this->walk($moved);
 		
@@ -350,13 +357,17 @@ class Scan extends Test
 			&& $this->verdict($relocated, 'mu-plugins/' . Prepend::MU_PLUGIN) === ''
 			&& $this->verdict($relocated, 'private/store/' . basename($temp)) === ''
 			&& $this->verdict($relocated, 'private/store/' . Prepend::QUEUE_CLAIM) === ''
+			&& $this->verdict($relocated, 'private/store/' . $part) === ''
+			&& $this->verdict($relocated, 'private/store/' . $part . '.0123456789abcdef.tmp.php') === ''
 			&& $this->verdict($tampered, 'ovos-codesafe/codesafe-shield.php') === 'store_modified urgent'
 			&& $this->verdict($tampered, 'ovos-codesafe/prepend.php') === 'store_modified urgent'
 			&& $this->verdict($tampered, 'mu-plugins/' . Prepend::MU_PLUGIN) === 'store_modified urgent'
 			&& $this->verdict($tampered, 'private/store/' . Prepend::CONSENT) === 'store_modified high'
 			&& $this->verdict($tampered, 'private/store/x.php') === 'content_php high'
 			&& $this->verdict($tampered, 'private/store/' . basename($temp)) === 'store_modified high'
-			&& $this->verdict($tampered, 'private/store/x.php.0123456789abcdef.tmp.php') === 'content_php high';
+			&& $this->verdict($tampered, 'private/store/x.php.0123456789abcdef.tmp.php') === 'content_php high'
+			&& $this->verdict($tampered, 'private/store/' . $part) === 'store_modified high'
+			&& $this->verdict($tampered, 'private/store/' . Prepend::QUEUE_PART . '1.php') === 'content_php high';
 	}
 	
 	/**

@@ -24,6 +24,7 @@ use function curl_exec;
 use function curl_getinfo;
 use function curl_init;
 use function curl_setopt_array;
+use function current_user_can;
 use function defined;
 use function error_get_last;
 use function error_reporting;
@@ -41,6 +42,7 @@ use function in_array;
 use function intdiv;
 use function is_array;
 use function is_int;
+use function is_multisite;
 use function is_scalar;
 use function is_string;
 use function is_wp_error;
@@ -1351,6 +1353,9 @@ class Sender
 			'timeout' => 5,
 			// never followed: a redirect would carry the key on to wherever it points, and a 3xx is a send that failed
 			'redirection' => 0,
+			// a site's administrator on a network reaches public hosts alone, as wp_safe_remote_post() asks: the address an
+			// earlier save kept is held to that too
+			'reject_unsafe_urls' => self::reachesPrivateHosts() === false,
 			'headers' => [
 				'Content-Type' => 'application/json',
 				'X-Codesafe-Key' => $this->config->apiKey(),
@@ -2356,6 +2361,18 @@ class Sender
 		{
 			// silence is the contract
 		}
+	}
+	
+	/**
+	 * Whether this user may point codesafe's address at a private or
+	 * reserved host, or a port core's check refuses (wp_http_validate_url()):
+	 * on a single site its administrator, whose console may sit on the same
+	 * private network; on a network whoever manages the network alone, so a
+	 * site's administrator cannot make the server probe the hosts beside it
+	 */
+	protected static function reachesPrivateHosts(): bool
+	{
+		return is_multisite() === false || current_user_can('manage_network_options');
 	}
 	
 	/**

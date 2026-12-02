@@ -3,14 +3,17 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use Ovos\Codesafe\Body;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Redactor;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use ReflectionMethod;
 use Tests\Files\WireSender;
 
 use function http_build_query;
+use function is_string;
 use function json_decode;
 use function str_contains;
 use function wp_shim_reset;
@@ -194,6 +197,19 @@ class Redaction extends Test
 			&& ($drained['request']['get']['code'] ?? '') === '[redacted]'
 			&& ($drained['request']['get']['login'] ?? '') === 'marcin'
 			&& ($drained['request']['get']['action'] ?? '') === 'rp';
+	}
+	
+	/**
+	 * RULE: a body whose structure holds bytes that are no valid UTF-8 is
+	 * kept, those bytes read as U+FFFD. Falsify: encode it without
+	 * JSON_INVALID_UTF8_SUBSTITUTE — json_encode() fails and the whole body
+	 * is dropped.
+	 */
+	public function aBodyWithBytesNoUtf8IsKept(): bool
+	{
+		$encoded = (new ReflectionMethod(Body::class, 'encode'))->invoke(null, ['note' => "kept \xC3", 'n' => 1]);
+		
+		return is_string($encoded) && json_decode($encoded, true) === ['note' => "kept \u{FFFD}", 'n' => 1];
 	}
 	
 	/**

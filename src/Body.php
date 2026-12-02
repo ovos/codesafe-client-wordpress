@@ -24,6 +24,7 @@ use function strtolower;
 use function trim;
 
 use const JSON_ERROR_NONE;
+use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
 
@@ -338,7 +339,8 @@ final class Body
 		
 		return self::shrink($data, static function(array $data): ?string
 		{
-			$json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+			// bytes that are no valid UTF-8 read as U+FFFD: the body is kept, never dropped whole
+			$json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 			
 			return $json === false ? null : $json;
 		});

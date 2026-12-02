@@ -17,6 +17,7 @@ use WP_Session_Tokens;
 
 use function add_action;
 use function array_filter;
+use function array_flip;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
@@ -32,6 +33,7 @@ use function basename;
 use function bin2hex;
 use function class_exists;
 use function clearstatcache;
+use function closedir;
 use function constant;
 use function count;
 use function current_user_can;
@@ -85,13 +87,16 @@ use function md5_file;
 use function method_exists;
 use function microtime;
 use function mkdir;
+use function opendir;
 use function parse_str;
 use function preg_match;
 use function preg_replace;
 use function preg_replace_callback;
 use function random_bytes;
+use function random_int;
 use function rawurldecode;
 use function rawurlencode;
+use function readdir;
 use function realpath;
 use function register_shutdown_function;
 use function rename;
@@ -118,15 +123,18 @@ use function trim;
 use function uniqid;
 use function unlink;
 use function usleep;
+use function usort;
 use function var_export;
 use function wp_doing_ajax;
 use function wp_installing;
 use function wp_verify_nonce;
 
 use const DIRECTORY_SEPARATOR;
+use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const LOCK_EX;
 use const LOCK_NB;
 use const LOCK_UN;
+use const PHP_INT_MAX;
 use const PHP_INT_MIN;
 use const PHP_SAPI;
 use const SORT_STRING;
@@ -317,12 +325,17 @@ final class Prepend
 	public const QUEUE_CLAIM = 'shield-reports-claimed.php';
 	
 	/**
-	 * How long queue() waits for the lock, ms: past it the request goes on
-	 * and its report is given up (lockedQueue()). drain() asks once and
-	 * waits not at all: every page of the site may drain, and the next one
-	 * drains what this one could not
+	 * A refusal's reports, in a file of their own beside the queue until the
+	 * next drain takes them (enqueuePart()): the prefix, then one of
+	 * QUEUE_MAX slots, 00 to 99
 	 */
-	public const QUEUE_WAIT_MS = 500;
+	public const QUEUE_PART = 'shield-reports-';
+	
+	/** the name of a file enqueuePart() writes */
+	public const QUEUE_PART_PATTERN = '~^shield-reports-[0-9]{2}\.php$~';
+	
+	/** how many slots a refusal tries, the first drawn without a list, before its reports are given up */
+	protected const PART_TRIES = 3;
 	
 	/**
 	 * A file write() renames over its target: the target's name, 16 hex and
@@ -355,9 +368,6 @@ final class Prepend
 	
 	/** the login cookie names the consent keeps, newest first: one for each host name a site URL built per request gives */
 	public const LOGIN_COOKIES_MAX = 8;
-	
-	/** whether this request waited for the queue's lock past QUEUE_WAIT_MS: a refusal waits once a request */
-	protected static bool $queueWaited = false;
 	
 	/** whether this request waited for the seen list's lock past SEEN_WAIT_MS: once a request */
 	protected static bool $seenWaited = false;
@@ -401,7 +411,7 @@ final class Prepend
 	/** the mu-plugin's marker: a newer plugin rewrites an older one, and only a file carrying it is ever touched */
 	public const MU_MARKER = 'ovos codesafe shield mu-plugin';
 	
-	public const MU_VERSION = 1;
+	public const MU_VERSION = 2;
 	
 	/** the global the stash rides in: ['verdict' => Verdict, 'reports' => list of [kind, message, extra], 'claimed' => bool] */
 	public const STASH = 'ovos_codesafe_shield_prepend';
@@ -411,7 +421,7 @@ final class Prepend
 	public const HEADER_LAYER = 'X-Shield-Layer';
 	
 	/** the stub's marker — a newer plugin rewrites an older stub */
-	public const STUB_VERSION = 1;
+	public const STUB_VERSION = 2;
 	
 	/** the words every stub this plugin wrote carries before its version */
 	public const STUB_MARKER = 'ovos codesafe shield prepend';
@@ -2421,7 +2431,8 @@ final class Prepend
 		mixed $data,
 	): ?array
 	{
-		$json = json_encode($data);
+		// a request's bytes that are no valid UTF-8 (a User-Agent, a Referer) read as U+FFFD: the report stays, never the whole file lost
+		$json = json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE);
 		if(is_string($json) === false)
 		{
 			return null;
@@ -2626,6 +2637,23 @@ final class Prepend
 			}
 			@unlink($path);
 			$moved++;
+		}
+		// the refusals' own reports (enqueuePart()) with the queue, and the queue file the drain looks for beside them
+		$parts = $to === $from ? [] : (self::parts($from) ?? []);
+		foreach($parts as $path)
+		{
+			$data = self::read($path);
+			$target = $to . DIRECTORY_SEPARATOR . basename($path);
+			if(is_array($data) && is_file($target) === false)
+			{
+				self::write($target, $data);
+			}
+			@unlink($path);
+			$moved++;
+		}
+		if($parts !== [] && is_file($to . DIRECTORY_SEPARATOR . self::QUEUE) === false)
+		{
+			self::writeWhole($to . DIRECTORY_SEPARATOR . self::QUEUE, self::GUARD . '[]', false);
 		}
 		$rules = self::rules($to);
 		$old = self::listed($from . DIRECTORY_SEPARATOR . 'shield*.json');
@@ -3301,7 +3329,11 @@ final class Prepend
 			. "\t\$ovosCodesafePrepend = '" . str_replace("'", "\\'", $source) . "';\n"
 			. "\tif(is_file(\$ovosCodesafePrepend))\n"
 			. "\t{\n"
-			. "\t\t@include_once \$ovosCodesafePrepend;\n"
+			. "\t\t// a Prepend another path loaded first (a copied site's configuration) runs as it is, never declared twice\n"
+			. "\t\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false) === false)\n"
+			. "\t\t{\n"
+			. "\t\t\t@include_once \$ovosCodesafePrepend;\n"
+			. "\t\t}\n"
 			. "\t\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false))\n"
 			. "\t\t{\n"
 			. "\t\t\t\\Ovos\\Codesafe\\Shield\\Prepend::run(" . $store . ");\n"
@@ -3393,7 +3425,11 @@ final class Prepend
 			. "\t\$ovosCodesafeShield = '" . str_replace("'", "\\'", $source) . "';\n"
 			. "\tif(PHP_VERSION_ID >= 80300 && is_file(\$ovosCodesafeShield))\n"
 			. "\t{\n"
-			. "\t\t@include_once \$ovosCodesafeShield;\n"
+			. "\t\t// a Prepend another path loaded first (a copied site's stub) runs as it is, never declared twice\n"
+			. "\t\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false) === false)\n"
+			. "\t\t{\n"
+			. "\t\t\t@include_once \$ovosCodesafeShield;\n"
+			. "\t\t}\n"
 			. "\t\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false))\n"
 			. "\t\t{\n"
 			. "\t\t\t\\Ovos\\Codesafe\\Shield\\Prepend::run(" . $store . ");\n"
@@ -3423,15 +3459,15 @@ final class Prepend
 	
 	/**
 	 * A report, kept for the plugin's next request — the layer has no
-	 * Sender. Capped: past QUEUE_MAX the oldest report that is no block goes,
-	 * a block only when the queue holds nothing else — codesafe's alarm reads
-	 * the blocks, a request may queue several observes, and the hits keep the
-	 * count of every one. Read, added to and written under the queue's lock
-	 * (lockedQueue()), so requests refused at once lose none of each other's.
-	 * A refusal's report ($refusal) waits for the lock QUEUE_WAIT_MS once a
-	 * request, and past the wait is written without it, as on a store that
-	 * cannot lock; an observe asks once and gives its report up while another
-	 * holds the lock, so it never writes over a refusal's. Never throws
+	 * Sender. A refusal's report ($refusal) goes into a file of its own
+	 * (enqueuePart()): no lock, no wait, nothing another request queued read
+	 * or written again, QUEUE_MAX such files at most. An observe's is read,
+	 * added to and written under the queue's lock (lockedQueue()), asked
+	 * once: while another holds it the report is given up. The queue file is
+	 * capped: past QUEUE_MAX the oldest report that is no block goes, a block
+	 * only when the queue holds nothing else — codesafe's alarm reads the
+	 * blocks, a request may queue several observes, and the hits keep the
+	 * count of every one. Never throws
 	 *
 	 * @param array{0: string, 1: string, 2: array} $report
 	 * @param array<string, int|string> $context the request's facts (contextOf())
@@ -3472,6 +3508,11 @@ final class Prepend
 		?int $userId = null,
 	): void
 	{
+		// a refusal that reports nothing (a rate rule past its window's first, a blocked address) costs no file at all
+		if($reports === [])
+		{
+			return;
+		}
 		try
 		{
 			$context = self::contextOf($server, $status, $ip);
@@ -3505,12 +3546,17 @@ final class Prepend
 		array $context,
 	): array
 	{
-		return ['kind' => $report[0], 'message' => $report[1], 'extra' => $report[2], 'context' => $context, 'at' => time()];
+		// `us`, the microsecond, orders the reports of one second wherever each was kept (queuedAt())
+		return ['kind' => $report[0], 'message' => $report[1], 'extra' => $report[2], 'context' => $context, 'at' => time(),
+			'us' => (int)(microtime(true) * 1000000)];
 	}
 	
 	/**
-	 * $entries onto the queue under its lock: a refusal's past the one wait
-	 * a request has (QUEUE_WAIT_MS) without the lock, an observe's given up
+	 * $entries queued: a refusal's in a file of its own (enqueuePart()), an
+	 * observe's onto the queue under its lock, asked once and given up while
+	 * another holds it. A store whose directory cannot be listed takes a
+	 * refusal's onto the queue as an observe's, and past a held lock without
+	 * it, as on a store that cannot lock
 	 *
 	 * @param list<array<string, mixed>> $entries
 	 */
@@ -3520,21 +3566,175 @@ final class Prepend
 		bool $refusal,
 	): void
 	{
-		$write = static fn(): bool => self::writeQueue($dir, [...self::queued($dir . DIRECTORY_SEPARATOR . self::QUEUE), ...$entries]);
-		// the request spent its wait already: the lock is asked once
-		$wait = $refusal && self::$queueWaited === false ? self::QUEUE_WAIT_MS : 0;
-		if(self::lockedQueue($dir, $write, $wait) !== null)
+		if($refusal && self::enqueuePart($dir, $entries) !== null)
 		{
 			return;
 		}
-		if($wait > 0)
+		$write = static fn(): bool => self::writeQueue($dir, [...self::queued($dir . DIRECTORY_SEPARATOR . self::QUEUE), ...$entries]);
+		// asked once, never waited for: a refusal answers at once, and a page's shutdown keeps no visitor waiting
+		if(self::lockedQueue($dir, $write, 0) === null && $refusal)
 		{
-			self::$queueWaited = true;
-		}
-		// a holder that does not let go (a frozen process) never costs a refusal its report
-		if($refusal)
-		{
+			// a holder that does not let go (a frozen process) never costs a refusal its report
 			$write();
+		}
+	}
+	
+	/**
+	 * A refusal's $entries in a file of their own, one of QUEUE_MAX slots
+	 * (QUEUE_PART_PATTERN) this request alone makes ('xb') and writes: a
+	 * refusal never waits for a lock, never reads or writes again what
+	 * others queued, and no two writers share a file, so none loses or cuts
+	 * another's reports. The directory is listed only where the slot drawn
+	 * first was taken. With every slot taken, or PART_TRIES taken one after
+	 * another, the reports are given up: a flood keeps QUEUE_MAX reports at
+	 * most between two drains, and the hits count every refusal. The queue
+	 * file is the drain's sign that reports wait: made empty, never over one
+	 * that is there, once the part is written. Whether the part was written;
+	 * null where the drawn slot was taken and the directory cannot be
+	 * listed, and the caller queues the old way
+	 *
+	 * @param list<array<string, mixed>> $entries
+	 */
+	protected static function enqueuePart(
+		string $dir,
+		array $entries,
+	): ?bool
+	{
+		// a request's bytes that are no valid UTF-8 (a User-Agent, a Referer) read as U+FFFD, as write() writes them
+		$json = json_encode($entries, JSON_INVALID_UTF8_SUBSTITUTE);
+		if(is_string($json) === false)
+		{
+			return false;
+		}
+		$body = self::GUARD . $json;
+		// a slot drawn at random first: where few reports wait it is free, and no list is read
+		$first = sprintf('%s%02d.php', self::QUEUE_PART, self::drawn(self::QUEUE_MAX));
+		$written = self::writePart($dir . DIRECTORY_SEPARATOR . $first, $body);
+		if($written === null)
+		{
+			$waiting = self::parts($dir);
+			if($waiting === null)
+			{
+				return null;
+			}
+			$taken = array_flip([$first, ...array_map(basename(...), $waiting)]);
+			$free = [];
+			for($slot = 0; $slot < self::QUEUE_MAX; $slot++)
+			{
+				$name = sprintf('%s%02d.php', self::QUEUE_PART, $slot);
+				if(isset($taken[$name]) === false)
+				{
+					$free[] = $name;
+				}
+			}
+			// a slot another refusal took since the list is never opened: another free one is tried, a few at most
+			for($try = 1; $written === null && $free !== [] && $try < self::PART_TRIES; $try++)
+			{
+				$name = array_splice($free, self::drawn(count($free)), 1)[0];
+				$written = self::writePart($dir . DIRECTORY_SEPARATOR . $name, $body);
+			}
+		}
+		if($written !== true)
+		{
+			return false;
+		}
+		// after the part, never before: a drain that took the queue file before this line lists the part, or finds the file made here
+		$queue = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
+		if(is_file($queue) === false)
+		{
+			self::writeWhole($queue, self::GUARD . '[]', false);
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * $body into a new file at $path that this request alone makes: null
+	 * where the name is there already (another refusal's) or cannot be
+	 * made; false where the bytes did not all go in, the cut file removed.
+	 * A drain that meets the file before it is whole leaves it (drain())
+	 */
+	protected static function writePart(
+		string $path,
+		string $body,
+	): ?bool
+	{
+		$handle = @fopen($path, 'xb');
+		if($handle === false)
+		{
+			return null;
+		}
+		try
+		{
+			$whole = @fwrite($handle, $body) === strlen($body) && @fflush($handle);
+		}
+		finally
+		{
+			self::close($handle);
+		}
+		if($whole === false)
+		{
+			self::unlinked($path);
+		}
+		
+		return $whole;
+	}
+	
+	/** one of $count at random, so refusals listing at once try different slots; the first where no random number can be had */
+	protected static function drawn(
+		int $count,
+	): int
+	{
+		try
+		{
+			return random_int(0, $count - 1);
+		}
+		catch(Throwable)
+		{
+			return 0;
+		}
+	}
+	
+	/**
+	 * The paths of the parts enqueuePart() wrote in $dir that wait for a
+	 * drain, by slot, $max at most; null where the directory cannot be read
+	 *
+	 * @return ?list<string>
+	 */
+	protected static function parts(
+		string $dir,
+		int $max = PHP_INT_MAX,
+	): ?array
+	{
+		try
+		{
+			$handle = function_exists('opendir') ? @opendir($dir) : false;
+			if($handle === false)
+			{
+				return null;
+			}
+			$found = [];
+			try
+			{
+				while(count($found) < $max && is_string($name = readdir($handle)))
+				{
+					if(preg_match(self::QUEUE_PART_PATTERN, $name) === 1)
+					{
+						$found[] = $name;
+					}
+				}
+			}
+			finally
+			{
+				closedir($handle);
+			}
+			sort($found);
+			
+			return array_map(static fn(string $name): string => $dir . DIRECTORY_SEPARATOR . $name, $found);
+		}
+		catch(Throwable)
+		{
+			return null;
 		}
 	}
 	
@@ -4010,10 +4210,11 @@ final class Prepend
 	 * on. The fourth argument is the refused request's own facts
 	 * (contextOf()) — the Sender's row for a report it sends from a later
 	 * request must not wear that request's. Under the queue's lock the queue
-	 * is taken by rename (QUEUE_CLAIM), read and removed, so pages draining
-	 * at once never hand a report on twice; where another request holds the
-	 * lock nothing is drained this time, nothing lost, and the page waits for
-	 * nothing
+	 * is taken by rename (QUEUE_CLAIM), read and removed, and the refusals'
+	 * own files (enqueuePart()) read with it and removed once handed on, so
+	 * pages draining at once never hand a report on twice; where another
+	 * request holds the lock nothing is drained this time, nothing lost, and
+	 * the page waits for nothing
 	 *
 	 * @param callable(string $kind, string $message, array $extra, array $context): mixed $report
 	 */
@@ -4025,7 +4226,8 @@ final class Prepend
 	{
 		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
 		$claim = $dir . DIRECTORY_SEPARATOR . self::QUEUE_CLAIM;
-		// the request with nothing to drain pays two stats, never the lock: a claim a drainer left counts too
+		// the request with nothing to drain pays two stats, never the lock: a claim a drainer left counts too, and a refusal's
+		// own file makes the queue file where there is none (enqueuePart())
 		if(is_file($path) === false && is_file($claim) === false)
 		{
 			return 0;
@@ -4049,6 +4251,20 @@ final class Prepend
 					$inPlace = true;
 				}
 			}
+			// the refusals' own files, read after the queue was taken: one written later finds no queue file and makes one
+			$parts = [];
+			foreach(self::parts($dir) ?? [] as $part)
+			{
+				$read = self::attempt(static fn(): mixed => self::read($part));
+				// one that does not read and is young may be one a refusal is still writing (writePart()): left for the next drain
+				if(is_array($read) || (int)@filemtime($part) < time() - self::TEMP_AGE)
+				{
+					$parts[] = $part;
+					$queued = [...$queued, ...(is_array($read) ? array_values(array_filter($read, 'is_array')) : [])];
+				}
+			}
+			// the oldest first, wherever each was kept; a sort that keeps the order of equals
+			usort($queued, static fn(array $one, array $two): int => self::queuedAt($one) <=> self::queuedAt($two));
 			$rest = $limit > 0 && count($queued) > $limit ? array_slice($queued, $limit) : [];
 			$queued = $rest === [] ? $queued : array_slice($queued, 0, $limit);
 			// the rest goes back first, behind what an older copy of this file, which takes no lock, queued meanwhile;
@@ -4073,11 +4289,28 @@ final class Prepend
 			}
 			// handed on first, then removed, an unusable claim too
 			self::unlinked($claim);
+			foreach($parts as $part)
+			{
+				self::unlinked($part);
+			}
+			// a part written after the list above, or one left young and cut, keeps the queue file: the drain's sign that reports wait
+			if((self::parts($dir, 1) ?? []) !== [] && is_file($path) === false)
+			{
+				self::writeWhole($path, self::GUARD . '[]', false);
+			}
 			
 			return true;
 		}, 0);
 		
 		return $handed;
+	}
+	
+	/** when a queued entry was queued, in microseconds: its `us`, else its second's start (an older version's entry) */
+	protected static function queuedAt(
+		array $entry,
+	): int
+	{
+		return isset($entry['us']) ? (int)$entry['us'] : (int)($entry['at'] ?? 0) * 1000000;
 	}
 	
 	/**

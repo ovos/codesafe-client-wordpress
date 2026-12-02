@@ -46,6 +46,16 @@ the verifier never leaves the site's server. With `CODESAFE_URL` or
 `CODESAFE_API_KEY` defined in `wp-config.php` the connection is the server's,
 and the page offers no **Connect**.
 
+On a multisite network a site's administrator cannot point the codesafe
+address at a private or reserved host, or at a port other than 80, 443 and
+8080 (core's `wp_http_validate_url()`): the settings form keeps the stored
+address and says why, **Connect** stops before anything is kept or posted,
+and the test error and the code exchange go out with core's
+`reject_unsafe_urls`, as `wp_safe_remote_post()` sends them. The page shows
+the test's HTTP status alone. Whoever may manage the network may name such an
+address, and so may a single site's administrator, whose codesafe may sit on
+the same private network.
+
 Connect needs a codesafe that has the `#/connect` page and the
 `/api/v1/connect/exchange` door; with an older one, paste the project's keys
 into the fields below the button instead.
@@ -965,16 +975,26 @@ is read alone, and the settings line says so. Anywhere else — a direct hit on 
 plugin's PHP file, or WordPress's installer pages (`wp-admin/install.php`,
 `upgrade.php`, `setup-config.php`, `wp-activate.php`), which load no
 plugins — no adapter will ever run and the cookie's name proves nothing, so
-this layer judges the request whole, like any other. Requests refused at
-once queue their reports under one lock, so none is lost, and pages draining
-the queue at once take it by rename under the same lock, so none is sent
-twice. A refused request waits half a second at most for the lock, once for
-all its reports, and past it writes them without the lock; a report the
-layer only observed asks once and is given up while another request holds
-the lock. Wherever queueing fails the refusal goes out all the same. A store
-that cannot lock at all (some network file systems) has its reports queued
-without the lock and without a wait, and a page finding the lock held
-drains nothing and waits for nothing. Where PHP cannot release the visitor
+this layer judges the request whole, like any other. A refused request
+writes its reports into a file of its own beside the queue, one of 100
+slots (`shield-reports-00.php` to `shield-reports-99.php`) that only the
+request which makes it writes: it never waits for the queue's lock, never
+reads or rewrites what other requests queued, and no two requests share a
+file, so none loses or cuts another's reports. With every slot waiting for
+the plugin's next request a refusal's report is given up, and the hit counts
+keep every refusal. A refusal with nothing to report — a rate rule past its
+window's first refusal, a blocked address — touches no file of the queue at
+all. A report the layer only observed is added to the queue under its lock,
+asked once and given up while another request holds it. Pages draining at
+once take the queue by rename under that lock and read the refusals' files
+with it, oldest first, removing them once handed on, so none is sent twice;
+one still being written is left for the next page.
+Wherever queueing fails the refusal goes out all the same. A store that
+cannot lock at all (some network file systems) has its reports queued
+without the lock and without a wait; where the store's directory cannot be
+listed, a refusal's reports go onto the queue as an observe's, and past a
+held lock without it. A page finding the lock held drains nothing and waits
+for nothing. Where PHP cannot release the visitor
 before the reports are posted (mod_php, CGI), or APCu cannot keep what one
 post does not carry, a page drains one batch of 50 reports and leaves the
 rest to the next page. A file of the store that cannot be read costs a
@@ -989,7 +1009,8 @@ allows neither, they keep judging by the last consent, switches included,
 and the settings page says so. The queued reports'
 URLs are scrubbed before they are written, and what a queued report carries
 of its request is capped — the URL at 2 KB, the user agent, referer and host
-at 512 bytes each — since every refused request rewrites the queue. Behind a proxy or CDN the
+at 512 bytes each — so a flood's files stay small; bytes that are no valid
+UTF-8 are written as U+FFFD, and the report is kept. Behind a proxy or CDN the
 *Trusted proxy* settings make this layer, the adapter and every report name
 the visitor instead of the edge; the header is read only when the connecting
 address is in the trusted ranges. A range wider than any one network is
@@ -1092,10 +1113,16 @@ A configuration that still names an older stub — the plugin's earlier
 that file current, never deletes it, reports the layer live, and the
 settings page asks once for the new line. Its own old stub stays current as
 long as it is there — another directory's `php.ini` or `.user.ini` may still
-name it. The uninstall removes the stubs only when PHP's configuration
-names neither and can be read; while it names either, or cannot be read
-(WP-CLI), both stay, inert — another directory's configuration may name the
-other one. Under traffic, requests that loaded the plugin before WordPress
+name it. The uninstall never removes a stub: from the dashboard as from
+WP-CLI, the request's own PHP configuration cannot say what every request's
+names (the front end's own vhost or pool, a folder's `.user.ini`, one PHP
+has not read again yet), so both stay, inert, saying what to remove first.
+The stub and the must-use file load the plugin's `Prepend.php` only where no
+copy of it is loaded yet: on a copied site whose PHP configuration still
+names the other site's stub, the copy that stub loads runs, and the must-use
+file naming this site's copy never declares the class a second time. Both
+files are compared by their whole text and rewritten at the first request
+after an update. Under traffic, requests that loaded the plugin before WordPress
 saved the deactivation and still run while the uninstall empties the store
 can write some of its files again: the directory with its `.htaccess` and
 `index.php`, the stub, a ruleset and the consent's lock file. Apart from the
@@ -1482,7 +1509,10 @@ and the page re-submits itself until the pass is complete, its Continue
 carrying that pass on only: where background work finished it in the moment
 before the page sent itself, the finished pass is shown and none starts
 again; the results table
-stays on that page, codesafe or not. **Background** — the *Integrity scan*
+stays on that page, codesafe or not. Two presses in the same instant run one
+pass: the scan's lock is a row of the options table one request inserts
+(`INSERT IGNORE`) or takes over from a request that died by comparing the
+time it read, where core's `add_option()` would let both hold it. **Background** — the *Integrity scan*
 switch, on by default (or `CODESAFE_SCAN`): half a second per request after the response
 went out, one pass per interval (`CODESAFE_SCAN_INTERVAL`, `1` or `7`
 days), the position kept in one option between requests, no WP-Cron, no APCu.

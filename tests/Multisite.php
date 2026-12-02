@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests;
 
 use Ovos\Codesafe\Config;
+use Ovos\Codesafe\Connect;
 use Ovos\Codesafe\Inventory;
 use Ovos\Codesafe\Scan;
 use Ovos\Codesafe\ScanRunner;
@@ -11,9 +12,11 @@ use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Settings;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use ReflectionMethod;
 use Tests\Files\TestCoreUpdate;
 
 use function array_key_exists;
+use function array_keys;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
@@ -106,6 +109,84 @@ class Multisite extends Test
 			&& $clean['report_404'] === true
 			&& $super['entry_watch'] === true
 			&& $super['trusted_proxies'] === 'cloudflare';
+	}
+	
+	/**
+	 * RULE: on a network a site's administrator cannot point codesafe's
+	 * address at a private or reserved host, or a port core refuses: the
+	 * form keeps the stored address and says why, Connect ends at
+	 * `url_private` before anything is kept or posted, and the test report
+	 * and Connect's exchange are posted with core's reject_unsafe_urls.
+	 * Whoever manages the network may, and so may a single site's
+	 * administrator, whose console may sit on the same private network.
+	 * Falsify: let every administrator name any host — a site's
+	 * administrator makes the server post to the hosts beside it.
+	 */
+	public function aSitesAdministratorNamesNoPrivateHost(): bool
+	{
+		$private = 'http://10.0.0.5:8080/codesafe';
+		$stored = ['url' => 'https://codesafe.example', 'api_key' => 'k', 'scan_interval' => 7];
+		$saved = function(string $url, array $caps, bool $multisite) use ($stored): array
+		{
+			$GLOBALS['wp']['options']['ovos_codesafe'] = $stored;
+			$GLOBALS['wp']['current_caps'] = $caps;
+			$GLOBALS['wp']['settings_errors'] = [];
+			$this->network(main: false);
+			$GLOBALS['wp']['multisite'] = $multisite;
+			$url = $this->settings()->sanitize(['url' => $url, 'scan_interval' => '7'])['url'];
+			
+			return [$url, array_keys($GLOBALS['wp']['settings_errors'])];
+		};
+		$tested = function(array $caps, bool $multisite): ?bool
+		{
+			$GLOBALS['wp']['options']['ovos_codesafe'] = ['url' => 'http://10.0.0.5:8080', 'api_key' => 'k', 'scan_interval' => 7];
+			$GLOBALS['wp']['current_caps'] = $caps;
+			$GLOBALS['wp']['posted'] = [];
+			$this->network(main: false);
+			$GLOBALS['wp']['multisite'] = $multisite;
+			(new Sender(new Config()))->sendTest();
+			
+			return $GLOBALS['wp']['posted'][0][1]['reject_unsafe_urls'] ?? null;
+		};
+		$started = function(string $url, array $caps, bool $multisite): ?string
+		{
+			$GLOBALS['wp']['current_caps'] = $caps;
+			$this->network(main: false);
+			$GLOBALS['wp']['multisite'] = $multisite;
+			
+			return (new ReflectionMethod(Connect::class, 'refusedStart'))->invoke(null, $url);
+		};
+		$exchanged = function(array $caps, bool $multisite): ?bool
+		{
+			$GLOBALS['wp']['current_caps'] = $caps;
+			$GLOBALS['wp']['posted'] = [];
+			$this->network(main: false);
+			$GLOBALS['wp']['multisite'] = $multisite;
+			$config = new Config();
+			(new Connect($config, new Sender($config), $this->settings()))->exchange('http://10.0.0.5:8080', 'code', 'verifier');
+			
+			return $GLOBALS['wp']['posted'][0][1]['reject_unsafe_urls'] ?? null;
+		};
+		$siteAdmin = ['manage_options'];
+		$networkAdmin = ['manage_options', 'manage_network_options'];
+		
+		return $saved($private, $siteAdmin, true) === ['https://codesafe.example', ['url_private']]
+			&& $saved('http://127.0.0.1', $siteAdmin, true) === ['https://codesafe.example', ['url_private']]
+			&& $saved('https://codesafe.example:9443', $siteAdmin, true) === ['https://codesafe.example', ['url_private']]
+			&& $saved('https://console.example', $siteAdmin, true) === ['https://console.example', []]
+			&& $saved($private, $networkAdmin, true) === [$private, []]
+			&& $saved($private, $siteAdmin, false) === [$private, []]
+			&& $tested($siteAdmin, true) === true
+			&& $tested($networkAdmin, true) === false
+			&& $tested($siteAdmin, false) === false
+			&& $started($private, $siteAdmin, true) === 'url_private'
+			&& $started('', $siteAdmin, true) === 'url'
+			&& $started('https://console.example', $siteAdmin, true) === null
+			&& $started($private, $networkAdmin, true) === null
+			&& $started($private, $siteAdmin, false) === null
+			&& $exchanged($siteAdmin, true) === true
+			&& $exchanged($networkAdmin, true) === false
+			&& $exchanged($siteAdmin, false) === false;
 	}
 	
 	/**

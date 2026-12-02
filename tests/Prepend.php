@@ -162,7 +162,7 @@ class Prepend extends Test
 		
 		unset($GLOBALS[BasePrepend::STASH]);
 		// what the layer keeps for one request starts over with each test, as with each request
-		foreach(['queueWaited' => false, 'seenWaited' => false, 'consentWaitedMs' => 0.0, 'unusable' => []] as $name => $value)
+		foreach(['seenWaited' => false, 'consentWaitedMs' => 0.0, 'unusable' => []] as $name => $value)
 		{
 			if(property_exists(BasePrepend::class, $name))
 			{
@@ -1298,15 +1298,15 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: a lock another process holds past QUEUE_WAIT_MS never holds the
-	 * request longer: a refusal's queue() writes its report without the lock
-	 * past the wait, and drain() asks once and hands on nothing this time,
-	 * so a page never waits for a refusal's report. Each bound is read off
-	 * the fastest of three tries, so a busy machine's pause in one try fails
-	 * nothing. Falsify: wait for the lock — a stuck process keeps every
-	 * refused visitor waiting; let drain() wait too — every page waits.
+	 * RULE: a lock another process holds never holds a request: a refusal's
+	 * queue() writes its report into a file of its own without asking for
+	 * the lock, and drain() asks once and hands on nothing this time, so
+	 * neither a refused visitor nor a page waits. Each bound is read off the
+	 * fastest of three tries, so a busy machine's pause in one try fails
+	 * nothing. Falsify: queue a refusal under the lock — a stuck process
+	 * costs every refusal its report; let drain() wait — every page waits.
 	 */
-	public function aLockHeldTooLongIsWaitedForNoLonger(): bool
+	public function aLockAnotherHoldsHoldsNoRequest(): bool
 	{
 		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'kept', ['rule' => 7]]);
 		$lock = fopen($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_LOCK, 'c');
@@ -1332,16 +1332,16 @@ class Prepend extends Test
 			fclose($lock);
 		}
 		
-		return $drained === [0, 0, 0] && min($queued) < BasePrepend::QUEUE_WAIT_MS / 1000 + 0.3 && min($drains) < 0.3
+		return $drained === [0, 0, 0] && min($queued) < 0.3 && min($drains) < 0.3
 			&& $this->drained() === ['kept', 'given up', 'given up', 'given up'];
 	}
 	
 	/**
 	 * RULE: on a store that cannot lock at all — flock() fails with no one
-	 * holding the lock, as on some network file systems — a report is queued
-	 * without the lock and without a wait, read off the fastest of three.
-	 * Falsify: take every failed flock() for a lock another process holds —
-	 * each refusal waits QUEUE_WAIT_MS and its report is given up.
+	 * holding the lock, as on some network file systems — an observe's
+	 * report is queued without the lock and without a wait, read off the
+	 * fastest of three. Falsify: take every failed flock() for a lock
+	 * another process holds — each observe's report is given up.
 	 */
 	public function aStoreThatCannotLockQueuesWithoutWaiting(): bool
 	{
@@ -1353,7 +1353,7 @@ class Prepend extends Test
 			for($index = 0; $index < 3; $index++)
 			{
 				$started = microtime(true);
-				BasePrepend::queue(StoreProbe::SCHEME . '://' . $this->dir, [Verdict::KIND_BLOCK, 'kept ' . $index, ['rule' => 7]]);
+				BasePrepend::queue(StoreProbe::SCHEME . '://' . $this->dir, [Verdict::KIND_OBSERVE, 'kept ' . $index, ['rule' => 8]], [], false);
 				$took[] = microtime(true) - $started;
 			}
 		}
@@ -1363,16 +1363,16 @@ class Prepend extends Test
 			stream_wrapper_unregister(StoreProbe::SCHEME);
 		}
 		
-		return $this->drained() === ['kept 0', 'kept 1', 'kept 2'] && min($took) < BasePrepend::QUEUE_WAIT_MS / 1000;
+		return $this->drained() === ['kept 0', 'kept 1', 'kept 2'] && min($took) < 0.3;
 	}
 	
 	/**
-	 * RULE: a refusal never waits on its report: where queueing it throws (a
-	 * host that disabled usleep(), met here at a queue file a writer is in
-	 * the middle of), the guard's refusal and a rule's still answer 403 and
-	 * the script never runs; the reports alone are given up. Through
-	 * php-cgi. Falsify: let queue()'s throw reach run()'s catch-all — the
-	 * request that was to be refused is served.
+	 * RULE: a refusal never waits on its report: where queueing it throws
+	 * (here a PHP whose fflush() is disabled, met as the report's own file
+	 * is written), the guard's refusal and a rule's still answer 403 and the
+	 * script never runs. Through php-cgi. Falsify: let queueRefused()'s
+	 * throw reach run()'s catch-all — the request that was to be refused is
+	 * served.
 	 */
 	public function aReportThatCannotBeQueuedNeverServesTheRefusedRequest(): bool
 	{
@@ -1382,10 +1382,8 @@ class Prepend extends Test
 		$plugin = $this->stage($root, 'wp-content/plugins/some-plugin/run.php', "<?php\necho 'plugin ran';\n");
 		$stub = BasePrepend::ensureStub($this->dir);
 		BasePrepend::writeConsent($this->dir, ['content' => $root . '/wp-content'] + self::ENFORCE);
-		// read() reads a file that does not decode again after a usleep(), which this PHP does not have
-		file_put_contents($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE, BasePrepend::GUARD . '[{"kind":');
-		$guarded = $this->runCgi($cgi, $stub, $staged, '/' . self::STAGED, ['disable_functions=usleep']);
-		$ruled = $this->runCgi($cgi, $stub, $plugin, '/wp-content/plugins/some-plugin/run.php', ['disable_functions=usleep'], self::BOT);
+		$guarded = $this->runCgi($cgi, $stub, $staged, '/' . self::STAGED, ['disable_functions=fflush']);
+		$ruled = $this->runCgi($cgi, $stub, $plugin, '/wp-content/plugins/some-plugin/run.php', ['disable_functions=fflush'], self::BOT);
 		
 		return str_contains($guarded, 'Status: 403') && str_contains($guarded, 'X-Shield-Guard: upgrade_dir') && str_contains($guarded, 'staged ran') === false
 			&& str_contains($ruled, 'Status: 403') && str_contains($ruled, 'X-Shield-Rule: 7') && str_contains($ruled, 'plugin ran') === false;
@@ -1472,9 +1470,10 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: past QUEUE_MAX the oldest report that is no block goes, a block
-	 * only when the queue holds nothing else: two blocks, then a cap's worth
-	 * of observes — the blocks stay, the two oldest observes go; a queue full
+	 * RULE: past QUEUE_MAX the queue file — the observes', and what a drain
+	 * leaves there — gives up the oldest report that is no block, a block
+	 * only when it holds nothing else: two blocks, then a cap's worth of
+	 * observes — the blocks stay, the two oldest observes go; a queue full
 	 * of blocks drops an observe met there, and a block met there takes the
 	 * oldest block's place. Falsify: give up the oldest whatever its kind —
 	 * a request queues up to four observes, and a few dozen observed
@@ -1484,11 +1483,11 @@ class Prepend extends Test
 	{
 		$block = static fn(string $path): array => [Verdict::KIND_BLOCK, 'shield rule 7 refused GET /' . $path, ['rule' => 7]];
 		$observe = static fn(string $path): array => [Verdict::KIND_OBSERVE, 'shield rule 8 observed GET /' . $path, ['rule' => 8]];
-		BasePrepend::queue($this->dir, $block('a'));
-		BasePrepend::queue($this->dir, $block('b'));
+		BasePrepend::queue($this->dir, $block('a'), [], false);
+		BasePrepend::queue($this->dir, $block('b'), [], false);
 		for($i = 0; $i < BasePrepend::QUEUE_MAX; $i++)
 		{
-			BasePrepend::queue($this->dir, $observe((string)$i));
+			BasePrepend::queue($this->dir, $observe((string)$i), [], false);
 		}
 		$mixed = $this->drained();
 		$late = [];
@@ -1496,9 +1495,9 @@ class Prepend extends Test
 		{
 			for($i = 0; $i < BasePrepend::QUEUE_MAX; $i++)
 			{
-				BasePrepend::queue($this->dir, $block((string)$i));
+				BasePrepend::queue($this->dir, $block((string)$i), [], false);
 			}
-			BasePrepend::queue($this->dir, $report('late'));
+			BasePrepend::queue($this->dir, $report('late'), [], false);
 			$late[] = $this->drained();
 		}
 		$messages = static fn(Closure $report, array $paths): array => array_map(static fn(int|string $path): string => $report((string)$path)[1], $paths);
@@ -1980,7 +1979,11 @@ class Prepend extends Test
 			&& BasePrepend::drain($this->dir, static fn(): null => null) === 1;
 	}
 	
-	/** CODESAFE_STORE_DIR: the data carried to the new directory, the stub's directory emptied of it */
+	/**
+	 * CODESAFE_STORE_DIR: the data carried to the new directory, the stub's
+	 * directory emptied of it — the consent, the queue file, a refusal's own
+	 * file (enqueuePart()) and the ruleset
+	 */
 	public function migrateCarriesTheStoreToAnotherDirectory(): bool
 	{
 		$to = $this->dir . DIRECTORY_SEPARATOR . 'outside';
@@ -1990,7 +1993,8 @@ class Prepend extends Test
 		BasePrepend::writeConsent($to, self::ENFORCE);
 		$moved = BasePrepend::migrate($this->dir, $to);
 		
-		return $moved === 3
+		return $moved === 4
+			&& glob($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_PART . '*') === []
 			&& is_file($this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT) === false
 			&& is_file($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE) === false
 			&& is_file($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME) === false
@@ -2010,10 +2014,12 @@ class Prepend extends Test
 			. '&%74oken%3DEncodedSecret9&redirect_to=https%3A%2F%2Fsite.test%2F%3Fpwd%3DNestedSecret8';
 		$server = ['HTTP_REFERER' => 'https://site.test/?pass=hunter2&user=john.doe@example.com'] + $this->server(self::BOT, $uri);
 		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'm', ['rule' => 7]], BasePrepend::contextOf($server, 403));
-		$raw = (string)file_get_contents($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE);
+		// every file the queue keeps: the refusal's own one holds the report
+		$raw = implode('', array_map(file_get_contents(...), glob($this->dir . DIRECTORY_SEPARATOR . 'shield-reports*.php') ?: []));
 		$context = BasePrepend::contextOf($server, 403);
 		
-		return str_contains($raw, 'Zx9SecretResetKey20') === false
+		return str_contains($raw, 'login=marcin')
+			&& str_contains($raw, 'Zx9SecretResetKey20') === false
 			&& str_contains($raw, 'Other1Secret') === false
 			&& str_contains($raw, 'hunter2') === false
 			&& str_contains($raw, 'EncodedSecret9') === false

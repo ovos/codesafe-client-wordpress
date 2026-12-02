@@ -1095,6 +1095,21 @@ class Shield extends Test
 	}
 	
 	/**
+	 * RULE: an uninstall from the dashboard keeps the stub, inert, as
+	 * WP-CLI's does: the admin request's PHP configuration says nothing of
+	 * what the front end's names (its own vhost or pool, a folder's
+	 * .user.ini). Through php-cgi, no prepend file named. Falsify: read this
+	 * request's auto_prepend_file on the web — the stub is deleted, and a
+	 * front end that still names it fails every request.
+	 */
+	public function aWebUninstallKeepsTheStubInert(): bool
+	{
+		$answer = json_decode($this->stage('deactivate-uninstall', $this->cgiBinary()), true);
+		
+		return $answer === ['store' => [Prepend::STUB], 'inert' => true, 'mu' => false];
+	}
+	
+	/**
 	 * RULE: where no store directory can be named (no content directory, no
 	 * CODESAFE_STORE_DIR), a deactivation still removes the must-use file an
 	 * earlier sync wrote, and hooks nothing at the end of its request.

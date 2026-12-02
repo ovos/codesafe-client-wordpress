@@ -27,6 +27,7 @@ use function array_values;
 use function basename;
 use function bin2hex;
 use function class_exists;
+use function constant;
 use function count;
 use function defined;
 use function did_action;
@@ -2039,8 +2040,8 @@ class Scan
 				return;
 			}
 		}
-		elseif(in_array($name, self::storeDataNames(), true)
-			|| (preg_match(Prepend::TEMP_PATTERN, $name, $temp) === 1 && in_array($temp[1], self::storeDataNames(), true)))
+		elseif(self::isStoreData($name)
+			|| (preg_match(Prepend::TEMP_PATTERN, $name, $temp) === 1 && self::isStoreData($temp[1])))
 		{
 			// behind the exit guard nothing runs, whatever follows it: a write cut short is no finding; nor is an
 			// empty file, which runs nothing: the plugin empties its consent where an off switch can neither be
@@ -2075,6 +2076,16 @@ class Scan
 	protected static function storeDataNames(): array
 	{
 		return [Prepend::CONSENT, Prepend::QUEUE, Prepend::QUEUE_CLAIM, Prepend::ENTRIES, Prepend::SEEN];
+	}
+	
+	/** whether $name is one of the store's data files: a name storeDataNames() lists, or a refusal's own queued reports */
+	protected static function isStoreData(
+		string $name,
+	): bool
+	{
+		// a Prepend.php older than this file, met while an update copies the files, writes no such file
+		return in_array($name, self::storeDataNames(), true)
+			|| (defined(Prepend::class . '::QUEUE_PART_PATTERN') && preg_match((string)constant(Prepend::class . '::QUEUE_PART_PATTERN'), $name) === 1);
 	}
 	
 	/**

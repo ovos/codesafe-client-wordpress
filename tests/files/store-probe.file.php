@@ -6,6 +6,7 @@ namespace Tests\Files;
 use RuntimeException;
 
 use function basename;
+use function closedir;
 use function fclose;
 use function feof;
 use function fflush;
@@ -23,7 +24,10 @@ use function intdiv;
 use function is_dir;
 use function max;
 use function min;
+use function opendir;
+use function readdir;
 use function rename;
+use function rewinddir;
 use function stat;
 use function str_contains;
 use function strlen;
@@ -48,7 +52,8 @@ use const LOCK_UN;
  * Where $rewrites is false a file that is there cannot be opened to be
  * written. Where $events is a list, what happens to the files here is
  * added to it in order, by file name: a file made, a lock taken or let go,
- * a rename, a removal, and each stat of a file $stats names.
+ * a rename, a removal, a directory listed, and each stat of a file $stats
+ * names.
  *
  * Under tests/files/, so the runner never takes it for a test.
  */
@@ -83,8 +88,17 @@ class StoreProbe
 	/** whether a file that is there may be opened to be written */
 	public static bool $rewrites = true;
 	
-	/** @var ?list<string> where a list, `made <name>`, `lock <name>`, `unlock <name>`, `rename <from> <to>` and `remove <name>` in order */
+	/** whether a directory here can be listed, as one an open_basedir or a host's rights close to opendir() */
+	public static bool $lists = true;
+	
+	/** a file name a listing leaves out, as a file another process made after the list was read; '' for none */
+	public static string $unlisted = '';
+	
+	/** @var ?list<string> where a list, `made <name>`, `lock <name>`, `unlock <name>`, `rename <from> <to>`, `remove <name>` and `list <dir>` in order */
 	public static ?array $events = null;
+	
+	/** @var array<string, int> how often a lock on each file was asked for, by file name, granted or not */
+	public static array $asked = [];
 	
 	/** part of a file name whose stats are added to $events too, as `stat <name>`; '' for none */
 	public static string $stats = '';
@@ -104,6 +118,9 @@ class StoreProbe
 	
 	/** the bytes this handle wrote */
 	protected int $wrote = 0;
+	
+	/** @var resource|null a directory opened to be listed */
+	protected $listing = null;
 	
 	/** the real path behind a probe URL */
 	public static function real(
@@ -251,6 +268,11 @@ class StoreProbe
 		int $operation,
 	): bool
 	{
+		if($operation !== 0 && ($operation & ~LOCK_NB) !== LOCK_UN)
+		{
+			$name = basename($this->real);
+			self::$asked[$name] = (self::$asked[$name] ?? 0) + 1;
+		}
 		if(self::$locks)
 		{
 			// PHP asks with no operation whether the stream locks at all
@@ -318,6 +340,48 @@ class StoreProbe
 		}
 		
 		return $renamed;
+	}
+	
+	public function dir_opendir(
+		string $path,
+		int $options,
+	): bool
+	{
+		$real = self::real($path);
+		if(self::$throws !== '' && str_contains($real, self::$throws))
+		{
+			throw new RuntimeException('the store threw on ' . $path);
+		}
+		$listing = self::$lists ? @opendir($real) : false;
+		if($listing === false)
+		{
+			return false;
+		}
+		$this->listing = $listing;
+		self::event('list ' . basename($real));
+		
+		return true;
+	}
+	
+	public function dir_readdir(): string|false
+	{
+		$name = readdir($this->listing);
+		
+		return self::$unlisted !== '' && $name === self::$unlisted ? readdir($this->listing) : $name;
+	}
+	
+	public function dir_rewinddir(): bool
+	{
+		rewinddir($this->listing);
+		
+		return true;
+	}
+	
+	public function dir_closedir(): bool
+	{
+		closedir($this->listing);
+		
+		return true;
 	}
 	
 	/** $what added to $events where that is a list */

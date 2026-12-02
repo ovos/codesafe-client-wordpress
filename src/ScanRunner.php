@@ -21,6 +21,8 @@ use function get_option;
 use function ini_get;
 use function is_admin;
 use function is_array;
+use function is_object;
+use function is_scalar;
 use function is_wp_error;
 use function json_encode;
 use function max;
@@ -29,6 +31,7 @@ use function min;
 use function register_shutdown_function;
 use function time;
 use function update_option;
+use function wp_cache_delete;
 use function wp_die;
 use function wp_remote_post;
 use function wp_remote_retrieve_response_code;
@@ -425,28 +428,51 @@ class ScanRunner
 	}
 	
 	/**
-	 * add_option() is an INSERT: it fails when the row exists, which makes
-	 * it the one atomic primitive the options table offers. A lock older
-	 * than LOCK_TTL belongs to a request that died and is taken over, and so
-	 * does one dated more than LOCK_TTL ahead of the clock, which no request
-	 * took: within that margin a server whose clock runs ahead keeps its lock.
+	 * The scan's lock, one request's at a time: two presses of Scan now in
+	 * the same instant run one pass. A row of the options table made by an
+	 * INSERT that does nothing where the row is there (the table's unique
+	 * name), and a stale one taken over by an UPDATE of the time it was read
+	 * at: of two requests one changes the row, and the database counts it.
+	 * Core's add_option() is no lock: it inserts with ON DUPLICATE KEY
+	 * UPDATE, so both would hold it. A lock older than LOCK_TTL belongs to a
+	 * request that died and is taken over, and so does one dated more than
+	 * LOCK_TTL ahead of the clock, which no request took: within that margin
+	 * a server whose clock runs ahead keeps its lock. Without $wpdb (a
+	 * database layer that replaced it) add_option() as before
 	 */
 	protected function lock(): bool
 	{
-		$held = get_option(self::LOCK);
+		global $wpdb;
 		$now = time();
+		$database = isset($wpdb) && is_object($wpdb) && method_exists($wpdb, 'query') && method_exists($wpdb, 'get_var');
+		// read past the options cache: the row as the database holds it now
+		$held = $database
+			? $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::LOCK))
+			: get_option(self::LOCK, null);
+		$held = is_scalar($held) ? (string)$held : null;
 		
-		if($held !== false && $now - (int)$held < self::LOCK_TTL && Clock::ahead((int)$held, $now, self::LOCK_TTL) === false)
+		if($held !== null && $now - (int)$held < self::LOCK_TTL && Clock::ahead((int)$held, $now, self::LOCK_TTL) === false)
 		{
 			return false;
 		}
 		
-		if($held !== false)
+		if($database === false)
 		{
-			delete_option(self::LOCK);
+			if($held !== null)
+			{
+				delete_option(self::LOCK);
+			}
+			
+			return add_option(self::LOCK, $now, '', false);
 		}
 		
-		return add_option(self::LOCK, $now, '', false);
+		$taken = $held === null
+			? $wpdb->query($wpdb->prepare("INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", self::LOCK, (string)$now))
+			: $wpdb->query($wpdb->prepare("UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s", (string)$now, self::LOCK, $held));
+		// what get_option() cached of the row is no longer so
+		wp_cache_delete(self::LOCK, 'options');
+		
+		return $taken === 1;
 	}
 	
 	protected function unlock(): void
