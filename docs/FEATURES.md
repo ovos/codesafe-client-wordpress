@@ -239,8 +239,40 @@ every answer the site hears. Only a version in the shape codesafe sends
 change hooks only mark a flag; the actual gather-and-send runs at shutdown,
 after the response went out, fire-and-forget with the same millisecond
 bounds as every other call this plugin makes, so it can never slow a visitor
-down. An unchanged report is
-acknowledged by codesafe as a duplicate and costs one timestamp update.
+down; on a server without curl WordPress' own HTTP API sends it with a
+one-second timeout; its socket transport may still wait up to ten seconds to
+connect, once per pause, which a visitor waits for only where PHP cannot hand
+the response out first (neither PHP-FPM nor LiteSpeed). Neither follows a
+redirect: the key goes to codesafe's URL alone. An
+unchanged report is acknowledged by codesafe as a duplicate and costs one
+timestamp update.
+
+A report codesafe did not answer — nothing came back, a 5xx, a 429, a
+redirect — is not lost: the change stays marked and the heartbeat is not
+stamped, and the first request after a pause sends it again: 1, 5 and 15
+minutes, then every hour until codesafe answers. One request of the site
+tries at a time, and the try is noted before the report is gathered, so a
+request that dies sending still leaves its pause. The settings page's
+*Software inventory* line says when codesafe last answered the list, or since
+when it has not, how many tries in a row, what the last one met (codesafe's
+status, or the transport's own words — on a server without curl whose
+WordPress cannot reach codesafe either, WordPress' error, such as a host
+blocked by `WP_HTTP_BLOCK_EXTERNAL`) and when the next try is.
+
+Software copied in past WordPress — rsync, git, Composer, SFTP — fires none
+of WordPress's hooks. So at most every five minutes the end of a request
+looks at the disk: the names in the plugin, must-use and theme folders and
+each one's modification time, one level deep (a plugin's own folder changes
+when a file directly in it is added, removed or replaced by a rename, as
+rsync, git and Composer write), and the times of the active plugins' main
+files and the active theme's `style.css` (its parent's too), where the
+versions are. A look other than the last one sends the inventory. Between
+two looks a request reads nothing on disk; a look costs one directory
+listing per folder and one `stat` per entry and per watched file, plus one
+option write. Not seen there: a file changed in place deeper inside a plugin
+or theme, the main file of a plugin that is not active changed in place, and
+themes in a folder registered beside `wp-content/themes`. Those wait for the
+daily report, or for WordPress's own update check, which marks the list.
 
 codesafe's nightly `security cve-sync` matches stored inventories against
 the vulnerability feeds and keeps per-project findings: installed version,
@@ -1567,7 +1599,8 @@ The plugin keeps its waits in the options table, in transients and, for the
 rollups, in APCu: the security-event and not-found budgets' windows, the
 integrity scan's lock, its last pass and the database checks' day of waiting,
 the executed-file watch's lock and its retries, the hello's and the
-inventory's next send, the rollups' flush mark, the cached checksum lists and
+inventory's next send, the inventory's send lock and its last look at the
+plugin and theme folders, the rollups' flush mark, the cached checksum lists and
 release answer. Its own code writes each one as the time it acted, or as a
 retry a known span after that. A time further ahead was written past the
 plugin — by another plugin that writes options it should not, or by whoever

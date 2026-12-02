@@ -5,10 +5,12 @@ namespace Tests;
 
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Inventory as PluginInventory;
+use Ovos\Codesafe\Lifecycle as PluginLifecycle;
 use Ovos\Codesafe\Sender;
 use Ovos\Test;
 use Ovos\Codesafe\CoreUpdate;
 use Ovos\Test\Internal;
+use Error;
 use ReflectionClassConstant;
 use Tests\Files\TestCoreUpdate;
 
@@ -17,10 +19,23 @@ use function array_diff;
 use function array_diff_key;
 use function array_key_exists;
 use function count;
+use function dirname;
+use function file_put_contents;
 use function in_array;
+use function is_dir;
+use function json_decode;
 use function json_encode;
+use function mkdir;
+use function rmdir;
+use function scandir;
 use function str_repeat;
+use function str_starts_with;
+use function sys_get_temp_dir;
 use function time;
+use function touch;
+use function uniqid;
+use function unlink;
+use function wp_date;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
@@ -51,10 +66,23 @@ class Inventory extends Test
 	
 	protected const string DIRTY = 'ovos_codesafe_inventory_dirty';
 	
+	/** the plugin and theme folders site() builds, removed after each test */
+	protected string $tree = '';
+	
 	#[Internal]
 	public function prepare(): void
 	{
 		wp_shim_reset();
+	}
+	
+	#[Internal]
+	public function finalize(): void
+	{
+		if($this->tree !== '')
+		{
+			$this->remove($this->tree);
+			$this->tree = '';
+		}
 	}
 	
 	/**
@@ -288,33 +316,35 @@ class Inventory extends Test
 	
 	/**
 	 * RULE: a send codesafe did not answer — a 503 with its JSON body, a
-	 * timeout — settles nothing: the version waits out its backoff (15
-	 * minutes, then 30) instead of re-sending on every answer the site hears,
-	 * and an answered send settles it and ends the backoff. Falsify: settle on
-	 * any body — a 503 page parks the pick until tomorrow's heartbeat; or drop
-	 * the backoff in nudge() — a slow door is asked on every answer.
+	 * timeout — settles nothing: the version is not marked again within its
+	 * backoff (15 minutes, then 30) on every answer the site hears, the send
+	 * waits out its pause, and an answered send settles the version and ends
+	 * the backoff. Falsify: settle on any body — a 503 page parks the pick
+	 * until tomorrow's heartbeat; or drop the backoff in nudge() — a slow
+	 * door's version is written again on every answer.
 	 */
 	public function aSendCodesafeDidNotAnswerBacksOff(): bool
 	{
 		$inventory = $this->inventory();
-		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => time(), 'software' => 'v1'];
+		$t = time();
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t, 'software' => 'v1'];
 		
 		$inventory->nudge('v2');
 		$inventory->status = 503;
 		$inventory->answer = '{"success":false,"error":"ingestion unavailable"}';
-		$inventory->maybeSend();
+		$inventory->maybeSend($t);
 		$state = $GLOBALS['wp']['options'][self::OPTION];
 		$unsettled = $state['software'] === 'v1' && $state['tried'] === 'v2' && $state['fails'] === 1;
 		
-		// the same version heard again within the window marks nothing, so nothing is sent
+		// the same version heard again within the window marks nothing, and the pause holds the kept flag
 		$waits = $inventory->nudge('v2') === false;
-		$inventory->maybeSend();
+		$inventory->maybeSend($t);
 		$quiet = count($inventory->sent) === 1;
 		$after = $inventory->nudge('v2', $state['tried_at'] + 901);
 		
 		$inventory->status = 0;
 		$inventory->answer = '';
-		$inventory->maybeSend();
+		$inventory->maybeSend($t + 60);
 		$state = $GLOBALS['wp']['options'][self::OPTION];
 		$doubled = $state['fails'] === 2
 			&& $inventory->nudge('v2', $state['tried_at'] + 901) === false
@@ -322,7 +352,7 @@ class Inventory extends Test
 		
 		$inventory->status = 202;
 		$inventory->answer = '{"accepted":1}';
-		$inventory->maybeSend();
+		$inventory->maybeSend($t + 360);
 		$state = $GLOBALS['wp']['options'][self::OPTION];
 		$reset = $state['software'] === 'v2' && isset($state['tried']) === false && isset($state['fails']) === false;
 		
@@ -385,6 +415,293 @@ class Inventory extends Test
 			&& PluginInventory::backoff(7) === 57600
 			&& PluginInventory::backoff(8) === 86400
 			&& PluginInventory::backoff(60) === 86400;
+	}
+	
+	/**
+	 * RULE: a send codesafe did not answer keeps the flag and stamps no
+	 * heartbeat; the first request after a pause of 1, 5, 15 minutes, then an
+	 * hour, tries again, never one before; an answered send clears the flag,
+	 * stamps the heartbeat and ends the pauses. An unanswered heartbeat
+	 * waits its pause too, and a pause dated past the longest was planted and
+	 * holds nothing.
+	 * Falsify: stamp the heartbeat on any send — a lost report waits a day;
+	 * clear the flag on any send — the change is lost; drop the pause — every
+	 * request asks a codesafe that is down; or a pause that never grows.
+	 */
+	public function aFailedSendIsTriedAgainAfterAPause(): bool
+	{
+		$inventory = $this->inventory();
+		$t = time();
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => 'h0', 'ts' => $t - 3600, 'software' => 'v1'];
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		$inventory->status = 503;
+		$inventory->maybeSend($t);
+		$state = $GLOBALS['wp']['options'][self::OPTION];
+		$kept = ($GLOBALS['wp']['options'][self::DIRTY] ?? null) === 1 && $state['ts'] === $t - 3600 && $state['hash'] === 'h0'
+			&& $state['retries'] === 1 && $state['retry_at'] === $t + 60 && $state['failed'] === 503;
+		
+		// one try per pause, a second early nothing
+		$steps = [];
+		$at = $t;
+		foreach([60, 300, 900, 3600, 3600] as $pause)
+		{
+			$before = count($inventory->sent);
+			$inventory->maybeSend($at + $pause - 1);
+			$early = count($inventory->sent) === $before;
+			$at += $pause;
+			$inventory->maybeSend($at);
+			$steps[] = $early && count($inventory->sent) === $before + 1;
+		}
+		$state = $GLOBALS['wp']['options'][self::OPTION];
+		$stillDue = ($GLOBALS['wp']['options'][self::DIRTY] ?? null) === 1 && $state['ts'] === $t - 3600 && $state['retries'] === 6;
+		
+		$inventory->status = 202;
+		$inventory->maybeSend($at + 3600);
+		$state = $GLOBALS['wp']['options'][self::OPTION];
+		$answered = isset($GLOBALS['wp']['options'][self::DIRTY]) === false && $state['ts'] === $at + 3600
+			&& array_diff_key(['retries' => 1, 'retry_at' => 1, 'failed' => 1, 'error' => 1], $state) === ['retries' => 1, 'retry_at' => 1, 'failed' => 1, 'error' => 1];
+		
+		// a heartbeat nothing answered: kept due, tried after its pause, not on every request
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t - 86_401, 'software' => 'v1'];
+		$inventory->status = 0;
+		$inventory->error = 'Connection timed out after 300 milliseconds';
+		$before = count($inventory->sent);
+		$inventory->maybeSend($t);
+		$inventory->maybeSend($t + 30);
+		$state = $GLOBALS['wp']['options'][self::OPTION];
+		$heartbeat = count($inventory->sent) === $before + 1 && $state['ts'] === $t - 86_401
+			&& $state['failed'] === 0 && $state['error'] === 'Connection timed out after 300 milliseconds';
+		$inventory->maybeSend($t + 60);
+		$heartbeat = $heartbeat && count($inventory->sent) === $before + 2;
+		
+		$GLOBALS['wp']['options'][self::OPTION]['retry_at'] = $t + 315_360_000;
+		$inventory->maybeSend($t + 61);
+		$planted = count($inventory->sent) === $before + 3;
+		
+		return $kept && $steps === [true, true, true, true, true] && $stillDue && $answered && $heartbeat && $planted
+			&& [PluginInventory::pause(0), PluginInventory::pause(1), PluginInventory::pause(2), PluginInventory::pause(3),
+				PluginInventory::pause(4), PluginInventory::pause(9)] === [60, 60, 300, 900, 3600, 3600];
+	}
+	
+	/**
+	 * RULE: the try is noted before the report is gathered and sent, so a
+	 * request that dies mid-send leaves its pause behind and the next request
+	 * does not try again at once; the send lock is given back.
+	 * Falsify: note the try only after the send — a send that kills its
+	 * request is tried again by every request.
+	 */
+	public function theTryIsNotedBeforeTheSend(): bool
+	{
+		$inventory = $this->inventory();
+		$t = time();
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t, 'software' => 'v1'];
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		
+		$inventory->dies = true;
+		$inventory->maybeSend($t);
+		$state = $GLOBALS['wp']['options'][self::OPTION];
+		$noted = $state['retries'] === 1 && $state['retry_at'] === $t + 60 && ($GLOBALS['wp']['options'][self::DIRTY] ?? null) === 1
+			&& isset($GLOBALS['wp']['options'][PluginInventory::LOCK]) === false;
+		
+		$inventory->dies = false;
+		$inventory->maybeSend($t + 30);
+		$waits = count($inventory->sent) === 1;
+		$inventory->maybeSend($t + 60);
+		
+		return $noted && $waits && count($inventory->sent) === 2 && isset($GLOBALS['wp']['options'][self::DIRTY]) === false;
+	}
+	
+	/**
+	 * RULE: one send at a time on a site: a send lock another request holds
+	 * keeps this one from trying and leaves the flag; a lock a minute old, or
+	 * dated more than a minute ahead of the clock, belongs to no live request
+	 * and is taken over, and given back after the send. Uninstall removes it.
+	 * Falsify: drop the lock — requests that see the flag at once all send.
+	 */
+	public function oneSendAtATimeOnASite(): bool
+	{
+		$inventory = $this->inventory();
+		$t = time();
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t, 'software' => 'v1'];
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		
+		$GLOBALS['wp']['options'][PluginInventory::LOCK] = $t - 10;
+		$inventory->maybeSend($t);
+		$held = $inventory->sent === [] && ($GLOBALS['wp']['options'][self::DIRTY] ?? null) === 1
+			&& $GLOBALS['wp']['options'][PluginInventory::LOCK] === $t - 10;
+		
+		$GLOBALS['wp']['options'][PluginInventory::LOCK] = $t - 61;
+		$inventory->maybeSend($t);
+		$stale = count($inventory->sent) === 1 && isset($GLOBALS['wp']['options'][PluginInventory::LOCK]) === false;
+		
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		$GLOBALS['wp']['options'][PluginInventory::LOCK] = $t + 315_360_000;
+		$inventory->maybeSend($t);
+		$planted = count($inventory->sent) === 2;
+		
+		return $held && $stale && $planted && in_array(PluginInventory::LOCK, PluginLifecycle::OPTIONS, true);
+	}
+	
+	/**
+	 * RULE: without curl the report goes through WordPress's own HTTP API to
+	 * codesafe's inventory URL with both key headers, as JSON, bounded to a
+	 * second, TLS verified and following no redirect — the key never reaches
+	 * another host; its answer settles the send as curl's does, and the error
+	 * WordPress returns when nothing comes back is kept for the settings line.
+	 * Falsify: drop the fallback — a server without curl never reports; or
+	 * follow redirects — a 301 carries the key to the host it names.
+	 */
+	public function withoutCurlWordPressSendsItAndFollowsNoRedirect(): bool
+	{
+		$inventory = $this->inventory();
+		$inventory->wire = true;
+		$inventory->hasCurl = false;
+		$t = time();
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t, 'software' => 'v1'];
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		$GLOBALS['wp']['post_status'] = 202;
+		$GLOBALS['wp']['post_body'] = '{"accepted":1,"software":"v7"}';
+		
+		$inventory->maybeSend($t);
+		[$url, $args] = $GLOBALS['wp']['posted'][0] ?? ['', []];
+		$key = str_repeat('a', 64);
+		$posted = count($GLOBALS['wp']['posted']) === 1 && $url === 'https://codesafe.invalid/api/v1/ingest/inventory'
+			&& ($args['redirection'] ?? null) === 0 && ($args['timeout'] ?? null) === 1 && ($args['sslverify'] ?? null) === true
+			&& ($args['headers'] ?? null) === ['Content-Type' => 'application/json', 'X-Codesafe-Key' => $key, 'X-Console-Key' => $key]
+			&& (json_decode((string)($args['body'] ?? ''), true)['type'] ?? null) === 'inventory';
+		$settled = $GLOBALS['wp']['options'][self::OPTION]['software'] === 'v7' && $GLOBALS['wp']['options'][self::OPTION]['ts'] === $t
+			&& isset($GLOBALS['wp']['options'][self::DIRTY]) === false;
+		
+		// nothing reaches codesafe: WordPress's own words are kept
+		$GLOBALS['wp']['post_status'] = 0;
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		$inventory->maybeSend($t + 1);
+		$state = $GLOBALS['wp']['options'][self::OPTION];
+		$failed = count($GLOBALS['wp']['posted']) === 2 && $state['failed'] === 0 && $state['error'] === 'unreachable'
+			&& $state['retries'] === 1 && $state['ts'] === $t;
+		
+		return $posted && $settled && $failed;
+	}
+	
+	/**
+	 * RULE: files changed past WordPress mark the list: every five minutes the
+	 * shutdown looks at the plugin and theme folders — the names in them and
+	 * each one's time, one level deep — and at the active plugins' main files
+	 * and the active theme's style.css; a look other than the last sends the
+	 * inventory. The first look marks nothing, and between looks nothing is
+	 * read. A file changed in place below the first level, or the main file
+	 * of a plugin that is not active, is not seen.
+	 * Falsify: mark on the first look — every site sends right after the
+	 * update; look on every request; leave out the active main files — a
+	 * version copied over in place waits for the heartbeat; walk the plugin
+	 * folders — a request pays a stat per file.
+	 */
+	public function filesChangedPastWordPressMarkTheList(): bool
+	{
+		$inventory = $this->inventory();
+		$inventory->folders = $this->site();
+		$t = time();
+		$GLOBALS['wp']['options']['active_plugins'] = [self::AKISMET];
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t, 'software' => 'v1'];
+		
+		$inventory->maybeSend($t);
+		$first = $inventory->sent === [] && isset($GLOBALS['wp']['options'][self::OPTION]['disk'])
+			&& isset($GLOBALS['wp']['options'][self::DIRTY]) === false;
+		
+		// a plugin copied in by hand: not read before five minutes, sent at the look after them
+		mkdir($this->tree . '/plugins/wordfence');
+		$inventory->maybeSend($t + 299);
+		$between = $inventory->sent === [] && isset($GLOBALS['wp']['options'][self::DIRTY]) === false;
+		$inventory->maybeSend($t + 300);
+		$added = count($inventory->sent) === 1;
+		
+		// an active plugin's main file copied over in place
+		touch($this->tree . '/plugins/' . self::AKISMET, $t - 100);
+		$inventory->maybeSend($t + 600);
+		$main = count($inventory->sent) === 2;
+		
+		// the active theme's style.css copied over in place
+		touch($this->tree . '/themes/astra/style.css', $t - 100);
+		$inventory->maybeSend($t + 900);
+		$theme = count($inventory->sent) === 3;
+		
+		// below the first level, and an inactive plugin's main file: not read
+		touch($this->tree . '/plugins/akismet/readme.txt', $t - 50);
+		touch($this->tree . '/plugins/' . self::CF7, $t - 50);
+		$inventory->maybeSend($t + 1200);
+		$unseen = count($inventory->sent) === 3;
+		
+		return $first && $between && $added && $main && $theme && $unseen;
+	}
+	
+	/**
+	 * RULE: a send takes the folders' look along: a change a hook already
+	 * sent is not sent again by the next look, and a change copied in right
+	 * after a send is seen by the next look.
+	 * Falsify: keep the watch's older look — every update through WordPress
+	 * is sent twice; or keep no look with the send — the next look is a
+	 * first one and marks nothing.
+	 */
+	public function aSendTakesTheLookAlong(): bool
+	{
+		$inventory = $this->inventory();
+		$inventory->folders = $this->site();
+		$t = time();
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t, 'software' => 'v1'];
+		$inventory->maybeSend($t);
+		
+		// an install through WordPress: its hook marks the list, and the folders change with it
+		mkdir($this->tree . '/plugins/wordfence');
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		$inventory->maybeSend($t + 10);
+		$inventory->maybeSend($t + 320);
+		$once = count($inventory->sent) === 1;
+		
+		// a hook's send, then a plugin copied in by hand before the next look
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		$inventory->maybeSend($t + 330);
+		mkdir($this->tree . '/plugins/jetpack');
+		$inventory->maybeSend($t + 640);
+		
+		return $once && count($inventory->sent) === 3;
+	}
+	
+	/**
+	 * RULE: the settings line says why the list is not sent, when codesafe
+	 * last answered it, or — while sends go unanswered — since when, how many
+	 * tries in a row, what the last one met (codesafe's status, or the
+	 * transport's words) and when the next request tries again, and that
+	 * WordPress's HTTP API sends it on a server without curl.
+	 * Falsify: say nothing of an unanswered send — the owner reads a
+	 * working inventory while codesafe hears nothing.
+	 */
+	public function theSettingsLineSaysWhatTheSendsMet(): bool
+	{
+		$off = $this->inventory(['enabled' => false])->status();
+		$constant = $this->inventory(['inventory' => false])->status();
+		$inventory = $this->inventory();
+		$inventory->hasCurl = true;
+		$fresh = $inventory->status();
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => 1_790_000_000, 'software' => 'v1'];
+		$answered = $inventory->status();
+		
+		$GLOBALS['wp']['options'][self::OPTION] += ['retries' => 2, 'retry_at' => 1_790_000_900, 'failed' => 503, 'error' => ''];
+		$http = $inventory->status();
+		
+		$inventory->hasCurl = false;
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => 0, 'software' => '', 'retries' => 3,
+			'retry_at' => 1_790_000_900, 'failed' => 0, 'error' => 'User has blocked requests through HTTP.'];
+		$neither = $inventory->status();
+		$next = wp_date('Y-m-d H:i', 1_790_000_900);
+		
+		return str_starts_with($off, 'off — ') && str_starts_with($constant, 'not sent from here — ')
+			&& $fresh === 'not sent yet — it goes at the end of the next page request.'
+			&& $answered === 'last answered by codesafe ' . wp_date('Y-m-d H:i', 1_790_000_000)
+				. '; sent again when the installed software changes, and at least once a day.'
+			&& $http === 'WARNING: codesafe has not answered the list since ' . wp_date('Y-m-d H:i', 1_790_000_000)
+				. ' — 2 tries in a row, the last one: codesafe answered HTTP 503. The first request after ' . $next . ' tries again.'
+			&& $neither === 'WARNING: codesafe has not answered the list yet — 3 tries in a row, the last one: User has blocked requests through HTTP.'
+				. ' The first request after ' . $next . ' tries again. This server\'s PHP has no curl, so WordPress\' own HTTP API sends the list.';
 	}
 	
 	/**
@@ -716,6 +1033,59 @@ class Inventory extends Test
 	}
 	
 	/**
+	 * A site on disk: Akismet and Contact Form 7 in folders (Akismet with a
+	 * readme beside its main file), Hello Dolly as one file and the Astra
+	 * theme, every entry dated two hours back — the folders by type
+	 *
+	 * @return array<string, string>
+	 */
+	protected function site(): array
+	{
+		$this->tree = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-inventory-' . uniqid();
+		$files = ['plugins/' . self::AKISMET, 'plugins/akismet/readme.txt', 'plugins/' . self::CF7, 'plugins/' . self::HELLO,
+			'themes/astra/style.css'];
+		foreach($files as $file)
+		{
+			$path = $this->tree . '/' . $file;
+			if(is_dir(dirname($path)) === false)
+			{
+				mkdir(dirname($path), 0700, true);
+			}
+			file_put_contents($path, '<?php');
+		}
+		
+		// the files first: a folder's time is set after what is written into it
+		$base = time() - 7200;
+		foreach([...$files, 'plugins/akismet', 'plugins/contact-form-7', 'themes/astra'] as $entry)
+		{
+			touch($this->tree . '/' . $entry, $base);
+		}
+		
+		return ['plugin' => $this->tree . '/plugins', 'theme' => $this->tree . '/themes'];
+	}
+	
+	/** a file, or a folder with everything in it */
+	protected function remove(
+		string $path,
+	): void
+	{
+		if(is_dir($path) === false)
+		{
+			unlink($path);
+			
+			return;
+		}
+		foreach(scandir($path) ?: [] as $name)
+		{
+			if($name !== '.' && $name !== '..')
+			{
+				$this->remove($path . '/' . $name);
+			}
+		}
+		rmdir($path);
+	}
+	
+	/**
 	 * The report's items by type|slug
 	 *
 	 * @return array<string, array<string, mixed>>
@@ -786,6 +1156,21 @@ class Inventory extends Test
 			
 			public int $status = 202;
 			
+			/** what the transport said when nothing came back */
+			public string $error = '';
+			
+			/** send() goes out through the plugin's own transport, WordPress's HTTP API being the shim's */
+			public bool $wire = false;
+			
+			/** whether this server has curl, null for the real answer */
+			public ?bool $hasCurl = null;
+			
+			/** the folders the watch looks into, by type */
+			public array $folders = [];
+			
+			/** the send kills its request: send() throws */
+			public bool $dies = false;
+			
 			/** @var list<array> what was sent */
 			public array $sent = [];
 			
@@ -836,13 +1221,31 @@ class Inventory extends Test
 				return 'astra';
 			}
 			
+			protected function curl(): bool
+			{
+				return $this->hasCurl ?? parent::curl();
+			}
+			
+			protected function roots(): array
+			{
+				return $this->folders;
+			}
+			
 			protected function send(
 				array $payload,
 			): array
 			{
 				$this->sent[] = $payload;
+				if($this->dies)
+				{
+					throw new Error('the request died mid-send');
+				}
+				if($this->wire)
+				{
+					return parent::send($payload);
+				}
 				
-				return ['status' => $this->status, 'body' => $this->answer];
+				return ['status' => $this->status, 'body' => $this->answer, 'error' => $this->error];
 			}
 		};
 	}

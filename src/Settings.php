@@ -356,6 +356,7 @@ class Settings
 		$this->coreOverrideRow();
 		// the inventory and the Shield run without asking: codesafe's project switches decide
 		// (codesafe docs/plans/shield-auto-deploy.md D3, D8); the CODESAFE_* constants stay the site's own off
+		$this->inventoryStatusRow();
 		$this->shieldStatusRow();
 		$this->prependStatusRow();
 		$this->storeStatusRow();
@@ -718,6 +719,17 @@ class Settings
 		echo '<tr><th scope="row"></th><td>'
 			. '<p class="description" style="margin: 0;"><strong>' . esc_html(CoreUpdate::statusLine($flag,
 				wp_date('Y-m-d H:i', (int)($flag['at'] ?? 0)), $this->config->autoUpdateVulnerable())) . '</strong></p>'
+			. '</td></tr>';
+	}
+	
+	/**
+	 * The software inventory in one line (Inventory::status): when codesafe
+	 * last answered it, or why it is not sent and when it is tried again
+	 */
+	protected function inventoryStatusRow(): void
+	{
+		echo '<tr><th scope="row">' . esc_html__('Software inventory', 'ovos-codesafe') . '</th><td>'
+			. '<p class="description" style="margin: 0;">' . esc_html((new Inventory($this->config, $this->sender))->status()) . '</p>'
 			. '</td></tr>';
 	}
 	

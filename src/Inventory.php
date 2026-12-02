@@ -1,23 +1,28 @@
 <?php
 declare(strict_types=1);
-// phpcs:disable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec -- the fire-and-forget inventory call needs millisecond timeouts (300 ms connect / 1 s total) the WP HTTP API cannot express; without curl the report is dropped rather than riding a blocking call at shutdown
+// phpcs:disable WordPress.WP.AlternativeFunctions.curl_curl_init, WordPress.WP.AlternativeFunctions.curl_curl_setopt_array, WordPress.WP.AlternativeFunctions.curl_curl_exec, WordPress.WP.AlternativeFunctions.curl_curl_error, WordPress.PHP.NoSilencedErrors.Discouraged -- the fire-and-forget inventory call needs millisecond timeouts (300 ms connect / 1 s total) the WP HTTP API cannot express; without curl WordPress's HTTP API sends it, once per pause. The folders' look reads times of entries that may vanish meanwhile
 
 namespace Ovos\Codesafe;
 
 use Throwable;
 use WP_Automatic_Updater;
 
+use function __;
 use function add_action;
+use function add_option;
 use function array_diff_key;
 use function array_filter;
 use function array_intersect_key;
+use function array_keys;
 use function array_merge;
 use function array_slice;
 use function array_unique;
 use function array_values;
 use function basename;
 use function class_exists;
+use function clearstatcache;
 use function count;
+use function curl_error;
 use function curl_exec;
 use function curl_getinfo;
 use function curl_init;
@@ -26,6 +31,7 @@ use function defined;
 use function delete_option;
 use function dirname;
 use function fastcgi_finish_request;
+use function filemtime;
 use function function_exists;
 use function get_bloginfo;
 use function get_mu_plugins;
@@ -34,10 +40,14 @@ use function get_plugins;
 use function get_site_option;
 use function get_site_transient;
 use function get_stylesheet;
+use function get_template;
+use function get_theme_root;
+use function implode;
 use function in_array;
 use function is_array;
 use function is_object;
 use function is_string;
+use function is_wp_error;
 use function json_decode;
 use function json_encode;
 use function ksort;
@@ -49,7 +59,10 @@ use function parse_url;
 use function preg_match;
 use function preg_replace;
 use function register_shutdown_function;
+use function rtrim;
+use function scandir;
 use function sha1;
+use function sprintf;
 use function str_ends_with;
 use function str_starts_with;
 use function strtolower;
@@ -58,10 +71,14 @@ use function time;
 use function trim;
 use function update_option;
 use function update_site_option;
+use function wp_date;
 use function wp_get_themes;
 use function wp_is_auto_update_enabled_for_type;
 use function wp_is_auto_update_forced_for_item;
 use function wp_is_file_mod_allowed;
+use function wp_remote_post;
+use function wp_remote_retrieve_body;
+use function wp_remote_retrieve_response_code;
 
 use const ABSPATH;
 use const CURLINFO_RESPONSE_CODE;
@@ -71,6 +88,7 @@ use const CURLPROTO_HTTP;
 use const CURLPROTO_HTTPS;
 use const PHP_URL_HOST;
 use const PHP_VERSION;
+use const WPMU_PLUGIN_DIR;
 use const WP_PLUGIN_DIR;
 
 /**
@@ -100,20 +118,46 @@ use const WP_PLUGIN_DIR;
  * (installs, updates, (de)activations, deletions, theme switches, core
  * updates, the auto-update choices, a new update check) only mark a flag;
  * so does codesafe's software version changing on any answer the site hears
- * (nudge()). A shutdown-time check posts when the flag is set OR the stored
- * {hash, ts} option says the last send is a day old — the 24h heartbeat the
- * console reads as "the sensor is alive". The full gather runs only when
- * actually sending, so the common request pays one get_option().
+ * (nudge()), and a change to the plugin and theme folders made past
+ * WordPress, seen at most every five minutes (watch()). A shutdown-time
+ * check posts when the flag is set OR the stored {hash, ts} option says the
+ * last answered send is a day old — the 24h heartbeat the console reads as
+ * "the sensor is alive". A send codesafe did not answer keeps the flag and
+ * stamps no heartbeat: the next request after a pause of 1, 5, 15 minutes,
+ * then an hour, tries again (pause()), one try per pause on a site. The
+ * full gather runs only when actually sending, so the common request reads
+ * two options and compares times.
  */
 class Inventory
 {
 	/**
-	 * The last send: {hash: canonical-report sha1, ts: unix time, software:
-	 * the software version codesafe's answer carried}, and while a version's
-	 * send went unanswered {tried: that version, tried_at, fails: unanswered
-	 * sends in a row}
+	 * The last answered send: {hash: canonical-report sha1, ts: unix time,
+	 * software: the software version codesafe's answer carried}; while a
+	 * version's send went unanswered {tried: that version, tried_at, fails:
+	 * unanswered sends in a row}; while any send goes unanswered {retries: in
+	 * a row, retry_at: the next try, failed: the last status, 0 for none,
+	 * error: what the transport said}; and the watch's last look {disk:
+	 * signature(), disk_at}
 	 */
 	protected const OPTION = 'ovos_codesafe_inventory';
+	
+	/**
+	 * Seconds an unanswered send waits before the next request tries again,
+	 * by unanswered sends in a row: 1, 5 and 15 minutes, then hourly
+	 */
+	protected const RETRY = [60, 300, 900, 3600];
+	
+	/**
+	 * One send at a time on a site (lock()): a send that finds it held tries
+	 * nothing
+	 */
+	public const LOCK = 'ovos_codesafe_inventory_lock';
+	
+	/** Seconds a held send lock counts; past them its request is taken for dead */
+	protected const LOCK_TTL = 60;
+	
+	/** Seconds between two looks at the plugin and theme folders (watch()) */
+	protected const WATCH = 300;
 	
 	/**
 	 * Seconds a version whose send went unanswered is not asked for again —
@@ -322,10 +366,15 @@ class Inventory
 	}
 	
 	/**
-	 * The shutdown check: one get_option() on the common path, the full
-	 * gather-and-send only when something changed or the heartbeat is due
+	 * The shutdown check: the stored state and the flag on the common path,
+	 * the folders' look every WATCH seconds (watch()), the full
+	 * gather-and-send only when something changed or the heartbeat is due —
+	 * and not while an unanswered send's pause runs or another request of
+	 * the site is sending. $now for the tests
 	 */
-	public function maybeSend(): void
+	public function maybeSend(
+		?int $now = null,
+	): void
 	{
 		try
 		{
@@ -334,11 +383,21 @@ class Inventory
 				return;
 			}
 			
+			$now ??= time();
 			$state = get_option(self::OPTION);
 			$state = is_array($state) ? $state : [];
 			$dirty = get_option(self::OPTION_DIRTY);
+			
+			// files changed past WordPress mark the list as a change hook does
+			[$state, $changed] = $this->watch($state, $now);
+			if($changed && $dirty === false)
+			{
+				$this->markDirty();
+				$dirty = 1;
+			}
+			
 			$ts = (int)($state['ts'] ?? 0);
-			$now = time();
+			$retryAt = (int)($state['retry_at'] ?? 0);
 			
 			// a last send dated ahead of the clock was planted: the heartbeat is due
 			if((bool)$dirty === false
@@ -348,30 +407,283 @@ class Inventory
 				return;
 			}
 			
-			// the response is out before the gather: reading the update data
-			// runs its filters, where a premium updater may call home
-			$this->release();
+			// an unanswered send's pause holds; one dated past the longest pause was planted
+			if($now < $retryAt && Clock::ahead($retryAt, $now, self::RETRY[count(self::RETRY) - 1]) === false)
+			{
+				return;
+			}
 			
-			$report = $this->gather();
-			['status' => $status, 'body' => $answer] = $this->send($report);
-			// the flag holds the version a nudge heard, or a change hook's 1 (read back as '1')
-			$asked = (string)$dirty === '1' ? '' : Sender::token(is_string($dirty) ? $dirty : '');
+			if($this->lock($now) === false)
+			{
+				return;
+			}
 			
-			delete_option(self::OPTION_DIRTY);
-			update_option(self::OPTION, self::settle($state, $asked, $status, $answer, time()) + [
-				'hash' => sha1((string)json_encode([$report['core'],
-					$report['php'], $report['items']])),
-				'ts' => time(),
-			], false);
-			
-			// after the flag is cleared: a switch-on marks the inventory again,
-			// so the next request tells codesafe it took
-			$this->apply($status >= 200 && $status < 300 ? $answer : '');
+			try
+			{
+				$this->attempt($state, $dirty, $now);
+			}
+			finally
+			{
+				$this->unlock();
+			}
 		}
 		catch(Throwable)
 		{
 			// telemetry must never break the host site
 		}
+	}
+	
+	/**
+	 * One send, under the lock: the try is noted before anything slow, so a
+	 * request that dies mid-send still leaves its pause; an answered send
+	 * clears the flag and stamps the heartbeat, an unanswered one keeps both
+	 * as they were and sets the next try (pause())
+	 */
+	protected function attempt(
+		array $state,
+		mixed $dirty,
+		int $now,
+	): void
+	{
+		$retries = (int)($state['retries'] ?? 0) + 1;
+		update_option(self::OPTION, ['retries' => $retries, 'retry_at' => $now + self::pause($retries)] + $state, false);
+		
+		// the response is out before the gather: reading the update data
+		// runs its filters, where a premium updater may call home
+		$this->release();
+		
+		$report = $this->gather();
+		// the folders as this report saw them: the next look finds nothing new to send
+		$look = ['disk' => self::signature($this->roots(), $this->watched()), 'disk_at' => $now];
+		['status' => $status, 'body' => $answer, 'error' => $error] = $this->send($report);
+		// the flag holds the version a nudge heard, or a change hook's 1 (read back as '1')
+		$asked = (string)$dirty === '1' ? '' : Sender::token(is_string($dirty) ? $dirty : '');
+		$settled = self::settle($state, $asked, $status, $answer, $now) + $look;
+		
+		if(self::answered($status))
+		{
+			delete_option(self::OPTION_DIRTY);
+			update_option(self::OPTION, $settled + [
+				'hash' => sha1((string)json_encode([$report['core'],
+					$report['php'], $report['items']])),
+				'ts' => $now,
+			], false);
+		}
+		else
+		{
+			// the flag stays and the heartbeat keeps its last answered time: the next request after the pause tries again
+			update_option(self::OPTION, $settled + array_intersect_key($state, ['hash' => 1, 'ts' => 1]) + [
+				'retries' => $retries,
+				'retry_at' => $now + self::pause($retries),
+				'failed' => $status,
+				'error' => mb_substr($error, 0, 200),
+			], false);
+		}
+		
+		// after the flag is cleared: a switch-on marks the inventory again,
+		// so the next request tells codesafe it took
+		$this->apply($status >= 200 && $status < 300 ? $answer : '');
+	}
+	
+	/**
+	 * Files changed past WordPress — rsync, git, composer, SFTP — fire no
+	 * hook: every WATCH seconds the shutdown takes a look at the folders
+	 * (signature()) and keeps it in the state; a look other than the one
+	 * kept marks the list changed. The first look marks nothing. Returns the
+	 * state and whether the look changed
+	 *
+	 * @return array{0: array, 1: bool}
+	 */
+	protected function watch(
+		array $state,
+		int $now,
+	): array
+	{
+		$at = (int)($state['disk_at'] ?? 0);
+		// a look dated ahead of the clock was planted: one is due
+		if($now - $at < self::WATCH && Clock::ahead($at, $now) === false)
+		{
+			return [$state, false];
+		}
+		
+		$disk = self::signature($this->roots(), $this->watched());
+		$changed = isset($state['disk']) && $state['disk'] !== $disk;
+		$state = ['disk' => $disk, 'disk_at' => $now] + $state;
+		update_option(self::OPTION, $state, false);
+		
+		return [$state, $changed];
+	}
+	
+	/**
+	 * The folders the watch looks into, by type — plugins, must-use plugins,
+	 * themes — those this WordPress has
+	 *
+	 * @return array<string, string>
+	 */
+	protected function roots(): array
+	{
+		return array_filter([
+			'plugin' => defined('WP_PLUGIN_DIR') ? (string)WP_PLUGIN_DIR : '',
+			'mu-plugin' => defined('WPMU_PLUGIN_DIR') ? (string)WPMU_PLUGIN_DIR : '',
+			'theme' => function_exists('get_theme_root') ? (string)get_theme_root() : '',
+		], static fn(string $root): bool => $root !== '');
+	}
+	
+	/**
+	 * The files the watch reads besides the folders: each active plugin's
+	 * main file and the active theme's style.css (its parent's too), where
+	 * the versions are — an update copied over them in place leaves their
+	 * folders' times as they were
+	 *
+	 * @return list<string>
+	 */
+	protected function watched(): array
+	{
+		$roots = $this->roots();
+		$files = [];
+		
+		$active = isset($roots['plugin'])
+			? array_merge((array)get_option('active_plugins', []), array_keys((array)get_site_option('active_sitewide_plugins', [])))
+			: [];
+		foreach($active as $file)
+		{
+			if(is_string($file) && $file !== '')
+			{
+				$files[] = $roots['plugin'] . '/' . $file;
+			}
+		}
+		
+		$themes = isset($roots['theme']) ? [$this->currentTheme(), function_exists('get_template') ? (string)get_template() : ''] : [];
+		foreach($themes as $theme)
+		{
+			if($theme !== '')
+			{
+				$files[] = $roots['theme'] . '/' . $theme . '/style.css';
+			}
+		}
+		
+		return array_values(array_unique($files));
+	}
+	
+	/**
+	 * One look at the software on disk: the names in each of $roots, one
+	 * level deep, with each one's modification time — a plugin's own folder
+	 * changes when a file directly in it is added, removed or replaced by a
+	 * rename, as rsync, git and composer do — and the times of $files. Never
+	 * a walk below the first level
+	 *
+	 * @param array<string, string> $roots
+	 * @param list<string> $files
+	 */
+	public static function signature(
+		array $roots,
+		array $files,
+	): string
+	{
+		// a time this request read before is not the time now
+		clearstatcache();
+		$seen = [];
+		
+		foreach($roots as $root)
+		{
+			$names = @scandir($root);
+			foreach(is_array($names) ? $names : [] as $name)
+			{
+				if($name !== '.' && $name !== '..')
+				{
+					$seen[] = $root . '/' . $name . ' ' . (int)@filemtime($root . '/' . $name);
+				}
+			}
+		}
+		
+		foreach($files as $file)
+		{
+			$seen[] = $file . ' ' . (int)@filemtime($file);
+		}
+		
+		return sha1(implode("\n", $seen));
+	}
+	
+	/**
+	 * ScanRunner's lock idiom: add_option() fails where the row exists; a
+	 * lock older than LOCK_TTL, or dated more than LOCK_TTL ahead of the
+	 * clock, which no request took, is taken over
+	 */
+	protected function lock(
+		int $now,
+	): bool
+	{
+		$held = get_option(self::LOCK);
+		
+		if($held !== false && $now - (int)$held < self::LOCK_TTL && Clock::ahead((int)$held, $now, self::LOCK_TTL) === false)
+		{
+			return false;
+		}
+		
+		if($held !== false)
+		{
+			delete_option(self::LOCK);
+		}
+		
+		return add_option(self::LOCK, $now, '', false);
+	}
+	
+	protected function unlock(): void
+	{
+		delete_option(self::LOCK);
+	}
+	
+	/**
+	 * The settings page's line about the inventory (Settings::inventoryStatusRow):
+	 * why it is not sent, when codesafe last answered it, or — while sends
+	 * go unanswered — how many in a row, what the last one met and when the
+	 * next try is due, and that this server sends without curl where it has
+	 * none: where WordPress's HTTP API cannot reach codesafe either, its own
+	 * error is the one named
+	 */
+	public function status(): string
+	{
+		if($this->isEnabled() === false)
+		{
+			return $this->config->enabled() && $this->config->url() !== '' && $this->config->apiKey() !== ''
+				? __('not sent from here — CODESAFE_INVENTORY is false in wp-config.php, or on a network the main site sends the list.', 'ovos-codesafe')
+				: __('off — the codesafe URL and API key above are what the list is sent with.', 'ovos-codesafe');
+		}
+		
+		$state = get_option(self::OPTION);
+		$state = is_array($state) ? $state : [];
+		$ts = (int)($state['ts'] ?? 0);
+		$retries = (int)($state['retries'] ?? 0);
+		
+		if($retries === 0)
+		{
+			return $ts > 0
+				? sprintf(
+					/* translators: %s: date and time of codesafe's last answer */
+					__('last answered by codesafe %s; sent again when the installed software changes, and at least once a day.', 'ovos-codesafe'),
+					wp_date('Y-m-d H:i', $ts))
+				: __('not sent yet — it goes at the end of the next page request.', 'ovos-codesafe');
+		}
+		
+		$failed = (int)($state['failed'] ?? 0);
+		$error = rtrim((string)($state['error'] ?? ''), '. ');
+		$met = match(true)
+		{
+			/* translators: %d: the HTTP status codesafe answered */
+			$failed > 0 => sprintf(__('codesafe answered HTTP %d', 'ovos-codesafe'), $failed),
+			$error !== '' => $error,
+			default => __('nothing came back', 'ovos-codesafe'),
+		};
+		$since = $ts > 0
+			/* translators: %s: date and time of codesafe's last answer */
+			? sprintf(__('codesafe has not answered the list since %s', 'ovos-codesafe'), wp_date('Y-m-d H:i', $ts))
+			: __('codesafe has not answered the list yet', 'ovos-codesafe');
+		
+		return sprintf(
+			/* translators: 1: since when codesafe has not answered, 2: tries in a row, 3: what the last try met, 4: date and time of the next try */
+			__('WARNING: %1$s — %2$d tries in a row, the last one: %3$s. The first request after %4$s tries again.', 'ovos-codesafe'),
+			$since, $retries, $met, wp_date('Y-m-d H:i', (int)($state['retry_at'] ?? 0)))
+			. ($this->curl() ? '' : ' ' . __('This server\'s PHP has no curl, so WordPress\' own HTTP API sends the list.', 'ovos-codesafe'));
 	}
 	
 	/**
@@ -397,7 +709,7 @@ class Inventory
 	): array
 	{
 		$heard = $status >= 200 && $status < 300 ? Sender::softwareVersion($answer) : '';
-		$answered = ($status >= 200 && $status < 300) || in_array($status, self::DEFINITIVE, true);
+		$answered = self::answered($status);
 		$software = match(true)
 		{
 			$heard !== '' => $heard,
@@ -429,6 +741,22 @@ class Inventory
 	): int
 	{
 		return min(self::DAY, self::BACKOFF << min(16, max(0, $fails - 1)));
+	}
+	
+	/** Pure: whether codesafe answered a send — a 2xx, or a refusal that asking again would not change */
+	public static function answered(
+		int $status,
+	): bool
+	{
+		return ($status >= 200 && $status < 300) || in_array($status, self::DEFINITIVE, true);
+	}
+	
+	/** Pure: seconds the next try waits after $retries unanswered sends in a row — 1, 5, 15 minutes, then an hour */
+	public static function pause(
+		int $retries,
+	): int
+	{
+		return self::RETRY[min(count(self::RETRY), max(1, $retries)) - 1];
 	}
 	
 	/**
@@ -995,34 +1323,61 @@ class Inventory
 		method_exists(Sender::class, 'releaseVisitor') ? Sender::releaseVisitor() : (function_exists('fastcgi_finish_request') && @fastcgi_finish_request());
 	}
 	
+	/** every curl call send() makes, or none: a host may disable one of them alone */
+	protected function curl(): bool
+	{
+		return function_exists('curl_init') && function_exists('curl_setopt_array') && function_exists('curl_exec')
+			&& function_exists('curl_getinfo') && function_exists('curl_error');
+	}
+	
 	/**
 	 * Fire-and-forget POST, the Sender's transport contract (the Rollup's
-	 * copy): NOSIGNAL for poll-based sub-second timeouts, hard bounds; the
-	 * answer's status and body are returned for settle(), apply() and the
-	 * software version — an unchanged report is a 202 duplicate anyway. curl
-	 * only: without the extension the report is dropped rather than riding a
-	 * blocking wp_remote_post at shutdown. Status 0 and '' when nothing came
-	 * back
+	 * copy): curl with NOSIGNAL for poll-based sub-second timeouts and hard
+	 * bounds; without curl, WordPress's own HTTP API with the same headers
+	 * and a one-second timeout, which bounds each read: its socket transport
+	 * still waits up to Requests' ten seconds to connect, a bound WordPress
+	 * does not pass on, so it runs once per pause, after the response is out
+	 * where PHP can hand it out first. Neither follows a redirect: the key
+	 * goes to codesafe's URL and no other. The answer's status and body are
+	 * returned for settle(), apply() and the software version — an unchanged
+	 * report is a 202 duplicate anyway — with status 0 and '' when nothing
+	 * came back, and then what the transport said, for the settings line
 	 *
-	 * @return array{status: int, body: string}
+	 * @return array{status: int, body: string, error: string}
 	 */
 	protected function send(
 		array $payload,
 	): array
 	{
-		if(function_exists('curl_init') === false)
-		{
-			return ['status' => 0, 'body' => ''];
-		}
-		
+		$url = $this->config->url() . '/api/v1/ingest/inventory';
+		$json = (string)json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
 		$verify = $this->verifyTls();
 		
-		$handle = curl_init($this->config->url() . '/api/v1/ingest/inventory');
+		if($this->curl() === false)
+		{
+			$response = wp_remote_post($url, [
+				'timeout' => 1,
+				// a redirect would carry the key to whatever host it names
+				'redirection' => 0,
+				'headers' => [
+					'Content-Type' => 'application/json',
+					'X-Codesafe-Key' => $this->config->apiKey(),
+					'X-Console-Key' => $this->config->apiKey(),
+				],
+				'body' => $json,
+				'sslverify' => $verify,
+			]);
+			
+			return is_wp_error($response)
+				? ['status' => 0, 'body' => '', 'error' => $response->get_error_message()]
+				: ['status' => (int)wp_remote_retrieve_response_code($response), 'body' => wp_remote_retrieve_body($response), 'error' => ''];
+		}
+		
+		$handle = curl_init($url);
 		
 		curl_setopt_array($handle, [
 			CURLOPT_POST => true,
-			CURLOPT_POSTFIELDS => (string)json_encode($payload,
-				JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR),
+			CURLOPT_POSTFIELDS => $json,
 			CURLOPT_HTTPHEADER => [
 				'Content-Type: application/json',
 				'X-Codesafe-Key: ' . $this->config->apiKey(),
@@ -1044,6 +1399,7 @@ class Inventory
 		return [
 			'status' => is_string($body) ? (int)curl_getinfo($handle, CURLINFO_RESPONSE_CODE) : 0,
 			'body' => is_string($body) ? $body : '',
+			'error' => is_string($body) ? '' : curl_error($handle),
 		];
 	}
 	

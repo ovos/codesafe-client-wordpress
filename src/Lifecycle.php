@@ -78,6 +78,7 @@ final class Lifecycle
 		Config::OPTION,
 		'ovos_codesafe_inventory',
 		'ovos_codesafe_inventory_dirty',
+		'ovos_codesafe_inventory_lock',
 		Plugin::OPTION_ANNOUNCED,
 		ScanRunner::OPTION,
 		ScanRunner::LOCK,

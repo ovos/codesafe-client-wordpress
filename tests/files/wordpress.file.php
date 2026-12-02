@@ -133,6 +133,11 @@ class WP_Error
 	)
 	{
 	}
+	
+	public function get_error_message(): string
+	{
+		return $this->message;
+	}
 }
 
 class WP_User

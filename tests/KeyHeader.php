@@ -51,7 +51,8 @@ class KeyHeader extends Test
 			$sites += $old;
 		}
 		
-		// Sender (five: the batch, the test error, the release, the hello, the word to a console left), Rollup, Inventory, ScanRunner and the Shield kernel
-		return $sites === 9;
+		// Sender (five: the batch, the test error, the release, the hello, the word to a console left), Rollup, Inventory (two: curl and
+		// WordPress's HTTP API), ScanRunner and the Shield kernel
+		return $sites === 10;
 	}
 }
