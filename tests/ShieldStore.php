@@ -1836,6 +1836,68 @@ class ShieldStore extends Test
 	}
 	
 	/**
+	 * RULE: a pull whose write another process's lock held off keeps the
+	 * rules it brought in the pool's copy, and the early layer neither
+	 * undoes that nor judges past it: the catch-up leaves a copy ahead of
+	 * the file, the layer before WordPress refuses by the pulled rule, and
+	 * the next pull past RETRY writes the file. Falsify: copy the file over
+	 * the pool's whatever its revision — the pulled rule is gone until the
+	 * next pull, and the layer lets the bot through.
+	 */
+	public function aPullTheLockHeldOffJudgesFromThePoolUntilItIsWritten(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu is not enabled for this SAPI (apc.enable_cli).');
+		}
+		$root = $this->site();
+		$file = $this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME;
+		$prefix = 'tests:shield-store-kept:' . uniqid() . ':';
+		$rule = ['id' => 73, 'origin' => 'manual', 'finding' => '', 'cve' => '', 'field' => 'ua', 'op' => 'contains', 'value' => 'zz-kept-bot', 'ci' => true,
+			'mode' => 'proven', 'expires_at' => null];
+		$payload = ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'harness', 'rules' => [$rule]];
+		$kernel = new Kernel('https://codesafe.invalid', self::KEY, new Store($file, $prefix),
+			static fn(): array => ['status' => 200, 'headers' => [], 'body' => (string)json_encode($payload)], null, platforms: BasePrepend::platforms(),
+			sealKey: Kernel::sealKey(self::KEY));
+		$memory = new Store('', $prefix);
+		$rules = static fn(?array $record): array => array_column((array)($record['rules'] ?? []), 'id');
+		$server = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/wp-content/plugins/some-plugin/file.php', 'HTTP_USER_AGENT' => 'zz-kept-bot',
+			'REMOTE_ADDR' => '203.0.113.9'];
+		$lock = null;
+		try
+		{
+			// the record as an earlier pull left it, in both tiers: no rule
+			(new Store($file, $prefix))->write(Ruleset::fromPayload(['rules' => []] + $payload, time() - Kernel::INTERVAL, platforms: BasePrepend::platforms())
+				->toRecord(Kernel::sealKey(self::KEY)));
+			BasePrepend::writeConsent($this->dir, ['prefix' => $prefix, 'root' => $root, 'content' => $root . '/wp-content'] + self::ENFORCE);
+			$lock = fopen($file . '.lock', 'c');
+			$held = $lock !== false && flock($lock, LOCK_EX | LOCK_NB);
+			$pulled = $kernel->pull(new Consent(true, true, false), null, true);
+			flock($lock, LOCK_UN);
+			fclose($lock);
+			$lock = null;
+			$kept = [$rules($memory->read()), $rules((new Store($file, '', false))->read())];
+			$caught = (new ReflectionMethod(BasePrepend::class, 'caughtUp'))->invoke(null, new Store($file, $prefix), Kernel::sealKey(self::KEY));
+			$refused = BasePrepend::judge($this->dir, $server)['verdict'] ?? null;
+			$written = $kernel->pull(new Consent(true, true, false), time() + Kernel::RETRY + 1);
+			$stored = $rules((new Store($file, '', false))->read());
+		}
+		finally
+		{
+			if($lock !== null && $lock !== false)
+			{
+				flock($lock, LOCK_UN);
+				fclose($lock);
+			}
+			@unlink($file . '.lock');
+			apcu_delete(new APCUIterator('~^' . preg_quote($prefix, '~') . '~'));
+		}
+		
+		return $held && $pulled === Kernel::PULL_LOCKED && $kept === [[73], []] && $caught === false && $refused?->isBlock() === true
+			&& $refused->rule['id'] === 73 && $written === Kernel::PULL_FRESH && $stored === [73];
+	}
+	
+	/**
 	 * RULE: a refusal before WordPress brings the pool's copy up to the file
 	 * only for a browser session the record vouches for, the one case it
 	 * can have kept an offer: a flood of refusals that carry a login cookie

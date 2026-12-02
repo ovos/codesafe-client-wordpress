@@ -422,7 +422,9 @@ reached. The site tells codesafe when the kill constant is set.
 
 **What is read per request:** the path and query string, the user agent, the
 address — and the request body only while a *body rule* is live for this
-site (form fields as `name=value` lines, other bodies capped at 64 KB).
+site (form fields as `name=value` lines, other bodies up to 8 MiB, PHP's
+default `post_max_size`; past that a body rule observes the request as
+unread instead of letting it through).
 Nothing of it is stored, and the one part sent is the matched fragment — never
 where a secret could be it: a rule that reads any cookie, a header or a
 parameter named like a secret, or a parameter by a wildcard name reports no
@@ -434,7 +436,17 @@ match.
 
 **How a rule reads it:** a `uri` rule matches the query as sent and as PHP's
 `$_GET` reads it, every `+` a space, so a rule on `union select` meets
-`union+select`. A virtual patch's `request:` condition reads the query's and
+`union+select`. A `url` decode step reads a value both as `rawurldecode()`
+and as `urldecode()` does, and a `base64` step as an application's
+`base64_decode()` does, bytes outside the alphabet skipped. A `json:`
+condition reads any body that parses as JSON and is neither a form nor
+multipart, whatever its Content-Type says, since a handler may decode
+`php://input` itself. A `path` condition reads the path also without its
+trailing slash (WordPress's REST server routes `/x/` as `/x`) and as
+Windows runs it — `\` read as `/`, each segment's trailing dots and spaces
+and `::$DATA` gone; a `not_` test reads the path as sent. The login name a
+`wp-login.php` POST tries is counted for the same spellings, and for the
+script in any case. A virtual patch's `request:` condition reads the query's and
 the form's values, then whatever PHP's `$_REQUEST` holds beside them — the
 cookies, on a host whose `request_order` takes them in. A JSON body is
 decoded up to 1 MiB (1,048,576 bytes), and so is a PUT, PATCH or DELETE
@@ -463,7 +475,11 @@ names this version's kinds forces that pull: a request that began before the
 update, the older kernel loaded, forces nothing, and the next one does. The
 note is kept in APCu too, where the store has it; where neither the option nor
 APCu holds it, the pull is forced once a minute at most, the wait after a
-failed one. The file's name is
+failed one. After a rollback and forward again the note still names this
+version, but the record the older version wrote carries no revision, which
+every write of this version's kernel adds: the note is forgotten then, in the
+option and in APCu, before the request writes anything onto the record (a
+vouch would give it a revision), and the pull is forced once. The file's name is
 drawn at random and every other file in the directory begins with a PHP
 `exit`, so a server that ignores `.htaccess` (nginx, IIS) serves nothing from
 it; the settings page warns there, and the `CODESAFE_STORE_DIR` constant moves
@@ -477,7 +493,14 @@ APCu pool, by an earlier plugin version or another kernel, or pulled under
 another API key. It does not stop code that runs as the web server's own user:
 that code can read the consent file, which holds the seal key, and the API key
 in the site's options too. The request that finds such a record is not judged
-by it and pulls the ruleset whole; the settings page says so meanwhile. The
+by it and pulls the ruleset whole; the settings page says so meanwhile. A
+copy in APCu that does not read under the key — another application's entry
+under the same name — never stands in for a file that does: the file's
+record is put back into APCu. A sealed record with fewer writes than the one
+a request judged by, and pulled no later — an old copy written back over one
+of the two — never replaces it. A pull whose file write another process's
+lock holds off keeps the rules it brought in APCu, which the layers judge
+by, and the next pull a minute later writes them to the file. The
 layers before WordPress judge by the consent file the plugin rewrites when a
 setting or the API key changes. It is written whole to a temp file beside it
 and renamed into place, so a request never reads it half-written (where the
@@ -504,8 +527,14 @@ by a current browser with no body, or an address range wider than a /8 (IPv6:
 a /32). A match rule is one of `uri`, `ua`, `ip` or `body` with `equals`,
 `prefix`, `contains`, `cidr` or a **regex** — the same grammar the JS side and
 codesafe's own screen run, conformance-tested in all three. The regex runs in
-PHP's PCRE, which backtracks: a pattern written to run slow stops at PHP's
-`pcre.backtrack_limit` and matches nothing.
+PHP's PCRE, which backtracks, so a pattern that could run slow is dropped:
+among them a group repeated without a bound (`(?:ab)+`), a count of two or
+more without a max (`a{2,}`) and a letter escape PCRE does not know (`\y`).
+Every value a quantified regex reads is charged to one budget per request
+(32 KiB weighted, every rule together); a value past it, one cut where it
+is too long to read whole, or one PCRE gives up on is not read, and the
+rule observes the request with the reason `unread` — never "no match", and
+never a block on what it did not read.
 
 **It fails open, always.** A rule the engine cannot run, a codesafe that does
 not answer, a store that cannot be written, an error of any kind — the request
@@ -784,7 +813,11 @@ one account from many addresses; the name is only a counter's key and never
 leaves the site) or for the route itself, whoever asks — a ceiling that sheds
 load so the endpoint cannot take the site down. Fixed windows, two adjacent
 buckets (a sliding estimate), in APCu: **no APCu, no rate rules** — the file
-cannot count — and the limit is per server. Past it the request is reported
+cannot count — and the limit is per server. A rule counted per user counts
+1,000 names apart in a window; names new to the window past that share one
+counter, so a visitor rotating names neither fills APCu (which, with
+`apc.ttl=0`, empties itself whole when full, every count with it) nor
+spares the account the spray aims at. Past it the request is reported
 once per window as `shield_rate`, and a rate rule set to block answers
 **429** with `Retry-After` — at
 `plugins_loaded` and in the before-WordPress layer. A match rule is judged
@@ -988,7 +1021,13 @@ all. A report the layer only observed is added to the queue under its lock,
 asked once and given up while another request holds it. Pages draining at
 once take the queue by rename under that lock and read the refusals' files
 with it, oldest first, removing them once handed on, so none is sent twice;
-one still being written is left for the next page.
+one still being written is left for the next page. One page in five seconds
+drains at most, and every other page pays one stat: PHP's `rename()` and
+`unlink()` empty the realpath cache of the process or thread that runs them,
+and the page that drains resolves every path of the rest of its run again —
+on Windows about as long as the page itself. A refused request writes no
+file it must rename or remove, so the next page its thread serves keeps the
+cache too.
 Wherever queueing fails the refusal goes out all the same. A store that
 cannot lock at all (some network file systems) has its reports queued
 without the lock and without a wait; where the store's directory cannot be

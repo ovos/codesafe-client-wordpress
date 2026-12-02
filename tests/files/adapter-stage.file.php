@@ -659,11 +659,20 @@ if($given['mode'] === 'pull-owed')
 	$asked = [];
 	for($request = 0; $request < $given['requests']; $request++)
 	{
-		(new Adapter(new Config(), new Sender(new Config())))->tick();
+		$adapter = new Adapter(new Config(), new Sender(new Config()));
+		// a page a session the adapter vouches for opens: plugins_loaded's judge, then the vouch it writes onto the record
+		if(($given['who'] ?? '') !== '')
+		{
+			$adapter->judge();
+			$adapter->kernel()->vouch($given['who'] . '-' . $request);
+		}
+		$adapter->tick();
 		$asked[] = count($GLOBALS['wp']['got']);
 	}
+	$record = json_decode((string)@file_get_contents(Prepend::rules($given['store'])), true);
 	echo json_encode(['asked' => $asked, 'kinds' => array_map(static fn(array $got): string => (string)($got[1]['headers'][Kernel::HEADER_KINDS] ?? ''),
-		$GLOBALS['wp']['got']), 'pulled' => $GLOBALS['wp']['options'][Adapter::PULLED] ?? null]);
+		$GLOBALS['wp']['got']), 'pulled' => $GLOBALS['wp']['options'][Adapter::PULLED] ?? null,
+		'revision' => is_array($record) ? ($record['revision'] ?? null) : null]);
 	
 	return;
 }
@@ -1321,6 +1330,22 @@ elseif($given['mode'] === 'drain-throws')
 	$sender->throws = true;
 	$adapter->judge();
 	echo json_encode(['said' => $sender->said, 'claimed' => $GLOBALS[Prepend::STASH]['claimed']]);
+}
+elseif($given['mode'] === 'drain-every')
+{
+	define('CODESAFE_STORE_DIR', $given['dir']);
+	// a store whose last drain is long past
+	touch($given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_LOCK, time() - 60);
+	$handed = [];
+	// two pages a moment apart, each after a refusal
+	foreach(['/a.php', '/b.php'] as $uri)
+	{
+		Prepend::queueRefused($given['dir'], [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET ' . $uri, ['rule' => 7]]],
+			['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => $uri, 'REMOTE_ADDR' => '203.0.113.9'], 403, '203.0.113.9');
+		$adapter->drain();
+		$handed[] = count($sender->said);
+	}
+	echo json_encode(['handed' => $handed]);
 }
 elseif($given['mode'] === 'sync-steps')
 {

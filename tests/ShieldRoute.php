@@ -32,6 +32,8 @@ use WP_REST_Server;
 
 use function apcu_delete;
 use function apcu_enabled;
+use function apcu_fetch;
+use function apcu_store;
 use function array_column;
 use function array_diff;
 use function array_filter;
@@ -2142,6 +2144,129 @@ class ShieldRoute extends Test
 			&& ($next['asked'] ?? null) === [1] && $named($next['kinds'] ?? null) === [true] && ($next['pulled'] ?? null) === Plugin::VERSION
 			&& ($results['kept']['asked'] ?? null) === [1, 1, 1] && ($results['kept']['pulled'] ?? null) === ''
 			&& Adapter::pullsOwnKinds() && Adapter::pullsOwnKinds(stdClass::class) === false;
+	}
+	
+	/**
+	 * RULE: a rollback and forward again owes the pull once more: this
+	 * version pulled and noted it, the release before wrote the record
+	 * again in its own layout, which keeps no revision, and this version
+	 * came back with the note naming it still and no APCu copy. The first
+	 * request forces the pull, a vouch it writes onto the older record
+	 * before its end notwithstanding, as does one that only ends; the
+	 * next one, its own record saved again by another vouch, forces none.
+	 * Falsify: trust the note alone — the record without trials stays
+	 * until the interval; or weigh the record at the request's end only —
+	 * the vouch gave it a revision and hid it; or at plugins_loaded only —
+	 * a request that judged nothing misses it; or force a pull for any
+	 * revision — every request pulls.
+	 */
+	public function aRollbackAndForwardAgainOwesThePullOnce(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-rollback-' . uniqid();
+		$released = $dir . DIRECTORY_SEPARATOR . 'v1.0.3';
+		mkdir($released, 0700, true);
+		$key = 'stage-key';
+		$payload = ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'stage', 'rules' => [['id' => 62, 'kind' => 'vpatch', 'origin' => 'finding',
+			'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals',
+			'value' => 'fx_trial']], 'trial' => ['at' => 1789990000, 'can' => 'edit_posts']]]];
+		$binary = $this->cgiBinary();
+		$results = [];
+		try
+		{
+			foreach(['Kernel', 'Wordpress'] as $name)
+			{
+				rename($this->released('v1.0.3', 'src/Shield/' . $name . '.php', $dir), $released . DIRECTORY_SEPARATOR . $name . '.php');
+			}
+			foreach(['vouched' => 'stage-session', 'ended' => ''] as $case => $who)
+			{
+				$store = $dir . DIRECTORY_SEPARATOR . 'store-' . $case;
+				mkdir($store, 0700, true);
+				Prepend::writeConsent($store, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => '', 'content' => '', 'plugins' => '',
+					'uploads' => [], 'uploads_guard' => true, 'entries' => false, 'proxy_header' => '', 'proxies' => [], 'rest_prefix' => 'wp-json',
+					'seal' => Kernel::sealKey($key), 'login_cookie' => '']);
+				$given = ['store' => $store, 'key' => $key, 'payload' => $payload, 'released' => '', 'kept_back' => [], 'requests' => 1];
+				// this version's first pull, noted
+				$pulled = $this->stage('pull-owed', $binary, ['pulled' => ''] + $given, $dir . DIRECTORY_SEPARATOR . 'pulled-' . $case);
+				// rolled back: the release before pulls the record again and writes it in its own layout
+				$rolled = $this->stage('released-record', PHP_BINARY, ['released' => $released, 'payload' => $payload, 'file' => Prepend::rules($store),
+					'key' => $key, 'fetched' => 0], $dir . DIRECTORY_SEPARATOR . 'rolled-' . $case);
+				// forward again: two pages
+				$forward = $this->stage('pull-owed', $binary, ['pulled' => $pulled['pulled'] ?? null, 'requests' => 2, 'who' => $who] + $given,
+					$dir . DIRECTORY_SEPARATOR . 'forward-' . $case);
+				$results[$case] = [$pulled, $rolled, $forward];
+			}
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		$named = static fn(mixed $kinds): array => array_map(static fn(string $line): bool => in_array('trial', explode(',', $line), true), (array)$kinds);
+		$once = static fn(array $run, int $revision): bool => ($run[0]['asked'] ?? null) === [1] && ($run[0]['pulled'] ?? null) === Plugin::VERSION
+			&& ($run[0]['revision'] ?? 0) > 0 && is_array($run[1]) && in_array('rules', $run[1], true) && in_array('revision', $run[1], true) === false
+			&& ($run[2]['asked'] ?? null) === [1, 1] && $named($run[2]['kinds'] ?? null) === [true] && ($run[2]['pulled'] ?? null) === Plugin::VERSION
+			&& ($run[2]['revision'] ?? 0) > $revision;
+		
+		return count($results) === 2 && $once($results['vouched'], 2) && $once($results['ended'], 0);
+	}
+	
+	/**
+	 * RULE: a record without a revision, read while the option or APCu
+	 * notes this version's pull, forgets the note in both and forces this
+	 * request's pull: the pull stays owed however the request ends, and is
+	 * made where the note's write is refused too. Where nothing notes the
+	 * pull it is owed already, and nothing is written; a record this
+	 * version wrote, one revision on, and a refused key's stand-in forget
+	 * nothing. Falsify: clear the option alone — APCu still says pulled;
+	 * or force nothing — a site whose option is not written waits the
+	 * interval; or read the option alone — a note APCu kept is missed;
+	 * or forget beside any record — every request pulls.
+	 */
+	public function aRecordWithoutARevisionForgetsThePullNotedInBothPlaces(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu is not enabled for this SAPI (apc.enable_cli).');
+		}
+		$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://codesafe.invalid', 'api_key' => self::KEY,
+			'shield_detect' => true, 'shield_enforce' => true];
+		$older = Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => [$this->vpatch(81, 'block', [self::evil()])]],
+			time(), platforms: [new Wordpress]);
+		$version = Plugin::VERSION;
+		// the record, the option's writes refused, what the option and APCu note
+		$cases = ['older' => [$older, [], $version, $version], 'kept' => [$older, [Adapter::PULLED], $version, $version], 'memo' => [$older, [], '', $version],
+			'unnoted' => [$older, [], '', null], 'own' => [$older->after(0), [], $version, $version], 'refused' => [Ruleset::refused(time(), $older->platforms), [], $version, $version]];
+		$results = [];
+		$store = null;
+		foreach($cases as $case => [$ruleset, $keptBack, $option, $kept])
+		{
+			$GLOBALS['wp']['options']['home'] = 'https://rollback-' . uniqid() . '.invalid';
+			$GLOBALS['wp']['options'][Adapter::PULLED] = $option;
+			$GLOBALS['wp']['kept_back'] = $keptBack;
+			$adapter = new Adapter(new Config(), new Sender(new Config()));
+			$this->files[] = $adapter->file();
+			$store = $adapter->kernel()->store();
+			$memo = $adapter->prefix() . ':' . Adapter::PULLED;
+			try
+			{
+				$store->write($ruleset->toRecord(Kernel::sealKey(self::KEY)));
+				if($kept !== null)
+				{
+					apcu_store($memo, $kept);
+				}
+				(new ReflectionMethod($adapter, 'forgetRolledBack'))->invoke($adapter);
+				$results[$case] = [get_site_option(Adapter::PULLED, ''), apcu_fetch($memo), $store->pullForced()];
+			}
+			finally
+			{
+				apcu_delete($memo);
+				$store->forcePull(false);
+			}
+		}
+		$GLOBALS['wp']['kept_back'] = [];
+		$noted = [$version, $version, false];
+		
+		return $older->revision === 0 && $store?->hasApcu() === true && $results === ['older' => ['', false, true], 'kept' => [$version, false, true],
+			'memo' => ['', false, true], 'unnoted' => ['', false, false], 'own' => $noted, 'refused' => $noted];
 	}
 	
 	/**

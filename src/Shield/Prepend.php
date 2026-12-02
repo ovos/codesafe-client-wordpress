@@ -119,6 +119,7 @@ use function strtoupper;
 use function strtr;
 use function substr;
 use function time;
+use function touch;
 use function trim;
 use function uniqid;
 use function unlink;
@@ -4207,14 +4208,20 @@ final class Prepend
 	 * The plugin's half: the queued reports through the Sender, the oldest
 	 * first — all of them, or $limit where it is above 0, the rest left
 	 * queued in their order for the next drain. Returns how many were handed
-	 * on. The fourth argument is the refused request's own facts
+	 * on. The report's fourth argument is the refused request's own facts
 	 * (contextOf()) — the Sender's row for a report it sends from a later
 	 * request must not wear that request's. Under the queue's lock the queue
 	 * is taken by rename (QUEUE_CLAIM), read and removed, and the refusals'
 	 * own files (enqueuePart()) read with it and removed once handed on, so
 	 * pages draining at once never hand a report on twice; where another
 	 * request holds the lock nothing is drained this time, nothing lost, and
-	 * the page waits for nothing
+	 * the page waits for nothing. Where $every is above 0, a drain that took
+	 * the lock less than $every seconds ago (the lock file's time, which
+	 * each such drain sets) leaves the reports for a later page, after one
+	 * stat: a drain renames and removes files, and PHP's rename() and
+	 * unlink() empty the realpath cache of the process or thread running
+	 * them, so the request that drains resolves every path of the rest of
+	 * its run again; every other page pays the stat alone
 	 *
 	 * @param callable(string $kind, string $message, array $extra, array $context): mixed $report
 	 */
@@ -4222,6 +4229,7 @@ final class Prepend
 		string $dir,
 		callable $report,
 		int $limit = 0,
+		int $every = 0,
 	): int
 	{
 		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
@@ -4232,9 +4240,17 @@ final class Prepend
 		{
 			return 0;
 		}
-		$handed = 0;
-		self::lockedQueue($dir, static function() use ($dir, $path, $claim, $limit, $report, &$handed): bool
+		$lock = $dir . DIRECTORY_SEPARATOR . self::QUEUE_LOCK;
+		// drained within $every seconds: the reports wait, and this request's realpath cache stays
+		if($every > 0 && (int)@filemtime($lock) > time() - $every)
 		{
+			return 0;
+		}
+		$handed = 0;
+		self::lockedQueue($dir, static function() use ($dir, $path, $claim, $limit, $report, $lock, &$handed): bool
+		{
+			// this drain's time, which the next one's $every counts from; touch() keeps the realpath cache
+			@touch($lock);
 			// a claim a drainer left behind, dying between its rename and its last step: the oldest reports, read whatever it holds
 			$queued = self::attempt(static fn(): array => self::queued($claim)) ?? [];
 			$inPlace = false;
@@ -4826,9 +4842,11 @@ final class Prepend
 	 * The script is the one the kernel reads in any reading of the path
 	 * (pathsOf(), as Facts::scriptPath() cuts it), so an encoded spelling of
 	 * it is it, and so is /wp-login.php/x, which Apache runs as wp-login.php,
-	 * or the one the server says runs (SCRIPT_NAME, as the kernel's
-	 * serverScriptOf() reads it). $facts is the kernel's Facts class, a
-	 * test's stand-in for an older one
+	 * each reading also as a Windows host runs it (Facts::routedPaths():
+	 * /wp-login.php., \wp-login.php) and without case, or the one the
+	 * server says runs (SCRIPT_NAME, as the kernel's serverScriptOf() reads
+	 * it). $facts is the kernel's Facts class, a test's stand-in for an
+	 * older one
 	 *
 	 * @param array<string, mixed> $server
 	 * @param array<string, mixed> $post
@@ -4848,13 +4866,19 @@ final class Prepend
 		$scripts = [method_exists($facts, 'serverScriptOf') ? $facts::serverScriptOf($server) : ''];
 		foreach(self::pathsOf($server, $facts) as $path)
 		{
-			// the path a server maps, cut after its first `.php` segment as the kernel's scriptPath() is
+			// the path a server maps, and as a router or a Windows host runs it where the kernel reads a path so: a rate rule
+			// that holds such a spelling then counts the name it tries
 			$mapped = $facts::normalPath($path);
-			$scripts[] = preg_match('~^.*?\.php(?=/)~i', $mapped, $match) === 1 ? $match[0] : $mapped;
+			foreach(method_exists($facts, 'routedPaths') ? $facts::routedPaths($mapped) : [$mapped] as $routed)
+			{
+				// cut after its first `.php` segment as the kernel's scriptPath() is
+				$scripts[] = preg_match('~^.*?\.php(?=/)~i', $routed, $match) === 1 ? $match[0] : $routed;
+			}
 		}
 		foreach($scripts as $script)
 		{
-			if(str_ends_with($script, '/wp-login.php'))
+			// a host whose files are named without case runs /WP-LOGIN.PHP too
+			if(str_ends_with(strtolower($script), '/wp-login.php'))
 			{
 				return 'login:' . strtolower(trim($name));
 			}

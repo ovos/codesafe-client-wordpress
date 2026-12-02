@@ -25,6 +25,7 @@ use Throwable;
 
 use function apcu_enabled;
 use function array_diff_key;
+use function array_fill;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
@@ -72,6 +73,7 @@ use function property_exists;
 use function range;
 use function rawurldecode;
 use function realpath;
+use function realpath_cache_size;
 use function restore_error_handler;
 use function rmdir;
 use function scandir;
@@ -388,6 +390,73 @@ class Prepend extends Test
 			&& $name('/x#/../wp-login.php') === 'login:anna' && $name('/x#/../wp-login.php?a=1#/../../y') === 'login:anna'
 			&& $name('/a.php/x%2Fy/../../wp-login.php') === 'login:anna' && $name('/a.php/x%2Fy/wp-login.php') === ''
 			&& $name('/xmlrpc.php/wp-login.php') === '' && $name('/x?a=#/../wp-login.php') === '';
+	}
+	
+	/**
+	 * RULE: a blocking body rule that cannot read a body whole before
+	 * WordPress — a form value longer than the request's regex budget
+	 * reads, its payload past the part read — neither refuses the request
+	 * nor lets it pass unseen: the verdict observes it with reason `unread`
+	 * and its report says so, with no fragment; the same payload where it
+	 * is read is refused. Falsify: report only a block — the padded request
+	 * passes unseen.
+	 */
+	public function aBodyTheRuleCannotReadWholeIsObservedAsUnread(): bool
+	{
+		$rules = [['id' => 21, 'origin' => 'manual', 'finding' => '', 'cve' => '', 'field' => 'body', 'op' => 'regex', 'value' => 'union\s+select',
+			'ci' => true, 'mode' => 'proven', 'expires_at' => null]];
+		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
+			'contract' => 1,
+			'dialect' => 're2-2026',
+			'project' => 'harness',
+			'rules' => $rules,
+		], time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$server = ['REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'application/x-www-form-urlencoded'] + $this->server('Mozilla/5.0');
+		$read = BasePrepend::judge($this->dir, $server, ['q' => 'union select']);
+		// past what the JIT's budget reads of one value: the value is cut to its first KiB, which holds no match
+		$padded = BasePrepend::judge($this->dir, $server, ['pad' => str_repeat('a', 400000), 'q' => 'union select']);
+		$report = $padded['reports'][0] ?? null;
+		
+		return ($read['verdict'] ?? null)?->outcome === Verdict::BLOCK
+			&& ($padded['verdict'] ?? null)?->outcome === Verdict::OBSERVE && $padded['verdict']->reason === Verdict::REASON_UNREAD
+			&& count($padded['reports']) === 1 && $report[0] === Verdict::KIND_OBSERVE && ($report[2]['reason'] ?? null) === Verdict::REASON_UNREAD
+			&& ($report[2]['matched'] ?? null) === '' && ($report[2]['rule'] ?? null) === 21;
+	}
+	
+	/**
+	 * RULE: the name is counted where a Windows host runs wp-login.php,
+	 * every reading as the kernel's path readings take it
+	 * (Facts::routedPaths()): `\` a `/`, a segment's trailing dots and
+	 * spaces and `::$DATA` gone, any case — never for a file whose name only
+	 * begins so; beside a kernel without those readings the path as read.
+	 * Falsify: read the path alone — a spray at /wp-login.php. goes
+	 * uncounted where Windows runs it; compare with case — one at
+	 * /WP-Login.php does.
+	 */
+	public function aLoginNameIsReadAsWindowsRunsTheScript(): bool
+	{
+		$name = static fn(string $uri, string $facts = Facts::class): string => BasePrepend::loginName(['REQUEST_URI' => $uri], ['log' => 'Anna'], $facts);
+		$older = new class
+		{
+			public static function decodeOnce(
+				string $value,
+			): string
+			{
+				return rawurldecode($value);
+			}
+			
+			public static function normalPath(
+				string $path,
+			): string
+			{
+				return Facts::normalPath($path);
+			}
+		};
+		$counted = array_map($name, ['/wp-login.php.', '/wp-login.php%20', '/wp-login.php::$DATA', '/blog\\wp-login.php', '/WP-Login.php', '/wp-login.php./x']);
+		
+		return $counted === array_fill(0, 6, 'login:anna') && $name('/wp-login.php.bak') === '' && $name('/wp-login.phpx') === ''
+			&& $name('/wp-login.php.', $older::class) === '';
 	}
 	
 	/**
@@ -1149,6 +1218,44 @@ class Prepend extends Test
 			&& ($handed[0][1] ?? null) === ['rule' => 7, 'authed' => false, 'layer' => 'prepend'] && ($handed[0][2] ?? null) === $context
 			&& $clean === ['uri' => '/wp-content/plugins/some-plugin/file.php', 'method' => 'GET', 'ip' => '203.0.113.9', 'ua' => self::BOT,
 				'host' => 'site.test', 'request' => [], 'status' => 403, 'at' => 1789390120];
+	}
+	
+	/**
+	 * RULE: with an interval, a page drains the queued reports once in it at
+	 * most: the drain renames and removes files, which empties PHP's
+	 * realpath cache for the rest of its request, so a refusal queued within
+	 * the interval waits, and the page that finds it pays a stat and keeps
+	 * its cache; past the interval the next page hands it on. The interval
+	 * counts from the last drain that took the lock, not from the lock
+	 * file's making. Falsify: drain on every page — each page beside a
+	 * stream of refusals resolves its paths again, on Windows a front
+	 * page's time twice over; or count from the lock file's making — an old
+	 * store drains on every page again.
+	 */
+	public function aPageDrainsOnceInItsIntervalAndKeepsItsRealpathCacheBetween(): bool
+	{
+		$refuse = function(string $uri): void
+		{
+			BasePrepend::queueRefused($this->dir, [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET ' . $uri, ['rule' => 7]]], $this->server(self::BOT, $uri), 403,
+				'203.0.113.9');
+		};
+		$drain = fn(): int => BasePrepend::drain($this->dir, static fn(): null => null, 0, 5);
+		$lock = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE_LOCK;
+		// a store whose last drain is long past
+		touch($lock, time() - 60);
+		$refuse('/a');
+		$first = $drain();
+		$refuse('/b');
+		// paths in the cache, as a page's run puts them there
+		realpath(__FILE__);
+		realpath(__DIR__);
+		$cached = realpath_cache_size();
+		$within = $drain();
+		$kept = $cached > 0 && realpath_cache_size() >= $cached;
+		touch($lock, time() - 6);
+		$after = $drain();
+		
+		return $first === 1 && $within === 0 && $kept && $after === 1;
 	}
 	
 	public function contextOfLeavesStatusOutWhenNoneDecided(): bool

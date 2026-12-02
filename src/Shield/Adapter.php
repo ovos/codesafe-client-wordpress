@@ -40,6 +40,7 @@ use function _n;
 use function add_action;
 use function add_filter;
 use function admin_url;
+use function apcu_delete;
 use function apcu_fetch;
 use function apcu_store;
 use function array_column;
@@ -123,6 +124,7 @@ use function parse_str;
 use function parse_url;
 use function preg_match;
 use function preg_replace;
+use function property_exists;
 use function realpath;
 use function register_shutdown_function;
 use function rest_get_url_prefix;
@@ -412,6 +414,16 @@ final class Adapter
 	public const PULLED = 'ovos_codesafe_shield_pulled';
 	
 	/**
+	 * Seconds between two pages' drains of the reports queued before
+	 * WordPress (drain()): the page that drains renames and removes files,
+	 * which empties PHP's realpath cache for the rest of its run, and on
+	 * Windows a front page resolving its paths again takes about twice as
+	 * long. Beside a stream of refusals one page in this time pays it, not
+	 * every page; a report waits this long at most before a page hands it on
+	 */
+	public const DRAIN_EVERY = 5;
+	
+	/**
 	 * the kinds a pull names (Kernel::KINDS) for the record to hold what this
 	 * version reads: a machine block's trial and the sign-in forms' fields.
 	 * A kernel loaded before an update names fewer (pullsOwnKinds())
@@ -602,6 +614,8 @@ final class Adapter
 			{
 				return;
 			}
+			// before the vouch below writes onto the record, which would give an older version's record a revision
+			$this->forgetRolledBack();
 			// asked first: it settles the current user, and with it $wp_rest_auth_cookie
 			$signedIn = function_exists('is_user_logged_in') && is_user_logged_in();
 			$restPrefix = self::restPrefix();
@@ -647,8 +661,8 @@ final class Adapter
 	
 	/**
 	 * The reports the layers before WordPress queued, through the Sender
-	 * (Prepend::drain()). Never throws: the request is judged whatever the
-	 * drain did
+	 * (Prepend::drain()), by one page in DRAIN_EVERY seconds at most.
+	 * Never throws: the request is judged whatever the drain did
 	 */
 	public function drain(): void
 	{
@@ -659,7 +673,7 @@ final class Adapter
 			{
 				Prepend::drain($dir, fn(string $kind, string $message, array $extra, array $context) => $this->sender->reportRefusal($kind, $message, $extra, self::drained($context)),
 					// a Sender.php older than this file, met while an upgrade copies the files, drains all as it did
-					self::drainLimit(method_exists(Sender::class, 'releasable') === false || Sender::releasable(), Spool::forSite() !== null));
+					self::drainLimit(method_exists(Sender::class, 'releasable') === false || Sender::releasable(), Spool::forSite() !== null), self::DRAIN_EVERY);
 			}
 		}
 		catch(Throwable)
@@ -1526,6 +1540,8 @@ final class Adapter
 			{
 				return;
 			}
+			// a request judge() did not run in; where it did, the answer is kept and nothing is read again
+			$this->forgetRolledBack();
 			$owed = $this->pullOwed();
 			// the kernel's own forced pull: a failure holds the next one off Kernel::RETRY, as any pull's
 			if($owed)
@@ -1562,7 +1578,8 @@ final class Adapter
 	 * that names this one's kinds (Kernel::KINDS: the trials an offer is
 	 * kept under, the sign-in forms' own fields). Kept outside the record,
 	 * so a write onto it since the update (a vouch, an offer), which saves
-	 * the older record in this kernel's layout, does not hide it. False
+	 * the older record in this kernel's layout, does not hide it; forgotten
+	 * again where an older version wrote the record since (forgetRolledBack()). False
 	 * beside a store that cannot force a pull, and beside a kernel that
 	 * names fewer kinds (pullsOwnKinds()): one a request loaded before the
 	 * update put this adapter in place, which codesafe answers with the
@@ -1581,6 +1598,55 @@ final class Adapter
 		$ruleset = $this->kernel()->ruleset();
 		
 		return ($ruleset !== null && method_exists($ruleset, 'isRefused') && $ruleset->isRefused()) === false;
+	}
+	
+	/**
+	 * PULLED forgotten, here and in APCu, and the kernel's pull forced,
+	 * where the record the kernel reads carries no revision
+	 * (Ruleset::revisionOf() 0): every write of this kernel goes one
+	 * revision on (Ruleset::after()), so an older version's kernel wrote
+	 * it — the plugin was rolled back and came forward again, and the note
+	 * still names this version while the record lacks what its pull
+	 * brings. Asked before the request writes onto the record (judge(),
+	 * ahead of the vouch): such a write saves the older record in this
+	 * kernel's layout one revision on, and would hide it from every later
+	 * request; the pull stays owed (pullOwed()) until codesafe answers it
+	 * (notePulled()). A record this kernel pulled or changed forces
+	 * nothing, nor does a refused key's stand-in, a store without a
+	 * record, or a kernel older than the revision. Never throws
+	 */
+	protected function forgetRolledBack(): void
+	{
+		try
+		{
+			$store = $this->kernel()->store();
+			$memo = self::storeHasApcu($store) ? $this->prefix() . ':' . self::PULLED : '';
+			// nothing noted for this version: the pull is owed already, or another version runs
+			if(self::pulledNoted() !== Plugin::VERSION && ($memo === '' || apcu_fetch($memo) !== Plugin::VERSION))
+			{
+				return;
+			}
+			$ruleset = $this->kernel()->ruleset();
+			if($ruleset === null || property_exists($ruleset, 'revision') === false || $ruleset->revision !== 0
+				|| (method_exists($ruleset, 'isRefused') && $ruleset->isRefused()))
+			{
+				return;
+			}
+			self::writeShared(self::PULLED, '', true);
+			if($memo !== '')
+			{
+				apcu_delete($memo);
+			}
+			// this request's own end pulls, where the option's write was refused too
+			if(method_exists($store, 'forcePull'))
+			{
+				$store->forcePull();
+			}
+		}
+		catch(Throwable)
+		{
+			// the pull by its interval brings the record up to date
+		}
 	}
 	
 	/** the plugin version PULLED names, '' for none */

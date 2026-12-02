@@ -35,7 +35,6 @@ namespace Ovos\Codesafe\Shield;
 
 use Closure;
 
-use function abs;
 use function array_filter;
 use function array_map;
 use function array_pop;
@@ -52,7 +51,6 @@ use function is_array;
 use function is_infinite;
 use function is_scalar;
 use function is_string;
-use function json_decode;
 use function method_exists;
 use function parse_str;
 use function parse_url;
@@ -61,11 +59,9 @@ use function preg_match_all;
 use function preg_replace;
 use function rawurldecode;
 use function rtrim;
-use function sprintf;
 use function str_contains;
 use function str_replace;
 use function str_ends_with;
-use function str_repeat;
 use function str_starts_with;
 use function strcasecmp;
 use function strcspn;
@@ -1464,7 +1460,7 @@ final class Wordpress implements Platform
 			{
 				return [$found, true];
 			}
-			$json = $attrs === null ? [] : json_decode($attrs, true, Facts::JSON_DEPTH);
+			$json = $attrs === null ? [] : Kernel::jsonOf($attrs);
 			if(is_array($json))
 			{
 				$found[] = $json;
@@ -1703,29 +1699,8 @@ final class Wordpress implements Platform
 		{
 			return $double > 0 ? 'INF' : '-INF';
 		}
-		if($double === 0.0)
-		{
-			return '0';
-		}
-		// the fewest significant digits that read back as this double: seventeen always do
-		$digits = 1;
-		while((float)sprintf('%.' . ($digits - 1) . 'e', $double) !== $double)
-		{
-			$digits++;
-		}
-		preg_match('/^(-?)([0-9])(?:\.([0-9]+))?e([+-][0-9]+)$/', sprintf('%.' . ($digits - 1) . 'e', $double), $parts);
-		$mantissa = rtrim($parts[2] . ($parts[3] ?? ''), '0');
-		$length = strlen($mantissa);
-		// how many of the digits stand before the decimal point
-		$point = (int)$parts[4] + 1;
 		
-		return $parts[1] . match(true)
-		{
-			$point >= $length && $point <= 21 => $mantissa . str_repeat('0', $point - $length),
-			$point > 0 && $point <= 21 => substr($mantissa, 0, $point) . '.' . substr($mantissa, $point),
-			$point > -6 && $point <= 0 => '0.' . str_repeat('0', -$point) . $mantissa,
-			default => $mantissa[0] . ($length > 1 ? '.' . substr($mantissa, 1) : '') . 'e' . ($point > 0 ? '+' : '-') . abs($point - 1),
-		};
+		return Kernel::numberText($double);
 	}
 	
 	/**

@@ -897,6 +897,21 @@ class Shield extends Test
 	}
 	
 	/**
+	 * RULE: a page drains the reports queued before WordPress once in
+	 * DRAIN_EVERY at most: of two pages a moment apart only the first hands
+	 * the queued refusal on, and the one queued after it waits for the next
+	 * interval. Through php-cgi. Falsify: drain without the interval — the
+	 * second page hands its refusal on, and empties its realpath cache
+	 * doing so.
+	 */
+	public function aPageDrainsTheQueueOnceInItsInterval(): bool
+	{
+		$answer = json_decode($this->stage('drain-every', $this->cgiBinary()), true);
+		
+		return Adapter::DRAIN_EVERY > 1 && $answer === ['handed' => [1, 1]];
+	}
+	
+	/**
 	 * RULE: each step of syncPrepend() fails alone: a must-use file that
 	 * cannot be written (here var_export() disabled, which only its text
 	 * needs) leaves the consent and the stub written. Through php-cgi.
