@@ -9,7 +9,9 @@ use function admin_url;
 use function array_filter;
 use function base64_encode;
 use function check_admin_referer;
+use function class_exists;
 use function current_user_can;
+use function defined;
 use function delete_transient;
 use function esc_html__;
 use function get_bloginfo;
@@ -86,8 +88,8 @@ class Connect
 	
 	public function register(): void
 	{
-		add_action('admin_post_' . self::ACTION_START, new Guard([$this, 'handleStart']));
-		add_action('admin_post_' . self::ACTION_RETURN, new Guard([$this, 'handleReturn']));
+		add_action('admin_post_' . self::ACTION_START, self::behindGuard([$this, 'handleStart']));
+		add_action('admin_post_' . self::ACTION_RETURN, self::behindGuard([$this, 'handleReturn']));
 	}
 	
 	/** whether the settings page offers CONNECT: not while the wp-config holds the connection */
@@ -112,7 +114,9 @@ class Connect
 			wp_die(esc_html__('The codesafe connection is set in wp-config.php (CODESAFE_URL / CODESAFE_API_KEY).', 'ovos-codesafe'));
 		}
 		
-		check_admin_referer(self::ACTION_START, Settings::NONCE);
+		// a Settings older than this file, met while an update copies the files, names no field of the plugin's own: the check then
+		// fails as for a form of another version, never on a constant that is not there
+		check_admin_referer(self::ACTION_START, defined(Settings::class . '::NONCE') ? Settings::NONCE : '');
 		
 		$url = self::url((string)wp_unslash($_POST['url'] ?? ''));
 		if($url === '')
@@ -376,5 +380,18 @@ class Connect
 	): string
 	{
 		return rtrim(strtr(base64_encode($raw), '+/', '-_'), '=');
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

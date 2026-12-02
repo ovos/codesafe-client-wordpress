@@ -5,12 +5,25 @@ namespace Ovos\Codesafe;
 
 use Closure;
 use Error;
+use Throwable;
 
+use function __;
 use function add_action;
+use function class_exists;
+use function current_user_can;
+use function delete_option;
 use function error_log;
+use function esc_html;
 use function get_option;
+use function interface_exists;
 use function is_admin;
+use function is_array;
+use function is_int;
+use function is_string;
 use function preg_match;
+use function sprintf;
+use function time;
+use function trait_exists;
 use function update_option;
 
 /**
@@ -25,6 +38,19 @@ final class Plugin
 	
 	/** whether this request logged a class of the plugin gone already (lost()) */
 	protected static bool $lost = false;
+	
+	/**
+	 * The class of the plugin a request last found gone (lost()): its name,
+	 * when it was first missed, and when it was missed again past LOST_AGAIN,
+	 * which lostNotice() tells; removed on uninstall
+	 */
+	public const OPTION_LOST = 'ovos_codesafe_lost_class';
+	
+	/** Seconds after which the same class missed again is no update in progress: an update replaces the folder within a minute */
+	public const LOST_AGAIN = 300;
+	
+	/** Seconds after which a class missed once, never again, starts over: that update is long over */
+	public const LOST_FORGET = 86_400;
 	
 	public readonly Config $config;
 	
@@ -45,6 +71,13 @@ final class Plugin
 		if(self::$instance !== null)
 		{
 			return;
+		}
+		// a class of the plugin missed again minutes apart: told to an administrator, before anything that may miss one. Not
+		// through a Guard, whose own file may be the one gone: lostNotice() loads no class of the plugin
+		if(is_admin())
+		{
+			add_action('admin_notices', [self::class, 'lostNotice']);
+			add_action('network_admin_notices', [self::class, 'lostNotice']);
 		}
 		
 		try
@@ -82,10 +115,14 @@ final class Plugin
 	/**
 	 * One line in PHP's log for the request that met a class of this plugin
 	 * gone (lostClass()), at its start or in a callback (Guard), however
-	 * many of them met it
+	 * many of them met it. The class is kept (OPTION_LOST) with when it was
+	 * first missed, and with when it was missed again LOST_AGAIN or more
+	 * later: two writes at most for one class, none on the requests between.
+	 * Never throws. $now for the tests
 	 */
 	public static function lost(
 		Error $error,
+		?int $now = null,
 	): void
 	{
 		if(self::$lost)
@@ -94,6 +131,62 @@ final class Plugin
 		}
 		self::$lost = true;
 		error_log('ovos codesafe: ' . $error->getMessage() . ': its file went away under this request (an update), the rest waits for the next one');
+		if(preg_match('~^(?:Class|Interface|Trait|Enum) "(Ovos\\\\Codesafe\\\\[^"]+)" not found$~', $error->getMessage(), $match) !== 1)
+		{
+			return;
+		}
+		$now ??= time();
+		try
+		{
+			$kept = get_option(self::OPTION_LOST);
+			$at = is_array($kept) && ($kept['class'] ?? null) === $match[1] && is_int($kept['at'] ?? null) ? $kept['at'] : null;
+			// another class, a time ahead of the clock (written past the plugin), or a miss of a day ago never repeated: a new one
+			if($at === null || $at > $now || (isset($kept['again']) === false && $now - $at >= self::LOST_FORGET))
+			{
+				update_option(self::OPTION_LOST, ['class' => $match[1], 'at' => $now]);
+			}
+			elseif(isset($kept['again']) === false && $now - $at >= self::LOST_AGAIN)
+			{
+				update_option(self::OPTION_LOST, ['class' => $match[1], 'at' => $at, 'again' => $now]);
+			}
+		}
+		catch(Throwable)
+		{
+			// the log line stands for it
+		}
+	}
+	
+	/**
+	 * admin_notices, network_admin_notices: a class of the plugin missed
+	 * again LOST_AGAIN or more after it was first missed (lost()) is no
+	 * update in progress but a folder missing files: told by name to a user
+	 * who may switch plugins off, with what fixes it. A class found again —
+	 * the update finished, the plugin was installed again — is forgotten
+	 * here. Loads no class of the plugin but the one it asks for
+	 */
+	public static function lostNotice(): void
+	{
+		$kept = get_option(self::OPTION_LOST);
+		$class = is_array($kept) ? ($kept['class'] ?? null) : null;
+		if(is_string($class) === false || preg_match('~^Ovos\\\\Codesafe(?:\\\\\w+)+$~', $class) !== 1)
+		{
+			return;
+		}
+		// asked through the plugin's own autoloader, which finds the file again once it is back
+		if(class_exists($class) || interface_exists($class) || trait_exists($class))
+		{
+			delete_option(self::OPTION_LOST);
+			
+			return;
+		}
+		if(isset($kept['again']) === false || current_user_can('activate_plugins') === false)
+		{
+			return;
+		}
+		/* translators: %s: a PHP class of the plugin, such as Ovos\Codesafe\Scan */
+		$message = sprintf(__('ovos codesafe is missing the file of %s, on requests minutes apart: no update is replacing it. Install the plugin again; until then what needs that file does not run.', 'ovos-codesafe'), $class);
+		
+		echo '<div class="notice notice-error"><p>' . esc_html($message) . '</p></div>';
 	}
 	
 	/**
@@ -229,7 +322,7 @@ final class Plugin
 			
 			// the deploy step a WordPress site rarely has: a changed release
 			// label is announced to the console once, on the next admin request
-			add_action('admin_init', new Guard([$this, 'announceRelease']));
+			add_action('admin_init', self::behindGuard([$this, 'announceRelease']));
 		}
 	}
 	
@@ -250,5 +343,18 @@ final class Plugin
 		{
 			update_option(self::OPTION_ANNOUNCED, $release, false);
 		}
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

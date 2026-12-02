@@ -78,7 +78,7 @@ final class Lifecycle
 		Config::OPTION,
 		'ovos_codesafe_inventory',
 		'ovos_codesafe_inventory_dirty',
-		'ovos_codesafe_inventory_lock',
+		'ovos_codesafe_lost_class',
 		Plugin::OPTION_ANNOUNCED,
 		ScanRunner::OPTION,
 		ScanRunner::LOCK,
@@ -179,8 +179,8 @@ final class Lifecycle
 			{
 				self::deactivated($dir);
 			};
-			// guarded where the Guard loads, hooked even where it does not: the deactivation must never lose its end
-			add_action('shutdown', class_exists(Guard::class) ? new Guard($atEnd) : $atEnd, 1, 0);
+			// guarded where the Guard loads, hooked even where it does not (behindGuard()): the deactivation must never lose its end
+			add_action('shutdown', self::behindGuard($atEnd), 1, 0);
 			try
 			{
 				self::disable($dir);
@@ -474,5 +474,18 @@ final class Lifecycle
 		}
 		
 		return $kept === false && @rmdir($dir);
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

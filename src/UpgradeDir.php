@@ -7,6 +7,7 @@ use Ovos\Codesafe\Shield\Prepend;
 use Throwable;
 
 use function add_filter;
+use function class_exists;
 use function constant;
 use function defined;
 use function in_array;
@@ -68,19 +69,37 @@ final class UpgradeDir
 	 */
 	public const SERVERS = ['apache', 'litespeed', 'unknown'];
 	
+	/** whether the web server may read .htaccess (mayReadHtaccess()), as read when the plugin started */
+	protected readonly bool $reads;
+	
 	/**
+	 * the update working directories (Prepend::UPGRADE_DIRS), as read when the plugin started
+	 *
+	 * @var list<string>
+	 */
+	protected readonly array $dirs;
+	
+	/**
+	 * What close() needs from other classes is read here, as the plugin
+	 * starts: an update that replaces this plugin's folder before a later
+	 * package of the run unzips (a bulk update, the language packs after
+	 * it) leaves their files missing or of another version, and the
+	 * directories would stay open
+	 *
 	 * @param ?string $software the web server's SERVER_SOFTWARE; null reads this request's
 	 */
 	public function __construct(
 		protected ?string $software = null,
 	)
 	{
+		$this->reads = $this->mayReadHtaccess();
+		$this->dirs = Prepend::UPGRADE_DIRS;
 	}
 	
 	/** first on the hook: a filter that extracts by itself would open the window before this one ran */
 	public function register(): void
 	{
-		add_filter('pre_unzip_file', new Guard([$this, 'close']), PHP_INT_MIN, 3);
+		add_filter('pre_unzip_file', self::behindGuard([$this, 'close']), PHP_INT_MIN, 3);
 	}
 	
 	/**
@@ -97,7 +116,7 @@ final class UpgradeDir
 		try
 		{
 			$filesystem = $GLOBALS['wp_filesystem'] ?? null;
-			if(is_string($to) && is_object($filesystem) && $this->mayReadHtaccess())
+			if(is_string($to) && is_object($filesystem) && $this->reads)
 			{
 				$this->write($filesystem, $to);
 			}
@@ -111,7 +130,7 @@ final class UpgradeDir
 	}
 	
 	/**
-	 * The two files in each update working directory (Prepend::UPGRADE_DIRS)
+	 * The two files in each update working directory (Prepend::UPGRADE_DIRS, as kept)
 	 * when $to lies below upgrade/, spelled as the filesystem spells the
 	 * content directory (an FTP root is not this PHP's); a directory missing
 	 * is made as WordPress makes it. The paths written, below the content
@@ -137,7 +156,7 @@ final class UpgradeDir
 			return [];
 		}
 		$written = [];
-		foreach(Prepend::UPGRADE_DIRS as $dir)
+		foreach($this->dirs as $dir)
 		{
 			$path = $content . '/' . $dir;
 			// upgrade-temp-backup/ exists only once WordPress parked a copy: made before it parks the first
@@ -183,5 +202,18 @@ final class UpgradeDir
 		$software = $this->software ?? (isset($_SERVER['SERVER_SOFTWARE']) ? sanitize_text_field(wp_unslash((string)$_SERVER['SERVER_SOFTWARE'])) : '');
 		
 		return in_array(Scan::serverOf($software), self::SERVERS, true);
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

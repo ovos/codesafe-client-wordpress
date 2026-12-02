@@ -11,6 +11,8 @@ use Ovos\Codesafe\Sender;
 use Ovos\Test;
 use Ovos\Test\Internal;
 
+use function array_key_exists;
+use function array_map;
 use function count;
 use function dirname;
 use function escapeshellarg;
@@ -27,6 +29,7 @@ use function sys_get_temp_dir;
 use function uniqid;
 use function unlink;
 use function var_export;
+use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
 use const PHP_BINARY;
@@ -317,6 +320,28 @@ class Hello extends Test
 				'environment' => 'production',
 				'features' => ['rollups' => true, 'inventory' => false],
 			];
+	}
+	
+	/**
+	 * RULE: a hello answered with a redirect is no hello: WordPress's HTTP
+	 * API is told to follow none, so the key goes nowhere but codesafe, and
+	 * the 3xx waits the hour any answer but a 2xx waits. Falsify: leave
+	 * WordPress's default of five redirects — the key rides on to the
+	 * Location; or take the 3xx as told — the switches go unsaid for a day.
+	 */
+	public function aHelloAnsweredWithARedirectFollowsNoneAndIsAskedAgain(): bool
+	{
+		$config = $this->config(['enabled' => true, 'url' => 'https://codesafe.test', 'api_key' => 'k3y']);
+		$GLOBALS['wp']['post_status'] = 301;
+		$hello = new PluginHello($config, new Sender($config), cli: false);
+		$moved = $hello->maybeSend(self::NOW);
+		$soon = $hello->maybeSend(self::NOW + 60);
+		$GLOBALS['wp']['post_status'] = 202;
+		$hourLater = $hello->maybeSend(self::NOW + PluginHello::RETRY + 1);
+		$args = $GLOBALS['wp']['posted'][0][1] ?? [];
+		
+		return $moved === false && $soon === false && $hourLater && count($GLOBALS['wp']['posted']) === 2
+			&& ($args['redirection'] ?? null) === 0 && ($args['headers']['X-Codesafe-Key'] ?? '') === 'k3y';
 	}
 	
 	/**

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use Ovos\Codesafe\ScanRunner;
 use Ovos\Codesafe\Settings;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Kernel;
@@ -11,6 +12,8 @@ use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
+use ReflectionMethod;
+use Throwable;
 
 use function array_diff;
 use function array_fill;
@@ -28,6 +31,7 @@ use function dirname;
 use function explode;
 use function fclose;
 use function file_put_contents;
+use function filesize;
 use function getenv;
 use function hash;
 use function intdiv;
@@ -49,6 +53,7 @@ use function range;
 use function rmdir;
 use function scandir;
 use function str_contains;
+use function str_ends_with;
 use function str_pad;
 use function str_repeat;
 use function str_replace;
@@ -281,8 +286,9 @@ class ShieldOffer extends Test
 	 * button's, offer's or session key's nonce, a nonce of the administrator's
 	 * other browser session, a cross-site post or one without the header, a
 	 * fetch, a session the cookie does not prove and a token's user change
-	 * nothing; a key no offer has finds nothing; the administrator's post
-	 * then stops the block, and a replay finds nothing.
+	 * nothing, and the administrator is told to press it themselves
+	 * (`foreign`), not who may answer; a key no offer has finds nothing; the
+	 * administrator's post then stops the block, and a replay finds nothing.
 	 * Falsify: drop any one check — its request stops the block, or the
 	 * kernel answers it instead of the adapter; drop Sec-Fetch-User — a
 	 * script's form.submit() without a click stops the block.
@@ -318,12 +324,14 @@ class ShieldOffer extends Test
 			$this->press(true, $admin),
 			['op' => 'state'],
 			$this->press(true, $admin),
+			// a user who may not answer is told so, whatever headers came
+			$this->press(true, $this->session(), server: ['HTTP_SEC_FETCH_SITE' => 'cross-site']),
 		], $this->seeds());
 		$nonce = ['nonce', ''];
 		
-		return $results === ['ignored', $nonce, $nonce, $nonce, $nonce, $nonce, $nonce, 'refused', 'refused', 'refused', 'refused', 'ignored', 'gone', 'refused',
-			'refused', 'ignored', 'ignored', 'ignored', 'ignored', 'unpressed', 'unpressed', ['stepped' => [], 'offers' => [83, 81]], 'dismissed', 'stepped',
-			['stepped' => [81], 'offers' => []], 'gone'];
+		return $results === ['ignored', $nonce, $nonce, $nonce, $nonce, $nonce, $nonce, 'foreign', 'foreign', 'foreign', 'foreign', 'ignored', 'gone', 'foreign',
+			'foreign', 'ignored', 'ignored', 'ignored', 'ignored', 'unpressed', 'unpressed', ['stepped' => [], 'offers' => [83, 81]], 'dismissed', 'stepped',
+			['stepped' => [81], 'offers' => []], 'gone', 'refused'];
 	}
 	
 	/**
@@ -664,7 +672,9 @@ class ShieldOffer extends Test
 	 * which says it once in plain words: stopped for everyone here, visitors
 	 * who are not signed in included, until codesafe sets the rule again;
 	 * dismissed; the offer gone; nothing changed; or nothing changed until a
-	 * person presses the button. Never from the query: a
+	 * person presses the button, or until the press comes from a page of
+	 * this site in the signed-in session — both naming codesafe as the other
+	 * way. Never from the query: a
 	 * link naming an outcome says nothing, nor does a stored word the
 	 * plugin does not know, nor another user's outcome; a request that is no
 	 * button's form keeps no outcome, so it never hides the one before. With
@@ -691,17 +701,21 @@ class ShieldOffer extends Test
 			['op' => 'notice', 'wp' => ['transients' => [Adapter::OUTCOME . '1' => '<b>x</b>']]] + $admin,
 			['op' => 'handle'] + $this->press(false, $this->session()),
 			['op' => 'notice'] + $this->session(),
+			['op' => 'handle'] + $this->press(true, $admin, server: ['HTTP_SEC_FETCH_SITE' => 'cross-site']),
+			['op' => 'notice'] + $admin,
 		], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]]);
 		$said = static fn(int $at, string $words): bool => str_contains((string)($results[$at] ?? ''), $words);
 		
 		return ($results[0] ?? null) === ['redirect', $back]
-			&& $said(1, 'Nothing was changed: your browser did not say a person pressed the button. To stop that block, press its button yourself. The Shield keeps blocking it.')
+			&& $said(1, 'Nothing was changed: your browser did not say a person pressed the button. To stop that block, press its button yourself, or stop it in codesafe. The Shield keeps blocking it.')
 			&& str_contains((string)($results[1] ?? ''), '>Stop blocking this here</button>')
 			&& ($results[2] ?? null) === ['redirect', $back] && ($results[3] ?? null) === ['redirect', 'https://site.example/wp-admin/'] && ($results[4] ?? null) === ''
 			&& $said(5, 'The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns when codesafe sets the rule again.')
 			&& ($results[6] ?? null) === '' && ($results[7] ?? null) === ''
 			&& $said(9, 'That refusal is no longer offered') && ($results[10] ?? null) === ''
-			&& $said(12, 'Nothing was changed: only an administrator who may switch plugins off here can answer a refusal');
+			&& $said(12, 'Nothing was changed: only an administrator who may switch plugins off here can answer a refusal')
+			&& $said(14, '<div class="notice notice-warning is-dismissible"><p>Nothing was changed: your browser did not say the press came from a page of this site, or the request was not signed in by your WordPress login. Press the button on the notice yourself, or stop the block in codesafe. The Shield keeps blocking it.</p></div>')
+			&& $said(14, 'only an administrator') === false;
 	}
 	
 	/**
@@ -857,7 +871,7 @@ class ShieldOffer extends Test
 		], vouched: $vouched);
 		
 		return $elsewhere === [['died', '403'], ['stepped' => [], 'offers' => []]]
-			&& $onSite === [['died', '403'], 'refused', ['nonce', ''], ['nonce', ''], 'refused', 'held', ['stepped' => [], 'offers' => [81]], ['died', '403']];
+			&& $onSite === [['died', '403'], 'refused', ['nonce', ''], ['nonce', ''], 'foreign', 'held', ['stepped' => [], 'offers' => [81]], ['died', '403']];
 	}
 	
 	/**
@@ -1155,9 +1169,11 @@ class ShieldOffer extends Test
 	 * that left a pass running which ended meanwhile reads as finished, and
 	 * as nothing where no pass ever ended; a busy round with no manual pass,
 	 * a running one with its pass in progress, and a finished one read as
-	 * they came. Falsify: print the word alone — the busy notice flashes
-	 * while the page continues 400 ms later, and "Scan in progress" stands
-	 * above a page with no pass to continue.
+	 * they came. The Continue form says it continues (ScanRunner's own field);
+	 * Scan now's does not; posted after background work finished the pass,
+	 * it shows that pass and starts none. Falsify: print the word alone — the busy notice
+	 * flashes while the page continues 400 ms later, and "Scan in progress"
+	 * stands above a page with no pass to continue.
 	 */
 	public function theScanNoticeSaysHowThePassStandsAsThePageRenders(): bool
 	{
@@ -1184,8 +1200,16 @@ class ShieldOffer extends Test
 			$read[] = array_keys(array_filter($sentences, static fn(string $sentence): bool => str_contains((string)$page, '<p>' . $sentence . '</p>')));
 		}
 		
+		// the page's Continue, posted when background work finished the pass just before: the finished pass is shown, none starts
+		$ended = ['state' => null, 'last' => $last];
+		$continued = $this->stage([['op' => 'post', 'form' => 'scan', 'form_nonce' => [Settings::NONCE, ScanRunner::ACTION], 'scan' => $ended,
+			'post' => [ScanRunner::FIELD_CONTINUE => '1'], 'server' => ['REQUEST_METHOD' => 'POST']] + $admin, ['op' => 'scanned']]);
+		
 		return $read === [['running'], ['busy'], ['busy'], ['done'], [], ['running'], ['done']]
-			&& str_contains((string)($pages[0] ?? ''), 'id="ovos-codesafe-scan-continue"') && str_contains((string)($pages[0] ?? ''), '.submit();');
+			&& $continued === [['redirect', 'https://site.example/wp-admin/options-general.php?page=ovos-codesafe&ovos-codesafe-scan=done'], $ended]
+			&& str_contains((string)($pages[0] ?? ''), 'id="ovos-codesafe-scan-continue"') && str_contains((string)($pages[0] ?? ''), '.submit();')
+			&& str_contains((string)($pages[0] ?? ''), '<input type="hidden" name="' . ScanRunner::FIELD_CONTINUE . '" value="1"><input type="submit"')
+			&& str_contains((string)($pages[6] ?? ''), ScanRunner::FIELD_CONTINUE) === false;
 	}
 	
 	/**
@@ -1366,6 +1390,32 @@ class ShieldOffer extends Test
 		}
 		
 		return $shown === array_fill(0, 8, true);
+	}
+	
+	/**
+	 * RULE: a display name that is no valid UTF-8 — written to the database
+	 * past WordPress's own screens — has its bidi controls left out as
+	 * characters: a broken byte reads as U+FFFD first, so bytes around a
+	 * control left out never close up into another, and what the row prints
+	 * holds none. Falsify: leave the controls out by their bytes — the
+	 * bytes either side of a removed override form U+202E again.
+	 */
+	public function aBrokenDisplayNameClosesUpIntoNoControl(): bool
+	{
+		$unturned = new ReflectionMethod(Adapter::class, 'unturned');
+		$text = new ReflectionMethod(Adapter::class, 'offerText');
+		$cut = new ReflectionMethod(Adapter::class, 'cut');
+		$shown = [];
+		// an override inside its own broken halves, as a character and as an entity, and a mark between a lone lead byte and its tail
+		foreach(["\xE2\x80\u{202E}\xAEadmin", "\xE2\x80&#x202e;\xAEadmin", "\xE2\u{200F}\x80\x8Fadmin"] as $name)
+		{
+			$name = (string)$unturned->invoke(null, $name);
+			$row = (string)$text->invoke(null, (string)$cut->invoke(null, $name));
+			$shown[] = [preg_match('~~u', $name), preg_match(Adapter::BIDI, $name), str_contains($row, "\u{202E}") || str_contains($row, "\u{200F}"),
+				str_ends_with($name, 'admin')];
+		}
+		
+		return $shown === array_fill(0, 3, [1, 0, false, true]);
 	}
 	
 	/**
@@ -1556,6 +1606,42 @@ class ShieldOffer extends Test
 				'https://site.example/wp-admin/options-general.php', 'nonce'];
 	}
 	
+	/**
+	 * RULE: the settings page and the plugin's own forms hold beside a class
+	 * of 1.0.3 an opcode cache or an update that copies file by file keeps:
+	 * beside 1.0.3's Inventory, which has no status line, the whole page is
+	 * printed without the inventory's row; beside 1.0.3's Settings, which
+	 * names no nonce field of the plugin's own, CONNECT and Scan now end as a
+	 * press without its nonce ends, the form's `_wpnonce` refused. Falsify:
+	 * ask 1.0.3's Inventory for its line, or read Settings::NONCE without
+	 * asking — the page or the press dies on a method or a constant that is
+	 * not there.
+	 */
+	public function theSettingsPageAndItsFormsHoldBesideOlderClasses(): bool
+	{
+		$admin = $this->admin(['edit_posts', 'activate_plugins', 'manage_options']);
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-offer-released-' . uniqid();
+		mkdir($dir, 0700, true);
+		try
+		{
+			$page = $this->stage([['op' => 'page'] + $admin], released: [$this->released('v1.0.3', 'src/Inventory.php', $dir)])[0] ?? null;
+			$posts = $this->stage(array_map(static fn(array $form): array => ['op' => 'post', 'form' => $form[0], 'form_nonce' => ['_wpnonce', $form[1]],
+				'post' => ['url' => 'https://console.example'], 'server' => ['REQUEST_METHOD' => 'POST']] + $admin,
+				[['connect', 'ovos_codesafe_connect_start'], ['scan', 'ovos_codesafe_scan']]), released: [$this->released('v1.0.3', 'src/Settings.php', $dir)]);
+			$checked = $this->whole['checked'] ?? null;
+			// this version's page names the line
+			$current = $this->stage([['op' => 'page'] + $admin])[0] ?? null;
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		
+		return is_string($page) && str_contains($page, 'Software inventory') === false && str_contains($page, 'Shield status')
+			&& str_contains($page, 'value="Scan now" /></form></div>') && is_string($current) && str_contains($current, 'Software inventory')
+			&& $posts === [['nonce', ''], ['nonce', '']] && $checked === ['ovos_codesafe_connect_start', 'ovos_codesafe_scan'];
+	}
+	
 	// ---- helpers --------------------------------------------------------------
 	
 	/**
@@ -1691,6 +1777,7 @@ class ShieldOffer extends Test
 		array $owners = self::OWNERS,
 		array $noted = [],
 		array $without = [],
+		array $released = [],
 	): array
 	{
 		$binary = $cli ? PHP_BINARY : $this->cgiBinary();
@@ -1699,7 +1786,7 @@ class ShieldOffer extends Test
 		mkdir($dir, 0700, true);
 		$given = $dir . DIRECTORY_SEPARATOR . 'stage.json';
 		file_put_contents($given, (string)json_encode(['dir' => $dir, 'rules' => self::RULES, 'seed' => $seed, 'vouched' => $vouched, 'users' => $users,
-			'owners' => $owners, 'noted' => $noted, 'kernel_without' => $without, 'steps' => $steps]));
+			'owners' => $owners, 'noted' => $noted, 'kernel_without' => $without, 'released' => $released, 'steps' => $steps]));
 		$environment = ['OVOS_OFFER_STAGE' => $given, 'GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $file, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/'];
 		// Windows' own libraries need it in any process
 		if(getenv('SYSTEMROOT') !== false)
@@ -1724,6 +1811,42 @@ class ShieldOffer extends Test
 		$this->whole = is_array($decoded) ? $decoded : [];
 		
 		return is_array($decoded) ? $decoded['results'] : ['output' => $output];
+	}
+	
+	/**
+	 * A file of one of the plugin's released versions, as its git tag holds
+	 * it, written under $dir; the test is skipped where git or the tag is not
+	 * there (a shallow checkout)
+	 */
+	protected function released(
+		string $tag,
+		string $file,
+		string $dir,
+	): string
+	{
+		$path = $dir . DIRECTORY_SEPARATOR . str_replace('.', '-', $tag) . '-' . basename($file);
+		try
+		{
+			$process = proc_open(['git', '-C', dirname(__DIR__), 'show', $tag . ':' . $file], [1 => ['file', $path, 'w'], 2 => ['pipe', 'w']], $pipes);
+		}
+		catch(Throwable)
+		{
+			// no git on this box: PHP throws where it cannot start the command
+			throw new SkipException('No git to read ' . $tag . ':' . $file . ' with.');
+		}
+		$status = 1;
+		if(is_resource($process))
+		{
+			stream_get_contents($pipes[2]);
+			fclose($pipes[2]);
+			$status = proc_close($process);
+		}
+		if($status !== 0 || is_file($path) === false || filesize($path) === 0)
+		{
+			throw new SkipException('No ' . $tag . ':' . $file . ' in this checkout.');
+		}
+		
+		return $path;
 	}
 	
 	protected function cgiBinary(): string

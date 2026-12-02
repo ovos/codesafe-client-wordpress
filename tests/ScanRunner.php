@@ -186,6 +186,68 @@ class ScanRunner extends Test
 	}
 	
 	/**
+	 * RULE: Continue only carries a pass in progress on: a Continue post that
+	 * finds none — a background chunk finished the pass in the moment before
+	 * the page sent itself — starts nothing and shows the pass that ended
+	 * (`done`; nothing where none ever ended); Scan now starts a pass, and a
+	 * Continue with a pass in progress advances it; the lock is given back
+	 * every time, and a lock another request holds is `busy` for either.
+	 * Falsify: let Continue start a pass as Scan now does — one press runs
+	 * two full passes.
+	 */
+	public function aContinueWithNoPassInProgressStartsNothing(): bool
+	{
+		$config = new Config();
+		$scan = new class($config) extends Scan
+		{
+			public int $started = 0;
+			
+			public int $advanced = 0;
+			
+			public function start(
+				string $mode,
+				array $resume = [],
+			): array
+			{
+				$this->started++;
+				
+				return ['mode' => $mode, 'done' => false];
+			}
+			
+			public function advance(
+				array $state,
+				int $budgetMs,
+			): array
+			{
+				$this->advanced++;
+				
+				return $state;
+			}
+		};
+		$runner = new class($config, $scan) extends PluginScanRunner
+		{
+			public function press(
+				bool $continuing,
+			): string
+			{
+				return $this->round($continuing);
+			}
+		};
+		$GLOBALS['wp']['options'][PluginScanRunner::OPTION] = ['state' => null, 'last' => ['finished' => time() - 5, 'sent' => 202, 'report' => []]];
+		$ended = [$runner->press(true), $scan->started, $scan->advanced];
+		$GLOBALS['wp']['options'][PluginScanRunner::OPTION] = ['state' => null];
+		$never = [$runner->press(true), $scan->started, $scan->advanced];
+		$pressed = [$runner->press(false), $scan->started, $scan->advanced];
+		$continued = [$runner->press(true), $scan->started, $scan->advanced];
+		$free = array_key_exists(PluginScanRunner::LOCK, $GLOBALS['wp']['options']) === false;
+		$GLOBALS['wp']['options'][PluginScanRunner::LOCK] = time();
+		$busy = [$runner->press(true), $runner->press(false), $scan->started, $scan->advanced];
+		
+		return $ended === ['done', 0, 0] && $never === ['', 0, 0] && $pressed === ['running', 1, 1] && $continued === ['running', 1, 2] && $free
+			&& $busy === ['busy', 'busy', 1, 2];
+	}
+	
+	/**
 	 * A runner whose lock the test takes directly
 	 *
 	 * @return PluginScanRunner&object{take: callable}

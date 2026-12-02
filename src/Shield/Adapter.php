@@ -40,7 +40,10 @@ use function _n;
 use function add_action;
 use function add_filter;
 use function admin_url;
+use function apcu_fetch;
+use function apcu_store;
 use function array_column;
+use function array_diff;
 use function array_diff_key;
 use function array_filter;
 use function array_flip;
@@ -87,6 +90,7 @@ use function header;
 use function headers_sent;
 use function html_entity_decode;
 use function htmlspecialchars;
+use function htmlspecialchars_decode;
 use function implode;
 use function in_array;
 use function intdiv;
@@ -366,7 +370,7 @@ final class Adapter
 	 * not say a person pressed. A request that is no button's form at all is
 	 * `ignored`, which is kept for no one
 	 */
-	public const OFFER_OUTCOMES = ['stepped', 'dismissed', 'gone', 'refused', 'unpressed', 'held', 'unable', 'off'];
+	public const OFFER_OUTCOMES = ['stepped', 'dismissed', 'gone', 'refused', 'foreign', 'unpressed', 'held', 'unable', 'off'];
 	
 	/** the characters of a refused path, of the page it was sent from, or of a user's display name, an offer's row shows; the kernel keeps more */
 	public const OFFER_PATH_SHOWN = 120;
@@ -375,10 +379,10 @@ final class Adapter
 	 * the bidi controls a display name may hold, left out of a row's name
 	 * once its entities are read (unturned()): the embeddings and overrides
 	 * U+202A–202E, the isolates U+2066–2069 and the marks U+200E, U+200F,
-	 * U+061C — as their UTF-8 bytes, so a name that is no valid UTF-8 is
-	 * read too
+	 * U+061C — as characters, in a name made valid UTF-8 first: bytes left
+	 * out of a broken one could close up into a control
 	 */
-	public const BIDI = '~\xE2\x80[\x8E\x8F\xAA-\xAE]|\xE2\x81[\xA6-\xA9]|\xD8\x9C~';
+	public const BIDI = '~[\x{202A}-\x{202E}\x{2066}-\x{2069}\x{200E}\x{200F}\x{061C}]~u';
 	
 	/**
 	 * The site option — the network's on a network — that names the user of
@@ -403,9 +407,16 @@ final class Adapter
 	 * version whose pull codesafe last answered (tick()): until this
 	 * version's first answered pull, the end of every request forces one
 	 * (pullOwed()). Autoloaded on a single site: every request's tick reads
-	 * it
+	 * it. Kept in APCu under the same name too (notePulled())
 	 */
 	public const PULLED = 'ovos_codesafe_shield_pulled';
+	
+	/**
+	 * the kinds a pull names (Kernel::KINDS) for the record to hold what this
+	 * version reads: a machine block's trial and the sign-in forms' fields.
+	 * A kernel loaded before an update names fewer (pullsOwnKinds())
+	 */
+	public const PULL_KINDS = ['trial'];
 	
 	/** the entries the admin notice shows before it points at the settings page (offerRows()) */
 	public const OFFER_ROWS_SHOWN = 3;
@@ -521,28 +532,28 @@ final class Adapter
 		{
 			define(Prepend::ADAPTER, true);
 		}
-		add_action('plugins_loaded', new Guard([$this, 'judge']), self::HOOK_PRIORITY);
+		add_action('plugins_loaded', self::behindGuard([$this, 'judge']), self::HOOK_PRIORITY);
 		// every REST handler WordPress dispatches, on the route its server matched
-		add_filter('rest_request_before_callbacks', new Guard([$this, 'judgeRoute']), self::ROUTE_PRIORITY, 3);
-		add_filter('rest_request_before_callbacks', new Guard([$this, 'holdRoute']), self::ROUTE_HOLD_PRIORITY, 3);
-		add_filter('rest_post_dispatch', new Guard([$this, 'closeRoute']), self::ROUTE_CLOSE_PRIORITY, 3);
-		register_shutdown_function(new Guard([$this, 'tick']));
+		add_filter('rest_request_before_callbacks', self::behindGuard([$this, 'judgeRoute']), self::ROUTE_PRIORITY, 3);
+		add_filter('rest_request_before_callbacks', self::behindGuard([$this, 'holdRoute']), self::ROUTE_HOLD_PRIORITY, 3);
+		add_filter('rest_post_dispatch', self::behindGuard([$this, 'closeRoute']), self::ROUTE_CLOSE_PRIORITY, 3);
+		register_shutdown_function(self::behindGuard([$this, 'tick']));
 		// a refusal of a signed-in user's request, offered in the admin to those who may switch the plugin off (answerCapability());
 		// admin-post fires these for a signed-in user only
-		add_action('admin_notices', new Guard([$this, 'offersNotice']));
-		add_action('network_admin_notices', new Guard([$this, 'offersNotice']));
-		add_action('admin_post_' . self::ACTION_STEP_BACK, new Guard([$this, 'handleStepBack']));
-		add_action('admin_post_' . self::ACTION_DISMISS, new Guard([$this, 'handleDismiss']));
+		add_action('admin_notices', self::behindGuard([$this, 'offersNotice']));
+		add_action('network_admin_notices', self::behindGuard([$this, 'offersNotice']));
+		add_action('admin_post_' . self::ACTION_STEP_BACK, self::behindGuard([$this, 'handleStepBack']));
+		add_action('admin_post_' . self::ACTION_DISMISS, self::behindGuard([$this, 'handleDismiss']));
 		// a session signed out or destroyed, a user deleted, removed from the site or left without edit_posts by a role: no longer
 		// vouched for (withdraw()); a capability taken by any other route is found at that user's next page (vouchFor())
-		add_action('clear_auth_cookie', new Guard([$this, 'signedOut']));
-		add_action('updated_user_meta', new Guard([$this, 'sessionsChanged']), 10, 3);
-		add_action('deleted_user_meta', new Guard([$this, 'sessionsChanged']), 10, 3);
-		add_action('deleted_user', new Guard([$this, 'userGone']));
-		add_action('remove_user_from_blog', new Guard([$this, 'userGone']));
-		add_action('set_user_role', new Guard([$this, 'roleChanged']));
-		add_action('add_user_role', new Guard([$this, 'roleChanged']));
-		add_action('remove_user_role', new Guard([$this, 'roleChanged']));
+		add_action('clear_auth_cookie', self::behindGuard([$this, 'signedOut']));
+		add_action('updated_user_meta', self::behindGuard([$this, 'sessionsChanged']), 10, 3);
+		add_action('deleted_user_meta', self::behindGuard([$this, 'sessionsChanged']), 10, 3);
+		add_action('deleted_user', self::behindGuard([$this, 'userGone']));
+		add_action('remove_user_from_blog', self::behindGuard([$this, 'userGone']));
+		add_action('set_user_role', self::behindGuard([$this, 'roleChanged']));
+		add_action('add_user_role', self::behindGuard([$this, 'roleChanged']));
+		add_action('remove_user_role', self::behindGuard([$this, 'roleChanged']));
 	}
 	
 	/** the software version on the pull's answer goes to $hook — the inventory's nudge */
@@ -945,23 +956,23 @@ final class Adapter
 		if($xmlrpc)
 		{
 			// a method's login signs its user in through wp_set_current_user(), before the method's own work
-			add_action('set_current_user', new Guard([$this, 'judgeSignedIn']), self::HOOK_PRIORITY);
+			add_action('set_current_user', self::behindGuard([$this, 'judgeSignedIn']), self::HOOK_PRIORITY);
 			// the methods that sign no one in fire xmlrpc_call first; the others fire it after their login
-			add_action('xmlrpc_call', new Guard([$this, 'judgeAgain']), self::HOOK_PRIORITY);
+			add_action('xmlrpc_call', self::behindGuard([$this, 'judgeAgain']), self::HOOK_PRIORITY);
 			// a plugin's own method may do neither: judged as it is called, for the caller it stands as then
 			if($verdict !== null && self::waits($verdict))
 			{
-				add_filter('xmlrpc_methods', new Guard([$this, 'guardMethods']), PHP_INT_MAX);
+				add_filter('xmlrpc_methods', self::behindGuard([$this, 'guardMethods']), PHP_INT_MAX);
 			}
 		}
 		else
 		{
 			// WP_REST_Server::check_authentication() runs this filter after serve_request() cleared a cached user 0: by
 			// its last callback every method has read its credentials, and it runs when one refuses them, where dispatch never does
-			add_filter('rest_authentication_errors', new Guard([$this, 'judgeAgain']), self::AUTHENTICATED_PRIORITY);
+			add_filter('rest_authentication_errors', self::behindGuard([$this, 'judgeAgain']), self::AUTHENTICATED_PRIORITY);
 		}
 		// WordPress's shutdown action runs before the plugins' shutdown functions, the Sender's flush among them
-		add_action('shutdown', new Guard([$this, 'settleHeld']), self::HOOK_PRIORITY);
+		add_action('shutdown', self::behindGuard([$this, 'settleHeld']), self::HOOK_PRIORITY);
 	}
 	
 	/**
@@ -1525,7 +1536,7 @@ final class Adapter
 			// answered, a 304 and codesafe's refusal of the key included: no later request of this version forces one again
 			if($owed && in_array($pulled, [Kernel::PULL_FRESH, Kernel::PULL_UNCHANGED, Kernel::PULL_REFUSED], true))
 			{
-				self::writeShared(self::PULLED, Plugin::VERSION, true);
+				$this->notePulled($pulled);
 			}
 			if($pulled === Kernel::PULL_FRESH)
 			{
@@ -1552,13 +1563,80 @@ final class Adapter
 	 * kept under, the sign-in forms' own fields). Kept outside the record,
 	 * so a write onto it since the update (a vouch, an offer), which saves
 	 * the older record in this kernel's layout, does not hide it. False
-	 * beside a store that cannot force a pull
+	 * beside a store that cannot force a pull, and beside a kernel that
+	 * names fewer kinds (pullsOwnKinds()): one a request loaded before the
+	 * update put this adapter in place, which codesafe answers with the
+	 * record it has already (304) — the next request, on this version's
+	 * kernel, forces the pull
 	 */
 	protected function pullOwed(): bool
 	{
+		$store = $this->kernel()->store();
+		if(self::pulledNoted() === Plugin::VERSION || method_exists($store, 'forcePull') === false || self::pullsOwnKinds() === false
+			|| (self::storeHasApcu($store) && apcu_fetch($this->prefix() . ':' . self::PULLED) === Plugin::VERSION))
+		{
+			return false;
+		}
+		// codesafe refused the key: its stand-in holds no rules to bring up to date, and the kernel asks again by its interval
+		$ruleset = $this->kernel()->ruleset();
+		
+		return ($ruleset !== null && method_exists($ruleset, 'isRefused') && $ruleset->isRefused()) === false;
+	}
+	
+	/** the plugin version PULLED names, '' for none */
+	protected static function pulledNoted(): string
+	{
 		$noted = function_exists('get_site_option') ? get_site_option(self::PULLED, '') : '';
 		
-		return $noted !== Plugin::VERSION && method_exists($this->kernel()->store(), 'forcePull');
+		return is_string($noted) ? $noted : '';
+	}
+	
+	/** whether $store keeps its copy in APCu; a store older than hasApcu() says nothing */
+	protected static function storeHasApcu(
+		object $store,
+	): bool
+	{
+		return method_exists($store, 'hasApcu') && $store->hasApcu();
+	}
+	
+	/**
+	 * Whether the kernel loaded names every kind this version reads in its
+	 * pull (PULL_KINDS in Kernel::KINDS): one a request loaded before an
+	 * update swapped the files pulls a record without them. $kernel stands
+	 * in for the class loaded
+	 */
+	public static function pullsOwnKinds(
+		string $kernel = Kernel::class,
+	): bool
+	{
+		return defined($kernel . '::KINDS') && array_diff(self::PULL_KINDS, explode(',', (string)constant($kernel . '::KINDS'))) === [];
+	}
+	
+	/**
+	 * A forced pull codesafe answered, noted (PULLED) and kept in APCu beside
+	 * the option, so a site whose write of the option is refused — a
+	 * read-only database, a filter that keeps the old value — forces no pull
+	 * on every request. Without APCu such a site waits the kernel's RETRY
+	 * before the next forced pull, as after a failed one; never after a
+	 * refusal of the key, whose stand-in pullOwed() forces nothing for
+	 */
+	protected function notePulled(
+		string $pulled,
+	): void
+	{
+		self::writeShared(self::PULLED, Plugin::VERSION, true);
+		$store = $this->kernel()->store();
+		if(self::storeHasApcu($store))
+		{
+			apcu_store($this->prefix() . ':' . self::PULLED, Plugin::VERSION);
+			
+			return;
+		}
+		// the write did not hold: the record pulled is usable, so the status line reads nothing into the failure's time
+		if(self::pulledNoted() !== Plugin::VERSION && $pulled !== Kernel::PULL_REFUSED && method_exists($store, 'pullFailed'))
+		{
+			$store->pullFailed(time());
+		}
 	}
 	
 	/**
@@ -3008,7 +3086,8 @@ final class Adapter
 			'dismissed' => ['notice-info', __('Dismissed. The Shield keeps blocking that request.', 'ovos-codesafe')],
 			'gone' => ['notice-warning', __('That refusal is no longer offered: it was answered already, it expired after an hour, or codesafe decided on its rule again. The Shield keeps blocking it.', 'ovos-codesafe')],
 			'refused' => ['notice-error', __('Nothing was changed: only an administrator who may switch plugins off here can answer a refusal, signed in, with its button on a page of this site. The Shield keeps blocking it.', 'ovos-codesafe')],
-			'unpressed' => ['notice-warning', __('Nothing was changed: your browser did not say a person pressed the button. To stop that block, press its button yourself. The Shield keeps blocking it.', 'ovos-codesafe')],
+			'foreign' => ['notice-warning', __('Nothing was changed: your browser did not say the press came from a page of this site, or the request was not signed in by your WordPress login. Press the button on the notice yourself, or stop the block in codesafe. The Shield keeps blocking it.', 'ovos-codesafe')],
+			'unpressed' => ['notice-warning', __('Nothing was changed: your browser did not say a person pressed the button. To stop that block, press its button yourself, or stop it in codesafe. The Shield keeps blocking it.', 'ovos-codesafe')],
 			/* translators: %s: why the refusal is not offered to stop, as its row says it */
 			'held' => ['notice-error', sprintf(__('Nothing was changed. %s The Shield keeps blocking it.', 'ovos-codesafe'), $detail)],
 			/* translators: %s: a WordPress capability, such as edit_posts */
@@ -3202,13 +3281,18 @@ final class Adapter
 	 * characters or entities: inside its own brackets an override still
 	 * turns the name around, so that it reads as another, "…(admin)". An
 	 * entity the reading leaves (`&amp;rlm;` read as `&rlm;`) is text the
-	 * row escapes and shows as written
+	 * row escapes and shows as written. A byte that starts no character
+	 * reads as U+FFFD before the controls go, as the row prints it anyway
 	 */
 	protected static function unturned(
 		string $name,
 	): string
 	{
-		return (string)preg_replace(self::BIDI, '', html_entity_decode($name, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+		$read = html_entity_decode($name, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+		// escaped and read back, the text is as it was but every broken byte is U+FFFD: no mbstring needed
+		$valid = htmlspecialchars_decode(htmlspecialchars($read, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), ENT_QUOTES);
+		
+		return (string)preg_replace(self::BIDI, '', $valid);
 	}
 	
 	/**
@@ -3357,8 +3441,11 @@ final class Adapter
 	 * What a press of an offer's button did (offerRows()): `stepped` where
 	 * the kernel stopped the rule blocking (Kernel::stepBack()), `dismissed`
 	 * where it dropped the offer (Kernel::dismiss()), `gone` where no such
-	 * offer holds or the kernel would not take it, `refused` for a request
-	 * that may not answer it, `off` where the Shield keeps no offer now
+	 * offer holds or the kernel would not take it, `refused` for a user who
+	 * may not answer it, `foreign` for one who may, from a request that did
+	 * not come as their press on a page of the site (the Fetch headers
+	 * below) or in a session the login cookie does not prove (cookieSession()),
+	 * `off` where the Shield keeps no offer now
 	 * (switched off, or beside a kernel too old for this adapter), `held` for
 	 * a step back the row shows no button for, `unable` for one whose rule
 	 * asks a capability the user pressing lacks — those two with their words
@@ -3407,12 +3494,17 @@ final class Adapter
 		try
 		{
 			$signedIn = function_exists('is_user_logged_in') && is_user_logged_in();
-			// the Fetch headers are a cheap extra, never the protection: a script on a page of the site sends them as a person's press
-			// does; what keeps it from answering is the capability, which only a user who could switch the plugin off holds
-			if(($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || ($server['HTTP_SEC_FETCH_MODE'] ?? null) !== 'navigate'
-				|| self::cookieSession($signedIn) === false || self::mayAnswer() === false)
+			// what keeps a request from answering is the capability, which only a user who could switch the plugin off holds
+			if(self::mayAnswer() === false)
 			{
 				return 'refused';
+			}
+			// the Fetch headers are a cheap extra, never the protection: a script on a page of the site sends them as a person's press
+			// does; the user who may answer is told to press it themselves
+			if(($server['HTTP_SEC_FETCH_SITE'] ?? null) !== Kernel::OFFER_SITE || ($server['HTTP_SEC_FETCH_MODE'] ?? null) !== 'navigate'
+				|| self::cookieSession($signedIn) === false)
+			{
+				return 'foreign';
 			}
 			// the Shield keeps no offer here now: switched off, or beside a kernel too old for this adapter
 			if(self::offersKept() === false || $this->isEnabled() === false || self::tooOld() !== '')
@@ -3847,9 +3939,9 @@ final class Adapter
 		{
 			self::step(static function(): void
 			{
-				add_action('init', new Guard([self::class, 'syncRestPrefix']), PHP_INT_MAX);
-				add_action('init', new Guard([self::class, 'syncLoginCookie']), PHP_INT_MAX);
-				add_action('init', new Guard([self::class, 'syncUploads']), PHP_INT_MAX);
+				add_action('init', self::behindGuard([self::class, 'syncRestPrefix']), PHP_INT_MAX);
+				add_action('init', self::behindGuard([self::class, 'syncLoginCookie']), PHP_INT_MAX);
+				add_action('init', self::behindGuard([self::class, 'syncUploads']), PHP_INT_MAX);
 			});
 		}
 	}
@@ -4997,5 +5089,18 @@ final class Adapter
 			default => 'Forbidden',
 		};
 		wp_die($words, $words, ['response' => $limited ? 429 : 403]);
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

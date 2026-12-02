@@ -16,8 +16,10 @@ use function array_unshift;
 use function array_values;
 use function check_admin_referer;
 use function checked;
+use function class_exists;
 use function current_user_can;
 use function date_i18n;
+use function defined;
 use function esc_attr;
 use function esc_html;
 use function esc_html__;
@@ -99,12 +101,12 @@ class Settings
 		$this->connect = new Connect($this->config, $this->sender, $this);
 		$this->connect->register();
 		
-		add_action('admin_menu', new Guard([$this, 'addPage']));
-		add_action('admin_init', new Guard([$this, 'registerSetting']));
-		add_action('admin_post_ovos_codesafe_test', new Guard([$this, 'handleTest']));
+		add_action('admin_menu', self::behindGuard([$this, 'addPage']));
+		add_action('admin_init', self::behindGuard([$this, 'registerSetting']));
+		add_action('admin_post_ovos_codesafe_test', self::behindGuard([$this, 'handleTest']));
 		add_filter('plugin_action_links_' . plugin_basename($this->file),
-			new Guard([$this, 'actionLinks']));
-		add_filter('plugin_row_meta', new Guard([$this, 'rowMeta']), 10, 2);
+			self::behindGuard([$this, 'actionLinks']));
+		add_filter('plugin_row_meta', self::behindGuard([$this, 'rowMeta']), 10, 2);
 	}
 	
 	/**
@@ -151,7 +153,7 @@ class Settings
 			__('ovos codesafe', 'ovos-codesafe'),
 			'manage_options',
 			self::PAGE,
-			new Guard([$this, 'renderPage']));
+			self::behindGuard([$this, 'renderPage']));
 	}
 	
 	public function registerSetting(): void
@@ -724,10 +726,16 @@ class Settings
 	
 	/**
 	 * The software inventory in one line (Inventory::status): when codesafe
-	 * last answered it, or why it is not sent and when it is tried again
+	 * last answered it, or why it is not sent and when it is tried again.
+	 * No row beside an Inventory loaded before an update, which has no line
 	 */
 	protected function inventoryStatusRow(): void
 	{
+		// an opcode cache may keep an older Inventory while this file is new
+		if(method_exists(Inventory::class, 'status') === false)
+		{
+			return;
+		}
 		echo '<tr><th scope="row">' . esc_html__('Software inventory', 'ovos-codesafe') . '</th><td>'
 			. '<p class="description" style="margin: 0;">' . esc_html((new Inventory($this->config, $this->sender))->status()) . '</p>'
 			. '</td></tr>';
@@ -1151,6 +1159,13 @@ class Settings
 		
 		echo '<input type="hidden" name="action" value="' . esc_attr(ScanRunner::ACTION) . '">';
 		
+		// it only carries this pass on: one that ended before the page sent itself is shown, never started again. A ScanRunner
+		// older than this file, met while an update copies the files, names no such field
+		if(defined(ScanRunner::class . '::FIELD_CONTINUE'))
+		{
+			echo '<input type="hidden" name="' . esc_attr(ScanRunner::FIELD_CONTINUE) . '" value="1">';
+		}
+		
 		self::button(__('Continue', 'ovos-codesafe'), 'secondary');
 		
 		echo '</form>';
@@ -1390,5 +1405,18 @@ class Settings
 			__('Upload scanner plugin', 'ovos-codesafe') . ': ' . ((string)($posture['upload_scanner'] ?? '') !== '' ? (string)$posture['upload_scanner'] : __('none detected', 'ovos-codesafe')),
 			__('debug.log under the site', 'ovos-codesafe') . ': ' . $word($posture['debug_log'] ?? null),
 		];
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

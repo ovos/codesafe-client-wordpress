@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Ovos\Codesafe;
 
 use function add_action;
+use function class_exists;
 use function esc_url;
 use function function_exists;
 use function get_current_user_id;
@@ -34,12 +35,12 @@ class JsClient
 	
 	public function register(): void
 	{
-		add_action('wp_head', new Guard([$this, 'printLoader']), 1);
+		add_action('wp_head', self::behindGuard([$this, 'printLoader']), 1);
 		
 		if($this->config->jsAdmin())
 		{
-			add_action('admin_head', new Guard([$this, 'printLoader']), 1);
-			add_action('login_head', new Guard([$this, 'printLoader']), 1);
+			add_action('admin_head', self::behindGuard([$this, 'printLoader']), 1);
+			add_action('login_head', self::behindGuard([$this, 'printLoader']), 1);
 		}
 	}
 	
@@ -138,5 +139,18 @@ class JsClient
 			// only discovers literal tags, so the fetch starts during the parse
 			. '<script async src="' . esc_url($src) . '"></script>' . "\n";
 		// phpcs:enable WordPress.Security.EscapeOutput.OutputNotEscaped
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

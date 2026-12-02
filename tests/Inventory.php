@@ -3,9 +3,9 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use Closure;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Inventory as PluginInventory;
-use Ovos\Codesafe\Lifecycle as PluginLifecycle;
 use Ovos\Codesafe\Sender;
 use Ovos\Test;
 use Ovos\Codesafe\CoreUpdate;
@@ -484,9 +484,37 @@ class Inventory extends Test
 	}
 	
 	/**
+	 * RULE: the look at the folders writes its own two fields onto the state
+	 * as stored when it writes, never onto the copy its request read before
+	 * the look: a send another request settled meanwhile — its pause gone,
+	 * its heartbeat stamped — stays settled. Falsify: write the state as
+	 * read — the next send waits a pause it did not need, and the settings
+	 * line says it is retrying.
+	 */
+	public function theLookKeepsWhatAnotherRequestSettledMeanwhile(): bool
+	{
+		$inventory = $this->inventory();
+		$t = time();
+		// this request read the state while another's send was out: its try noted, the heartbeat due
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => 'h1', 'ts' => $t - 90_000, 'software' => 'v1', 'retries' => 1, 'retry_at' => $t + 60,
+			'disk_at' => $t - 400];
+		// that send answered meanwhile
+		$settled = ['hash' => 'h2', 'ts' => $t - 5, 'software' => 'v1', 'disk_at' => $t - 400];
+		$inventory->meanwhile = static function() use ($settled): void
+		{
+			$GLOBALS['wp']['options'][self::OPTION] = $settled;
+		};
+		$inventory->maybeSend($t);
+		$state = $GLOBALS['wp']['options'][self::OPTION];
+		
+		return $inventory->sent === [] && $state === ['disk' => PluginInventory::signature([], []), 'disk_at' => $t] + $settled
+			&& in_array([self::OPTION, 'options'], $GLOBALS['wp']['cache_deleted'] ?? [], true);
+	}
+	
+	/**
 	 * RULE: the try is noted before the report is gathered and sent, so a
 	 * request that dies mid-send leaves its pause behind and the next request
-	 * does not try again at once; the send lock is given back.
+	 * does not try again at once.
 	 * Falsify: note the try only after the send — a send that kills its
 	 * request is tried again by every request.
 	 */
@@ -500,8 +528,7 @@ class Inventory extends Test
 		$inventory->dies = true;
 		$inventory->maybeSend($t);
 		$state = $GLOBALS['wp']['options'][self::OPTION];
-		$noted = $state['retries'] === 1 && $state['retry_at'] === $t + 60 && ($GLOBALS['wp']['options'][self::DIRTY] ?? null) === 1
-			&& isset($GLOBALS['wp']['options'][PluginInventory::LOCK]) === false;
+		$noted = $state['retries'] === 1 && $state['retry_at'] === $t + 60 && ($GLOBALS['wp']['options'][self::DIRTY] ?? null) === 1;
 		
 		$inventory->dies = false;
 		$inventory->maybeSend($t + 30);
@@ -509,37 +536,6 @@ class Inventory extends Test
 		$inventory->maybeSend($t + 60);
 		
 		return $noted && $waits && count($inventory->sent) === 2 && isset($GLOBALS['wp']['options'][self::DIRTY]) === false;
-	}
-	
-	/**
-	 * RULE: one send at a time on a site: a send lock another request holds
-	 * keeps this one from trying and leaves the flag; a lock a minute old, or
-	 * dated more than a minute ahead of the clock, belongs to no live request
-	 * and is taken over, and given back after the send. Uninstall removes it.
-	 * Falsify: drop the lock — requests that see the flag at once all send.
-	 */
-	public function oneSendAtATimeOnASite(): bool
-	{
-		$inventory = $this->inventory();
-		$t = time();
-		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t, 'software' => 'v1'];
-		$GLOBALS['wp']['options'][self::DIRTY] = 1;
-		
-		$GLOBALS['wp']['options'][PluginInventory::LOCK] = $t - 10;
-		$inventory->maybeSend($t);
-		$held = $inventory->sent === [] && ($GLOBALS['wp']['options'][self::DIRTY] ?? null) === 1
-			&& $GLOBALS['wp']['options'][PluginInventory::LOCK] === $t - 10;
-		
-		$GLOBALS['wp']['options'][PluginInventory::LOCK] = $t - 61;
-		$inventory->maybeSend($t);
-		$stale = count($inventory->sent) === 1 && isset($GLOBALS['wp']['options'][PluginInventory::LOCK]) === false;
-		
-		$GLOBALS['wp']['options'][self::DIRTY] = 1;
-		$GLOBALS['wp']['options'][PluginInventory::LOCK] = $t + 315_360_000;
-		$inventory->maybeSend($t);
-		$planted = count($inventory->sent) === 2;
-		
-		return $held && $stale && $planted && in_array(PluginInventory::LOCK, PluginLifecycle::OPTIONS, true);
 	}
 	
 	/**
@@ -669,7 +665,7 @@ class Inventory extends Test
 	/**
 	 * RULE: the settings line says why the list is not sent, when codesafe
 	 * last answered it, or — while sends go unanswered — since when, how many
-	 * tries in a row, what the last one met (codesafe's status, or the
+	 * tries in a row ("1 try" for one), what the last one met (codesafe's status, or the
 	 * transport's words) and when the next request tries again, and that
 	 * WordPress's HTTP API sends it on a server without curl.
 	 * Falsify: say nothing of an unanswered send — the owner reads a
@@ -692,6 +688,8 @@ class Inventory extends Test
 		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => 0, 'software' => '', 'retries' => 3,
 			'retry_at' => 1_790_000_900, 'failed' => 0, 'error' => 'User has blocked requests through HTTP.'];
 		$neither = $inventory->status();
+		$GLOBALS['wp']['options'][self::OPTION]['retries'] = 1;
+		$once = $inventory->status();
 		$next = wp_date('Y-m-d H:i', 1_790_000_900);
 		
 		return str_starts_with($off, 'off — ') && str_starts_with($constant, 'not sent from here — ')
@@ -701,7 +699,8 @@ class Inventory extends Test
 			&& $http === 'WARNING: codesafe has not answered the list since ' . wp_date('Y-m-d H:i', 1_790_000_000)
 				. ' — 2 tries in a row, the last one: codesafe answered HTTP 503. The first request after ' . $next . ' tries again.'
 			&& $neither === 'WARNING: codesafe has not answered the list yet — 3 tries in a row, the last one: User has blocked requests through HTTP.'
-				. ' The first request after ' . $next . ' tries again. This server\'s PHP has no curl, so WordPress\' own HTTP API sends the list.';
+				. ' The first request after ' . $next . ' tries again. This server\'s PHP has no curl, so WordPress\' own HTTP API sends the list.'
+			&& str_starts_with($once, 'WARNING: codesafe has not answered the list yet — 1 try, the last one: ');
 	}
 	
 	/**
@@ -1171,6 +1170,9 @@ class Inventory extends Test
 			/** the send kills its request: send() throws */
 			public bool $dies = false;
 			
+			/** what another request does while this one looks at the folders: run once, at the look */
+			public ?Closure $meanwhile = null;
+			
 			/** @var list<array> what was sent */
 			public array $sent = [];
 			
@@ -1228,6 +1230,13 @@ class Inventory extends Test
 			
 			protected function roots(): array
 			{
+				$meanwhile = $this->meanwhile;
+				$this->meanwhile = null;
+				if($meanwhile !== null)
+				{
+					$meanwhile();
+				}
+				
 				return $this->folders;
 			}
 			

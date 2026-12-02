@@ -62,7 +62,10 @@ declare(strict_types=1);
  *
  * A step with `fresh` starts a request of its own first: a new store and
  * kernel, so nothing an earlier step kept in memory holds. `kernel_without`
- * names kernel methods an older copy lacks, renamed out of reach.
+ * names kernel methods an older copy lacks, renamed out of reach;
+ * `released` the files of a released version's classes loaded first, as an
+ * opcode cache or an update that copies file by file leaves them beside
+ * this version's.
  *
  * The database lists the plugin as active unless the shim's `listed` is
  * false.
@@ -522,6 +525,10 @@ namespace Tests\Files
 	
 	$given = json_decode((string)file_get_contents((string)getenv('OVOS_OFFER_STAGE')), true);
 	$src = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
+	foreach($given['released'] ?? [] as $file)
+	{
+		require $file;
+	}
 	spl_autoload_register(static function(string $class) use ($src): void
 	{
 		$file = $src . str_replace('\\', '/', substr($class, 14)) . '.php';
@@ -823,11 +830,17 @@ namespace Tests\Files
 					
 					return (string)ob_get_clean();
 				})(),
-				// a settings form posted to its handler: the test error, CONNECT, Scan now (the scan's lock held, so it walks nothing)
+				// a settings form posted to its handler: the test error, CONNECT, Scan now (the scan's lock held, so it walks nothing; with
+				// `scan`, the lock free and the scan's option as given)
 				'post' => (static function() use ($step): void
 				{
 					$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key'];
 					$GLOBALS['wp']['options'][ScanRunner::LOCK] = time();
+					if(array_key_exists('scan', $step))
+					{
+						unset($GLOBALS['wp']['options'][ScanRunner::LOCK]);
+						$GLOBALS['wp']['options'][ScanRunner::OPTION] = $step['scan'];
+					}
 					$config = new Config();
 					$runner = new ScanRunner($config, new Scan($config));
 					$settings = new Settings($config, new Sender($config), __FILE__, $runner);
@@ -838,6 +851,8 @@ namespace Tests\Files
 						'scan' => $runner->handleManual(),
 					};
 				})(),
+				// the scan's option as the steps before left it
+				'scanned' => $GLOBALS['wp']['options'][ScanRunner::OPTION] ?? null,
 				// the settings page's Shield coverage row
 				'coverage' => (static function() use ($config, $sender, $dir): string
 				{

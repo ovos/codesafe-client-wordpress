@@ -54,6 +54,9 @@ function wp_shim_reset(): void
 		'downloaded' => [],
 		// the Sender's settings
 		'options' => [],
+		// update_option() and update_site_option(): the names whose write is refused, as a read-only database or a filter that keeps the
+		// stored value (pre_update_option) refuses it
+		'kept_back' => [],
 		// apply_filters() callbacks, by hook name
 		'filters' => [],
 		// add_filter() and add_action() calls in order: [hook, callback, priority, accepted args] — recorded, never run; the callback a
@@ -399,6 +402,17 @@ function delete_transient(
 	return true;
 }
 
+/** an object cache entry dropped: the shim keeps none, so each call is only recorded */
+function wp_cache_delete(
+	int|string $key,
+	string $group = '',
+): bool
+{
+	$GLOBALS['wp']['cache_deleted'][] = [$key, $group];
+	
+	return true;
+}
+
 function delete_option(
 	string $name,
 ): bool
@@ -581,6 +595,10 @@ function update_option(
 	mixed $autoload = null,
 ): bool
 {
+	if(in_array($name, $GLOBALS['wp']['kept_back'] ?? [], true))
+	{
+		return false;
+	}
 	$GLOBALS['wp']['options'][$name] = $value;
 	$GLOBALS['wp']['writes'][$name] = ($GLOBALS['wp']['writes'][$name] ?? 0) + 1;
 	
@@ -1021,6 +1039,10 @@ function update_site_option(
 	mixed $value,
 ): bool
 {
+	if(in_array($name, $GLOBALS['wp']['kept_back'] ?? [], true))
+	{
+		return false;
+	}
 	if($GLOBALS['wp']['multisite'])
 	{
 		$GLOBALS['wp']['site_options'][$name] = $value;

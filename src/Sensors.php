@@ -7,6 +7,7 @@ use function add_action;
 use function array_keys;
 use function array_merge;
 use function array_unique;
+use function class_exists;
 use function implode;
 use function in_array;
 use function is_array;
@@ -43,7 +44,7 @@ final class Sensors
 	/** core's update_option_{option} fires only on a real change, with the old and the new value */
 	public function register(): void
 	{
-		add_action('update_option_' . Config::OPTION, new Guard([$this, 'settingsChanged']), 10, 2);
+		add_action('update_option_' . Config::OPTION, self::behindGuard([$this, 'settingsChanged']), 10, 2);
 	}
 	
 	/**
@@ -120,5 +121,18 @@ final class Sensors
 		}
 		
 		return (string)(is_array($before) ? implode(',', $before) : $before) === (string)(is_array($after) ? implode(',', $after) : $after);
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

@@ -7,11 +7,21 @@ use Ovos\Test;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 
+use function count;
 use function file_get_contents;
+use function in_array;
+use function is_array;
+use function ksort;
+use function preg_match;
 use function preg_match_all;
+use function str_contains;
 use function str_ends_with;
+use function token_get_all;
 
 use const DIRECTORY_SEPARATOR;
+use const T_COMMENT;
+use const T_STRING;
+use const T_WHITESPACE;
 
 /**
  * Every request the plugin sends to codesafe names its key twice: as
@@ -54,5 +64,70 @@ class KeyHeader extends Test
 		// Sender (five: the batch, the test error, the release, the hello, the word to a console left), Rollup, Inventory (two: curl and
 		// WordPress's HTTP API), ScanRunner and the Shield kernel
 		return $sites === 10;
+	}
+	
+	/**
+	 * RULE: no send to codesafe follows a redirect: each call of WordPress's
+	 * HTTP API under src/ passes `'redirection' => 0` — the key rides its
+	 * headers, and WordPress's default of five redirects sends them on to
+	 * whatever a Location names — but for the ones to wordpress.org and
+	 * GitHub, which carry no key; and no curl call is told to follow one.
+	 * Each call site by file and order. Falsify: drop the argument from one
+	 * of the Sender's five posts.
+	 */
+	public function noSendWithTheKeyFollowsARedirect(): bool
+	{
+		$sites = [];
+		$follows = 0;
+		$files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(self::SOURCE, RecursiveDirectoryIterator::SKIP_DOTS));
+		foreach($files as $file)
+		{
+			if(str_ends_with($file->getFilename(), '.php') === false)
+			{
+				continue;
+			}
+			$code = (string)file_get_contents($file->getPathname());
+			$follows += preg_match_all('~CURLOPT_FOLLOWLOCATION\s*=>~', $code);
+			$tokens = token_get_all($code);
+			$calls = 0;
+			foreach($tokens as $at => $token)
+			{
+				if(is_array($token) === false || $token[0] !== T_STRING || preg_match('~^wp_remote_(get|post|head|request)$~D', $token[1]) !== 1
+					|| ($tokens[$at + 1] ?? null) !== '(')
+				{
+					continue;
+				}
+				// the call's arguments to its closing parenthesis, a string with one inside a token of its own
+				$depth = 0;
+				$arguments = '';
+				for($next = $at + 1; $next < count($tokens); $next++)
+				{
+					$part = $tokens[$next];
+					$depth += match($part)
+					{
+						'(' => 1,
+						')' => -1,
+						default => 0,
+					};
+					if(is_array($part) && in_array($part[0], [T_WHITESPACE, T_COMMENT], true))
+					{
+						continue;
+					}
+					$arguments .= is_array($part) ? $part[1] : $part;
+					if($depth === 0)
+					{
+						break;
+					}
+				}
+				$calls++;
+				$sites[$file->getFilename() . ':' . $calls] = str_contains($arguments, "'redirection'=>0,");
+			}
+		}
+		ksort($sites);
+		
+		// Checksums asks wordpress.org, and the Updater GitHub, whose release assets are served through a redirect
+		return $follows === 0 && $sites === ['Adapter.php:1' => true, 'Checksums.php:1' => false, 'Connect.php:1' => true, 'Inventory.php:1' => true,
+			'ScanRunner.php:1' => true, 'Sender.php:1' => true, 'Sender.php:2' => true, 'Sender.php:3' => true, 'Sender.php:4' => true, 'Sender.php:5' => true,
+			'Updater.php:1' => false, 'Updater.php:2' => false];
 	}
 }

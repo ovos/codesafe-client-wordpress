@@ -56,6 +56,7 @@ use function get_option;
 use function get_site_option;
 use function glob;
 use function has_filter;
+use function hash;
 use function hash_equals;
 use function hash_hmac;
 use function header;
@@ -877,9 +878,11 @@ final class Prepend
 			user: $holder !== null && $holder['id'] !== null ? 'user:' . $holder['id'] : self::loginName($server, $post), get: $get, cookies: $cookies,
 			files: $files, callerKnown: $known, platforms: $counting->platforms(), options: [Wordpress::OPTION_REST_PREFIX => $restPrefix], request: $request);
 		// a deferred request the adapter judges again whole: judged here on the file tier alone, which counts no rate rule
-		$verdict = ($deferred ? $kernel(new Store($store->file, '', false)) : $counting)->judge($facts, new Consent(true, $consent['enforce'], false), $now);
-		// the offer a deferred refusal keeps went to the file alone: the pool's copy is brought up to it
-		if($deferred && $who !== null && $verdict->isBlock())
+		$judging = $deferred ? $kernel(new Store($store->file, '', false)) : $counting;
+		$verdict = $judging->judge($facts, new Consent(true, $consent['enforce'], false), $now);
+		// the offer a deferred refusal keeps went to the file alone: the pool's copy is brought up to it, only where one can
+		// have been kept — a login cookie anyone can send takes no lock
+		if($deferred && $verdict->isBlock() && self::attempt(static fn(): bool => self::vouched($judging, $who, $now ?? time())) === true)
 		{
 			self::attempt(static fn(): bool => self::caughtUp($store, $seal));
 		}
@@ -917,6 +920,28 @@ final class Prepend
 		}
 		
 		return ['verdict' => $verdict, 'report' => $reports[0] ?? null, 'reports' => $reports, 'user' => $user];
+	}
+	
+	/**
+	 * Whether the record $kernel judged by vouches for browser session $who
+	 * (Kernel::vouch()), the one case a refusal keeps an offer for it: false
+	 * for no session, a token the kernel keeps none for (Facts::WHO_MAX), or
+	 * a ruleset without vouches. Read from the ruleset the judging already
+	 * read, never from the file again
+	 */
+	protected static function vouched(
+		Kernel $kernel,
+		?string $who,
+		int $now,
+	): bool
+	{
+		if($who === null || $who === '' || strlen($who) > Facts::WHO_MAX)
+		{
+			return false;
+		}
+		$ruleset = $kernel->ruleset();
+		
+		return $ruleset !== null && method_exists($ruleset, 'vouches') && $ruleset->vouches(hash('sha256', $who), $now);
 	}
 	
 	/**

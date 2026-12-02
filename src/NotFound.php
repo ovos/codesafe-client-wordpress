@@ -7,6 +7,7 @@ use Throwable;
 
 use function add_action;
 use function add_filter;
+use function class_exists;
 use function function_exists;
 use function get_transient;
 use function has_action;
@@ -86,10 +87,10 @@ final class NotFound
 			return;
 		}
 		
-		add_action('template_redirect', new Guard([$this, 'reportPage']));
-		add_filter('rest_pre_serve_request', new Guard([$this, 'reportRest']), 0, 4);
+		add_action('template_redirect', self::behindGuard([$this, 'reportPage']));
+		add_filter('rest_pre_serve_request', self::behindGuard([$this, 'reportRest']), 0, 4);
 		// no argument: do_action('shutdown') would hand the callback an empty string
-		add_action('shutdown', new Guard([$this, 'reportAjax']), 10, 0);
+		add_action('shutdown', self::behindGuard([$this, 'reportAjax']), 10, 0);
 	}
 	
 	/**
@@ -354,5 +355,18 @@ final class NotFound
 		set_transient(self::RATE_KEY, ['start' => (int)$window['start'], 'count' => (int)($window['count'] ?? 0) + 1], 60);
 		
 		return false;
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

@@ -133,6 +133,15 @@ declare(strict_types=1);
  *   the session is vouched for after the three: how often the door was
  *   asked after each, and whether the vouch saved the record with every
  *   field this kernel writes;
+ * - `pull-owed` (php-cgi): the ends of `requests` requests, each with an
+ *   adapter of its own over the store `store`, the version the last one
+ *   noted (`pulled`) and the options whose write is refused (`kept_back`)
+ *   given, codesafe answering with `payload`; with `released` a released
+ *   version's kernel and module (a folder of files the test took from git)
+ *   loaded first, as by a request that began before an update swapped the
+ *   files, after a pull of a moment ago where `seeded`: how often the door
+ *   was asked after each, the kinds each pull named, and the version noted
+ *   at the end;
  * - `steps-kept` (php-cgi): the blocks stopped here (Adapter::STEPPED,
  *   seeded `stepped`) after the end of each request, its pull forced and
  *   answered by `pulls` in turn ([status, payload]): the option each time,
@@ -140,8 +149,28 @@ declare(strict_types=1);
  * - `lost-later` (php-cgi): a copy of the plugin boots whole as an admin
  *   request, then its Clock.php goes, as an update removes the folder;
  *   the updater's filter is run and the request ends: what the filter
- *   handed back, the hooks handed a callback without a Guard, and PHP's
- *   log once every shutdown function ran.
+ *   handed back, the hooks handed a callback without a Guard, what the
+ *   admin notices said to a user who may switch plugins off, and PHP's
+ *   log once every shutdown function ran. `missed` (seconds) keeps Clock
+ *   as first missed that long before;
+ * - `mixed-boot` (CLI): the plugin's folder halfway through an update that
+ *   copies its files one by one: of `files`, those `newer` names from this
+ *   tree, the rest as `older` (a folder of a release before) holds them, a
+ *   file that release lacks missing until its turn; the plugin boots as an
+ *   admin page and its shutdown runs: whether it finished, whether it
+ *   booted, and PHP's log;
+ * - `lost-notice` (CLI): requests played one after another, each meeting
+ *   a class of the plugin gone twice (Plugin::lost()) at its `now` and
+ *   then running the missing class's admin notice for a user with `caps`,
+ *   the record seeded before it where a request names one: per request,
+ *   what the notice printed and the record after it; then how many lines
+ *   PHP's log got;
+ * - `upgrade-lost` (CLI): the update working directories' guard built and
+ *   hooked from a copy of the plugin's classes, then the files of Scan and
+ *   Prepend go, as an update replaces the folder, and a later package
+ *   unzips: what the filter handed back, whether upgrade/ and
+ *   upgrade-temp-backup/ got their .htaccess, and whether the two files
+ *   were gone.
  *
  * Prints what reached the Sender, or the kernel's reporter, as JSON.
  *
@@ -151,6 +180,7 @@ declare(strict_types=1);
 namespace Tests\Files;
 
 use ArrayObject;
+use Error;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Lifecycle;
 use Ovos\Codesafe\Plugin;
@@ -166,6 +196,7 @@ use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Verdict;
 use Ovos\Codesafe\Shield\Wordpress;
+use Ovos\Codesafe\UpgradeDir;
 use ReflectionClass;
 use ReflectionMethod;
 use ReflectionParameter;
@@ -177,6 +208,7 @@ use WP_REST_Request;
 use function array_diff;
 use function array_diff_key;
 use function array_filter;
+use function array_key_exists;
 use function array_keys;
 use function array_map;
 use function array_unique;
@@ -188,6 +220,7 @@ use function define;
 use function defined;
 use function dirname;
 use function explode;
+use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
 use function filesize;
@@ -233,6 +266,7 @@ use function str_replace;
 use function str_starts_with;
 use function stream_wrapper_register;
 use function substr;
+use function substr_count;
 use function time;
 use function touch;
 use function unlink;
@@ -312,6 +346,10 @@ if($given['mode'] === 'lost-later')
 	// a hello told before, its next one due ahead (Clock), and a release the updater asked for a moment ago (Clock)
 	$GLOBALS['wp']['options']['ovos_codesafe_hello'] = ['sig' => '', 'at' => 0, 'next' => time() + 100];
 	$GLOBALS['wp']['transients']['ovos_codesafe_latest_release'] = ['at' => time(), 'version' => '9.9.9'];
+	if(isset($given['missed']))
+	{
+		$GLOBALS['wp']['options']['ovos_codesafe_lost_class'] = ['class' => 'Ovos\\Codesafe\\Clock', 'at' => time() - $given['missed']];
+	}
 	ini_set('error_log', $given['dir'] . DIRECTORY_SEPARATOR . 'php.log');
 	$answer = [];
 	// registered during the shutdown, so it runs after every shutdown function the plugin registers
@@ -333,7 +371,195 @@ if($given['mode'] === 'lost-later')
 			$filtered = $callback('kept', ['Version' => '1.0.0'], 'ovos-codesafe/ovos-codesafe.php');
 		}
 	}
-	$answer = ['booted' => Plugin::instance() !== null, 'filtered' => $filtered, 'unguarded' => array_values(array_unique($GLOBALS['wp']['unguarded']))];
+	// the missing class's notice on the next admin page of the request, for a user who may switch plugins off
+	require __DIR__ . DIRECTORY_SEPARATOR . 'escape.file.php';
+	$GLOBALS['wp']['current_caps'] = ['activate_plugins'];
+	$notice = '';
+	foreach($GLOBALS['wp']['handed'] as [$hook, $callback])
+	{
+		if($hook === 'admin_notices' && $callback === [Plugin::class, 'lostNotice'])
+		{
+			ob_start();
+			$callback();
+			$notice .= (string)ob_get_clean();
+		}
+	}
+	$answer = ['booted' => Plugin::instance() !== null, 'filtered' => $filtered, 'unguarded' => array_values(array_unique($GLOBALS['wp']['unguarded'])),
+		'notice' => $notice];
+	
+	return;
+}
+
+if($given['mode'] === 'mixed-boot')
+{
+	$copy = $given['dir'] . DIRECTORY_SEPARATOR . 'plugin';
+	foreach($given['files'] as $file)
+	{
+		$from = (in_array($file, $given['newer'], true) ? dirname($src) : $given['older']) . DIRECTORY_SEPARATOR . $file;
+		$to = $copy . DIRECTORY_SEPARATOR . $file;
+		// a file the release before lacks is not there until its turn
+		if(is_file($from))
+		{
+			is_dir(dirname($to)) || mkdir(dirname($to), 0700, true);
+			copy($from, $to);
+		}
+	}
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress-extra.file.php';
+	define('ABSPATH', $given['dir'] . DIRECTORY_SEPARATOR);
+	$GLOBALS['wp']['admin'] = true;
+	// connected, so everything a connected site hooks registers; the inventory left out: it reads wp-admin's plugin functions
+	$GLOBALS['wp']['options']['ovos_codesafe'] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key', 'inventory' => false];
+	ini_set('error_log', $given['dir'] . DIRECTORY_SEPARATOR . 'php.log');
+	$answer = [];
+	// registered during the shutdown, so it runs after every shutdown function the plugin registers
+	register_shutdown_function(static function() use (&$answer, $given): void
+	{
+		register_shutdown_function(static function() use (&$answer, $given): void
+		{
+			$log = $given['dir'] . DIRECTORY_SEPARATOR . 'php.log';
+			echo json_encode($answer + ['finished' => false, 'booted' => false, 'log' => is_file($log) ? (string)file_get_contents($log) : '']);
+		});
+	});
+	require $copy . DIRECTORY_SEPARATOR . 'ovos-codesafe.php';
+	$answer = ['finished' => true, 'booted' => Plugin::instance() !== null];
+	
+	return;
+}
+
+if($given['mode'] === 'lost-notice')
+{
+	spl_autoload_register(static function(string $class) use ($src): void
+	{
+		$file = $src . str_replace('\\', DIRECTORY_SEPARATOR, substr($class, 14)) . '.php';
+		if(str_starts_with($class, 'Ovos\\Codesafe\\') && is_file($file))
+		{
+			require $file;
+		}
+	});
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	require __DIR__ . DIRECTORY_SEPARATOR . 'escape.file.php';
+	$log = $given['dir'] . DIRECTORY_SEPARATOR . 'php.log';
+	ini_set('error_log', $log);
+	$logged = new ReflectionProperty(Plugin::class, 'lost');
+	$answers = [];
+	foreach($given['requests'] as $request)
+	{
+		if(array_key_exists('record', $request))
+		{
+			$GLOBALS['wp']['options'][Plugin::OPTION_LOST] = $request['record'];
+		}
+		$GLOBALS['wp']['current_caps'] = $request['caps'] ?? ['activate_plugins'];
+		// a new request: nothing logged yet; two of its callbacks meet the class
+		$logged->setValue(null, false);
+		if(isset($request['class']))
+		{
+			Plugin::lost(new Error('Class "' . $request['class'] . '" not found'), $request['now']);
+			Plugin::lost(new Error('Class "' . $request['class'] . '" not found'), $request['now']);
+		}
+		ob_start();
+		Plugin::lostNotice();
+		$answers[] = [(string)ob_get_clean(), $GLOBALS['wp']['options'][Plugin::OPTION_LOST] ?? null];
+	}
+	echo json_encode(['answers' => $answers, 'lines' => substr_count(is_file($log) ? (string)file_get_contents($log) : '', 'its file went away under this request')]);
+	
+	return;
+}
+
+if($given['mode'] === 'upgrade-lost')
+{
+	// the classes from a copy, loaded only as they are asked for: none of them is in memory before the guard is built
+	$copy = $given['dir'] . DIRECTORY_SEPARATOR . 'src';
+	$copied = static function(string $from, string $to) use (&$copied): void
+	{
+		mkdir($to, 0700, true);
+		foreach(array_diff(scandir($from), ['.', '..']) as $name)
+		{
+			is_dir($from . DIRECTORY_SEPARATOR . $name) ? $copied($from . DIRECTORY_SEPARATOR . $name, $to . DIRECTORY_SEPARATOR . $name)
+				: copy($from . DIRECTORY_SEPARATOR . $name, $to . DIRECTORY_SEPARATOR . $name);
+		}
+	};
+	$copied(rtrim($src, '/\\'), $copy);
+	spl_autoload_register(static function(string $class) use ($copy): void
+	{
+		$file = $copy . DIRECTORY_SEPARATOR . str_replace('\\', DIRECTORY_SEPARATOR, substr($class, 14)) . '.php';
+		if(str_starts_with($class, 'Ovos\\Codesafe\\') && is_file($file))
+		{
+			require $file;
+		}
+	});
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	$content = str_replace('\\', '/', $given['dir']) . '/wp-content';
+	mkdir($content . '/upgrade/akismet-a1b2c3', 0700, true);
+	(new UpgradeDir('Apache/2.4.62'))->register();
+	// the update replaced the folder: the files of the classes the guard reads are gone
+	$lost = [$copy . DIRECTORY_SEPARATOR . 'Scan.php', $copy . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php'];
+	foreach($lost as $file)
+	{
+		unlink($file);
+	}
+	// WP_Filesystem_Direct's surface the guard uses
+	$GLOBALS['wp_filesystem'] = new class($content)
+	{
+		public function __construct(
+			protected string $content,
+		)
+		{
+		}
+		
+		public function wp_content_dir(): string
+		{
+			return $this->content . '/';
+		}
+		
+		public function is_dir(
+			string $path,
+		): bool
+		{
+			return is_dir($path);
+		}
+		
+		public function mkdir(
+			string $path,
+			mixed $chmod = false,
+		): bool
+		{
+			return @mkdir($path, 0700);
+		}
+		
+		public function exists(
+			string $path,
+		): bool
+		{
+			return file_exists($path);
+		}
+		
+		public function get_contents(
+			string $path,
+		): string|false
+		{
+			return @file_get_contents($path);
+		}
+		
+		public function put_contents(
+			string $path,
+			string $contents,
+			mixed $mode = false,
+		): bool
+		{
+			return @file_put_contents($path, $contents) !== false;
+		}
+	};
+	$handed = 'none';
+	foreach($GLOBALS['wp']['handed'] as [$hook, $callback])
+	{
+		if($hook === 'pre_unzip_file')
+		{
+			$handed = $callback(null, $content . '/upgrade/akismet-a1b2c3.zip', $content . '/upgrade/akismet-a1b2c3');
+		}
+	}
+	echo json_encode(['handed' => $handed, 'closed' => [is_file($content . '/upgrade/.htaccess'), is_file($content . '/upgrade-temp-backup/.htaccess')],
+		'gone' => [is_file($lost[0]), is_file($lost[1])]]);
 	
 	return;
 }
@@ -393,6 +619,51 @@ if($given['mode'] === 'older-record')
 		(new Adapter(new Config(), new Sender(new Config())))->kernel()->vouch($given['who']);
 	}
 	echo json_encode(['asked' => $asked, 'whole' => $whole]);
+	
+	return;
+}
+
+if($given['mode'] === 'pull-owed')
+{
+	if($given['released'] !== '')
+	{
+		require $given['released'] . DIRECTORY_SEPARATOR . 'Kernel.php';
+		require $given['released'] . DIRECTORY_SEPARATOR . 'Wordpress.php';
+	}
+	spl_autoload_register(static function(string $class) use ($src): void
+	{
+		$file = $src . str_replace('\\', '/', substr($class, 14)) . '.php';
+		if(str_starts_with($class, 'Ovos\\Codesafe\\') && is_file($file))
+		{
+			require $file;
+		}
+	});
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	require $src . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php';
+	define('CODESAFE_STORE_DIR', $given['store']);
+	$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => $given['key'], 'shield_detect' => true,
+		'shield_enforce' => true];
+	$GLOBALS['wp']['options'][Adapter::PULLED] = $given['pulled'];
+	$GLOBALS['wp']['kept_back'] = $given['kept_back'];
+	$GLOBALS['wp']['get_status'] = 200;
+	$GLOBALS['wp']['get_headers'] = [];
+	$GLOBALS['wp']['api'] = $given['payload'];
+	// a site that ran on: its record pulled a moment ago, by whichever kernel is loaded, nothing owed while it was
+	if($given['seeded'] ?? false)
+	{
+		$GLOBALS['wp']['options'][Adapter::PULLED] = Plugin::VERSION;
+		(new Adapter(new Config(), new Sender(new Config())))->tick();
+		$GLOBALS['wp']['options'][Adapter::PULLED] = $given['pulled'];
+		$GLOBALS['wp']['got'] = [];
+	}
+	$asked = [];
+	for($request = 0; $request < $given['requests']; $request++)
+	{
+		(new Adapter(new Config(), new Sender(new Config())))->tick();
+		$asked[] = count($GLOBALS['wp']['got']);
+	}
+	echo json_encode(['asked' => $asked, 'kinds' => array_map(static fn(array $got): string => (string)($got[1]['headers'][Kernel::HEADER_KINDS] ?? ''),
+		$GLOBALS['wp']['got']), 'pulled' => $GLOBALS['wp']['options'][Adapter::PULLED] ?? null]);
 	
 	return;
 }

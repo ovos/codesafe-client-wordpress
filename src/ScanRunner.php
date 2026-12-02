@@ -10,7 +10,9 @@ use function add_option;
 use function add_query_arg;
 use function admin_url;
 use function check_admin_referer;
+use function class_exists;
 use function current_user_can;
+use function defined;
 use function delete_option;
 use function esc_html__;
 use function fastcgi_finish_request;
@@ -59,6 +61,12 @@ class ScanRunner
 	public const ACTION = 'ovos_codesafe_scan';
 	
 	/**
+	 * The field the Continue form adds to ACTION's post: it only carries a
+	 * pass in progress on (round())
+	 */
+	public const FIELD_CONTINUE = 'ovos_codesafe_scan_continue';
+	
+	/**
 	 * {state: <the pass in progress or null>, last: {finished, sent, report},
 	 * resume: <where the last pass's bounded walks and content pages stopped>}
 	 */
@@ -98,12 +106,12 @@ class ScanRunner
 			// after the Sender, the Rollup and the Inventory: the walk is
 			// the least urgent thing a shutdown does, and it runs after the
 			// response is gone
-			register_shutdown_function(new Guard([$this, 'maybeContinue']));
+			register_shutdown_function(self::behindGuard([$this, 'maybeContinue']));
 		}
 		
 		if(is_admin())
 		{
-			add_action('admin_post_' . self::ACTION, new Guard([$this, 'handleManual']));
+			add_action('admin_post_' . self::ACTION, self::behindGuard([$this, 'handleManual']));
 		}
 	}
 	
@@ -210,8 +218,9 @@ class ScanRunner
 	}
 	
 	/**
-	 * admin-post: one round of the manual scan, then back to the settings
-	 * page with the outcome in the query (running | done | busy)
+	 * admin-post: one round of the manual scan (round()), then back to the
+	 * settings page with the outcome in the query (running | done | busy |
+	 * failed)
 	 */
 	public function handleManual(): void
 	{
@@ -220,30 +229,51 @@ class ScanRunner
 			wp_die(esc_html__('Insufficient permissions.', 'ovos-codesafe'));
 		}
 		
-		check_admin_referer(self::ACTION, Settings::NONCE);
+		// a Settings older than this file, met while an update copies the files, names no field of the plugin's own: the check then
+		// fails as for a form of another version, never on a constant that is not there
+		check_admin_referer(self::ACTION, defined(Settings::class . '::NONCE') ? Settings::NONCE : '');
 		
-		$outcome = 'busy';
-		
-		if($this->lock())
-		{
-			try
-			{
-				$outcome = $this->run('manual', $this->manualBudget());
-			}
-			catch(Throwable)
-			{
-				$outcome = 'failed';
-			}
-			finally
-			{
-				$this->unlock();
-			}
-		}
+		$outcome = $this->round(isset($_POST[self::FIELD_CONTINUE]));
 		
 		wp_safe_redirect(add_query_arg('ovos-codesafe-scan', $outcome,
 			admin_url('options-general.php?page=' . Settings::PAGE)));
 		
 		exit;
+	}
+	
+	/**
+	 * One round of the manual scan under the lock, `busy` where another
+	 * request holds it. A Continue ($continuing) only carries a pass in
+	 * progress on: one a background chunk finished in the moment before the
+	 * page sent itself is shown (`done`, '' where none ever finished), never
+	 * started again; Scan now starts one
+	 */
+	protected function round(
+		bool $continuing,
+	): string
+	{
+		if($this->lock() === false)
+		{
+			return 'busy';
+		}
+		
+		try
+		{
+			if($continuing && $this->state() === null)
+			{
+				return $this->last() === null ? '' : 'done';
+			}
+			
+			return $this->run('manual', $this->manualBudget());
+		}
+		catch(Throwable)
+		{
+			return 'failed';
+		}
+		finally
+		{
+			$this->unlock();
+		}
 	}
 	
 	/**
@@ -355,6 +385,8 @@ class ScanRunner
 		
 		$response = wp_remote_post($config->url() . '/api/v1/ingest/files', [
 			'timeout' => 5,
+			// never followed: a redirect would carry the key on to wherever it points, and a 3xx is a send that failed
+			'redirection' => 0,
 			'headers' => [
 				'Content-Type' => 'application/json',
 				'X-Codesafe-Key' => $config->apiKey(),
@@ -420,5 +452,18 @@ class ScanRunner
 	protected function unlock(): void
 	{
 		delete_option(self::LOCK);
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

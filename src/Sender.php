@@ -17,6 +17,7 @@ use function array_map;
 use function array_replace;
 use function array_slice;
 use function array_values;
+use function class_exists;
 use function constant;
 use function count;
 use function curl_exec;
@@ -413,7 +414,7 @@ class Sender
 		}
 		try
 		{
-			register_shutdown_function(new Guard([$this, 'handleShutdown']));
+			register_shutdown_function(self::behindGuard([$this, 'handleShutdown']));
 		}
 		catch(Throwable)
 		{
@@ -708,6 +709,8 @@ class Sender
 			$payload = $this->decorate($this->securityPayload($kind, $message, $extra, self::withoutRequest(), null), $this->buildContext());
 			$response = wp_remote_post($url . '/api/v1/ingest', [
 				'timeout' => 5,
+				// never followed: a redirect would carry the key on to wherever it points, and a 3xx is a send that failed
+				'redirection' => 0,
 				'headers' => [
 					'Content-Type' => 'application/json',
 					'X-Codesafe-Key' => $key,
@@ -1346,6 +1349,8 @@ class Sender
 		
 		$response = wp_remote_post($this->config->url() . '/api/v1/ingest', [
 			'timeout' => 5,
+			// never followed: a redirect would carry the key on to wherever it points, and a 3xx is a send that failed
+			'redirection' => 0,
 			'headers' => [
 				'Content-Type' => 'application/json',
 				'X-Codesafe-Key' => $this->config->apiKey(),
@@ -1989,6 +1994,8 @@ class Sender
 		
 		$response = wp_remote_post($this->config->url() . '/api/v1/ingest/release', [
 			'timeout' => 5,
+			// never followed: a redirect would carry the key on to wherever it points, and a 3xx is a send that failed
+			'redirection' => 0,
 			'headers' => [
 				'Content-Type' => 'application/json',
 				'X-Codesafe-Key' => $this->config->apiKey(),
@@ -2049,6 +2056,8 @@ class Sender
 		
 		$response = wp_remote_post($this->config->url() . '/api/v1/ingest/hello', [
 			'timeout' => 5,
+			// never followed: a redirect would carry the key on to wherever it points, and a 3xx is a send that failed
+			'redirection' => 0,
 			'headers' => [
 				'Content-Type' => 'application/json',
 				'X-Codesafe-Key' => $this->config->apiKey(),
@@ -2308,6 +2317,8 @@ class Sender
 		
 		$response = wp_remote_post($endpoint, [
 			'timeout' => 1,
+			// never followed: a redirect would carry the key on to wherever it points, and a 3xx is a send that failed, as curl above follows none
+			'redirection' => 0,
 			'headers' => [
 				'Content-Type' => 'application/json',
 				'X-Codesafe-Key' => $this->config->apiKey(),
@@ -2345,5 +2356,18 @@ class Sender
 		{
 			// silence is the contract
 		}
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

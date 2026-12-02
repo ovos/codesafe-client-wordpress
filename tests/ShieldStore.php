@@ -1764,6 +1764,75 @@ class ShieldStore extends Test
 	}
 	
 	/**
+	 * RULE: a refusal before WordPress brings the pool's copy up to the file
+	 * only for a browser session the record vouches for, the one case it
+	 * can have kept an offer: a flood of refusals that carry a login cookie
+	 * nobody vouched for takes the record's lock not once — the lock a
+	 * pull's write, a vouch and a press wait for — nor does one without a
+	 * cookie, and the copy stays behind; the vouched session's refusal
+	 * brings it up. A copy at the file's own revision is never replaced.
+	 * Falsify: catch up after every deferred refusal, or after any with a
+	 * login cookie — each of the flood takes the lock; or replace a copy as
+	 * current as the file.
+	 */
+	public function aLoginCookieNobodyVouchedForTakesNoLock(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu is not enabled for this SAPI (apc.enable_cli).');
+		}
+		$root = $this->site();
+		$file = $this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME;
+		$prefix = 'tests:shield-store-vouched:' . uniqid() . ':';
+		$machine = ['id' => 71, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anyone',
+			'trial' => ['at' => 1789990000, 'can' => 'edit_posts'], 'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_trial']]];
+		$payload = ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'harness', 'rules' => [$machine]];
+		$server = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/?action=fx_trial', 'HTTP_USER_AGENT' => 'Mozilla/5.0', 'REMOTE_ADDR' => '203.0.113.9',
+			'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate', 'HTTP_SEC_FETCH_DEST' => 'document'];
+		$vouched = ['wordpress_logged_in_' . md5('x') => 'editor|1999999999|token|hmac'];
+		// anyone can send a cookie by that name
+		$junk = ['wordpress_logged_in_' . md5('x') => 'x'];
+		$kernel = new Kernel('https://codesafe.invalid', self::KEY, new Store($file, $prefix), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''], null,
+			platforms: BasePrepend::platforms(), sealKey: Kernel::sealKey(self::KEY));
+		$memory = new Store('', $prefix);
+		// hold() opens the lock's file, and nothing else a refusal that keeps no offer does
+		$lock = $file . '.lock';
+		$takes = 0;
+		$refused = [];
+		try
+		{
+			(new Store($file, $prefix))->write(Ruleset::fromPayload($payload, time(), platforms: BasePrepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
+			$kernel->vouch((string)BasePrepend::whoOf($vouched, $server, Kernel::sealKey(self::KEY)));
+			BasePrepend::writeConsent($this->dir, ['prefix' => $prefix, 'root' => $root, 'content' => $root . '/wp-content'] + self::ENFORCE);
+			// the copy behind the file, as a write onto the file alone leaves it: another session vouched for there
+			(new Kernel('', '', new Store($file, '', false), static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''], null, platforms: BasePrepend::platforms(),
+				sealKey: Kernel::sealKey(self::KEY)))->vouch((string)BasePrepend::whoOf(['wordpress_logged_in_' . md5('x') => 'author|1999999999|other|hmac'], $server,
+				Kernel::sealKey(self::KEY)));
+			foreach([$junk, $junk, $junk, $junk, []] as $cookies)
+			{
+				@unlink($lock);
+				$refused[] = (BasePrepend::judge($this->dir, $server, [], $cookies)['verdict'] ?? null)?->isBlock();
+				$takes += is_file($lock) ? 1 : 0;
+			}
+			$behind = Ruleset::revisionOf((array)$memory->read());
+			$offered = (BasePrepend::judge($this->dir, $server, [], $vouched)['verdict'] ?? null)?->isBlock();
+			$caught = [Ruleset::revisionOf((array)$memory->read()), Ruleset::revisionOf((array)(new Store($file, '', false))->read())];
+			$listed = array_column($memory->read()['offers'] ?? [], 'rule');
+			// a copy as current as the file, which the file would not change
+			$memory->write(['kept' => 'copy'] + (array)$memory->read(), false);
+			$same = (new ReflectionMethod(BasePrepend::class, 'caughtUp'))->invoke(null, new Store($file, $prefix), Kernel::sealKey(self::KEY));
+			$kept = $memory->read()['kept'] ?? null;
+		}
+		finally
+		{
+			apcu_delete(new APCUIterator('~^' . preg_quote($prefix, '~') . '~'));
+		}
+		
+		return $refused === [true, true, true, true, true] && $takes === 0 && $behind === 1 && $offered === true && $caught === [3, 3]
+			&& $listed === [71] && $same === false && $kept === 'copy';
+	}
+	
+	/**
 	 * tests/files/store-race.file.php, one CLI process for each of $roles
 	 * (its role and settings), all started before the barrier file is made:
 	 * what each saw, in their order

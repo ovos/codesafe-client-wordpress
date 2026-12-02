@@ -19,6 +19,7 @@ use function array_fill;
 use function array_intersect_key;
 use function base_convert;
 use function bin2hex;
+use function class_exists;
 use function curl_exec;
 use function curl_getinfo;
 use function curl_init;
@@ -262,7 +263,7 @@ class Rollup
 	 */
 	public function register(): void
 	{
-		register_shutdown_function(new Guard([$this, 'observe']));
+		register_shutdown_function(self::behindGuard([$this, 'observe']));
 	}
 	
 	/**
@@ -1268,5 +1269,18 @@ class Rollup
 		}
 		
 		return $this->heard($status, is_string($body) ? $body : '');
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

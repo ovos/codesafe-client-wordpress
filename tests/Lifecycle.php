@@ -299,6 +299,8 @@ class Lifecycle extends Test
 			'ovos_codesafe_nonce', 'ovos_codesafe_shield_nonce',
 			// the REST error a refused handler answers with
 			'ovos_codesafe_shield',
+			// the field the scan's Continue posts
+			'ovos_codesafe_scan_continue',
 			// the update errors that keep the plugin's folder: a package without the main file, a refused move
 			'ovos_codesafe_package', 'ovos_codesafe_folder'];
 		$known = array_merge(BaseLifecycle::OPTIONS, BaseLifecycle::TRANSIENTS, $storesNothing);

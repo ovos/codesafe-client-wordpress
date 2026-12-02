@@ -243,16 +243,23 @@ down; on a server without curl WordPress' own HTTP API sends it with a
 one-second timeout; its socket transport may still wait up to ten seconds to
 connect, once per pause, which a visitor waits for only where PHP cannot hand
 the response out first (neither PHP-FPM nor LiteSpeed). Neither follows a
-redirect: the key goes to codesafe's URL alone. An
+redirect, nor does any other send of the plugin that carries the key (the
+hello, the test error, the release, the error batches without curl, CONNECT,
+the scan report, the Shield's pull): the key goes to codesafe's URL alone,
+and a 3xx counts as not answered. An
 unchanged report is acknowledged by codesafe as a duplicate and costs one
 timestamp update.
 
 A report codesafe did not answer — nothing came back, a 5xx, a 429, a
 redirect — is not lost: the change stays marked and the heartbeat is not
 stamped, and the first request after a pause sends it again: 1, 5 and 15
-minutes, then every hour until codesafe answers. One request of the site
-tries at a time, and the try is noted before the report is gathered, so a
-request that dies sending still leaves its pause. The settings page's
+minutes, then every hour until codesafe answers. The try is noted before
+the report is gathered, so the requests after it wait its pause and a
+request that dies sending still leaves it; two requests that read the note
+in the same moment both send, and codesafe takes the second, the same list,
+as that day's heartbeat. The look at the plugin and theme folders writes
+its own two fields onto the note as stored when it writes, so a send
+another request settled meanwhile stays settled. The settings page's
 *Software inventory* line says when codesafe last answered the list, or since
 when it has not, how many tries in a row, what the last one met (codesafe's
 status, or the transport's own words — on a server without curl whose
@@ -441,7 +448,12 @@ asks for, such as the trials and the sign-in forms' fields, and a write of this
 version (a vouch) may have saved it with every field since; a minute after each
 failure, as any pull — and caches
 the ruleset in APCu and in a file under `wp-content/ovos-codesafe/` behind a
-deny `.htaccess` — the file alone on a host without APCu. The file's name is
+deny `.htaccess` — the file alone on a host without APCu. Only a kernel that
+names this version's kinds forces that pull: a request that began before the
+update, the older kernel loaded, forces nothing, and the next one does. The
+note is kept in APCu too, where the store has it; where neither the option nor
+APCu holds it, the pull is forced once a minute at most, the wait after a
+failed one. The file's name is
 drawn at random and every other file in the directory begins with a PHP
 `exit`, so a server that ignores `.htaccess` (nginx, IIS) serves nothing from
 it; the settings page warns there, and the `CODESAFE_STORE_DIR` constant moves
@@ -576,7 +588,9 @@ running before WordPress, a refusal on a site other than the main one is
 therefore never offered: the settings page's coverage row says so. The layers
 before the plugin write the offer to the record file, then, under the record's
 lock, to its copy in memory (APCu) where that copy is older, so the list and
-the next pull keep it even where the file is damaged after.
+the next pull keep it even where the file is damaged after. Only a refusal
+whose login cookie the record vouches for can have kept an offer: any other
+takes no lock.
 
 **Who answers.** Only a user who could switch the plugin off anyway:
 `activate_plugins` on a single site; on a network `manage_network_plugins`,
@@ -600,7 +614,8 @@ row each, first whose it is — "From your browser", or "Refused for" and the
 user's login, display name (as WordPress's own screens show it: the entities
 WordPress stored read once — "Tom & Jerry", stored as `Tom &amp; Jerry`; its
 direction controls — overrides, isolates, marks, as characters or entities —
-left out; an entity the reading leaves, such as a typed `&amp;rlm;`, shown as
+left out, of a name made valid UTF-8 first: a broken byte reads as U+FFFD, so
+bytes around a control never close up into another; an entity the reading leaves, such as a typed `&amp;rlm;`, shown as
 written; its first 120 characters) and roles, or "a signed-in session WordPress no longer
 knows" —, the time in the site's time zone, the rule's number, its CVE and its
 finding, on a network the site; then what the browser sent, labelled and quoted
@@ -674,7 +689,9 @@ offer, and the rule keeps refusing. The browser goes back to the admin page it
 came from (a page of this site on its own host and port; the dashboard
 otherwise), which says once, to that user alone, what happened in plain words:
 stopped, dismissed, no longer offered (answered already, past its hour, or
-decided again by codesafe), nothing changed until a person presses the button,
+decided again by codesafe), nothing changed until a person presses the button
+or until the press comes from a page of this site in the session the login
+cookie signed in (both name codesafe as the other way to stop the block),
 or nothing changed and why: the row's own reason, the rule's capability the
 user does not hold, the Shield answering no refusal here now, or who may
 answer. The outcome waits a minute in a transient of that user,
@@ -1146,7 +1163,10 @@ WordPress has not yet, through WordPress's own filesystem. WordPress's weekly
 cleanup empties `upgrade-temp-backup/`, the two files with it; the next update
 writes them again before it parks anything. A file by either name the plugin
 did not write is left as it is (WordPress 7.1.4 and later keep an `index.php`
-of their own in `upgrade/`). It skips only a server known to ignore
+of their own in `upgrade/`). What it reads from the plugin's other
+classes it reads as the plugin starts, so an update of the plugin itself that
+replaces its folder leaves the directories closed for the later packages of
+the run. It skips only a server known to ignore
 `.htaccess` — nginx, IIS, Caddy — and writes on an unnamed one (WP-CLI),
 where the file is inert if ignored; on those three the layer's guard, or a
 rule in the server's own configuration, is what closes the directories.
@@ -1458,7 +1478,10 @@ for its month (see above).
 
 **Scan now** — the button under Settings → ovos codesafe → Integrity scan. Each
 round spends up to fifteen seconds (always five short of `max_execution_time`)
-and the page re-submits itself until the pass is complete; the results table
+and the page re-submits itself until the pass is complete, its Continue
+carrying that pass on only: where background work finished it in the moment
+before the page sent itself, the finished pass is shown and none starts
+again; the results table
 stays on that page, codesafe or not. **Background** — the *Integrity scan*
 switch, on by default (or `CODESAFE_SCAN`): half a second per request after the response
 went out, one pass per interval (`CODESAFE_SCAN_INTERVAL`, `1` or `7`
@@ -1599,7 +1622,7 @@ The plugin keeps its waits in the options table, in transients and, for the
 rollups, in APCu: the security-event and not-found budgets' windows, the
 integrity scan's lock, its last pass and the database checks' day of waiting,
 the executed-file watch's lock and its retries, the hello's and the
-inventory's next send, the inventory's send lock and its last look at the
+inventory's next send and its last look at the
 plugin and theme folders, the rollups' flush mark, the cached checksum lists and
 release answer. Its own code writes each one as the time it acted, or as a
 retry a known span after that. A time further ahead was written past the
@@ -1700,7 +1723,7 @@ and install like any directory plugin, straight from the release zip.
 - The check is fire-and-forget: an offline host, a rate-limited GitHub API or a missing asset just means "no update visible right now", never an error on your dashboard.
 - A successful answer is cached for twelve hours. **Check again** on the updates screen bypasses core's own cache; to also drop the plugin's, `wp transient delete ovos_codesafe_latest_release`.
 - **Updates keep the plugin's folder.** The release zip unpacks into `ovos-codesafe/`; on a site where the plugin sits in another folder (a GitHub source zip, a clone, a renamed folder), the update is moved to that folder's name before WordPress installs it, so the plugin stays active and its auto-update toggle is kept — on the update screen, the Plugins list, bulk updates and auto-updates. A package without `ovos-codesafe.php`, or a move the filesystem refuses, installs nothing. The update offer names that folder as its slug, which is where the auto-updater looks for the version to restore when an update breaks the site.
-- **A request an update catches finishes.** A request that began on the old files and cannot load a class of the plugin any more — an update that deletes the old folder before it moves the new one in — finishes without the plugin's later work (the scan, the settings page), what the plugin registered before staying, and PHP's log says so; a hook or a shutdown function the plugin registered that meets such a class later in the request ends alone, a filter handing on the value it was given, with one line in PHP's log for the request. Any other error is not hidden. The update's download filter is the one callback left unguarded: it must fail rather than let WordPress fetch a package unverified.
+- **A request an update catches finishes.** A request that began on the old files and cannot load a class of the plugin any more — an update that deletes the old folder before it moves the new one in — finishes without the plugin's later work (the scan, the settings page), what the plugin registered before staying, and PHP's log says so; a hook or a shutdown function the plugin registered that meets such a class later in the request ends alone, a filter handing on the value it was given, with one line in PHP's log for the request. Any other error is not hidden. The update's download filter is the one callback left unguarded: it must fail rather than let WordPress fetch a package unverified, and so is the notice of a missing class, which loads no class of the plugin but the one it names. An update that copies the new files in one by one (FTP, in either order) ends no request either: a file of this version that the version before loads registers its hooks as that version did until the class that guards them has arrived. A class missed again five minutes or more after it was first missed is no update in progress: the admin pages name it to a user who may switch plugins off and say to install the plugin again, until the class loads.
 - **No update through a link.** While the plugin's folder is a link (a symlink, or a Windows junction) to a folder outside the plugins directory, no update is offered: WordPress moves the folder aside and deletes it after the update, and through the link that empties the folder it points at. Update such a copy where it lives, with git or by hand.
 
 **Every release is signed, and while the plugin is active it verifies the signature before WordPress installs a byte**. The release workflow signs the zip — Ed25519, over the whole file — with a key that lives in a GitHub environment admitting release tags only, and publishes the signature beside the zip (`ovos-codesafe.zip.sig`). On update the plugin downloads both, verifies with `sodium_crypto_sign_verify_detached()` (WordPress bundles it for its own update signing, so it exists on every install) and hands WordPress the verified file. A package that does not verify is refused with a message on the update screen and nothing is installed; a release without a signature is not offered at all. There is no degraded mode. The public key is in the source (`Updater::PUBLIC_KEY`, `0d91f295…919c04`) and in [`RELEASE.md`](RELEASE.md).

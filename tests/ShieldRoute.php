@@ -5,6 +5,7 @@ namespace Tests;
 
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Guard;
+use Ovos\Codesafe\Lifecycle;
 use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
@@ -18,20 +19,29 @@ use Ovos\Codesafe\Shield\Wordpress;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
+use ReflectionMethod;
 use ReflectionProperty;
 use Error;
 use RuntimeException;
+use stdClass;
 use Throwable;
 use WP_Error;
 use WP_REST_Request;
 use WP_REST_Response;
 use WP_REST_Server;
 
+use function apcu_delete;
+use function apcu_enabled;
 use function array_column;
 use function array_diff;
+use function array_filter;
 use function array_intersect_key;
 use function array_key_exists;
 use function array_map;
+use function array_reverse;
+use function array_slice;
+use function array_unique;
+use function array_values;
 use function basename;
 use function constant;
 use function count;
@@ -41,8 +51,10 @@ use function explode;
 use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function function_exists;
 use function fwrite;
 use function filesize;
+use function get_site_option;
 use function getenv;
 use function glob;
 use function hash;
@@ -60,6 +72,7 @@ use function ksort;
 use function md5;
 use function mkdir;
 use function parse_url;
+use function preg_match_all;
 use function proc_close;
 use function proc_open;
 use function realpath;
@@ -67,6 +80,7 @@ use function rename;
 use function rest_send_allow_header;
 use function rmdir;
 use function scandir;
+use function sort;
 use function str_contains;
 use function str_ends_with;
 use function str_replace;
@@ -2068,6 +2082,107 @@ class ShieldRoute extends Test
 	}
 	
 	/**
+	 * RULE: a pull is forced only through a kernel that names this
+	 * version's kinds: a request that began on 1.0.3's files, its kernel
+	 * loaded before an update put this version's adapter in place, with the
+	 * record that kernel pulled a moment ago, forces nothing through it and
+	 * notes nothing — codesafe would answer 1.0.3's kinds, no `trial`, with
+	 * a 304 — so the next request, on this version's kernel, forces the
+	 * pull with `trial` and notes it. Where the write of that note is
+	 * refused, the requests after it wait the kernel's retry: one pull for
+	 * three requests. Falsify: force it through whatever kernel is loaded —
+	 * the 304 is noted, and the record without trials stays until the
+	 * interval; or note nothing beside the refused write — every request
+	 * pulls.
+	 */
+	public function aPullIsNotedOnlyForTheKernelThatNamesThisVersionsKinds(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-pull-owed-' . uniqid();
+		mkdir($dir . DIRECTORY_SEPARATOR . 'v1.0.3', 0700, true);
+		$key = 'stage-key';
+		$payload = ['contract' => Ruleset::CONTRACT, 'dialect' => Ruleset::DIALECT, 'project' => 'stage', 'rules' => [['id' => 62, 'kind' => 'vpatch', 'origin' => 'finding',
+			'finding' => '', 'cve' => '', 'mode' => 'block', 'expires_at' => null, 'who' => 'anyone', 'conditions' => [['target' => 'query:action', 'test' => 'equals',
+			'value' => 'fx_trial']], 'trial' => ['at' => 1789990000, 'can' => 'edit_posts']]]];
+		$binary = $this->cgiBinary();
+		$results = [];
+		try
+		{
+			foreach(['Kernel', 'Wordpress'] as $name)
+			{
+				rename($this->released('v1.0.3', 'src/Shield/' . $name . '.php', $dir), $dir . DIRECTORY_SEPARATOR . 'v1.0.3' . DIRECTORY_SEPARATOR . $name . '.php');
+			}
+			foreach(['swap', 'kept'] as $case)
+			{
+				$store = $dir . DIRECTORY_SEPARATOR . 'store-' . $case;
+				mkdir($store, 0700, true);
+				Prepend::writeConsent($store, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => '', 'content' => '', 'plugins' => '',
+					'uploads' => [], 'uploads_guard' => true, 'entries' => false, 'proxy_header' => '', 'proxies' => [], 'rest_prefix' => 'wp-json',
+					'seal' => Kernel::sealKey($key), 'login_cookie' => '']);
+				$given = ['store' => $store, 'key' => $key, 'payload' => $payload, 'pulled' => '', 'kept_back' => [], 'requests' => 1];
+				if($case === 'swap')
+				{
+					$older = $this->stage('pull-owed', $binary, ['released' => $dir . DIRECTORY_SEPARATOR . 'v1.0.3', 'seeded' => true] + $given,
+						$dir . DIRECTORY_SEPARATOR . 'older');
+					$next = $this->stage('pull-owed', $binary, ['released' => '', 'pulled' => $older['pulled'] ?? null] + $given, $dir . DIRECTORY_SEPARATOR . 'next');
+					$results[$case] = [$older, $next];
+					continue;
+				}
+				$results[$case] = $this->stage('pull-owed', $binary, ['released' => '', 'kept_back' => [Adapter::PULLED], 'requests' => 3] + $given,
+					$dir . DIRECTORY_SEPARATOR . 'kept');
+			}
+		}
+		finally
+		{
+			self::clear($dir);
+		}
+		$named = static fn(mixed $kinds): array => array_map(static fn(string $line): bool => in_array('trial', explode(',', $line), true), (array)$kinds);
+		[$older, $next] = $results['swap'];
+		
+		return ($older['asked'] ?? null) === [0] && ($older['kinds'] ?? null) === [] && ($older['pulled'] ?? null) === ''
+			&& ($next['asked'] ?? null) === [1] && $named($next['kinds'] ?? null) === [true] && ($next['pulled'] ?? null) === Plugin::VERSION
+			&& ($results['kept']['asked'] ?? null) === [1, 1, 1] && ($results['kept']['pulled'] ?? null) === ''
+			&& Adapter::pullsOwnKinds() && Adapter::pullsOwnKinds(stdClass::class) === false;
+	}
+	
+	/**
+	 * RULE: where the store keeps its copy in APCu, a forced pull codesafe
+	 * answered is noted there beside the option: with the option's write
+	 * refused, the next request forces no pull, and an APCu that forgot it
+	 * costs one more. Falsify: note it in the option alone — every request
+	 * on such a site forces a pull.
+	 */
+	public function anAnsweredForcedPullIsKeptInApcuBesideARefusedOption(): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			throw new SkipException('APCu is not enabled for this SAPI (apc.enable_cli).');
+		}
+		$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key', 'shield_detect' => true,
+			'shield_enforce' => true];
+		$GLOBALS['wp']['kept_back'] = [Adapter::PULLED];
+		$request = static fn(): Adapter => new Adapter(new Config(), new Sender(new Config()));
+		$owed = static fn(Adapter $adapter): bool => (new ReflectionMethod($adapter, 'pullOwed'))->invoke($adapter);
+		$adapter = $request();
+		$key = $adapter->prefix() . ':' . Adapter::PULLED;
+		try
+		{
+			apcu_delete($key);
+			$before = $owed($adapter);
+			(new ReflectionMethod($adapter, 'notePulled'))->invoke($adapter, Kernel::PULL_UNCHANGED);
+			$after = $owed($request());
+			$noted = get_site_option(Adapter::PULLED, '');
+			apcu_delete($key);
+			$forgotten = $owed($request());
+		}
+		finally
+		{
+			apcu_delete($key);
+		}
+		
+		return $adapter->kernel()->store()->hasApcu() && $before === true && $after === false && $noted === '' && $forgotten === true;
+	}
+	
+	/**
 	 * RULE: a request that began on the plugin's old files and finds a class
 	 * of it gone — an update deleted the old folder before moving the new
 	 * one in — still finishes: what the plugin registered before the class
@@ -2099,7 +2214,9 @@ class ShieldRoute extends Test
 	 * value it was given, the hello's shutdown function returns, and PHP's
 	 * log holds one line for the request; every callback the plugin handed
 	 * WordPress at its start is guarded so, but the update's download
-	 * filter. Falsify: guard the start alone — the hello's shutdown function
+	 * filter and the notice of a class missed again, which loads none; a
+	 * class missed the first time is told by no notice. Falsify: guard the
+	 * start alone — the hello's shutdown function
 	 * ends the request in a fatal error; let a guarded filter return nothing
 	 * — the update check loses the answer it was handed; log every callback
 	 * that meets it — one line per hook; or guard the download filter.
@@ -2111,7 +2228,137 @@ class ShieldRoute extends Test
 		
 		return ($answer['finished'] ?? false) === true && $answer['booted'] === true && $answer['filtered'] === 'kept'
 			&& substr_count($log, 'ovos codesafe: Class "Ovos\Codesafe\Clock" not found: its file went away under this request') === 1
-			&& str_contains($log, 'Fatal') === false && $answer['unguarded'] === ['upgrader_pre_download'];
+			&& str_contains($log, 'Fatal') === false && $answer['unguarded'] === ['admin_notices', 'network_admin_notices', 'upgrader_pre_download']
+			&& $answer['notice'] === '';
+	}
+	
+	/**
+	 * RULE: a class of the plugin missed on requests LOST_AGAIN or more
+	 * apart is no update in progress: the admin pages tell a user who may
+	 * switch plugins off its name and to install the plugin again, for as
+	 * long as it is missing; each request still logs one line, however many
+	 * of its callbacks meet it. Missed once, or again within the minutes an
+	 * update takes, nothing is told; a miss a day old that never repeated
+	 * starts over, as does one kept ahead of the clock or of another class;
+	 * a class found again is forgotten; a user who may not switch plugins
+	 * off reads nothing; a stored name that is no class of the plugin is
+	 * never shown; uninstall removes the record. The whole plugin, booted as
+	 * an admin page after Clock was first missed ten minutes before, says
+	 * it on that page. Falsify: tell the first miss — every update shows it
+	 * for a moment; never tell — a folder missing a file stays unsaid; or
+	 * keep the record once the class is back — the notice outlives the
+	 * reinstall.
+	 */
+	public function aClassMissedMinutesApartIsToldToInstallThePluginAgain(): bool
+	{
+		$t = 1_800_000_000;
+		$gone = 'Ovos\Codesafe\Gone';
+		$first = ['class' => $gone, 'at' => $t];
+		$again = $first + ['again' => $t + Plugin::LOST_AGAIN];
+		$answer = $this->stage('lost-notice', given: ['requests' => [
+			['class' => $gone, 'now' => $t],
+			['class' => $gone, 'now' => $t + Plugin::LOST_AGAIN - 1],
+			['class' => $gone, 'now' => $t + Plugin::LOST_AGAIN],
+			['class' => $gone, 'now' => $t + 3 * Plugin::LOST_FORGET],
+			['caps' => ['edit_posts']],
+			['record' => $first, 'class' => $gone, 'now' => $t + Plugin::LOST_FORGET],
+			['record' => ['class' => $gone, 'at' => $t + 1000], 'class' => $gone, 'now' => $t],
+			['record' => $again, 'class' => 'Ovos\Codesafe\Other', 'now' => $t + 500],
+			// the file is back: the class loads
+			['record' => ['class' => 'Ovos\Codesafe\Clock', 'at' => $t, 'again' => $t + 400]],
+			['record' => ['class' => 'Ovos\Codesafe\<b>Gone</b>', 'at' => $t, 'again' => $t + 400]],
+		]]);
+		$notice = '<div class="notice notice-error"><p>ovos codesafe is missing the file of Ovos\Codesafe\Gone, on requests minutes apart: no update is '
+			. 'replacing it. Install the plugin again; until then what needs that file does not run.</p></div>';
+		$booted = $this->stage('lost-later', $this->cgiBinary(), ['missed' => 600]);
+		
+		return $answer === ['answers' => [
+				['', $first],
+				['', $first],
+				[$notice, $again],
+				[$notice, $again],
+				['', $again],
+				['', ['class' => $gone, 'at' => $t + Plugin::LOST_FORGET]],
+				['', $first],
+				['', ['class' => 'Ovos\Codesafe\Other', 'at' => $t + 500]],
+				['', null],
+				['', ['class' => 'Ovos\Codesafe\<b>Gone</b>', 'at' => $t, 'again' => $t + 400]],
+			], 'lines' => 7]
+			&& in_array(Plugin::OPTION_LOST, Lifecycle::OPTIONS, true)
+			&& str_contains((string)($booted['notice'] ?? ''), 'ovos codesafe is missing the file of Ovos\Codesafe\Clock, on requests minutes apart')
+			&& substr_count((string)($booted['log'] ?? ''), 'its file went away under this request') === 1;
+	}
+	
+	/**
+	 * RULE: the update working directories' guard reads what it needs from
+	 * other classes when the plugin starts: once an update replaced the
+	 * plugin's folder, a later package of the run still finds upgrade/ and
+	 * upgrade-temp-backup/ closed, the filter's value handed back. Falsify:
+	 * read Scan or Prepend when the package unzips — the class is gone, and
+	 * the directories stay open for the rest of the run.
+	 */
+	public function theUpgradeGuardClosesTheDirectoriesAfterItsClassesWent(): bool
+	{
+		$answer = $this->stage('upgrade-lost');
+		
+		return $answer === ['handed' => null, 'closed' => [true, true], 'gone' => [false, false]];
+	}
+	
+	/**
+	 * RULE: an update that copies the plugin's files one by one — in
+	 * alphabetical order, as an FTP client does, or the reverse — leaves no
+	 * moment at which a request ends in a fatal error: at every point of
+	 * either order, 1.0.3's files beside this tree's, Guard.php missing
+	 * until its turn, the plugin boots as a connected site's admin page and
+	 * its shutdown runs. No file builds a Guard but through its class's
+	 * behindGuard(), which hands the callback on bare while Guard's file is
+	 * missing. Falsify: build a Guard directly in a registering file —
+	 * 1.0.3's Plugin, booting this tree's Connect before Guard.php arrived,
+	 * ends the request in "Class Guard not found", and the scan names it.
+	 */
+	public function anUpdateCopyingFileByFileEndsNoRequest(): bool
+	{
+		$older = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-route-mixed-' . uniqid();
+		$failed = [];
+		try
+		{
+			$released = $this->releasedTree('v1.0.3', ['src', 'ovos-codesafe.php'], $older);
+			$tree = ['ovos-codesafe.php'];
+			$built = [];
+			foreach(self::sources(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src') as $path)
+			{
+				$tree[] = 'src/' . $path;
+				$code = (string)file_get_contents(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . $path);
+				// a Guard built anywhere but in the one line of behindGuard()
+				$direct = preg_match_all('~new\s+\\\\?(?:Ovos\\\\Codesafe\\\\)?Guard\s*\(~', $code)
+					- substr_count($code, 'return class_exists(Guard::class) ? new Guard($callback) : $callback;');
+				if($direct !== 0 && $path !== 'Guard.php')
+				{
+					$built[] = $path;
+				}
+			}
+			$files = array_values(array_unique([...$released, ...$tree]));
+			sort($files);
+			foreach(['forward' => $files, 'reverse' => array_reverse($files)] as $order => $copied)
+			{
+				for($done = 0; $done <= count($copied); $done++)
+				{
+					$answer = $this->stage('mixed-boot', PHP_BINARY, ['older' => $older, 'files' => $files, 'newer' => array_slice($copied, 0, $done)]);
+					$log = (string)($answer['log'] ?? '');
+					if(($answer['finished'] ?? false) !== true || ($answer['booted'] ?? false) !== true || str_contains($log, 'Fatal'))
+					{
+						$failed[] = $order . ' after ' . ($copied[$done - 1] ?? 'none') . ': ' . $log;
+					}
+				}
+			}
+		}
+		finally
+		{
+			self::clear($older);
+		}
+		
+		return $failed === [] && $built === [] && in_array('src/Guard.php', $released, true) === false && in_array('src/Guard.php', $tree, true)
+			&& in_array('src/Connect.php', $released, true);
 	}
 	
 	/**
@@ -2169,13 +2416,15 @@ class ShieldRoute extends Test
 	/**
 	 * RULE: every add_action(), add_filter(), add_options_page() and
 	 * register_shutdown_function() in the plugin's code hands WordPress or
-	 * PHP its callback in a Guard, those it makes only later in a request
-	 * too (a REST request held, the early stage's fields synced at init, a
-	 * deactivation's end) — but the update's download filter, which must
-	 * fail rather than let WordPress fetch the package unverified, and the
-	 * early stage's own (Prepend), which runs before the plugin and keeps
-	 * each step in a try of its own. Falsify: hand one callback bare — a
-	 * class an update took away ends that request in a fatal error.
+	 * PHP its callback in a Guard, through its class's behindGuard(), those
+	 * it makes only later in a request too (a REST request held, the early
+	 * stage's fields synced at init, a deactivation's end) — but the
+	 * update's download filter, which must fail rather than let WordPress
+	 * fetch the package unverified, the missing-class notice, which must
+	 * show where the Guard's own file is the one gone, and the early stage's
+	 * own (Prepend), which runs before the plugin and keeps each step in a
+	 * try of its own. Falsify: hand one callback bare — a class an update
+	 * took away ends that request in a fatal error.
 	 */
 	public function everyCallbackThePluginHandsWordPressIsGuarded(): bool
 	{
@@ -2217,14 +2466,16 @@ class ShieldRoute extends Test
 					}
 				}
 				$calls++;
-				if(str_contains($text, 'new Guard(') === false)
+				if(str_contains($text, 'self::behindGuard(') === false)
 				{
 					$bare[] = basename($file) . ' ' . $text;
 				}
 			}
 		}
 		
-		return $calls > 60 && $bare === ["Updater.php ('upgrader_pre_download', [\$this, 'download'], 10, 4)"];
+		return $calls > 60 && $bare === ["Plugin.php ('admin_notices', [self::class, 'lostNotice'])",
+			"Plugin.php ('network_admin_notices', [self::class, 'lostNotice'])",
+			"Updater.php ('upgrader_pre_download', [\$this, 'download'], 10, 4)"];
 	}
 	
 	/** the kind of the token before $at that is no white space or comment: T_FUNCTION before a name declared; 0 for a character */
@@ -2557,6 +2808,82 @@ class ShieldRoute extends Test
 	 * it, written under $dir; the test is skipped where git or the tag is not
 	 * there (a shallow checkout)
 	 */
+	/**
+	 * The files below $paths at $tag, read from git into $dir at their own
+	 * paths; their paths, with forward slashes. The test is skipped without
+	 * git or the tag
+	 *
+	 * @param list<string> $paths
+	 * @return list<string>
+	 */
+	protected function releasedTree(
+		string $tag,
+		array $paths,
+		string $dir,
+	): array
+	{
+		$listed = '';
+		try
+		{
+			$process = proc_open(['git', '-C', dirname(__DIR__), 'ls-tree', '-r', '--name-only', $tag, '--', ...$paths], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+				$pipes);
+		}
+		catch(Throwable)
+		{
+			throw new SkipException('No git to list ' . $tag . ' with.');
+		}
+		if(is_resource($process))
+		{
+			$listed = (string)stream_get_contents($pipes[1]);
+			stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			proc_close($process);
+		}
+		$files = array_values(array_filter(explode("\n", str_replace("\r", '', $listed)), static fn(string $line): bool => $line !== ''));
+		if($files === [])
+		{
+			throw new SkipException('No ' . $tag . ' in this checkout.');
+		}
+		foreach($files as $file)
+		{
+			$to = $dir . DIRECTORY_SEPARATOR . $file;
+			if(is_dir(dirname($to)) === false)
+			{
+				mkdir(dirname($to), 0700, true);
+			}
+			rename($this->released($tag, $file, $dir), $to);
+		}
+		
+		return $files;
+	}
+	
+	/**
+	 * The PHP files below $dir, as paths relative to it with forward slashes
+	 *
+	 * @return list<string>
+	 */
+	protected static function sources(
+		string $dir,
+		string $prefix = '',
+	): array
+	{
+		$found = [];
+		foreach(array_diff(scandir($dir) ?: [], ['.', '..']) as $name)
+		{
+			if(is_dir($dir . DIRECTORY_SEPARATOR . $name))
+			{
+				$found = [...$found, ...self::sources($dir . DIRECTORY_SEPARATOR . $name, $prefix . $name . '/')];
+			}
+			elseif(str_ends_with($name, '.php'))
+			{
+				$found[] = $prefix . $name;
+			}
+		}
+		
+		return $found;
+	}
+	
 	protected function released(
 		string $tag,
 		string $file,

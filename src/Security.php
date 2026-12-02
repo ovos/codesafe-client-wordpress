@@ -8,6 +8,7 @@ use WP_User;
 
 use function add_action;
 use function add_filter;
+use function class_exists;
 use function current_user_can;
 use function delete_transient;
 use function get_option;
@@ -91,19 +92,19 @@ class Security
 	
 	public function register(): void
 	{
-		add_action('wp_login_failed', new Guard([$this, 'reportLoginFailed']), 10, 2);
-		add_action('wp_login', new Guard([$this, 'reportLoginAfterFailures']), 10, 2);
-		add_action('application_password_failed_authentication', new Guard([$this, 'reportAppPasswordFailed']));
-		add_action('check_admin_referer', new Guard([$this, 'reportNonceFailure']), 10, 2);
-		add_action('check_ajax_referer', new Guard([$this, 'reportNonceFailure']), 10, 2);
-		add_filter('rest_request_after_callbacks', new Guard([$this, 'inspectRestResponse']), 10, 3);
-		add_action('set_user_role', new Guard([$this, 'reportRoleChange']), 10, 3);
-		add_action('activated_plugin', new Guard([$this, 'reportPluginActivated']));
-		add_action('upgrader_process_complete', new Guard([$this, 'reportUpgrade']), 10, 2);
-		add_action('updated_option', new Guard([$this, 'reportOptionChange']));
+		add_action('wp_login_failed', self::behindGuard([$this, 'reportLoginFailed']), 10, 2);
+		add_action('wp_login', self::behindGuard([$this, 'reportLoginAfterFailures']), 10, 2);
+		add_action('application_password_failed_authentication', self::behindGuard([$this, 'reportAppPasswordFailed']));
+		add_action('check_admin_referer', self::behindGuard([$this, 'reportNonceFailure']), 10, 2);
+		add_action('check_ajax_referer', self::behindGuard([$this, 'reportNonceFailure']), 10, 2);
+		add_filter('rest_request_after_callbacks', self::behindGuard([$this, 'inspectRestResponse']), 10, 3);
+		add_action('set_user_role', self::behindGuard([$this, 'reportRoleChange']), 10, 3);
+		add_action('activated_plugin', self::behindGuard([$this, 'reportPluginActivated']));
+		add_action('upgrader_process_complete', self::behindGuard([$this, 'reportUpgrade']), 10, 2);
+		add_action('updated_option', self::behindGuard([$this, 'reportOptionChange']));
 		// priority 0: observe the save attempt before core's handler wp_dies
-		add_action('wp_ajax_edit-theme-plugin-file', new Guard([$this, 'reportFileEditorSave']), 0);
-		add_action('wp_create_application_password', new Guard([$this, 'reportApplicationPassword']), 10, 2);
+		add_action('wp_ajax_edit-theme-plugin-file', self::behindGuard([$this, 'reportFileEditorSave']), 0);
+		add_action('wp_create_application_password', self::behindGuard([$this, 'reportApplicationPassword']), 10, 2);
 	}
 	
 	/**
@@ -540,5 +541,18 @@ class Security
 	protected function clientIp(): string
 	{
 		return $this->sender->clientIp();
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

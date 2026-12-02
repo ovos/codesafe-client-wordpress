@@ -8,8 +8,8 @@ use Throwable;
 use WP_Automatic_Updater;
 
 use function __;
+use function _n;
 use function add_action;
-use function add_option;
 use function array_diff_key;
 use function array_filter;
 use function array_intersect_key;
@@ -71,6 +71,7 @@ use function time;
 use function trim;
 use function update_option;
 use function update_site_option;
+use function wp_cache_delete;
 use function wp_date;
 use function wp_get_themes;
 use function wp_is_auto_update_enabled_for_type;
@@ -146,15 +147,6 @@ class Inventory
 	 * by unanswered sends in a row: 1, 5 and 15 minutes, then hourly
 	 */
 	protected const RETRY = [60, 300, 900, 3600];
-	
-	/**
-	 * One send at a time on a site (lock()): a send that finds it held tries
-	 * nothing
-	 */
-	public const LOCK = 'ovos_codesafe_inventory_lock';
-	
-	/** Seconds a held send lock counts; past them its request is taken for dead */
-	protected const LOCK_TTL = 60;
 	
 	/** Seconds between two looks at the plugin and theme folders (watch()) */
 	protected const WATCH = 300;
@@ -265,13 +257,13 @@ class Inventory
 	{
 		foreach(self::CHANGE_HOOKS as $hook)
 		{
-			add_action($hook, new Guard([$this, 'markDirty']));
+			add_action($hook, self::behindGuard([$this, 'markDirty']));
 		}
 		
 		// after the Sender's, the Shield's and the Rollup's handlers — a
 		// nudge heard by any of them is sent in this same shutdown, and
 		// inventory is the least urgent thing a shutdown does
-		register_shutdown_function(new Guard([$this, 'maybeSend']));
+		register_shutdown_function(self::behindGuard([$this, 'maybeSend']));
 	}
 	
 	/** core's automatic updates — the one the plugin hooked, else its own */
@@ -369,8 +361,9 @@ class Inventory
 	 * The shutdown check: the stored state and the flag on the common path,
 	 * the folders' look every WATCH seconds (watch()), the full
 	 * gather-and-send only when something changed or the heartbeat is due —
-	 * and not while an unanswered send's pause runs or another request of
-	 * the site is sending. $now for the tests
+	 * and not while an unanswered send's pause runs, which a send notes
+	 * before anything slow (attempt()), so the requests after it wait while
+	 * it is out. $now for the tests
 	 */
 	public function maybeSend(
 		?int $now = null,
@@ -413,19 +406,7 @@ class Inventory
 				return;
 			}
 			
-			if($this->lock($now) === false)
-			{
-				return;
-			}
-			
-			try
-			{
-				$this->attempt($state, $dirty, $now);
-			}
-			finally
-			{
-				$this->unlock();
-			}
+			$this->attempt($state, $dirty, $now);
 		}
 		catch(Throwable)
 		{
@@ -434,10 +415,13 @@ class Inventory
 	}
 	
 	/**
-	 * One send, under the lock: the try is noted before anything slow, so a
-	 * request that dies mid-send still leaves its pause; an answered send
-	 * clears the flag and stamps the heartbeat, an unanswered one keeps both
-	 * as they were and sets the next try (pause())
+	 * One send: the try is noted before anything slow, so a request that
+	 * dies mid-send still leaves its pause and the requests after it wait;
+	 * an answered send clears the flag and stamps the heartbeat, an
+	 * unanswered one keeps both as they were and sets the next try (pause()).
+	 * Two requests that read the state before either noted its try both
+	 * send, and codesafe answers the second, the same list, as the day's
+	 * heartbeat (202, `duplicate`) and keeps nothing new from it
 	 */
 	protected function attempt(
 		array $state,
@@ -489,8 +473,10 @@ class Inventory
 	 * Files changed past WordPress — rsync, git, composer, SFTP — fire no
 	 * hook: every WATCH seconds the shutdown takes a look at the folders
 	 * (signature()) and keeps it in the state; a look other than the one
-	 * kept marks the list changed. The first look marks nothing. Returns the
-	 * state and whether the look changed
+	 * kept marks the list changed. The first look marks nothing. Its two
+	 * fields are written onto the state as stored at that moment, so a send
+	 * another request settled meanwhile stays settled. Returns that state
+	 * and whether the look changed
 	 *
 	 * @return array{0: array, 1: bool}
 	 */
@@ -508,7 +494,10 @@ class Inventory
 		
 		$disk = self::signature($this->roots(), $this->watched());
 		$changed = isset($state['disk']) && $state['disk'] !== $disk;
-		$state = ['disk' => $disk, 'disk_at' => $now] + $state;
+		// read again past this request's cache of the option: what another request wrote since stays, only the look is this one's
+		wp_cache_delete(self::OPTION, 'options');
+		$stored = get_option(self::OPTION);
+		$state = ['disk' => $disk, 'disk_at' => $now] + (is_array($stored) ? $stored : []);
 		update_option(self::OPTION, $state, false);
 		
 		return [$state, $changed];
@@ -605,35 +594,6 @@ class Inventory
 	}
 	
 	/**
-	 * ScanRunner's lock idiom: add_option() fails where the row exists; a
-	 * lock older than LOCK_TTL, or dated more than LOCK_TTL ahead of the
-	 * clock, which no request took, is taken over
-	 */
-	protected function lock(
-		int $now,
-	): bool
-	{
-		$held = get_option(self::LOCK);
-		
-		if($held !== false && $now - (int)$held < self::LOCK_TTL && Clock::ahead((int)$held, $now, self::LOCK_TTL) === false)
-		{
-			return false;
-		}
-		
-		if($held !== false)
-		{
-			delete_option(self::LOCK);
-		}
-		
-		return add_option(self::LOCK, $now, '', false);
-	}
-	
-	protected function unlock(): void
-	{
-		delete_option(self::LOCK);
-	}
-	
-	/**
 	 * The settings page's line about the inventory (Settings::inventoryStatusRow):
 	 * why it is not sent, when codesafe last answered it, or — while sends
 	 * go unanswered — how many in a row, what the last one met and when the
@@ -681,7 +641,8 @@ class Inventory
 		
 		return sprintf(
 			/* translators: 1: since when codesafe has not answered, 2: tries in a row, 3: what the last try met, 4: date and time of the next try */
-			__('WARNING: %1$s — %2$d tries in a row, the last one: %3$s. The first request after %4$s tries again.', 'ovos-codesafe'),
+			_n('WARNING: %1$s — %2$d try, the last one: %3$s. The first request after %4$s tries again.',
+				'WARNING: %1$s — %2$d tries in a row, the last one: %3$s. The first request after %4$s tries again.', $retries, 'ovos-codesafe'),
 			$since, $retries, $met, wp_date('Y-m-d H:i', (int)($state['retry_at'] ?? 0)))
 			. ($this->curl() ? '' : ' ' . __('This server\'s PHP has no curl, so WordPress\' own HTTP API sends the list.', 'ovos-codesafe'));
 	}
@@ -1549,5 +1510,18 @@ class Inventory
 			// registered after it — so the audit line ships from here
 			$this->sender->flush();
 		}
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

@@ -6,6 +6,7 @@ namespace Ovos\Codesafe;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Prepend;
 
+use function class_exists;
 use function constant;
 use function defined;
 use function fastcgi_finish_request;
@@ -77,7 +78,7 @@ final class Hello
 	/** after the Sender's handler, so the response is out before the post */
 	public function register(): void
 	{
-		register_shutdown_function(new Guard([$this, 'maybeSend']));
+		register_shutdown_function(self::behindGuard([$this, 'maybeSend']));
 	}
 	
 	/**
@@ -180,5 +181,18 @@ final class Hello
 		], false);
 		
 		return false;
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

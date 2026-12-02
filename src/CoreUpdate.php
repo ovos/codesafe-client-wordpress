@@ -8,6 +8,7 @@ use WP_Automatic_Updater;
 use function add_filter;
 use function apply_filters;
 use function array_slice;
+use function class_exists;
 use function constant;
 use function defined;
 use function delete_site_option;
@@ -94,7 +95,7 @@ class CoreUpdate
 	{
 		if($this->askedHere())
 		{
-			add_filter('allow_minor_auto_core_updates', new Guard([$this, 'allowMinor']), PHP_INT_MAX);
+			add_filter('allow_minor_auto_core_updates', self::behindGuard([$this, 'allowMinor']), PHP_INT_MAX);
 			$this->hooked = true;
 		}
 	}
@@ -484,5 +485,18 @@ class CoreUpdate
 			'support_email' => '',
 			'new_files' => '',
 		];
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }

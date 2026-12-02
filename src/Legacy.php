@@ -8,6 +8,7 @@ use function add_option;
 use function apply_filters;
 use function array_diff_key;
 use function array_flip;
+use function class_exists;
 use function current_user_can;
 use function deactivate_plugins;
 use function esc_html__;
@@ -127,9 +128,9 @@ final class Legacy
 	/** admin only: the old plugin deactivated, and a notice while its directory is still there */
 	public static function register(): void
 	{
-		add_action('admin_init', new Guard([self::class, 'deactivateOld']));
-		add_action('admin_notices', new Guard([self::class, 'notice']));
-		add_action('network_admin_notices', new Guard([self::class, 'notice']));
+		add_action('admin_init', self::behindGuard([self::class, 'deactivateOld']));
+		add_action('admin_notices', self::behindGuard([self::class, 'notice']));
+		add_action('network_admin_notices', self::behindGuard([self::class, 'notice']));
 	}
 	
 	/**
@@ -172,5 +173,18 @@ final class Legacy
 	protected static function oldDirectory(): string
 	{
 		return rtrim(WP_PLUGIN_DIR, '/\\') . DIRECTORY_SEPARATOR . 'ovos-console';
+	}
+	
+	/**
+	 * $callback behind a Guard, or as it is where Guard's file is not there:
+	 * an update that copies the files one by one can bring this file before
+	 * it, beside a Plugin of the version before, and the request then runs
+	 * as that version did, without the Guard
+	 */
+	protected static function behindGuard(
+		callable $callback,
+	): callable
+	{
+		return class_exists(Guard::class) ? new Guard($callback) : $callback;
 	}
 }
