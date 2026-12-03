@@ -12,6 +12,7 @@ use function array_filter;
 use function array_map;
 use function array_unique;
 use function array_values;
+use function call_user_func;
 use function class_exists;
 use function constant;
 use function defined;
@@ -38,6 +39,7 @@ use function method_exists;
 use function plugin_basename;
 use function preg_match;
 use function preg_quote;
+use function realpath;
 use function restore_current_blog;
 use function rmdir;
 use function rtrim;
@@ -52,6 +54,7 @@ use function unlink;
 use function update_option;
 
 use const DIRECTORY_SEPARATOR;
+use const PHP_SAPI;
 
 /**
  * What happens when the plugin stops (security audit 2026-10-03 M16).
@@ -114,8 +117,30 @@ final class Lifecycle
 		'ovos_codesafe_shield_exposed',
 	];
 	
+	/**
+	 * The options of OPTIONS that 1.0.3 knows nothing of, the noted stub
+	 * aside: the deactivation removes them (forgetNewer()), so the uninstall
+	 * of a version rolled back to leaves none behind
+	 */
+	public const NEWER_OPTIONS = [
+		'ovos_codesafe_lost_class',
+		'ovos_codesafe_shield_sessions',
+		'ovos_codesafe_shield_stepped',
+		'ovos_codesafe_shield_pulled',
+		'ovos_codesafe_shield_exposed',
+	];
+	
+	/** the transients of TRANSIENT_PREFIXES that 1.0.3 knows nothing of, removed with NEWER_OPTIONS */
+	public const NEWER_TRANSIENT_PREFIXES = [
+		'ovos_codesafe_shield_outcome_',
+		'ovos_codesafe_shield_vouch_failed_',
+	];
+	
 	/** the option a request notes the stub its PHP prepends in (Adapter::STUB_SEEN), by its value as OPTIONS names it */
 	protected const STUB_SEEN = 'ovos_codesafe_shield_stub';
+	
+	/** the SAPIs that read no web server's configuration: an uninstall there cannot know whether PHP prepends the stub (stubNamed()) */
+	public const BLIND_SAPIS = ['cli', 'phpdbg', 'embed'];
 	
 	/**
 	 * The transients with a fixed name: the Updater's release cache and the
@@ -212,6 +237,7 @@ final class Lifecycle
 			if($dir === '')
 			{
 				self::removeMuPlugin();
+				self::forgetNewer();
 				
 				return;
 			}
@@ -278,6 +304,8 @@ final class Lifecycle
 			{
 				return;
 			}
+			// the deactivation happened: what a version rolled back to cannot know of goes now
+			self::forgetNewer();
 			$there = static fn(string $name): bool => is_file($dir . DIRECTORY_SEPARATOR . $name);
 			// the consent's lock, which a must-use stage loaded before an update to this version knows nothing of
 			$locked = static fn(): bool => self::prependHas('CONSENT_LOCK') && self::prependHas('consentLocked') && self::prependHas('CONSENT_OFF_WAIT_MS')
@@ -402,9 +430,9 @@ final class Lifecycle
 	
 	/**
 	 * uninstall.php: the options and transients of every site, then the store.
-	 * The stub stays, inert, only where a configuration names it
+	 * The stub stays, inert, wherever a configuration may name it
 	 * (stubNamed()): the prepend lines each site's requests noted are read
-	 * before the options go
+	 * before the options go; WP-CLI is told so (told())
 	 */
 	public static function uninstall(): void
 	{
@@ -438,22 +466,31 @@ final class Lifecycle
 		}
 		if($stubDir !== '')
 		{
-			self::removeStore($stubDir, null, self::stubNamed($stubDir, array_values(array_filter($noted, 'is_string'))));
+			$keep = self::stubNamed($stubDir, array_values(array_filter($noted, 'is_string')));
+			if(self::removeStore($stubDir, null, $keep) === false && $keep)
+			{
+				self::told(rtrim($stubDir, '/\\'));
+			}
 		}
 	}
 	
 	/**
 	 * Whether a PHP configuration may name a stub in $dir, so the uninstall
 	 * keeps it, inert (removeStore()): removing a file PHP prepends fails
-	 * every request. Named by this request's auto_prepend_file ($ini, PHP's
-	 * own by default); by one a request noted as the stub ran in it ($noted,
-	 * Adapter::STUB_SEEN), as a front end's own pool or vhost may set it
-	 * where wp-admin's requests do not; or by an auto_prepend_file line that
-	 * names a stub of this plugin's folder (Adapter::DIR) in a .user.ini (by
-	 * PHP's user_ini.filename), .htaccess or php.ini of the site's own folder
-	 * or the one above it ($roots, ABSPATH's by default), a commented line
-	 * not counted. Where none does, the stub goes with the store, and no
-	 * file is left that tells of a line no configuration holds
+	 * every request, so the stub goes only where nothing says one may. Kept
+	 * on a SAPI that reads no web server's configuration ($sapi, PHP's own
+	 * by default; BLIND_SAPIS: WP-CLI); where a request of the site ever
+	 * noted PHP prepending a stub of this plugin's ($noted, Adapter::STUB_SEEN,
+	 * whatever path it spells), as a front end's own pool or vhost may set it
+	 * where wp-admin's requests do not; where this request's
+	 * auto_prepend_file names one ($ini, PHP's own by default), spelled as
+	 * $dir is or resolving to the same file (a release folder reached
+	 * through a link); or where an auto_prepend_file line names a stub of
+	 * this plugin's folder (Adapter::DIR) in a .user.ini (by PHP's
+	 * user_ini.filename), .htaccess or php.ini of the site's own folder or
+	 * the one above it ($roots, ABSPATH's by default), a commented line not
+	 * counted. Where none does, the stub goes with the store, and no file is
+	 * left that tells of a line no configuration holds
 	 *
 	 * @param list<string> $noted
 	 * @param ?list<string> $roots
@@ -463,18 +500,28 @@ final class Lifecycle
 		array $noted = [],
 		?string $ini = null,
 		?array $roots = null,
+		?string $sapi = null,
 	): bool
 	{
-		$ini ??= function_exists('ini_get') ? (string)ini_get('auto_prepend_file') : '';
-		$same = static fn(string $path): string => strtolower(rtrim(str_replace('\\', '/', trim($path)), '/'));
-		foreach([$ini, ...$noted] as $named)
+		// the command line reads its own configuration, never the web server's that prepends the stub
+		if(in_array($sapi ?? PHP_SAPI, self::BLIND_SAPIS, true))
 		{
-			foreach(Prepend::STUB_NAMES as $name)
+			return true;
+		}
+		// a request of the site saw PHP prepend a stub: another pool or vhost may still name this one
+		foreach($noted as $named)
+		{
+			if(trim($named) !== '')
 			{
-				if(trim($named) !== '' && $same($named) === $same($dir . DIRECTORY_SEPARATOR . $name))
-				{
-					return true;
-				}
+				return true;
+			}
+		}
+		$ini ??= function_exists('ini_get') ? (string)ini_get('auto_prepend_file') : '';
+		foreach(Prepend::STUB_NAMES as $name)
+		{
+			if(self::samePath($ini, $dir . DIRECTORY_SEPARATOR . $name))
+			{
+				return true;
 			}
 		}
 		$roots ??= defined('ABSPATH') ? [(string)constant('ABSPATH'), dirname((string)constant('ABSPATH'))] : [];
@@ -499,10 +546,54 @@ final class Lifecycle
 	}
 	
 	/**
+	 * Whether $named, a path a configuration gives, is the file at $path:
+	 * spelled alike (slashes, case and a trailing slash aside), or resolving
+	 * to the same file, as a path through a linked release folder does
+	 */
+	protected static function samePath(
+		string $named,
+		string $path,
+	): bool
+	{
+		if(trim($named) === '')
+		{
+			return false;
+		}
+		$same = static fn(string $spelled): string => strtolower(rtrim(str_replace('\\', '/', trim($spelled)), '/'));
+		if($same($named) === $same($path))
+		{
+			return true;
+		}
+		$real = @realpath(trim($named));
+		$there = @realpath($path);
+		
+		return is_string($real) && is_string($there) && $same($real) === $same($there);
+	}
+	
+	/**
+	 * The uninstall's word where it kept $dir's stub: on WP-CLI, a warning
+	 * that says which file stays and what removes it. Nothing on the
+	 * dashboard, whose AJAX answer a line of text would break
+	 */
+	protected static function told(
+		string $dir,
+	): void
+	{
+		if(class_exists('WP_CLI', false) === false || method_exists('WP_CLI', 'warning') === false)
+		{
+			return;
+		}
+		$kept = array_values(array_filter(Prepend::STUB_NAMES, static fn(string $name): bool => is_file($dir . DIRECTORY_SEPARATOR . $name)));
+		$message = 'ovos codesafe kept ' . implode(' and ', array_map(static fn(string $name): string => $dir . DIRECTORY_SEPARATOR . $name, $kept))
+			. ', which now does nothing: a PHP configuration this command cannot read may still prepend it, and PHP fails every request whose'
+			. ' prepend file is gone. Remove the auto_prepend_file line from your PHP configuration, then delete ' . $dir . '.';
+		call_user_func(['WP_CLI', 'warning'], $message);
+	}
+	
+	/**
 	 * This site's options and transients: the named ones through WordPress
 	 * (an object cache forgets them too), the suffixed transients straight
-	 * from the options table — an object cache lets those expire by
-	 * themselves, the longest within thirty days
+	 * from the options table (forgetPrefixed())
 	 */
 	public static function forget(): void
 	{
@@ -514,13 +605,56 @@ final class Lifecycle
 		{
 			delete_transient($transient);
 		}
-		
+		self::forgetPrefixed(self::TRANSIENT_PREFIXES);
+	}
+	
+	/**
+	 * At the deactivation: what this version keeps that 1.0.3 knows nothing
+	 * of (NEWER_OPTIONS, the network's copy on a network too, and
+	 * NEWER_TRANSIENT_PREFIXES), so a rollback's own uninstall leaves none of
+	 * it. The noted stub (STUB_SEEN) stays: the uninstall that follows reads
+	 * it to keep the stub a web server prepends. Activated again, the plugin
+	 * pulls once and vouches for each session at its next admin page. Never
+	 * throws
+	 */
+	public static function forgetNewer(): void
+	{
+		try
+		{
+			$network = function_exists('is_multisite') && is_multisite();
+			foreach(self::NEWER_OPTIONS as $option)
+			{
+				delete_option($option);
+				if($network)
+				{
+					delete_site_option($option);
+				}
+			}
+			self::forgetPrefixed(self::NEWER_TRANSIENT_PREFIXES);
+		}
+		catch(Throwable)
+		{
+			// a deactivation never fails on our account
+		}
+	}
+	
+	/**
+	 * The transients whose names start with one of $prefixes, straight from
+	 * the options table — an object cache lets those expire by themselves,
+	 * the longest within thirty days
+	 *
+	 * @param list<string> $prefixes
+	 */
+	protected static function forgetPrefixed(
+		array $prefixes,
+	): void
+	{
 		global $wpdb;
 		if(isset($wpdb) === false || is_object($wpdb) === false)
 		{
 			return;
 		}
-		foreach(self::TRANSIENT_PREFIXES as $prefix)
+		foreach($prefixes as $prefix)
 		{
 			foreach(['_transient_', '_transient_timeout_'] as $kind)
 			{

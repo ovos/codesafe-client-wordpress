@@ -20,10 +20,14 @@ use Ovos\Test\Internal;
 use function addcslashes;
 use function array_diff;
 use function array_filter;
+use function array_flip;
+use function array_intersect_key;
 use function array_keys;
+use function array_map;
 use function array_merge;
 use function array_values;
 use function count;
+use function dirname;
 use function escapeshellarg;
 use function exec;
 use function file_get_contents;
@@ -34,6 +38,7 @@ use function implode;
 use function in_array;
 use function is_dir;
 use function is_file;
+use function is_link;
 use function json_decode;
 use function json_encode;
 use function mkdir;
@@ -47,6 +52,7 @@ use function str_contains;
 use function str_replace;
 use function strlen;
 use function substr;
+use function symlink;
 use function sys_get_temp_dir;
 use function time;
 use function uniqid;
@@ -207,14 +213,17 @@ class Lifecycle extends Test
 	}
 	
 	/**
-	 * RULE: a stub is named — and the uninstall keeps it, inert — by this
-	 * request's auto_prepend_file, by one a request noted, or by a line
-	 * that sets auto_prepend_file to a stub of the plugin's folder in a
+	 * RULE: on a web server's request a stub is named — and the uninstall
+	 * keeps it, inert — by this request's auto_prepend_file, by any stub a
+	 * request of the site noted, whatever path it spells, or by a line that
+	 * sets auto_prepend_file to a stub of the plugin's folder in a
 	 * .user.ini, .htaccess (php_value) or php.ini of the site's folder or
 	 * the one above it, the site moved or not; a commented line, another
 	 * program's prepend file, or nothing at all names none. Falsify: match
 	 * the line anywhere — the commented one counts; ask the configuration
-	 * this request reads alone — the .htaccess line is missed.
+	 * this request reads alone — the .htaccess line is missed; hold a noted
+	 * stub to this folder's spelling — a pool that names it another way
+	 * loses its stub.
 	 */
 	public function aStubIsNamedOnlyByALineThatSetsIt(): bool
 	{
@@ -235,7 +244,7 @@ class Lifecycle extends Test
 			foreach($lines as $case => [$file, $line])
 			{
 				file_put_contents($root . DIRECTORY_SEPARATOR . $file, $line . "\n");
-				$seen[$case] = BaseLifecycle::stubNamed($this->dir, [], '', [$above, $root]);
+				$seen[$case] = BaseLifecycle::stubNamed($this->dir, [], '', [$above, $root], 'fpm-fcgi');
 				unlink($root . DIRECTORY_SEPARATOR . $file);
 			}
 		}
@@ -246,9 +255,86 @@ class Lifecycle extends Test
 		}
 		
 		return $seen === ['user ini' => true, 'htaccess' => true, 'commented' => false, 'commented htaccess' => false, 'another program' => false]
-			&& BaseLifecycle::stubNamed($this->dir, [], $stub, []) === true
-			&& BaseLifecycle::stubNamed($this->dir, ['', '/srv/elsewhere/' . Prepend::STUB, $stub], '', []) === true
-			&& BaseLifecycle::stubNamed($this->dir, ['/srv/elsewhere/' . Prepend::STUB], '/srv/wp/wordfence-waf.php', []) === false;
+			&& BaseLifecycle::stubNamed($this->dir, [], $stub, [], 'fpm-fcgi') === true
+			&& BaseLifecycle::stubNamed($this->dir, ['', $stub], '', [], 'fpm-fcgi') === true
+			&& BaseLifecycle::stubNamed($this->dir, ['/srv/elsewhere/' . Prepend::STUB], '/srv/wp/wordfence-waf.php', [], 'fpm-fcgi') === true
+			&& BaseLifecycle::stubNamed($this->dir, ['', ' '], '/srv/wp/wordfence-waf.php', [], 'fpm-fcgi') === false;
+	}
+	
+	/**
+	 * RULE: an uninstall on a SAPI that reads no web server's configuration
+	 * (WP-CLI's cli, phpdbg, embed) keeps the stub, inert, where nothing it
+	 * can read names it: no auto_prepend_file of its own, nothing noted, no
+	 * line in the site's .user.ini, .htaccess or php.ini — the line may sit
+	 * in an FPM pool, a vhost or the server's php.ini. The inert stub runs
+	 * on its own, prints nothing and exits 0; the rest of the store goes.
+	 * The same site on a web server's request with nothing naming the stub
+	 * removes the directory whole. Falsify: read the command line's own
+	 * configuration — the stub goes and every request PHP prepends it to
+	 * fails.
+	 */
+	public function aCommandLineUninstallKeepsTheStubNothingItReadsNames(): bool
+	{
+		$site = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-lifecycle-site-' . uniqid();
+		mkdir($site, 0700, true);
+		$stub = $this->dir . DIRECTORY_SEPARATOR . Prepend::STUB;
+		try
+		{
+			$blind = array_map(fn(string $sapi): bool => BaseLifecycle::stubNamed($this->dir, [], '', [$site, dirname($site)], $sapi), ['cli', 'phpdbg', 'embed']);
+			$web = BaseLifecycle::stubNamed($this->dir, [], '', [$site, dirname($site)], 'fpm-fcgi');
+			// this test runs on the command line: PHP's own SAPI and configuration, as WP-CLI's uninstall reads them
+			$own = BaseLifecycle::stubNamed($this->dir, [], null, [$site, dirname($site)]);
+			$this->fill();
+			Prepend::ensureStub($this->dir);
+			$gone = BaseLifecycle::removeStore($this->dir, null, $own);
+			$output = [];
+			exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($stub) . ' 2>&1', $output, $status);
+			$kept = [$gone, $this->names(), file_get_contents($stub) === BaseLifecycle::INERT_STUB, $status, $output];
+			$this->fill();
+			Prepend::ensureStub($this->dir);
+			$removed = BaseLifecycle::removeStore($this->dir, null, $web);
+		}
+		finally
+		{
+			rmdir($site);
+		}
+		
+		return $blind === [true, true, true] && $web === false && $own === true && $kept === [false, [Prepend::STUB], true, 0, []]
+			&& $removed === true && is_dir($this->dir) === false;
+	}
+	
+	/**
+	 * RULE: this request's auto_prepend_file names the stub also where it
+	 * spells another path to the same file — a release folder reached
+	 * through a link, a `..` on the way — as PHP resolves it, and the
+	 * uninstall keeps that stub, inert. Falsify: compare the spellings alone
+	 * — the stub a server reaches through `current/` is deleted.
+	 */
+	public function aStubSpelledAnotherWayIsNamed(): bool
+	{
+		$stub = $this->dir . DIRECTORY_SEPARATOR . Prepend::STUB;
+		$sub = $this->dir . DIRECTORY_SEPARATOR . 'sub';
+		$link = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-lifecycle-current-' . uniqid();
+		Prepend::ensureStub($this->dir);
+		mkdir($sub);
+		try
+		{
+			$dotted = BaseLifecycle::stubNamed($this->dir, [], $sub . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . Prepend::STUB, [], 'fpm-fcgi');
+			// a link where the system lets a process make one; on Windows that needs a privilege a test seldom has
+			$linked = @symlink($this->dir, $link) ? BaseLifecycle::stubNamed($this->dir, [], $link . DIRECTORY_SEPARATOR . Prepend::STUB, [], 'fpm-fcgi') : true;
+			$elsewhere = BaseLifecycle::stubNamed($this->dir, [], $sub . DIRECTORY_SEPARATOR . Prepend::STUB, [], 'fpm-fcgi');
+		}
+		finally
+		{
+			rmdir($sub);
+			if(is_link($link))
+			{
+				unlink($link);
+			}
+		}
+		$gone = BaseLifecycle::removeStore($this->dir, null, $dotted);
+		
+		return $dotted === true && $linked === true && $elsewhere === false && $gone === false && file_get_contents($stub) === BaseLifecycle::INERT_STUB;
 	}
 	
 	/** every option and named transient through WordPress, the suffixed transients by prefix */
@@ -608,6 +694,81 @@ class Lifecycle extends Test
 		
 		return is_file($slot(0)) === false && is_file($slot(1)) === false && is_file($slot(20)) === false && $handed === []
 			&& count($refusals) === 1 && ($refusals[0]['extra']['rule'] ?? null) === 7;
+	}
+	
+	/**
+	 * RULE: the end of a deactivation removes what 1.0.3 knows nothing of —
+	 * the lost class, the Shield's sessions, step backs, pull and exposure
+	 * options, the outcome and vouch transients — so the uninstall of 1.0.3
+	 * after a rollback leaves none behind; the noted stub stays for the
+	 * uninstall that follows, and 1.0.3's own options stay for its own
+	 * uninstall. A deactivation the database did not take removes nothing.
+	 * Falsify: leave them — a rollback's uninstall leaves the pulled
+	 * version, autoloaded, and a user id with session hashes; remove the
+	 * noted stub too — the uninstall after it deletes a stub a web server's
+	 * pool still prepends.
+	 */
+	public function aDeactivationRemovesWhatTheVersionBeforeDoesNotKnow(): bool
+	{
+		$newer = ['ovos_codesafe_lost_class', Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED, Adapter::EXPOSED];
+		$seed = static function() use ($newer): void
+		{
+			foreach([...$newer, Adapter::STUB_SEEN, Config::OPTION, Hello::OPTION] as $option)
+			{
+				$GLOBALS['wp']['options'][$option] = ['x' => 1];
+			}
+		};
+		$seed();
+		$database = new class
+		{
+			public string $options = 'wp_options';
+			
+			public string $last_error = '';
+			
+			public array $queries = [];
+			
+			public array $rows = [];
+			
+			public function esc_like(string $text): string
+			{
+				return addcslashes($text, '_%\\');
+			}
+			
+			public function prepare(string $query, string ...$arguments): string
+			{
+				return str_replace('%s', "'" . $arguments[0] . "'", $query);
+			}
+			
+			public function query(string $query): int
+			{
+				$this->queries[] = $query;
+				
+				return 1;
+			}
+			
+			public function get_var(string $query): ?string
+			{
+				return $this->rows === [] ? null : serialize($this->rows);
+			}
+		};
+		$GLOBALS['wpdb'] = $database;
+		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$atEnd = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'shutdown'))[0][1];
+		// the database still lists the plugin: no deactivation, nothing goes
+		$database->rows = ['ovos-codesafe/ovos-codesafe.php'];
+		$atEnd();
+		$listed = array_diff($newer, array_keys($GLOBALS['wp']['options'])) === [] && $database->queries === [];
+		$database->rows = ['akismet/akismet.php'];
+		$atEnd();
+		$left = array_keys(array_intersect_key($GLOBALS['wp']['options'], array_flip([...$newer, Adapter::STUB_SEEN, Config::OPTION, Hello::OPTION])));
+		$queries = implode("\n", $database->queries);
+		sort($left);
+		$kept = [Adapter::STUB_SEEN, Config::OPTION, Hello::OPTION];
+		sort($kept);
+		
+		return $listed && $left === $kept && BaseLifecycle::NEWER_OPTIONS === $newer && count($database->queries) === 4
+			&& str_contains($queries, "'\\_transient\\_ovos\\_codesafe\\_shield\\_outcome\\_%'")
+			&& str_contains($queries, "'\\_transient\\_timeout\\_ovos\\_codesafe\\_shield\\_vouch\\_failed\\_%'");
 	}
 	
 	/**

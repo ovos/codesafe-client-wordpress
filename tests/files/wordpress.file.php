@@ -438,7 +438,7 @@ function delete_option(
 	string $name,
 ): bool
 {
-	unset($GLOBALS['wp']['options'][$name]);
+	unset($GLOBALS['wp']['options'][$name], $GLOBALS['wp']['autoload'][$name]);
 	
 	return true;
 }
@@ -607,6 +607,8 @@ function get_option(
 	mixed $default = false,
 ): mixed
 {
+	// how often each was asked for, for the tests that count the database's work (a missing option is a query in core)
+	$GLOBALS['wp']['option_reads'][$name] = ($GLOBALS['wp']['option_reads'][$name] ?? 0) + 1;
 	if(isset($GLOBALS['wp']['options'][$name]) === false)
 	{
 		return $default;
@@ -616,12 +618,18 @@ function get_option(
 	return apply_filters('option_' . $name, $GLOBALS['wp']['options'][$name], $name);
 }
 
-/** core's: the autoloaded options as stored, no option_<name> filter applied */
+/**
+ * core's: the autoloaded options as stored, no option_<name> filter applied;
+ * an option update_option() wrote with autoload off is not among them, as in
+ * core, where reading it is a query of its own
+ */
 function wp_load_alloptions(
 	bool $force = false,
 ): array
 {
-	return $GLOBALS['wp']['options'];
+	$off = array_keys(array_filter($GLOBALS['wp']['autoload'] ?? [], static fn(mixed $autoload): bool => in_array($autoload, [false, 'off', 'no'], true)));
+	
+	return array_diff_key($GLOBALS['wp']['options'], array_flip($off));
 }
 
 function add_option(
@@ -650,6 +658,11 @@ function update_option(
 	}
 	$GLOBALS['wp']['options'][$name] = $value;
 	$GLOBALS['wp']['writes'][$name] = ($GLOBALS['wp']['writes'][$name] ?? 0) + 1;
+	// core keeps an option's autoload as last given; none given keeps it as it was
+	if($autoload !== null)
+	{
+		$GLOBALS['wp']['autoload'][$name] = $autoload;
+	}
 	
 	return true;
 }

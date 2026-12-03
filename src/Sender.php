@@ -8,6 +8,7 @@ namespace Ovos\Codesafe;
 use ErrorException;
 use Throwable;
 
+use function apcu_enabled;
 use function array_chunk;
 use function array_fill_keys;
 use function array_filter;
@@ -2240,10 +2241,14 @@ class Sender
 		return function_exists('usleep');
 	}
 	
-	/** this site's spool (Spool), null without APCu — the seam a test points at a fixture prefix */
+	/**
+	 * This site's spool (Spool), null without APCu — the seam a test points
+	 * at a fixture prefix. Every flush asks it: without APCu the answer
+	 * comes without loading the spool's class
+	 */
 	protected function spool(): ?Spool
 	{
-		return Spool::forSite();
+		return function_exists('apcu_enabled') && apcu_enabled() ? Spool::forSite() : null;
 	}
 	
 	/** spool(), or null once a call to it threw this request: a failing spool is no spool */

@@ -39,6 +39,7 @@ use function __;
 use function _n;
 use function add_action;
 use function add_filter;
+use function add_query_arg;
 use function admin_url;
 use function apcu_delete;
 use function apcu_fetch;
@@ -121,6 +122,7 @@ use function is_writable;
 use function json_decode;
 use function ltrim;
 use function max;
+use function maybe_unserialize;
 use function mb_strlen;
 use function mb_substr;
 use function md5;
@@ -209,20 +211,21 @@ use const WPINC;
 
 // the kernel is one vendored multi-class file (ovos/console client-php/Shield.php,
 // byte-identical here as Kernel.php); a plain class binds at compile time, so
-// the guard sits at the require, never inside the file
+// the guard sits at the include, never inside the file
 try
 {
-	// an upgrade copies the plugin file by file: a require of a file not there yet is a fatal no catch stops
+	// an upgrade copies the plugin file by file, and an uninstall or update removes the folder under a running request: a
+	// require of a file not there is a fatal no catch stops, so each is included: one gone after its is_file() costs a warning, never the request
 	if(class_exists(Kernel::class, false) === false && is_file(__DIR__ . DIRECTORY_SEPARATOR . 'Kernel.php'))
 	{
-		require_once __DIR__ . DIRECTORY_SEPARATOR . 'Kernel.php';
+		include_once __DIR__ . DIRECTORY_SEPARATOR . 'Kernel.php';
 	}
 	// WordPress's kernel module (Wordpress.php, byte-identical as client-php/Shield/Wordpress.php),
 	// right after the kernel and by path: autoloaded first, it would not find the kernel's Platform;
 	// another plugin's kernel older than Platform (php-library up to v8.5.46) takes no module at all
 	if(class_exists(Wordpress::class, false) === false && interface_exists(Platform::class, false) && is_file(__DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php'))
 	{
-		require_once __DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php';
+		include_once __DIR__ . DIRECTORY_SEPARATOR . 'Wordpress.php';
 	}
 }
 catch(Throwable)
@@ -355,6 +358,12 @@ final class Adapter
 	
 	/** the seconds an outcome waits for the page after the press */
 	public const OUTCOME_LIFE = 60;
+	
+	/**
+	 * the query field the press's way back carries, `1`: the page after a press reads the outcome (outcome()), no other page
+	 * asks for it. It says only that one may wait, never which
+	 */
+	public const ANSWERED = 'ovos-codesafe-answered';
 	
 	/** what a user must hold to answer an offer on a single site (answerCapability()) */
 	public const ANSWER_CAPABILITY = 'activate_plugins';
@@ -497,6 +506,15 @@ final class Adapter
 	protected ?array $held = null;
 	
 	/**
+	 * The vouch vouchFor() found due, written at the end of the request
+	 * (settleVouch()): the session's token and key, when, whose, and the
+	 * session's own token as WordPress keys it
+	 *
+	 * @var ?array{0: string, 1: string, 2: int, 3: int, 4: string}
+	 */
+	protected ?array $vouchDue = null;
+	
+	/**
 	 * The request as plugins_loaded read it, for the REST handlers judged
 	 * later (judgeRoute()): WordPress slashes the superglobals after it
 	 *
@@ -592,6 +610,8 @@ final class Adapter
 		add_action('network_admin_notices', self::behindGuard([self::class, 'exposureNotice']));
 		add_action('admin_post_' . self::ACTION_STEP_BACK, self::behindGuard([$this, 'handleStepBack']));
 		add_action('admin_post_' . self::ACTION_DISMISS, self::behindGuard([$this, 'handleDismiss']));
+		// the press's mark leaves the address bar as WordPress's own do
+		add_filter('removable_query_args', self::behindGuard([self::class, 'removableArgs']));
 		// a session signed out or destroyed, a user deleted, removed from the site or left without edit_posts by a role: no longer
 		// vouched for (withdraw()); a capability taken by any other route is found at that user's next page (vouchFor())
 		add_action('clear_auth_cookie', self::behindGuard([$this, 'signedOut']));
@@ -645,7 +665,6 @@ final class Adapter
 			// at shutdown before this adapter's own tick runs, and a report handed over
 			// in the tick would have been lost (the bed found exactly that, 2026-09-24)
 			$this->drain();
-			self::noteStub();
 			// another plugin's older kernel, loaded first, lacks what the rest reads: the request goes unjudged without a throw
 			if(self::tooOld() !== '')
 			{
@@ -716,8 +735,10 @@ final class Adapter
 				$sender = $this->sender;
 				// a Sender.php older than this file, met while an upgrade copies the files, drains all as it did
 				$releasable = $unattended || method_exists(Sender::class, 'releasable') === false || Sender::releasable();
+				// the spool asked only where reports wait, so no page without them loads its class; a Prepend.php older than this file takes a number
+				$limit = static fn(): int => self::drainLimit($releasable, Spool::forSite() !== null);
 				Prepend::drain($dir, static fn(string $kind, string $message, array $extra, array $context) => $sender->reportRefusal($kind, $message, $extra, self::drained($context)),
-					self::drainLimit($releasable, Spool::forSite() !== null), $unattended ? 0 : self::DRAIN_EVERY, self::cronRun());
+					defined(Prepend::class . '::PARTS') ? $limit : $limit(), $unattended ? 0 : self::DRAIN_EVERY, self::cronRun());
 			}
 		}
 		catch(Throwable)
@@ -749,17 +770,22 @@ final class Adapter
 	
 	/**
 	 * STUB_SEEN set once a site to PHP's auto_prepend_file where it names a
-	 * stub of this plugin's: the uninstall keeps that stub, inert
+	 * stub of this plugin's, whether the Shield is on or off (Plugin calls it
+	 * on every web request): the uninstall then keeps the stub, inert
 	 * (Lifecycle::stubNamed()), where the line is set for the front end
-	 * alone. A request without such a line asks nothing more; the option is
-	 * autoloaded, so one with it costs no query once noted. Never throws
+	 * alone. Written where nothing is noted yet: any noted path keeps the
+	 * stub, so a second pool that spells it otherwise writes nothing. A
+	 * request without such a line asks nothing more; the option is
+	 * autoloaded, so one with it costs no query once noted. Nothing on the
+	 * command line, whose configuration is not the web server's. Never throws
 	 */
-	protected static function noteStub(): void
+	public static function noteStub(): void
 	{
 		try
 		{
-			$ini = function_exists('ini_get') ? trim((string)ini_get('auto_prepend_file')) : '';
-			if($ini === '' || in_array(basename(str_replace('\\', '/', $ini)), Prepend::STUB_NAMES, true) === false || get_option(self::STUB_SEEN, '') === $ini)
+			$ini = PHP_SAPI !== 'cli' && function_exists('ini_get') ? trim((string)ini_get('auto_prepend_file')) : '';
+			if($ini === '' || in_array(basename(str_replace('\\', '/', $ini)), Prepend::STUB_NAMES, true) === false
+				|| trim((string)get_option(self::STUB_SEEN, '')) !== '')
 			{
 				return;
 			}
@@ -1650,6 +1676,13 @@ final class Adapter
 				$this->kernel()->store()->forcePull();
 			}
 			$pulled = $this->kernel()->pull($this->consent());
+			// a kernel whose pull side is missing or of another build pulls nothing: kept as a missed class, which the admin pages
+			// name (Plugin::lostNotice()); the kernel logs its own line. A kernel or a Plugin.php without these asks nothing
+			if($pulled === Kernel::PULL_FAILED && method_exists(Kernel::class, 'pairFault') && Kernel::pairFault() !== ''
+				&& is_callable([Plugin::class, 'missing']))
+			{
+				Plugin::missing(Pull::class);
+			}
 			// answered, a 304 and codesafe's refusal of the key included: no later request of this version forces one again
 			if($owed && in_array($pulled, [Kernel::PULL_FRESH, Kernel::PULL_UNCHANGED, Kernel::PULL_REFUSED], true))
 			{
@@ -1666,12 +1699,12 @@ final class Adapter
 				Prepend::pruneTemps($dir);
 				self::dropStubTemps();
 			}
-			// the queue's files a removal alone clears, where no visitor waits for the page: unlink() empties PHP's realpath cache. A
-			// WP-Cron run removes every empty slot, so a version rolled back to, which reads none, finds none; a wp-admin page those
-			// an earlier build left past the 16. A Prepend.php older than this file, met while an update copies the files, has no tidy
-			if($dir !== '' && self::unattended() && method_exists(Prepend::class, 'tidyQueue'))
+			// the queue's files a removal alone clears, in a WP-Cron run alone: unlink() empties PHP's realpath cache, and a page, an
+			// admin's too, opens no slot. Every empty slot goes, so a version rolled back to, which reads none, finds none. A
+			// Prepend.php older than this file, met while an update copies the files, has no tidy
+			if($dir !== '' && self::cronRun() && method_exists(Prepend::class, 'tidyQueue'))
 			{
-				Prepend::tidyQueue($dir, self::cronRun());
+				Prepend::tidyQueue($dir, true);
 			}
 			// once a day in a WP-Cron run, where nobody waits for the answer: whether the web server hands out the store's files
 			if(self::cronRun())
@@ -1718,7 +1751,8 @@ final class Adapter
 				return is_wp_error($response) ? [0, ''] : [(int)wp_remote_retrieve_response_code($response), (string)wp_remote_retrieve_body($response)];
 			};
 			$exposed = $url === '' ? [] : self::exposedFiles($dir, $url, $fetch);
-			self::writeShared(self::EXPOSED, ['at' => $now, 'exposed' => $exposed]);
+			// autoloaded: the admin pages read it with the options WordPress loads anyway (exposureNotice())
+			self::writeShared(self::EXPOSED, ['at' => $now, 'exposed' => $exposed], true);
 		}
 		catch(Throwable)
 		{
@@ -1789,15 +1823,23 @@ final class Adapter
 	 * admin_notices, and the network admin's: the store's files the web
 	 * server handed out at the last check (EXPOSED), to those who may change
 	 * the plugin's settings; gone with the next day's check that finds
-	 * none. Never throws
+	 * none. On a single site it is read among the autoloaded options alone:
+	 * before the first check, and for anyone else, the page asks the
+	 * database nothing. Never throws
 	 */
 	public static function exposureNotice(): void
 	{
 		try
 		{
-			$capability = function_exists('is_multisite') && is_multisite() ? 'manage_network_options' : 'manage_options';
-			$noted = get_site_option(self::EXPOSED, []);
-			if(current_user_can($capability) === false || is_array($noted) === false)
+			$network = function_exists('is_multisite') && is_multisite();
+			if(current_user_can($network ? 'manage_network_options' : 'manage_options') === false)
+			{
+				return;
+			}
+			// a missing option is a query on every page; the check writes it autoloaded (checkExposure())
+			$noted = $network ? get_site_option(self::EXPOSED, []) : (wp_load_alloptions()[self::EXPOSED] ?? []);
+			$noted = is_string($noted) ? maybe_unserialize($noted) : $noted;
+			if(is_array($noted) === false)
 			{
 				return;
 			}
@@ -1831,12 +1873,6 @@ final class Adapter
 			/* translators: 1: file names, 2: a folder on the server */
 			__('codesafe: this web server hands out the Shield\'s store files: %1$s answered over the web with their contents. The folder\'s .htaccess is not read here, or PHP does not run there. Deny %2$s in the server\'s configuration, or move the store out of the web root with CODESAFE_STORE_DIR. This is checked again once a day.', 'ovos-codesafe'),
 			implode(', ', $names), $dir)) . '</p></div>';
-	}
-	
-	/** whether this request is one no visitor waits for: a WP-Cron run, or a wp-admin page that is no AJAX call */
-	protected static function unattended(): bool
-	{
-		return self::cronRun() || (function_exists('is_admin') && is_admin() && (function_exists('wp_doing_ajax') && wp_doing_ajax()) === false);
 	}
 	
 	/** whether this request is a WP-Cron run, over HTTP or on the command line */
@@ -1936,7 +1972,9 @@ final class Adapter
 			{
 				return;
 			}
-			$ruleset = $this->kernel()->ruleset();
+			// the record the early stage judged this request by, from the same file: read once in the request
+			$judged = method_exists(Prepend::class, 'judgedBy') ? Prepend::judgedBy($this->kernel()->store()->file) : null;
+			$ruleset = $judged ?? $this->kernel()->ruleset();
 			if($ruleset === null || property_exists($ruleset, 'revision') === false || $ruleset->revision !== 0
 				|| (method_exists($ruleset, 'isRefused') && $ruleset->isRefused()))
 			{
@@ -2043,7 +2081,7 @@ final class Adapter
 			}
 			if(count($left) !== count($kept))
 			{
-				self::writeShared(self::STEPPED, $left);
+				self::writeShared(self::STEPPED, $left, true);
 			}
 		}
 		catch(Throwable)
@@ -2783,7 +2821,11 @@ final class Adapter
 	 * writes, that user's other sessions WordPress ended go, and the oldest
 	 * of the rest where they would make more than SESSIONS_PER_USER
 	 * (crowded()), so one account's many sign-ins never crowd out other
-	 * users' offers. A vouch the store did
+	 * users' offers. The writes wait for the end of the request
+	 * (settleVouch()), after the visitor is let go: the page the user opened
+	 * — the first after a sign-in among them — waits for none of them, and
+	 * a refusal of that browser's next request finds the session vouched
+	 * for. A vouch the store did
 	 * not take is not asked again for Ruleset::VOUCH_AGAIN, kept in a
 	 * transient (VOUCH_FAILED) where no APCu keeps the kernel's word past the
 	 * request (vouchMemo()). Whose session it is is kept beside it
@@ -2837,25 +2879,12 @@ final class Adapter
 			{
 				return true;
 			}
-			$memo = $this->vouchMemo();
-			// when the store did not take it, as vouchFailed() keeps it
-			if($memo !== null && is_int(get_transient(self::VOUCH_FAILED . $key)))
+			// the record's write under its lock and the options': at the end of the request, once, after the visitor is let go
+			if($this->vouchDue === null)
 			{
-				return false;
+				register_shutdown_function(self::behindGuard([$this, 'settleVouch']));
 			}
-			$sessions = $this->crowded(self::sessions($now), $key, $user);
-			if($this->kernel()->vouch($who, $now) === false)
-			{
-				$failed = $memo?->vouchFailedAt($key) ?? 0;
-				if($failed !== 0)
-				{
-					set_transient(self::VOUCH_FAILED . $key, $failed, Ruleset::VOUCH_AGAIN);
-				}
-				
-				return false;
-			}
-			// the row of a later refusal names this user, and shows a button only while this session holds (offerStanding())
-			self::rememberSession($key, $user, self::sessionToken($cookies), $now, $sessions);
+			$this->vouchDue = [$who, $key, $now, $user, self::sessionToken($cookies)];
 			
 			return true;
 		}
@@ -2866,13 +2895,71 @@ final class Adapter
 	}
 	
 	/**
+	 * PHP's shutdown after a request vouchFor() found a vouch due on: the
+	 * visitor let go where PHP can (Sender::releaseVisitor(); WordPress has
+	 * flushed the page at its own shutdown already), then the user's ended
+	 * and surplus sessions withdrawn (crowded()), the kernel's vouch written
+	 * (Kernel::vouch()), and whose session it is kept (remembered()): the
+	 * sessions option written once for both, and not at all where neither
+	 * changed it. A vouch the store did not take is not asked again for
+	 * Ruleset::VOUCH_AGAIN, kept in a transient (VOUCH_FAILED) where no APCu
+	 * keeps the kernel's word (vouchMemo()). Once; never throws
+	 */
+	public function settleVouch(): void
+	{
+		$due = $this->vouchDue;
+		$this->vouchDue = null;
+		if($due === null)
+		{
+			return;
+		}
+		try
+		{
+			[$who, $key, $now, $user, $token] = $due;
+			// an older Sender.php, met while an update copies the files, has no release of its own
+			if(method_exists(Sender::class, 'releaseVisitor'))
+			{
+				Sender::releaseVisitor();
+			}
+			$memo = $this->vouchMemo();
+			// when the store did not take it, as vouchFailed() keeps it
+			if($memo !== null && is_int(get_transient(self::VOUCH_FAILED . $key)))
+			{
+				return;
+			}
+			$read = self::sessions($now);
+			$sessions = $this->crowded($read, $key, $user);
+			$vouched = $this->kernel()->vouch($who, $now);
+			// the row of a later refusal names this user, and shows a button only while this session holds (offerStanding()); a
+			// database write costs more than all the rest, so the sessions crowded() withdrew leave the option in the same one
+			$kept = $vouched ? self::remembered($sessions, $key, $user, $token, $now) : $sessions;
+			if($kept !== $read)
+			{
+				self::writeSessions($kept);
+			}
+			if($vouched === false)
+			{
+				$failed = $memo?->vouchFailedAt($key) ?? 0;
+				if($failed !== 0)
+				{
+					set_transient(self::VOUCH_FAILED . $key, $failed, Ruleset::VOUCH_AGAIN);
+				}
+			}
+		}
+		catch(Throwable)
+		{
+			// asked again at the session's next page
+		}
+	}
+	
+	/**
 	 * $sessions (sessions()) once session $key of user $user may be vouched
 	 * for: the user's other sessions WordPress no longer holds
-	 * (sessionHolds()) withdrawn (withdraw()) and left out — a store of
-	 * sessions that tells no hook (sessionsChanged()) ends them unheard —
-	 * then, where the user holds SESSIONS_PER_USER others or more, the
-	 * oldest of them — the soonest to lapse — alike, so that $key makes
-	 * SESSIONS_PER_USER
+	 * (sessionHolds()) withdrawn from the record (withdraw()) and left out —
+	 * a store of sessions that tells no hook (sessionsChanged()) ends them
+	 * unheard — then, where the user holds SESSIONS_PER_USER others or more,
+	 * the oldest of them — the soonest to lapse — alike, so that $key makes
+	 * SESSIONS_PER_USER. The caller writes what is left to the option
 	 *
 	 * @param array<string, array{user: int, verifier: string, until: int}> $sessions
 	 * @return array<string, array{user: int, verifier: string, until: int}>
@@ -2892,7 +2979,7 @@ final class Adapter
 			uasort($others, static fn(array $one, array $other): int => $one['until'] <=> $other['until']);
 			$going = [...$going, ...array_keys(array_slice($others, 0, count($others) - self::SESSIONS_PER_USER + 1, true))];
 		}
-		$this->withdraw($going);
+		$this->withdraw($going, false);
 		
 		return array_diff_key($sessions, array_flip($going));
 	}
@@ -2958,9 +3045,11 @@ final class Adapter
 	 * browser session alone (Kernel::offersFor()), to read. On a network each
 	 * names the site its path is under (siteOf()). Each says whose refusal
 	 * it is and why no button may stop it (offerStanding()); the sessions
-	 * option is read only where there is an offer to show. Nothing while the
-	 * Shield is off, beside a kernel too old for this adapter, and on any
-	 * error
+	 * option is read only where there is an offer to show. The record is read
+	 * once, and only where the ruleset this request was judged by holds an
+	 * offer (Ruleset::offersHeld()): an admin page with none reads nothing
+	 * more. Nothing while the Shield is off, beside a kernel too old for this
+	 * adapter, and on any error
 	 *
 	 * @param array<string, mixed> $server as the browser sent it: unslashed (who())
 	 * @param array<string, mixed> $cookies as the browser sent them: unslashed
@@ -2979,20 +3068,25 @@ final class Adapter
 			{
 				return $none;
 			}
-			$who = $this->who($server, $cookies);
-			$mine = $who === null ? [] : $this->kernel()->offersFor($who);
-			// the record's own key of this browser session, where it has an offer: what tells this browser's offers from others'
-			$keys = array_map(static fn(array $offer): string => $offer['key'], $mine);
 			$answer = self::mayAnswer();
+			// the ruleset this request was judged by, read once a request anyway: with no offer in it the record is not read again
+			$ruleset = $this->kernel()->ruleset();
+			if($ruleset === null || (method_exists($ruleset, 'offersHeld') && $ruleset->offersHeld(time()) === []))
+			{
+				return ['answer' => $answer, 'offers' => []];
+			}
+			$who = $this->who($server, $cookies);
+			$own = $who === null ? null : self::sessionKey($who);
 			$offers = [];
 			$sessions = null;
 			$pinned = null;
-			foreach($answer ? $this->kernel()->offers() : $mine as $offer)
+			// one read of the record: every offer for a user who may answer them, this browser session's own told by its key
+			foreach($answer ? $this->kernel()->offers() : ($who === null ? [] : $this->kernel()->offersFor($who)) as $offer)
 			{
 				// asked of the database once, where there is an offer to show
 				$pinned ??= $this->pinned();
 				$sessions ??= self::sessions(time());
-				$offers[] = $offer + ['own' => in_array($offer['key'], $keys, true), 'site' => self::siteOf($offer['path'], $server)]
+				$offers[] = $offer + ['own' => $own !== null && $offer['key'] === $own, 'site' => self::siteOf($offer['path'], $server)]
 					+ self::offerStanding($offer, $sessions[$offer['key']] ?? null, $pinned, self::blogOf($offer['path'], $server));
 			}
 			
@@ -3002,6 +3096,17 @@ final class Adapter
 		{
 			return $none;
 		}
+	}
+	
+	/**
+	 * The key the record keeps browser session $who by, as the kernel makes
+	 * it (Kernel::whoKey()): a sha256 in hex; null for a token that is none
+	 */
+	protected static function sessionKey(
+		string $who,
+	): ?string
+	{
+		return $who === '' || strlen($who) > Facts::WHO_MAX ? null : hash('sha256', $who);
 	}
 	
 	/**
@@ -3265,20 +3370,43 @@ final class Adapter
 		?array $sessions = null,
 	): void
 	{
+		$sessions ??= self::sessions($now);
+		$kept = self::remembered($sessions, $key, $user, $token, $now);
+		if($kept !== $sessions)
+		{
+			self::writeSessions($kept);
+		}
+	}
+	
+	/**
+	 * $sessions with session $key kept as rememberSession() keeps it; the
+	 * same array where nothing changes
+	 *
+	 * @param array<string, array{user: int, verifier: string, until: int}> $sessions
+	 * @return array<string, array{user: int, verifier: string, until: int}>
+	 */
+	protected static function remembered(
+		array $sessions,
+		string $key,
+		int $user,
+		string $token,
+		int $now,
+	): array
+	{
 		if($user <= 0 || $token === '')
 		{
-			return;
+			return $sessions;
 		}
 		$verifier = hash('sha256', $token);
-		$sessions ??= self::sessions($now);
 		$held = $sessions[$key] ?? null;
 		if($held !== null && $held['user'] === $user && $held['verifier'] === $verifier && $held['until'] - $now > Ruleset::VOUCH_LIFE - Ruleset::VOUCH_AGAIN)
 		{
-			return;
+			return $sessions;
 		}
 		$sessions[$key] = ['user' => $user, 'verifier' => $verifier, 'until' => $now + Ruleset::VOUCH_LIFE];
 		uasort($sessions, static fn(array $one, array $other): int => $other['until'] <=> $one['until']);
-		self::writeSessions(array_slice($sessions, 0, Ruleset::VOUCHED_MAX, true));
+		
+		return array_slice($sessions, 0, Ruleset::VOUCHED_MAX, true);
 	}
 	
 	/** the sessions option written (writeShared()) */
@@ -3307,13 +3435,22 @@ final class Adapter
 	
 	/**
 	 * The blocks stopped here (STEPPED): rule id => the decision's second;
-	 * an entry of another shape left out
+	 * an entry of another shape left out. On a single site read among the
+	 * autoloaded options, as it is written: every admin page asks (offersNotice()),
+	 * and an option never written would be a query on each
 	 *
 	 * @return array<int, int>
 	 */
 	protected static function stepsKept(): array
 	{
-		$stored = function_exists('get_site_option') ? get_site_option(self::STEPPED, []) : [];
+		$network = function_exists('is_multisite') && is_multisite();
+		$stored = match(true)
+		{
+			$network => get_site_option(self::STEPPED, []),
+			function_exists('wp_load_alloptions') => wp_load_alloptions()[self::STEPPED] ?? [],
+			default => [],
+		};
+		$stored = is_string($stored) ? maybe_unserialize($stored) : $stored;
 		
 		return array_filter(is_array($stored) ? $stored : [], static fn(mixed $at, mixed $rule): bool => is_int($rule) && is_int($at), ARRAY_FILTER_USE_BOTH);
 	}
@@ -3335,7 +3472,7 @@ final class Adapter
 			$kept = self::stepsKept();
 			unset($kept[$rule]);
 			$kept[$rule] = $at;
-			self::writeShared(self::STEPPED, array_slice($kept, -Ruleset::STEPPED_MAX, null, true));
+			self::writeShared(self::STEPPED, array_slice($kept, -Ruleset::STEPPED_MAX, null, true), true);
 		}
 		catch(Throwable)
 		{
@@ -3461,23 +3598,24 @@ final class Adapter
 	}
 	
 	/**
-	 * Sessions $keys no longer vouched for: left out of the sessions option,
-	 * and out of the record with every offer kept for them (Kernel::unvouch())
-	 * where the kernel loaded can; beside one that cannot they stay vouched
-	 * until their vouch lapses, their rows naming no one and showing no
-	 * button
+	 * Sessions $keys no longer vouched for: left out of the sessions option
+	 * (unless $option is false: the caller writes it), and out of the record
+	 * with every offer kept for them (Kernel::unvouch()) where the kernel
+	 * loaded can; beside one that cannot they stay vouched until their vouch
+	 * lapses, their rows naming no one and showing no button
 	 *
 	 * @param list<string> $keys
 	 */
 	protected function withdraw(
 		array $keys,
+		bool $option = true,
 	): void
 	{
 		if($keys === [])
 		{
 			return;
 		}
-		$sessions = self::sessions(time());
+		$sessions = $option ? self::sessions(time()) : [];
 		$left = array_diff_key($sessions, array_flip($keys));
 		if(count($left) !== count($sessions))
 		{
@@ -3540,17 +3678,19 @@ final class Adapter
 	}
 	
 	/**
-	 * What this user's last button did (answered()), read once: its
-	 * transient goes as it is read; the outcome, and the words a refusal
-	 * names (refusedFor), '' for none; ['', ''] for none and for a word it
-	 * does not know
+	 * What this user's last button did (answered()), read once, on the page
+	 * the press went back to (ANSWERED in its query) alone: its transient goes
+	 * as it is read; the outcome, and the words a refusal names (refusedFor),
+	 * '' for none; ['', ''] for none and for a word it does not know. Any
+	 * other admin page asks the database nothing for it
 	 *
 	 * @return array{0: string, 1: string}
 	 */
 	protected static function outcome(): array
 	{
 		$user = function_exists('get_current_user_id') ? (int)get_current_user_id() : 0;
-		if($user <= 0)
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- a mark compared with a fixed word: whether to read this user's own transient
+		if($user <= 0 || ($_GET[self::ANSWERED] ?? null) !== '1')
 		{
 			return ['', ''];
 		}
@@ -3872,23 +4012,40 @@ final class Adapter
 	
 	/**
 	 * Back to the admin page the button was on (backTo()), the outcome kept
-	 * for this user for OUTCOME_LIFE seconds, which the next admin page reads
-	 * once (outcome()): never in the query, where anyone could put it into a
-	 * link
+	 * for this user for OUTCOME_LIFE seconds, which that page reads once
+	 * (outcome()), told by ANSWERED in its query that one waits: the outcome
+	 * itself never goes into the query, where anyone could put it into a link
 	 */
 	protected function answered(
 		string $outcome,
 	): never
 	{
 		$user = function_exists('get_current_user_id') ? (int)get_current_user_id() : 0;
+		$back = self::backTo(wp_get_referer(), admin_url());
 		// `ignored`: a link anyone can make, which no one is told of; a refusal for a reason with the words that name it
 		if($user > 0 && in_array($outcome, self::OFFER_OUTCOMES, true))
 		{
 			set_transient(self::OUTCOME . $user, in_array($outcome, ['held', 'unable'], true) ? [$outcome, $this->refusedFor] : $outcome, self::OUTCOME_LIFE);
+			$back = add_query_arg(self::ANSWERED, '1', $back);
 		}
-		wp_safe_redirect(self::backTo(wp_get_referer(), admin_url()));
+		wp_safe_redirect($back);
 		
 		exit;
+	}
+	
+	/**
+	 * removable_query_args: ANSWERED among the fields WordPress takes out of
+	 * the address bar once the page is shown, so a reload or a bookmark
+	 * carries no mark
+	 *
+	 * @param mixed $args
+	 * @return mixed
+	 */
+	public static function removableArgs(
+		mixed $args,
+	): mixed
+	{
+		return is_array($args) ? [...$args, self::ANSWERED] : $args;
 	}
 	
 	/**

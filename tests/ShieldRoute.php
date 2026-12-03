@@ -72,6 +72,7 @@ use function json_decode;
 use function json_encode;
 use function ksort;
 use function md5;
+use function method_exists;
 use function mkdir;
 use function parse_url;
 use function preg_match_all;
@@ -2273,6 +2274,50 @@ class ShieldRoute extends Test
 	}
 	
 	/**
+	 * RULE: the rollback check reads no record the early stage already read
+	 * in this request: where judge() judged by the same file, its record
+	 * answers (here one without a revision, beside a file this version
+	 * wrote: the pull noted is forgotten); a record judged from another file
+	 * answers nothing, and the file is read (this version's: nothing is
+	 * forgotten). Falsify: read the file regardless — the first case keeps
+	 * the note; take the early record for any file — the second forgets it.
+	 */
+	public function theRollbackCheckTakesTheRecordTheEarlyStageRead(): bool
+	{
+		$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://codesafe.invalid', 'api_key' => self::KEY,
+			'shield_detect' => true, 'shield_enforce' => true];
+		$older = Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => [$this->vpatch(81, 'block', [self::evil()])]],
+			time(), platforms: [new Wordpress]);
+		$judged = new ReflectionProperty(Prepend::class, 'judged');
+		$results = [];
+		try
+		{
+			foreach(['same' => '', 'other' => '.other'] as $case => $suffix)
+			{
+				$GLOBALS['wp']['options']['home'] = 'https://judged-' . uniqid() . '.invalid';
+				$GLOBALS['wp']['options'][Adapter::PULLED] = Plugin::VERSION;
+				$adapter = new Adapter(new Config(), new Sender(new Config()));
+				$this->files[] = $adapter->file();
+				$store = $adapter->kernel()->store();
+				$store->write($older->after(0)->toRecord(Kernel::sealKey(self::KEY)));
+				$judged->setValue(null, [$store->file . $suffix, $older]);
+				(new ReflectionMethod($adapter, 'forgetRolledBack'))->invoke($adapter);
+				$results[$case] = get_site_option(Adapter::PULLED, '');
+				if(method_exists($store, 'forcePull'))
+				{
+					$store->forcePull(false);
+				}
+			}
+		}
+		finally
+		{
+			$judged->setValue(null, null);
+		}
+		
+		return $older->revision === 0 && $results === ['same' => '', 'other' => Plugin::VERSION];
+	}
+	
+	/**
 	 * RULE: where the store keeps its copy in APCu, a forced pull codesafe
 	 * answered is noted there beside the option: with the option's write
 	 * refused, the next request forces no pull, and an APCu that forgot it
@@ -2358,6 +2403,55 @@ class ShieldRoute extends Test
 			&& substr_count($log, 'ovos codesafe: Class "Ovos\Codesafe\Clock" not found: its file went away under this request') === 1
 			&& str_contains($log, 'Fatal') === false && $answer['unguarded'] === ['admin_notices', 'network_admin_notices', 'upgrader_pre_download']
 			&& $answer['notice'] === '';
+	}
+	
+	/**
+	 * RULE: a pull that fails because the kernel cannot load its pull side
+	 * (Kernel::pairFault() not '') keeps PULL_SIDE as a missed class, which
+	 * the admin pages name once it is missed minutes apart; a failed pull
+	 * with the pull side there, and a kernel without pairFault(), keep
+	 * nothing. The notice names src/Shield/Kernel-pull.php and what its
+	 * absence costs; a kernel that pairs again, or one without paired(),
+	 * forgets the record. Kernels stubbed with the two methods, in processes
+	 * of their own. Falsify: keep it at any failed pull — a console down
+	 * reads as a missing file; ask class_exists() of the pull side — the
+	 * record is forgotten at once and never told.
+	 */
+	public function aPullSideTheKernelCannotLoadIsToldToInstallThePluginAgain(): bool
+	{
+		$cases = [];
+		foreach(['missing' => 'Kernel-pull.php is missing', 'paired' => '', 'older' => null] as $case => $fault)
+		{
+			$cases[$case] = $this->stage('pull-side', $this->cgiBinary(), ['fault' => $fault]);
+		}
+		$t = 1_800_000_000;
+		$again = ['class' => Plugin::PULL_SIDE, 'at' => $t, 'again' => $t + Plugin::LOST_AGAIN];
+		$told = [];
+		foreach(['unpaired', 'paired', 'bare'] as $kernel)
+		{
+			$told[$kernel] = $this->stage('lost-notice', given: ['kernel' => $kernel, 'requests' => [['record' => $again]]])['answers'][0] ?? null;
+		}
+		$notice = '<div class="notice notice-error"><p>ovos codesafe is missing src/Shield/Kernel-pull.php, or holds one of another version, on requests '
+			. 'minutes apart: the Shield pulls no rules, and rules kept from an earlier version judge in a reduced way. Install the plugin again.</p></div>';
+		
+		return $cases['missing'] === ['pulled' => 1, 'kept' => Plugin::PULL_SIDE, 'pairs' => true]
+			&& $cases['paired'] === ['pulled' => 1, 'kept' => null, 'pairs' => true]
+			&& $cases['older'] === ['pulled' => 1, 'kept' => null, 'pairs' => false]
+			&& $told === ['unpaired' => [$notice, $again], 'paired' => ['', null], 'bare' => ['', null]];
+	}
+	
+	/**
+	 * RULE: an admin page asks the database nothing for a missed class where
+	 * none was kept: the record is written among the autoloaded options and
+	 * looked for there, and only a record kept is read. Falsify: read it by
+	 * get_option() on every page — a missing option is a query on each.
+	 */
+	public function anAdminPageWithoutAMissedClassReadsNothingForIt(): bool
+	{
+		$none = $this->stage('lost-notice', given: ['reads' => true, 'requests' => [[], []]]);
+		$kept = $this->stage('lost-notice', given: ['reads' => true, 'requests' => [['record' => ['class' => 'Ovos\Codesafe\Gone', 'at' => 1, 'again' => 2]]]]);
+		
+		return ($none['reads'] ?? null) === 0 && ($kept['reads'] ?? 0) > 0;
 	}
 	
 	/**

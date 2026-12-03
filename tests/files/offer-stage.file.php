@@ -478,6 +478,7 @@ namespace Tests\Files
 	use function ob_get_clean;
 	use function ob_start;
 	use function preg_replace;
+	use function register_shutdown_function;
 	use function serialize;
 	use function spl_autoload_register;
 	use function str_contains;
@@ -487,6 +488,7 @@ namespace Tests\Files
 	use function time;
 	use function usort;
 	use function wp_create_nonce;
+	use function wp_load_alloptions;
 	
 	use const DIRECTORY_SEPARATOR;
 	use const LOCK_EX;
@@ -794,7 +796,17 @@ namespace Tests\Files
 					
 					return [(int)($verdict?->rule['id'] ?? 0), $verdict?->isBlock()];
 				})(),
-				'load' => $adapter->judge(),
+				// a page from plugins_loaded to its end: judged, then PHP's shutdown, where a vouch the page found due is written
+				'load' => (static function() use ($adapter): null
+				{
+					$adapter->judge();
+					$adapter->settleVouch();
+					
+					return null;
+				})(),
+				// the page judged and still being served: its shutdown has not run
+				'judged' => $adapter->judge(),
+				'settle' => $adapter->settleVouch(),
 				'vouched' => (static function() use ($store, $adapter): array
 				{
 					$vouched = array_column($store->read()['vouched'] ?? [], 'who');
@@ -901,6 +913,7 @@ namespace Tests\Files
 					return ['stepped' => array_column($record['stepped'] ?? [], 'rule'), 'offers' => array_column($record['offers'] ?? [], 'rule')];
 				})(),
 				'kept' => get_site_option(Adapter::STEPPED, []),
+				'autoloaded' => wp_load_alloptions()[Adapter::STEPPED] ?? null,
 				'who' => $adapter->who($_SERVER, $_COOKIE),
 				'prove' => $adapter->proveBrowser((string)$adapter->who($_SERVER, $_COOKIE), $_COOKIE),
 				'cookies_set' => array_values(array_filter(array_map(static fn(string $header): string => preg_match('~^Set-Cookie: ([^=]+)=~i', $header, $match) === 1
@@ -915,6 +928,8 @@ namespace Tests\Files
 				})(),
 				'release' => flock($GLOBALS['stage']['lock'], LOCK_UN),
 				// the session the cookie names ended as WordPress ends one: its token gone from the user's meta
+				// the store of this request not taking session `cookie`'s vouch, as one that cannot write it (Store::vouchFailed())
+				'unvouchable' => $store->vouchFailed($keyOf($step['cookie']), time()),
 				'end' => (static function() use ($given, $tokenOf, $step): void
 				{
 					unset($GLOBALS['wp']['user_meta'][$given['owners'][$step['cookie']]]['session_tokens'][hash('sha256', $tokenOf($step['cookie']))]);
@@ -962,4 +977,9 @@ namespace Tests\Files
 	}
 	echo json_encode(['results' => $results, 'checked' => $GLOBALS['stage']['checked'], 'reports' => $GLOBALS['stage']['reports'],
 		'died' => $GLOBALS['stage']['died'], 'writes' => $GLOBALS['wp']['writes'] ?? [], 'reads' => $GLOBALS['wp']['reads'] ?? []]);
+	// what the end of the request left, once the shutdown functions registered before this one ran (the adapter's settleVouch())
+	register_shutdown_function(static function() use ($store, $dir): void
+	{
+		file_put_contents($dir . DIRECTORY_SEPARATOR . 'after.json', (string)json_encode(['vouched' => count($store->read()['vouched'] ?? [])]));
+	});
 }

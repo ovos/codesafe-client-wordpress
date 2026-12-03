@@ -59,6 +59,7 @@ use function fopen;
 use function function_exists;
 use function getenv;
 use function glob;
+use function hrtime;
 use function implode;
 use function in_array;
 use function intdiv;
@@ -334,22 +335,31 @@ class ShieldStore extends Test
 	}
 	
 	/**
-	 * RULE: an unusable consent reads as none after at most four reads, paid
-	 * once per request and file: read again in the same request it is read
-	 * once. Falsify: retry on every read — the second read opens the file
-	 * four times more.
+	 * RULE: an unusable consent — cut short, or emptied — reads as none on
+	 * its one read, with no pause: a consent that stays so costs each
+	 * request one open of the file and nothing more. Falsify: read it again
+	 * a few ms apart — every request pays the pauses for as long as the file
+	 * stays unusable.
 	 */
 	public function a4AnUnusableFilesRetriesArePaidOnce(): bool
 	{
 		return $this->probed(function(string $dir): bool
 		{
-			file_put_contents(StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT, BasePrepend::GUARD . '{"detect":tr');
-			$first = BasePrepend::consent($dir);
-			$opened = StoreProbe::$reads[StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT] ?? 0;
-			$second = BasePrepend::consent($dir);
-			$again = (StoreProbe::$reads[StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT] ?? 0) - $opened;
+			$path = StoreProbe::real($dir) . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+			$opened = [];
+			$took = [];
+			foreach([BasePrepend::GUARD . '{"detect":tr', ''] as $bytes)
+			{
+				file_put_contents($path, $bytes);
+				StoreProbe::$reads = [];
+				$start = hrtime(true);
+				$read = BasePrepend::consent($dir);
+				$took[] = (hrtime(true) - $start) / 1e6;
+				$opened[] = $read === null ? (StoreProbe::$reads[$path] ?? 0) : -1;
+			}
 			
-			return $first === null && $second === null && $opened === BasePrepend::READ_TRIES && $again === 1;
+			// the four reads this replaced paused 2, 4 and 6 ms between them
+			return $opened === [1, 1] && max($took) < 2.0;
 		});
 	}
 	
@@ -1153,10 +1163,11 @@ class ShieldStore extends Test
 	/**
 	 * RULE: where the store cannot be written, a request's consent write
 	 * takes no lock and asks nothing: its new file cannot be made, so the
-	 * write ends there, and a switch turned off still empties the consent. A
-	 * deactivation's write waits for the lock all the same: another process
-	 * that holds it and writes the boxes on before it lets go is waited for,
-	 * and the consent ends emptied. Falsify: take the lock before the new file
+	 * write ends there, and a switch turned off still writes the consent in
+	 * place, every switch off. A deactivation's write waits for the lock all
+	 * the same: another process that holds it and writes the boxes on before
+	 * it lets go is waited for, and the consent ends all off. Falsify: take
+	 * the lock before the new file
 	 * is written — every request on such a store takes the lock and waits
 	 * for whoever holds it; let the deactivation skip the lock too — the
 	 * other process's write lands after the deactivation's, and the layers
@@ -1182,10 +1193,16 @@ class ShieldStore extends Test
 			StoreProbe::$events = [];
 			$on = BasePrepend::writeConsent($dir, self::ENFORCE, $stale);
 			$stillEmpty = (string)file_get_contents($path);
-			// detection switched off over a consent that is on: emptied in place
+			// detection switched off over a consent that is on: written in place, all off
 			BasePrepend::writeConsent($real, self::ENFORCE);
 			$off = BasePrepend::writeConsent($dir, ['detect' => false] + self::ENFORCE, $stale);
-			$emptied = (string)file_get_contents($path);
+			$allOff = static function() use ($real): bool
+			{
+				$left = BasePrepend::consent($real);
+				
+				return $left !== null && [$left['detect'], $left['enforce'], $left['entries']] === [false, false, false];
+			};
+			$emptied = $allOff();
 			$requests = StoreProbe::$events;
 			// the store can be written at the first read; under the lock the file has changed and the store cannot be written
 			StoreProbe::$readOnly = false;
@@ -1211,9 +1228,9 @@ class ShieldStore extends Test
 			$disabled = Lifecycle::disable($dir);
 			$this->finished($running);
 			
-			return $on === false && $stillEmpty === '' && $off === false && $emptied === '' && $requests === [] && $asked === 0
+			return $on === false && $stillEmpty === '' && $off === false && $emptied && $requests === [] && $asked === 0
 				&& $late === false && $lateKept === 'other:' && $disabled === false && in_array('lock ' . BasePrepend::CONSENT_LOCK, StoreProbe::$events, true)
-				&& (string)file_get_contents($path) === '';
+				&& $allOff();
 		});
 	}
 	
@@ -2613,7 +2630,9 @@ class ShieldStore extends Test
 	public function a45ARequestPathNeverRemovesOrRenamesAFile(): bool
 	{
 		$source = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR;
-		$methods = ['Prepend' => $this->methodsOf($source . 'Prepend.php'), 'Adapter' => $this->methodsOf($source . 'Adapter.php')];
+		// Prepend's parts hold the bodies of its forwarders, one level deeper (inside their PARTS check)
+		$methods = ['Prepend' => [...$this->methodsOf($source . 'Prepend.php'), ...$this->methodsOf($source . 'PrependQueue.php', 2),
+			...$this->methodsOf($source . 'PrependSeen.php', 2), ...$this->methodsOf($source . 'PrependFiles.php', 2)], 'Adapter' => $this->methodsOf($source . 'Adapter.php')];
 		$offending = static function(array $reached): array
 		{
 			$found = array_keys(array_filter($reached, static fn(string $body): bool
@@ -3308,13 +3327,15 @@ class ShieldStore extends Test
 	}
 	
 	/**
-	 * The methods a source file declares, by name, each body with its
-	 * comments left out
+	 * The methods a source file declares $depth tabs deep (a Prepend part's
+	 * two: inside its PARTS check), by name, each body with its comments
+	 * left out
 	 *
 	 * @return array<string, string>
 	 */
 	protected function methodsOf(
 		string $file,
+		int $depth = 1,
 	): array
 	{
 		$code = '';
@@ -3322,7 +3343,8 @@ class ShieldStore extends Test
 		{
 			$code .= is_array($token) ? (in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true) ? '' : $token[1]) : $token;
 		}
-		preg_match_all('~\n\t(?:public|protected) (?:static )?function ([A-Za-z_][A-Za-z0-9_]*)\(.*?\n\t\}\n~s', $code, $methods, PREG_SET_ORDER);
+		$tabs = str_repeat('\t', $depth);
+		preg_match_all('~\n' . $tabs . '(?:public|protected) (?:static )?function ([A-Za-z_][A-Za-z0-9_]*)\(.*?\n' . $tabs . '\}\n~s', $code, $methods, PREG_SET_ORDER);
 		$bodies = [];
 		foreach($methods as [$body, $name])
 		{

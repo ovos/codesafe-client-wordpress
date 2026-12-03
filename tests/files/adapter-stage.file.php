@@ -70,6 +70,13 @@ declare(strict_types=1);
  * - `drain-throws` (php-cgi): a report queued before WordPress, the Sender
  *   throwing at the first report it is handed, and a request the prepend
  *   layer marked with two observes: what reached the Sender;
+ * - `drain-quiet`: a page's end without APCu — the Sender's flush with
+ *   nothing to send, the drain over an empty queue — then a drain over
+ *   one refusal: whether the spool's class was loaded after each;
+ * - `pull-side` (php-cgi, since tick() pulls on no command line): the
+ *   plugin's Kernel.php with a pull side whose fault is `fault` (paired()
+ *   and pairFault() as round 6's kernel has them; none at all where
+ *   `fault` is null), and a page whose pull fails: the missed class kept;
  * - `tidy-where` (php-cgi, since tick() runs the CLI's WP-Cron drain alone
  *   there): an empty slot of this build and one of an earlier build past
  *   the 16, and tick() as a front page, an AJAX call, a WP-Cron run and a
@@ -212,6 +219,7 @@ use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\ScanRunner;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Settings;
+use Ovos\Codesafe\Spool;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
@@ -230,6 +238,7 @@ use RuntimeException;
 use Throwable;
 use WP_REST_Request;
 
+use function apcu_enabled;
 use function array_diff;
 use function array_diff_key;
 use function array_filter;
@@ -249,6 +258,7 @@ use function file_exists;
 use function file_get_contents;
 use function file_put_contents;
 use function filesize;
+use function function_exists;
 use function get_included_files;
 use function get_option;
 use function getenv;
@@ -275,6 +285,7 @@ use function preg_replace_callback;
 use function proc_close;
 use function proc_open;
 use function property_exists;
+use function putenv;
 use function realpath;
 use function realpath_cache_get;
 use function register_shutdown_function;
@@ -302,6 +313,7 @@ use function var_export;
 use const DIRECTORY_SEPARATOR;
 use const PHP_BINARY;
 use const PHP_OS_FAMILY;
+use const PHP_SAPI;
 use const WPMU_PLUGIN_DIR;
 
 $given = json_decode((string)getenv('OVOS_ADAPTER_STAGE'), true);
@@ -455,6 +467,12 @@ if($given['mode'] === 'mixed-boot')
 
 if($given['mode'] === 'lost-notice')
 {
+	// the kernel as round 6's answers about its pull side (`paired`: true or false), or one without paired() (`bare`)
+	if(isset($given['kernel']))
+	{
+		eval('namespace Ovos\\Codesafe\\Shield; final class Kernel { ' . ($given['kernel'] === 'bare' ? ''
+			: 'public static function paired(): bool { return ' . var_export($given['kernel'] === 'paired', true) . '; }') . ' }');
+	}
 	spl_autoload_register(static function(string $class) use ($src): void
 	{
 		$file = $src . str_replace('\\', DIRECTORY_SEPARATOR, substr($class, 14)) . '.php';
@@ -487,7 +505,9 @@ if($given['mode'] === 'lost-notice')
 		Plugin::lostNotice();
 		$answers[] = [(string)ob_get_clean(), $GLOBALS['wp']['options'][Plugin::OPTION_LOST] ?? null];
 	}
-	echo json_encode(['answers' => $answers, 'lines' => substr_count(is_file($log) ? (string)file_get_contents($log) : '', 'its file went away under this request')]);
+	// asked for: how often the notices read the option
+	$reads = isset($given['reads']) ? ['reads' => $GLOBALS['wp']['option_reads'][Plugin::OPTION_LOST] ?? 0] : [];
+	echo json_encode(['answers' => $answers, 'lines' => substr_count(is_file($log) ? (string)file_get_contents($log) : '', 'its file went away under this request')] + $reads);
 	
 	return;
 }
@@ -792,6 +812,37 @@ if($given['mode'] === 'released-prepend')
 	return;
 }
 
+if($given['mode'] === 'note-stub-off')
+{
+	// the plugin as WordPress boots it with the Shield off (no adapter built): the stub this request's PHP prepends, noted all the same
+	spl_autoload_register(static function(string $class) use ($src): void
+	{
+		$file = $src . str_replace('\\', '/', substr($class, 14)) . '.php';
+		if(str_starts_with($class, 'Ovos\\Codesafe\\') && is_file($file))
+		{
+			require $file;
+		}
+	});
+	require __DIR__ . DIRECTORY_SEPARATOR . 'wordpress.file.php';
+	// the site the test hands, outside the stage's folder, which the runner empties one level deep
+	define('WP_CONTENT_DIR', $given['site'] . DIRECTORY_SEPARATOR . 'wp-content');
+	define('WPMU_PLUGIN_DIR', WP_CONTENT_DIR . DIRECTORY_SEPARATOR . 'mu-plugins');
+	mkdir(WPMU_PLUGIN_DIR, 0700, true);
+	$GLOBALS['wp']['options'][Config::OPTION] = ['enabled' => true, 'url' => 'https://console.invalid', 'api_key' => 'stage-key', 'shield_detect' => false,
+		'shield_enforce' => false];
+	Plugin::boot(dirname($src) . DIRECTORY_SEPARATOR . 'ovos-codesafe.php');
+	$built = false;
+	foreach($GLOBALS['wp']['hooked'] as [$hook, $callback])
+	{
+		$built = $built || ($hook === 'plugins_loaded' && is_array($callback) && $callback[0] instanceof Adapter);
+	}
+	echo json_encode(['noted' => $GLOBALS['wp']['options'][Adapter::STUB_SEEN] ?? null, 'adapter' => $built]);
+	// what the plugin's own shutdown handlers raise after this is not the stage's
+	ini_set('display_errors', '0');
+	
+	return;
+}
+
 if($given['mode'] === 'released-adapter')
 {
 	// the release's Shield files, each requiring its kernel and module beside it; the rest is this version's
@@ -856,6 +907,18 @@ if($given['mode'] === 'older-kernel')
 		(string)file_get_contents($src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php'), 1));
 	require $older;
 	unlink($older);
+}
+if($given['mode'] === 'pull-side')
+{
+	// the kernel's two answers about its pull side, as a kernel split in two gives them
+	$paired = $given['dir'] . DIRECTORY_SEPARATOR . 'paired-kernel-' . getmypid() . '.php';
+	$methods = "\tpublic static function paired(): bool\n\t{\n\t\treturn \\Ovos\\Codesafe\\Shield\\Kernel::pairFault() === '';\n\t}\n\t\n"
+		. "\tpublic static function pairFault(): string\n\t{\n\t\treturn (string)getenv('OVOS_STAGE_FAULT');\n\t}\n\t\n";
+	$source = (string)file_get_contents($src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php');
+	file_put_contents($paired, $given['fault'] === null ? $source : str_replace("\nfinal class Kernel\n{\n", "\nfinal class Kernel\n{\n" . $methods, $source));
+	putenv('OVOS_STAGE_FAULT=' . (string)$given['fault']);
+	require $paired;
+	unlink($paired);
 }
 if($given['mode'] === 'older-prepend')
 {
@@ -1370,6 +1433,29 @@ elseif($given['mode'] === 'drain-throws')
 	$adapter->judge();
 	echo json_encode(['said' => $sender->said, 'claimed' => $GLOBALS[Prepend::STASH]['claimed']]);
 }
+elseif($given['mode'] === 'pull-side')
+{
+	$adapter->tick();
+	$kept = $GLOBALS['wp']['options'][Plugin::OPTION_LOST] ?? null;
+	echo json_encode(['pulled' => $pulled, 'kept' => is_array($kept) ? ($kept['class'] ?? null) : null, 'pairs' => method_exists(Kernel::class, 'pairFault')]);
+}
+elseif($given['mode'] === 'drain-quiet')
+{
+	define('CODESAFE_STORE_DIR', $given['dir']);
+	// a store whose last drain is long past
+	touch($given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_LOCK, time() - 60);
+	// the plugin's own Sender, nothing queued: it asks whether a spool keeps a batch
+	(new Sender($config))->flush();
+	$flushed = class_exists(Spool::class, false);
+	$adapter->drain();
+	$quiet = class_exists(Spool::class, false);
+	Prepend::queueRefused($given['dir'], [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET /a.php', ['rule' => 7]]],
+		['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/a.php', 'REMOTE_ADDR' => '203.0.113.9'], 403, '203.0.113.9');
+	touch($given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_LOCK, time() - 60);
+	$adapter->drain();
+	echo json_encode(['apcu' => function_exists('apcu_enabled') && apcu_enabled(), 'flushed' => $flushed, 'quiet' => $quiet, 'waiting' => class_exists(Spool::class, false),
+		'handed' => count($sender->said)]);
+}
 elseif($given['mode'] === 'drain-every')
 {
 	define('CODESAFE_STORE_DIR', $given['dir']);
@@ -1411,9 +1497,15 @@ elseif($given['mode'] === 'note-stub')
 {
 	define('CODESAFE_STORE_DIR', $given['dir']);
 	$noted = [];
-	foreach([1, 2] as $request)
+	// two requests, then a third where another pool's spelling of the stub was noted first
+	foreach([1, 2, 3] as $request)
 	{
-		$adapter->judge();
+		if($request === 3)
+		{
+			$GLOBALS['wp']['options'][Adapter::STUB_SEEN] = '/srv/other-pool/' . Adapter::DIR . '/' . Prepend::STUB;
+			unset($GLOBALS['wp']['writes'][Adapter::STUB_SEEN]);
+		}
+		Adapter::noteStub();
 		$noted[] = [$GLOBALS['wp']['options'][Adapter::STUB_SEEN] ?? null, $GLOBALS['wp']['writes'][Adapter::STUB_SEEN] ?? 0];
 	}
 	echo json_encode(['noted' => $noted]);
@@ -1445,6 +1537,8 @@ elseif($given['mode'] === 'exposure')
 		$adapter->tick();
 		$asked = array_values(array_filter($GLOBALS['wp']['got'], static fn(array $got): bool => str_starts_with($got[0], 'https://site.example/')));
 		$notices = [];
+		// the notices' own reads of the option, apart from the check's
+		$read = $GLOBALS['wp']['reads'][Adapter::EXPOSED] ?? 0;
 		foreach([['manage_options'], []] as $caps)
 		{
 			$GLOBALS['wp']['current_caps'] = $caps;
@@ -1453,7 +1547,8 @@ elseif($given['mode'] === 'exposure')
 			$notices[] = (string)ob_get_clean();
 		}
 		$answers[] = ['asked' => array_map(static fn(array $got): array => [$got[0], $got[1]['redirection'] ?? null], $asked),
-			'noted' => $GLOBALS['wp']['options'][Adapter::EXPOSED]['exposed'] ?? null, 'notices' => $notices];
+			'noted' => $GLOBALS['wp']['options'][Adapter::EXPOSED]['exposed'] ?? null, 'notices' => $notices,
+			'read' => ($GLOBALS['wp']['reads'][Adapter::EXPOSED] ?? 0) - $read];
 	}
 	// the test removes the files of the stage's own folder alone
 	foreach(array_diff(scandir($folder) ?: [], ['.', '..']) as $name)
@@ -1814,6 +1909,11 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 		Prepend::writeConsent($dir, Adapter::consentOf($config));
 		Prepend::ensureStub($dir);
 		Prepend::ensureMuPlugin($dir, WPMU_PLUGIN_DIR);
+		// WP-CLI's own class, as `wp plugin uninstall` loads it: what the uninstall tells the command line
+		if(PHP_SAPI === 'cli' && class_exists('WP_CLI', false) === false)
+		{
+			eval('class WP_CLI { public static array $said = []; public static function warning(string $message): void { self::$said[] = $message; } }');
+		}
 		// the hook, WordPress's save, uninstall.php's call, a request that checked the database before the save writing the
 		// must-use file again, then the end of the deactivating request
 		Lifecycle::deactivate(true);
@@ -1824,7 +1924,10 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 		$left = static fn(): ?array => is_dir($dir) ? array_values(array_diff((array)scandir($dir), ['.', '..'])) : null;
 		$inert = static fn(): bool => is_file($dir . DIRECTORY_SEPARATOR . Prepend::STUB)
 			&& (string)file_get_contents($dir . DIRECTORY_SEPARATOR . Prepend::STUB) === Lifecycle::INERT_STUB;
-		$answer = ['store' => $left(), 'inert' => $inert(), 'mu' => is_file($mu)];
+		// the warning names the stub kept and the line to remove
+		$told = class_exists('WP_CLI', false) ? array_map(static fn(string $said): bool => str_contains($said, $dir . DIRECTORY_SEPARATOR . Prepend::STUB)
+			&& str_contains($said, 'auto_prepend_file'), \WP_CLI::$said) : [];
+		$answer = ['store' => $left(), 'inert' => $inert(), 'mu' => is_file($mu), 'told' => $told];
 		// the Shield on again, then the uninstall where a request noted its PHP prepending the stub, and where the .user.ini names it
 		foreach(['noted', 'user-ini'] as $named)
 		{
@@ -1957,7 +2060,9 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 		$atEnd()[0][1]();
 		$real = StoreProbe::real($there) . DIRECTORY_SEPARATOR . Prepend::CONSENT;
 		StoreProbe::$readOnly = false;
-		echo json_encode(['store' => $writable, 'unreadable' => Prepend::consent($there) === null, 'size' => is_file($real) ? filesize($real) : null, 'mu' => is_file($mu)]);
+		$left = Prepend::consent($there);
+		echo json_encode(['store' => $writable, 'switches' => $left === null ? null : [$left['detect'], $left['enforce'], $left['entries']],
+			'size' => is_file($real) ? filesize($real) : null, 'mu' => is_file($mu)]);
 	}
 }
 elseif($given['mode'] === 'no-platform')

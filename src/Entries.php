@@ -13,6 +13,7 @@ use function array_key_exists;
 use function basename;
 use function bin2hex;
 use function class_exists;
+use function clearstatcache;
 use function count;
 use function defined;
 use function delete_option;
@@ -272,9 +273,11 @@ class Entries
 	}
 	
 	/**
-	 * Whether the known set has to be (re)written: never written, or written
-	 * for another core or plugin version — the wp-admin entries follow the
-	 * core release
+	 * Whether the known set has to be (re)written: never written, not at the
+	 * size the plugin last wrote it (cut short, emptied, written by another
+	 * hand), or written for another core or plugin version — the wp-admin
+	 * entries follow the core release. The size comes from the stat
+	 * is_file() made: the file is never read on a request to tell
 	 */
 	public function exportDue(
 		string $dir,
@@ -283,8 +286,7 @@ class Entries
 		$stored = $this->option();
 		
 		$path = $dir . DIRECTORY_SEPARATOR . Prepend::ENTRIES;
-		// one that does not decode, read once, is written again as a missing one is
-		if(is_file($path) === false || is_array(Prepend::read($path, 1)) === false)
+		if(is_file($path) === false || @filesize($path) !== ($stored['size'] ?? null))
 		{
 			return $this->retryDue('retry');
 		}
@@ -364,9 +366,22 @@ class Entries
 			return false;
 		}
 		
-		$this->remember(['core' => $version, 'plugin' => Plugin::VERSION, 'exported_at' => time(), 'retry' => 0]);
+		$this->remember(['core' => $version, 'plugin' => Plugin::VERSION, 'exported_at' => time(), 'retry' => 0, 'size' => $this->knownSize($dir)]);
 		
 		return true;
+	}
+	
+	/** the known set's size on disk now, as exportDue() compares it; null where it cannot be told */
+	protected function knownSize(
+		string $dir,
+	): ?int
+	{
+		$path = $dir . DIRECTORY_SEPARATOR . Prepend::ENTRIES;
+		// the stat this request made before the write would answer the old size
+		clearstatcache(true, $path);
+		$size = @filesize($path);
+		
+		return is_int($size) ? $size : null;
 	}
 	
 	/**
@@ -1273,7 +1288,10 @@ class Entries
 			}
 		}
 		
-		Prepend::writeKnown($dir, $current['core'], $current['plugin'], $known);
+		if(Prepend::writeKnown($dir, $current['core'], $current['plugin'], $known))
+		{
+			$this->remember(['size' => $this->knownSize($dir)]);
+		}
 	}
 	
 	/**

@@ -45,6 +45,7 @@ use function get_theme_root;
 use function implode;
 use function in_array;
 use function is_array;
+use function is_multisite;
 use function is_object;
 use function is_string;
 use function is_wp_error;
@@ -363,7 +364,10 @@ class Inventory
 	 * gather-and-send only when something changed or the heartbeat is due —
 	 * and not while an unanswered send's pause runs, which a send notes
 	 * before anything slow (attempt()), so the requests after it wait while
-	 * it is out. $now for the tests
+	 * it is out. The look runs only once the visitor is let go, and a send
+	 * without curl, whose connect WordPress does not bound, too: where PHP
+	 * cannot let this request's visitor go (releasable()) they wait for a
+	 * request it can, WordPress's cron at the latest. $now for the tests
 	 */
 	public function maybeSend(
 		?int $now = null,
@@ -381,12 +385,16 @@ class Inventory
 			$state = is_array($state) ? $state : [];
 			$dirty = get_option(self::OPTION_DIRTY);
 			
-			// files changed past WordPress mark the list as a change hook does
-			[$state, $changed] = $this->watch($state, $now);
-			if($changed && $dirty === false)
+			// files changed past WordPress mark the list as a change hook does; the look lists folders, so the visitor goes first
+			if($this->watchDue($state, $now) && $this->releasable())
 			{
-				$this->markDirty();
-				$dirty = 1;
+				$this->release();
+				[$state, $changed] = $this->watch($state, $now);
+				if($changed && $dirty === false)
+				{
+					$this->markDirty();
+					$dirty = 1;
+				}
 			}
 			
 			$ts = (int)($state['ts'] ?? 0);
@@ -402,6 +410,12 @@ class Inventory
 			
 			// an unanswered send's pause holds; one dated past the longest pause was planted
 			if($now < $retryAt && Clock::ahead($retryAt, $now, self::RETRY[count(self::RETRY) - 1]) === false)
+			{
+				return;
+			}
+			
+			// WordPress's transport may wait ten seconds to connect: never while a visitor waits
+			if($this->curl() === false && $this->releasable() === false)
 			{
 				return;
 			}
@@ -469,11 +483,22 @@ class Inventory
 		$this->apply($status >= 200 && $status < 300 ? $answer : '');
 	}
 	
+	/** whether the folders' look is due: WATCH seconds after the last, or the last dated ahead of the clock, which was planted */
+	protected function watchDue(
+		array $state,
+		int $now,
+	): bool
+	{
+		$at = (int)($state['disk_at'] ?? 0);
+		
+		return $now - $at >= self::WATCH || Clock::ahead($at, $now);
+	}
+	
 	/**
 	 * Files changed past WordPress — rsync, git, composer, SFTP — fire no
-	 * hook: every WATCH seconds the shutdown takes a look at the folders
-	 * (signature()) and keeps it in the state; a look other than the one
-	 * kept marks the list changed. The first look marks nothing. Its two
+	 * hook: every WATCH seconds (watchDue()) the shutdown takes a look at the
+	 * folders (signature()) and keeps it in the state; a look other than the
+	 * one kept marks the list changed. The first look marks nothing. Its two
 	 * fields are written onto the state as stored at that moment, so a send
 	 * another request settled meanwhile stays settled. Returns that state
 	 * and whether the look changed
@@ -485,13 +510,6 @@ class Inventory
 		int $now,
 	): array
 	{
-		$at = (int)($state['disk_at'] ?? 0);
-		// a look dated ahead of the clock was planted: one is due
-		if($now - $at < self::WATCH && Clock::ahead($at, $now) === false)
-		{
-			return [$state, false];
-		}
-		
 		$disk = self::signature($this->roots(), $this->watched());
 		$changed = isset($state['disk']) && $state['disk'] !== $disk;
 		// read again past this request's cache of the option: what another request wrote since stays, only the look is this one's
@@ -531,9 +549,9 @@ class Inventory
 		$roots = $this->roots();
 		$files = [];
 		
-		$active = isset($roots['plugin'])
-			? array_merge((array)get_option('active_plugins', []), array_keys((array)get_site_option('active_sitewide_plugins', [])))
-			: [];
+		// the network's list only on a network: on a single site the option is not there, and asking for it is a query
+		$network = function_exists('is_multisite') && is_multisite() ? array_keys((array)get_site_option('active_sitewide_plugins', [])) : [];
+		$active = isset($roots['plugin']) ? array_merge((array)get_option('active_plugins', []), $network) : [];
 		foreach($active as $file)
 		{
 			if(is_string($file) && $file !== '')
@@ -1282,6 +1300,12 @@ class Inventory
 	{
 		// the plugin's one release; an older Sender.php, met while an update copies the files, has none
 		method_exists(Sender::class, 'releaseVisitor') ? Sender::releaseVisitor() : (function_exists('fastcgi_finish_request') && @fastcgi_finish_request());
+	}
+	
+	/** whether release() lets this request's visitor go, or nobody waits for it (Sender::releasable()) */
+	protected function releasable(): bool
+	{
+		return method_exists(Sender::class, 'releasable') && Sender::releasable();
 	}
 	
 	/** every curl call send() makes, or none: a host may disable one of them alone */

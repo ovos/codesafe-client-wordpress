@@ -9,22 +9,27 @@ use Throwable;
 
 use function __;
 use function add_action;
+use function array_key_exists;
 use function class_exists;
 use function current_user_can;
 use function delete_option;
 use function error_log;
 use function esc_html;
+use function function_exists;
 use function get_option;
 use function interface_exists;
 use function is_admin;
 use function is_array;
+use function is_callable;
 use function is_int;
 use function is_string;
+use function method_exists;
 use function preg_match;
 use function sprintf;
 use function time;
 use function trait_exists;
 use function update_option;
+use function wp_load_alloptions;
 
 /**
  * Plugin wiring — registers the error handlers at plugin load, before
@@ -115,10 +120,8 @@ final class Plugin
 	/**
 	 * One line in PHP's log for the request that met a class of this plugin
 	 * gone (lostClass()), at its start or in a callback (Guard), however
-	 * many of them met it. The class is kept (OPTION_LOST) with when it was
-	 * first missed, and with when it was missed again LOST_AGAIN or more
-	 * later: two writes at most for one class, none on the requests between.
-	 * Never throws. $now for the tests
+	 * many of them met it; the class kept as missed (missing()). Never
+	 * throws. $now for the tests
 	 */
 	public static function lost(
 		Error $error,
@@ -135,19 +138,35 @@ final class Plugin
 		{
 			return;
 		}
+		self::missing($match[1], $now);
+	}
+	
+	/**
+	 * Class $class of the plugin kept as missed (OPTION_LOST) with when it
+	 * was first missed, and with when it was missed again LOST_AGAIN or
+	 * more later: two writes at most for one class, none on the requests
+	 * between. Logs nothing: lost() has its line, the kernel its own for a
+	 * pull side it cannot load (PULL_SIDE). Never throws. $now for the tests
+	 */
+	public static function missing(
+		string $class,
+		?int $now = null,
+	): void
+	{
 		$now ??= time();
 		try
 		{
 			$kept = get_option(self::OPTION_LOST);
-			$at = is_array($kept) && ($kept['class'] ?? null) === $match[1] && is_int($kept['at'] ?? null) ? $kept['at'] : null;
+			$at = is_array($kept) && ($kept['class'] ?? null) === $class && is_int($kept['at'] ?? null) ? $kept['at'] : null;
 			// another class, a time ahead of the clock (written past the plugin), or a miss of a day ago never repeated: a new one
+			// autoloaded: every admin page asks for it (lostNotice()), and a missing one would be a query on each
 			if($at === null || $at > $now || (isset($kept['again']) === false && $now - $at >= self::LOST_FORGET))
 			{
-				update_option(self::OPTION_LOST, ['class' => $match[1], 'at' => $now]);
+				update_option(self::OPTION_LOST, ['class' => $class, 'at' => $now], true);
 			}
 			elseif(isset($kept['again']) === false && $now - $at >= self::LOST_AGAIN)
 			{
-				update_option(self::OPTION_LOST, ['class' => $match[1], 'at' => $at, 'again' => $now]);
+				update_option(self::OPTION_LOST, ['class' => $class, 'at' => $at, 'again' => $now], true);
 			}
 		}
 		catch(Throwable)
@@ -162,18 +181,29 @@ final class Plugin
 	 * update in progress but a folder missing files: told by name to a user
 	 * who may switch plugins off, with what fixes it. A class found again —
 	 * the update finished, the plugin was installed again — is forgotten
-	 * here. Loads no class of the plugin but the one it asks for
+	 * here. Loads no class of the plugin but the one it asks for. Read among
+	 * the autoloaded options: where none was kept, the page asks the
+	 * database nothing
 	 */
 	public static function lostNotice(): void
 	{
+		// lost() writes it autoloaded; a get_option() of a missing option is a query on every admin page
+		if(function_exists('wp_load_alloptions') && array_key_exists(self::OPTION_LOST, wp_load_alloptions()) === false)
+		{
+			return;
+		}
 		$kept = get_option(self::OPTION_LOST);
 		$class = is_array($kept) ? ($kept['class'] ?? null) : null;
 		if(is_string($class) === false || preg_match('~^Ovos\\\\Codesafe(?:\\\\\w+)+$~', $class) !== 1)
 		{
 			return;
 		}
-		// asked through the plugin's own autoloader, which finds the file again once it is back
-		if(class_exists($class) || interface_exists($class) || trait_exists($class))
+		// asked through the plugin's own autoloader, which finds the file again once it is back; the kernel's pull side is no class
+		// of its own: the kernel says whether its file is there and of its build, and a kernel without one has nothing to miss
+		$found = $class === self::PULL_SIDE
+			? class_exists(Shield\Kernel::class) && (method_exists(Shield\Kernel::class, 'paired') === false || Shield\Kernel::paired())
+			: class_exists($class) || interface_exists($class) || trait_exists($class);
+		if($found)
 		{
 			delete_option(self::OPTION_LOST);
 			
@@ -183,8 +213,10 @@ final class Plugin
 		{
 			return;
 		}
-		/* translators: %s: a PHP class of the plugin, such as Ovos\Codesafe\Scan */
-		$message = sprintf(__('ovos codesafe is missing the file of %s, on requests minutes apart: no update is replacing it. Install the plugin again; until then what needs that file does not run.', 'ovos-codesafe'), $class);
+		$message = $class === self::PULL_SIDE
+			? __('ovos codesafe is missing src/Shield/Kernel-pull.php, or holds one of another version, on requests minutes apart: the Shield pulls no rules, and rules kept from an earlier version judge in a reduced way. Install the plugin again.', 'ovos-codesafe')
+			/* translators: %s: a PHP class of the plugin, such as Ovos\Codesafe\Scan */
+			: sprintf(__('ovos codesafe is missing the file of %s, on requests minutes apart: no update is replacing it. Install the plugin again; until then what needs that file does not run.', 'ovos-codesafe'), $class);
 		
 		echo '<div class="notice notice-error"><p>' . esc_html($message) . '</p></div>';
 	}
@@ -195,6 +227,13 @@ final class Plugin
 	 * admin request; removed on uninstall
 	 */
 	public const OPTION_ANNOUNCED = 'ovos_codesafe_announced_release';
+	
+	/**
+	 * The name the kernel's pull side (src/Shield/Kernel-pull.php) is kept
+	 * under as a missed class (missing()): Shield\Adapter keeps it where a
+	 * pull failed because the kernel cannot load that file
+	 */
+	public const PULL_SIDE = 'Ovos\\Codesafe\\Shield\\Pull';
 	
 	public static function instance(): ?self
 	{
@@ -267,6 +306,12 @@ final class Plugin
 		// the consent the plugin last wrote — kept current here, whether or not the
 		// adapter runs, so an unticked box or the kill constant reaches it too
 		Shield\Adapter::syncPrepend($this->config);
+		// the stub this request's PHP prepends, noted with the Shield off too: the uninstall keeps it where a front end's pool names it.
+		// An Adapter.php older than this file, met while an update copies the files, keeps that method to itself
+		if(is_callable([Shield\Adapter::class, 'noteStub']))
+		{
+			Shield\Adapter::noteStub();
+		}
 		
 		// per-minute traffic rollups (APCu-gated) — registered after the
 		// Sender so its shutdown handler runs once error flushing is done

@@ -631,6 +631,64 @@ class Inventory extends Test
 	}
 	
 	/**
+	 * RULE: the folders' look lists directories, so it runs only once the
+	 * visitor is let go: a request PHP cannot let go leaves a due look to the
+	 * next one that can, WordPress's cron at the latest, and a send without
+	 * curl waits likewise — WordPress's transport may wait ten seconds to
+	 * connect; with curl, its waits bounded, the send goes as it always did.
+	 * On a single site the network's plugin list is not asked for; on a
+	 * network it is. Falsify: look before the release — the visitor waits
+	 * for the listing; look where nothing can be released — every fifth
+	 * minute a visitor pays it; send without curl anyway — a visitor waits
+	 * for the connect; ask for the network's list everywhere — a single
+	 * site pays a query a look.
+	 */
+	public function theLookAndASendWithoutCurlWaitForARequestLetGo(): bool
+	{
+		$inventory = $this->inventory();
+		$inventory->folders = $this->site();
+		$t = time();
+		$GLOBALS['wp']['options']['active_plugins'] = [self::AKISMET];
+		$GLOBALS['wp']['options'][self::OPTION] = ['hash' => '', 'ts' => $t, 'software' => 'v1'];
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		$inventory->canRelease = false;
+		$inventory->hasCurl = false;
+		$inventory->maybeSend($t);
+		$held = $inventory->looks === [] && $inventory->sent === [] && $inventory->releases === 0
+			&& isset($GLOBALS['wp']['options'][self::OPTION]['disk']) === false;
+		$inventory->hasCurl = true;
+		$inventory->maybeSend($t + 1);
+		$curl = count($inventory->sent) === 1 && $inventory->looks === [];
+		
+		// a request PHP lets go: the look after the release, the network's list not asked; then a send without curl
+		$inventory->canRelease = true;
+		$inventory->hasCurl = false;
+		$inventory->releases = 0;
+		$GLOBALS['wp']['reads'] = [];
+		$inventory->maybeSend($t + 400);
+		$released = $inventory->looks === [1] && $inventory->releases === 1 && count($inventory->sent) === 1
+			&& isset($GLOBALS['wp']['reads']['active_sitewide_plugins']) === false;
+		$GLOBALS['wp']['options'][self::DIRTY] = 1;
+		$inventory->maybeSend($t + 401);
+		$released = $released && count($inventory->sent) === 2;
+		
+		// on a network the network's list is read
+		$GLOBALS['wp']['multisite'] = true;
+		$GLOBALS['wp']['reads'] = [];
+		try
+		{
+			$inventory->maybeSend($t + 800);
+			$network = count($inventory->looks) === 2 && ($GLOBALS['wp']['reads']['active_sitewide_plugins'] ?? 0) === 1;
+		}
+		finally
+		{
+			$GLOBALS['wp']['multisite'] = false;
+		}
+		
+		return $held && $curl && $released && $network;
+	}
+	
+	/**
 	 * RULE: a send takes the folders' look along: a change a hook already
 	 * sent is not sent again by the next look, and a change copied in right
 	 * after a send is seen by the next look.
@@ -1176,6 +1234,15 @@ class Inventory extends Test
 			/** @var list<array> what was sent */
 			public array $sent = [];
 			
+			/** whether PHP can let this request's visitor go */
+			public bool $canRelease = true;
+			
+			/** the visitor releases asked for so far */
+			public int $releases = 0;
+			
+			/** @var list<int> at each look at the folders, the releases asked for before it */
+			public array $looks = [];
+			
 			public function __construct(
 				Config $config,
 				public ?Sender $sender = null,
@@ -1226,6 +1293,27 @@ class Inventory extends Test
 			protected function curl(): bool
 			{
 				return $this->hasCurl ?? parent::curl();
+			}
+			
+			protected function releasable(): bool
+			{
+				return $this->canRelease;
+			}
+			
+			protected function release(): void
+			{
+				$this->releases++;
+				parent::release();
+			}
+			
+			protected function watch(
+				array $state,
+				int $now,
+			): array
+			{
+				$this->looks[] = $this->releases;
+				
+				return parent::watch($state, $now);
 			}
 			
 			protected function roots(): array

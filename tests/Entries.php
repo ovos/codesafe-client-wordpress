@@ -1369,23 +1369,40 @@ class Entries extends Test
 	}
 	
 	/**
-	 * RULE: a known set that is there but does not decode is exported again
-	 * as a missing one is, whatever version the option says it was written
-	 * for. Falsify: ask only whether the file is there — the watch stays
-	 * blind until the next core or plugin update.
+	 * RULE: a known set not at the size the plugin wrote it — cut short,
+	 * emptied, or written before the size was noted — is exported again as a
+	 * missing one is, whatever version the option says it was written for;
+	 * the size is the stat's, and the file is never read on a request to
+	 * tell: bytes of the noted size count as written. A learnt path the
+	 * drain adds notes the new size. Falsify: ask only whether the file is
+	 * there — the watch stays blind until the next core or plugin update;
+	 * read the file to tell — every quiet request pays a read of up to the
+	 * whole known set; note no size after a learn — every request after it
+	 * exports again.
 	 */
 	public function a32AnUnusableKnownSetIsExportedAgain(): bool
 	{
 		$entries = $this->entries();
 		$dir = $this->root . '/store-a32';
 		mkdir($dir, 0700, true);
+		$path = $dir . DIRECTORY_SEPARATOR . Prepend::ENTRIES;
 		$current = (new ReflectionMethod($entries, 'coreVersion'))->invoke($entries);
-		$GLOBALS['wp']['options'][BaseEntries::OPTION] = ['core' => $current, 'plugin' => Plugin::VERSION, 'retry' => time() - 1];
 		Prepend::writeKnown($dir, $current, Plugin::VERSION, []);
+		clearstatcache();
+		$GLOBALS['wp']['options'][BaseEntries::OPTION] = ['core' => $current, 'plugin' => Plugin::VERSION, 'retry' => time() - 1];
+		$unnoted = $entries->exportDue($dir);
+		$GLOBALS['wp']['options'][BaseEntries::OPTION]['size'] = filesize($path);
 		$whole = $entries->exportDue($dir);
-		file_put_contents($dir . DIRECTORY_SEPARATOR . Prepend::ENTRIES, Prepend::GUARD . '{"core":');
+		(new ReflectionMethod($entries, 'learn'))->invoke($entries, $dir, ['wp-content/learnt.php']);
+		$learnt = $entries->exportDue($dir) === false && isset(Prepend::known($dir)['known']['wp-content/learnt.php']);
+		// the noted size, other bytes: not read, so not told
+		$size = filesize($path);
+		file_put_contents($path, str_repeat('x', $size));
+		$same = $entries->exportDue($dir);
+		file_put_contents($path, Prepend::GUARD . '{"core":');
+		clearstatcache();
 		
-		return $whole === false && $entries->exportDue($dir) === true;
+		return $unnoted === true && $whole === false && $learnt && $same === false && $entries->exportDue($dir) === true;
 	}
 	
 	/**

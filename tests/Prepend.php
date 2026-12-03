@@ -24,9 +24,11 @@ use Tests\Files\StoreProbe;
 use Throwable;
 
 use function apcu_enabled;
+use function array_column;
 use function array_diff;
 use function array_diff_key;
 use function array_fill;
+use function array_intersect;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
@@ -69,6 +71,8 @@ use function microtime;
 use function min;
 use function mkdir;
 use function preg_match;
+use function preg_match_all;
+use function preg_replace;
 use function proc_close;
 use function proc_open;
 use function property_exists;
@@ -80,6 +84,7 @@ use function restore_error_handler;
 use function rmdir;
 use function scandir;
 use function set_error_handler;
+use function sha1;
 use function sleep;
 use function sort;
 use function sprintf;
@@ -92,12 +97,15 @@ use function stream_get_contents;
 use function stream_wrapper_register;
 use function stream_wrapper_unregister;
 use function strlen;
+use function strpos;
 use function strtoupper;
 use function substr;
+use function substr_count;
 use function symlink;
 use function sys_get_temp_dir;
 use function time;
 use function touch;
+use function trim;
 use function uniqid;
 use function unlink;
 use function var_export;
@@ -1332,6 +1340,73 @@ class Prepend extends Test
 	}
 	
 	/**
+	 * RULE: a drain's limit given as a Closure is asked only where reports
+	 * wait, once, and holds as the number would: over an empty queue it is
+	 * never asked (the adapter's asks for the spool, a class no quiet page
+	 * loads); over 70 queued it is asked once and 50 are handed on. Falsify:
+	 * ask it before the queue is known to hold anything — the empty drain
+	 * asks it; or ignore its answer — all 70 are handed on.
+	 */
+	public function aDrainAsksItsLimitOnlyWhereReportsWait(): bool
+	{
+		$asked = 0;
+		$limit = static function() use (&$asked): int
+		{
+			$asked++;
+			
+			return 50;
+		};
+		$empty = BasePrepend::drain($this->dir, static fn(): null => null, $limit);
+		$before = $asked;
+		for($i = 0; $i < 70; $i++)
+		{
+			BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'report ' . $i, ['rule' => 7]]);
+		}
+		$handed = BasePrepend::drain($this->dir, static fn(): null => null, $limit);
+		
+		return $empty === 0 && $before === 0 && $handed === 50 && $asked === 1;
+	}
+	
+	/**
+	 * RULE: the record judge() judged a request by is kept for the rest of
+	 * the request under the file it was read from, and judgedBy() answers it
+	 * for that file alone: the adapter, which reads the same file, asks it
+	 * before reading again. A judge that found no record keeps none.
+	 * Falsify: keep nothing — judgedBy() answers null and the adapter reads
+	 * the record a second time; answer it for any file — the adapter takes a
+	 * record of another store for its own.
+	 */
+	public function theRecordAJudgeReadIsKeptForItsFileAlone(): bool
+	{
+		$judged = new ReflectionProperty(BasePrepend::class, 'judged');
+		$judged->setValue(null, null);
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$file = BasePrepend::rules($this->dir);
+		try
+		{
+			$verdict = BasePrepend::judge($this->dir, $this->server(self::BOT));
+			$kept = BasePrepend::judgedBy($file);
+			$other = BasePrepend::judgedBy($file . '.other');
+			$none = BasePrepend::judgedBy('');
+			// a store without a record: nothing kept
+			$judged->setValue(null, null);
+			$empty = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-prepend-empty-' . uniqid();
+			mkdir($empty, 0700, true);
+			BasePrepend::writeConsent($empty, self::ENFORCE);
+			BasePrepend::judge($empty, $this->server(self::BOT));
+			$unread = $judged->getValue();
+			$this->remove($empty);
+		}
+		finally
+		{
+			$judged->setValue(null, null);
+		}
+		
+		return $file !== '' && $verdict !== null && $kept instanceof Ruleset && array_column($kept->rules, 'id') === [7, 8]
+			&& $other === null && $none === null && $unread === null;
+	}
+	
+	/**
 	 * RULE: a drain given a limit hands on that many, the oldest of them
 	 * first, and leaves the rest queued for the next drain, which hands on
 	 * them and the reports queued since: none lost, none twice. Falsify:
@@ -1501,6 +1576,75 @@ class Prepend extends Test
 	}
 	
 	/**
+	 * RULE: a refusal never waits on the part that writes its report: where
+	 * that part cannot be used (here a class of its name that holds nothing,
+	 * as a part of another version would be), the guard's refusal and a
+	 * rule's still answer 403 and the script never runs; a quiet request
+	 * loads none of the parts. Through php-cgi. Falsify: let the part's throw
+	 * reach run()'s catch-all — the request that was to be refused is
+	 * served; load a part on every request — the quiet one lists it.
+	 */
+	public function aPartThatCannotBeUsedNeverServesTheRefusedRequest(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$root = $this->site();
+		$staged = $this->stage($root, self::STAGED, "<?php\necho 'staged ran';\n");
+		$plugin = $this->stage($root, 'wp-content/plugins/some-plugin/run.php', "<?php\necho 'plugin ran';\n");
+		// what the request compiled, the parts by name
+		$quiet = $this->stage($root, 'wp-content/plugins/some-plugin/quiet.php', "<?php\necho 'quiet ran: ', implode(',', array_map('basename', get_included_files()));\n");
+		$stub = BasePrepend::ensureStub($this->dir);
+		BasePrepend::writeConsent($this->dir, ['content' => $root . '/wp-content'] + self::ENFORCE);
+		// the class the report's part declares, there before it: empty, as no part of this version is
+		$wrapper = $this->dir . DIRECTORY_SEPARATOR . 'other-part.php';
+		file_put_contents($wrapper, "<?php\nnamespace Ovos\\Codesafe\\Shield;\nclass PrependQueue\n{\n}\nrequire " . var_export($stub, true) . ";\n");
+		$guarded = $this->runCgi($cgi, $wrapper, $staged, '/' . self::STAGED);
+		$ruled = $this->runCgi($cgi, $wrapper, $plugin, '/wp-content/plugins/some-plugin/run.php', [], self::BOT);
+		$served = $this->runCgi($cgi, $stub, $quiet, '/wp-content/plugins/some-plugin/quiet.php');
+		$listed = explode(',', (string)substr($served, (int)strpos($served, 'quiet ran: ') + strlen('quiet ran: ')));
+		
+		return str_contains($guarded, 'Status: 403') && str_contains($guarded, 'X-Shield-Guard: upgrade_dir') && str_contains($guarded, 'staged ran') === false
+			&& str_contains($ruled, 'Status: 403') && str_contains($ruled, 'X-Shield-Rule: 7') && str_contains($ruled, 'plugin ran') === false
+			&& str_contains($served, 'quiet ran: ') && in_array('Prepend.php', $listed, true)
+			&& array_intersect(['PrependQueue.php', 'PrependSeen.php', 'PrependFiles.php'], $listed) === [];
+	}
+	
+	/**
+	 * RULE: each part declares its class only under the PARTS its own file
+	 * names, and PARTS is the hash of the signatures of Prepend's forwarders
+	 * into the parts: a forwarder changed without PARTS, which a part of the
+	 * version before would no longer match, fails here; a part naming another
+	 * PARTS stays undeclared. Falsify: change a forwarder's signature — the
+	 * hash differs; name another PARTS in a part's file — its class is
+	 * declared nowhere.
+	 */
+	public function aPartIsDeclaredOnlyBesideThePrependItMatches(): bool
+	{
+		$source = (string)file_get_contents(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php');
+		preg_match_all('~/\*\* Prepend\w+::\w+\(\), loaded on first use \(inPart\(\)\) \*/\n(\t(?:public|protected) static function .*?)\t\{\n~s', $source, $forwarders);
+		$signatures = array_map(static fn(string $signature): string => (string)preg_replace('~\s+~', ' ', trim($signature)), $forwarders[1]);
+		sort($signatures);
+		$hash = substr(sha1(implode("\n", $signatures)), 0, 12);
+		$checks = [];
+		foreach(['PrependQueue', 'PrependSeen', 'PrependFiles'] as $part)
+		{
+			$file = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . $part . '.php';
+			$text = (string)file_get_contents($file);
+			$checks[$part] = substr_count($text, "\nif(Prepend::PARTS === '" . BasePrepend::PARTS . "')\n{\n") === 1;
+			// the same file under another PARTS, in a process of its own: its class stays undeclared
+			$other = $this->dir . DIRECTORY_SEPARATOR . $part . '.php';
+			file_put_contents($other, str_replace("Prepend::PARTS === '" . BasePrepend::PARTS . "'", "Prepend::PARTS === 'another'", $text));
+			$script = $this->dir . DIRECTORY_SEPARATOR . 'declared.php';
+			file_put_contents($script, "<?php\nrequire " . var_export(dirname($file) . DIRECTORY_SEPARATOR . 'Prepend.php', true) . ";\ninclude " . var_export($other, true)
+				. ";\necho class_exists(" . var_export('Ovos\\Codesafe\\Shield\\' . $part, true) . ", false) ? 'declared' : 'undeclared';\n");
+			$output = [];
+			exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($script) . ' 2>&1', $output);
+			$checks[$part . ' other'] = implode('', $output) === 'undeclared';
+		}
+		
+		return count($signatures) > 30 && $hash === BasePrepend::PARTS && count($checks) === 6 && in_array(false, $checks, true) === false;
+	}
+	
+	/**
 	 * RULE: a refusal's reports are queued with the refused request's facts,
 	 * or not at all: where reading those facts throws (here a host error
 	 * handler that throws on a warning), the reports are given up and the
@@ -1553,11 +1697,12 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: a store file that is there but does not decode is read again a
-	 * few ms later — a writer that writes in place (write()'s fallback, an
-	 * older copy of this file) may be in the middle of it — and one that
-	 * never decodes reads as none. Falsify: read it once — a consent caught
-	 * mid-write reads as none and the request goes unjudged.
+	 * RULE: a store file caught while a writer writes it in place (write()'s
+	 * fallback, an older copy of this file) reads as none for that request,
+	 * on one read: the request goes on unjudged, as with no consent, and the
+	 * next one reads the file written; a whole file reads as written. Falsify:
+	 * read it again a few ms apart — a file that stays unusable costs every
+	 * request the pauses.
 	 */
 	public function aStoreFileCaughtMidWriteIsReadAgain(): bool
 	{
@@ -1567,9 +1712,11 @@ class Prepend extends Test
 		try
 		{
 			StoreProbe::$torn = 1;
-			$again = BasePrepend::read(StoreProbe::SCHEME . '://' . $path);
-			StoreProbe::$torn = 100;
-			$never = BasePrepend::read(StoreProbe::SCHEME . '://' . $path);
+			StoreProbe::$reads = [];
+			$caught = BasePrepend::read(StoreProbe::SCHEME . '://' . $path);
+			$reads = StoreProbe::$reads[$path] ?? 0;
+			StoreProbe::$torn = 0;
+			$next = BasePrepend::read(StoreProbe::SCHEME . '://' . $path);
 		}
 		finally
 		{
@@ -1577,7 +1724,7 @@ class Prepend extends Test
 			stream_wrapper_unregister(StoreProbe::SCHEME);
 		}
 		
-		return $again === ['n' => 1, 'pad' => str_repeat('x', 64)] && $never === null;
+		return $caught === null && $reads === 1 && $next === ['n' => 1, 'pad' => str_repeat('x', 64)];
 	}
 	
 	/**

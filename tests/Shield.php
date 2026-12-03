@@ -28,6 +28,7 @@ use function array_filter;
 use function array_intersect_key;
 use function array_map;
 use function array_splice;
+use function array_sum;
 use function basename;
 use function chmod;
 use function class_exists;
@@ -51,6 +52,7 @@ use function implode;
 use function is_array;
 use function is_dir;
 use function is_file;
+use function is_link;
 use function is_resource;
 use function is_string;
 use function is_writable;
@@ -111,6 +113,9 @@ class Shield extends Test
 	protected const string KERNEL = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php';
 	
 	protected const string MODULE = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Wordpress.php';
+	
+	/** the kernel's pull side, which Kernel.php alone loads, and only for a pull */
+	protected const string PULL = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel-pull.php';
 	
 	protected const string PREPEND = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . 'Prepend.php';
 	
@@ -180,9 +185,11 @@ class Shield extends Test
 	}
 	
 	/**
-	 * Both copies of each file are synced from the console's client-php/Shield.php
-	 * and client-php/Shield/Wordpress.php; the console's own suite holds
-	 * php-library's copies to the sources, so equal here is equal to the source
+	 * Both copies of each file are synced from the console's client-php/Shield.php,
+	 * client-php/Shield-pull.php and client-php/Shield/Wordpress.php; the
+	 * console's own suite holds php-library's copies to the sources, so equal
+	 * here is equal to the source. The pull side is one of the pair: a copy
+	 * missing on either side is no match
 	 */
 	public function kernelIsPhpLibrarysCopyByteForByte(): bool
 	{
@@ -192,7 +199,8 @@ class Shield extends Test
 			throw new SkipException('no php-library checkout at ' . $library);
 		}
 		
-		return sha1_file($library . 'Kernel.php') === sha1_file(self::KERNEL) && sha1_file($library . 'Wordpress.php') === sha1_file(self::MODULE);
+		return self::sameFile($library . 'Kernel.php', self::KERNEL) && self::sameFile($library . 'Kernel-pull.php', self::PULL)
+			&& self::sameFile($library . 'Wordpress.php', self::MODULE);
 	}
 	
 	/**
@@ -207,7 +215,17 @@ class Shield extends Test
 			throw new SkipException('no console checkout at ' . $source);
 		}
 		
-		return sha1_file($source) === sha1_file(self::KERNEL) && sha1_file($this->consolePath() . '/client-php/Shield/Wordpress.php') === sha1_file(self::MODULE);
+		return self::sameFile($source, self::KERNEL) && self::sameFile($this->consolePath() . '/client-php/Shield-pull.php', self::PULL)
+			&& self::sameFile($this->consolePath() . '/client-php/Shield/Wordpress.php', self::MODULE);
+	}
+	
+	/** whether both files are there and hold the same bytes */
+	protected static function sameFile(
+		string $one,
+		string $other,
+	): bool
+	{
+		return is_file($one) && is_file($other) && sha1_file($one) === sha1_file($other);
 	}
 	
 	public function provenRuleUnderEnforceBlocksAndReportsShieldBlock(): bool
@@ -901,6 +919,22 @@ class Shield extends Test
 	}
 	
 	/**
+	 * RULE: a quiet page never loads the spool: without APCu the Sender's
+	 * flush learns there is none without its class, and how many reports a
+	 * drain hands on is asked only where reports wait, where the one
+	 * refusal is then handed on. In a process of its own without APCu,
+	 * where no class is loaded before. Falsify: ask Spool::forSite() at
+	 * every flush, or the drain's limit before the queue is known to hold
+	 * anything — every page loads Spool.php.
+	 */
+	public function aQuietPageNeverLoadsTheSpool(): bool
+	{
+		$answer = (array)json_decode($this->stage('drain-quiet', PHP_BINARY, ['apc.enable_cli=0']), true);
+		
+		return $answer === ['apcu' => false, 'flushed' => false, 'quiet' => false, 'waiting' => true, 'handed' => 1];
+	}
+	
+	/**
 	 * RULE: a page drains the reports queued before WordPress once a second
 	 * at most (DRAIN_EVERY): of two pages in one second only the first hands
 	 * the queued refusal on, and the one queued after it waits for a later
@@ -925,28 +959,31 @@ class Shield extends Test
 	
 	/**
 	 * RULE: the queue's files that only a removal clears go at the end of a
-	 * WP-Cron run or a wp-admin page, never at a page a visitor waits for
-	 * nor at an AJAX call: unlink() empties PHP's realpath cache. A WP-Cron
-	 * run removes every empty slot, so a version rolled back to finds none;
-	 * a wp-admin page those past the 16 alone. Two empty slots, 03 and 42,
-	 * made again before each request. Through php-cgi. Falsify: tidy at
-	 * every request's end — the front page removes them; take is_admin()
-	 * alone — the AJAX call does; keep the 16 in WP-Cron — 03 stays there.
+	 * WP-Cron run alone, never at a page — a visitor's, an AJAX call, an
+	 * admin's — where unlink() empties PHP's realpath cache and every slot
+	 * would be opened and locked to tell. A WP-Cron run removes every empty
+	 * slot, so a version rolled back to finds none. Two empty slots, 03 and
+	 * 42, made again before each request. Through php-cgi. Falsify: tidy at
+	 * every request's end — the front page removes them; tidy on wp-admin
+	 * pages — the admin page opens and locks every slot, and 42 goes there;
+	 * keep the 16 in WP-Cron — 03 stays there.
 	 */
 	public function theQueueIsTidiedOnlyWhereNoVisitorWaits(): bool
 	{
 		$answer = json_decode($this->stage('tidy-where', $this->cgiBinary()), true);
 		
-		return $answer === ['kept' => [[true, true], [true, true], [false, false], [true, false]]];
+		return $answer === ['kept' => [[true, true], [true, true], [false, false], [true, true]]];
 	}
 	
 	/**
 	 * RULE: a request whose PHP prepends a stub of this plugin's notes it
 	 * once (Adapter::STUB_SEEN), for the uninstall to keep that stub; a
-	 * request with another program's prepend file, or none, notes nothing.
-	 * Through php-cgi. Falsify: note any prepend file — another program's
-	 * keeps the stub at the uninstall; write it at every request — the
-	 * second request writes again.
+	 * request with another program's prepend file, or none, notes nothing;
+	 * where another pool's spelling of the stub is noted already, nothing is
+	 * written. Through php-cgi. Falsify: note any prepend file — another
+	 * program's keeps the stub at the uninstall; write it at every request —
+	 * the second request writes again; write where the noted spelling
+	 * differs — two pools write the option on every request in turn.
 	 */
 	public function aRequestNotesTheStubItsPhpPrepends(): bool
 	{
@@ -973,7 +1010,37 @@ class Shield extends Test
 			rmdir($dir);
 		}
 		
-		return $answers === [[[$stub, 1], [$stub, 1]], [[null, 0], [null, 0]], [[null, 0], [null, 0]]];
+		$other = '/srv/other-pool/' . Adapter::DIR . '/' . Prepend::STUB;
+		
+		return $answers === [[[$stub, 1], [$stub, 1], [$other, 0]], [[null, 0], [null, 0], [$other, 0]], [[null, 0], [null, 0], [$other, 0]]];
+	}
+	
+	/**
+	 * RULE: the stub a request's PHP prepends is noted with the Shield off
+	 * too, where the plugin builds no adapter at all: a site that switched
+	 * the Shield off and keeps the prepend line in a front end's pool is
+	 * known to the uninstall. Through php-cgi, the plugin booted as
+	 * WordPress boots it. Falsify: note it in the adapter's judge alone —
+	 * nothing is noted, and an uninstall from the dashboard deletes a stub
+	 * the front end still prepends.
+	 */
+	public function aStubIsNotedWithTheShieldOff(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-noted-off-' . uniqid();
+		$stub = $dir . DIRECTORY_SEPARATOR . Adapter::DIR . DIRECTORY_SEPARATOR . Prepend::STUB;
+		mkdir(dirname($stub), 0700, true);
+		file_put_contents($stub, "<?php\n");
+		try
+		{
+			// the site the plugin syncs its store under, outside the stage's own folder
+			$answer = json_decode($this->stage('note-stub-off', $this->cgiBinary(), ['auto_prepend_file=' . $stub], ['site' => $dir . DIRECTORY_SEPARATOR . 'site']), true);
+		}
+		finally
+		{
+			$this->removed($dir);
+		}
+		
+		return $answer === ['noted' => $stub, 'adapter' => false];
 	}
 	
 	/**
@@ -987,12 +1054,15 @@ class Shield extends Test
 	 * Through php-cgi and on the command line. Falsify: ask at every page's
 	 * end — the front page asks; ask at every WP-Cron run — the second asks;
 	 * count a time ahead as checked — the third asks nothing; show the
-	 * notice to anyone — the user without the capability sees it.
+	 * notice to anyone — the user without the capability sees it; read the
+	 * note by get_site_option() on a single site — the notice queries it.
 	 */
 	public function theStoreIsAskedForOverTheWebOnlyInWpCron(): bool
 	{
 		$cgi = json_decode($this->stage('exposure', $this->cgiBinary()), true);
 		$cli = json_decode($this->stage('exposure', PHP_BINARY), true);
+		// on a single site the notice reads the check's note among the autoloaded options, never by a query of its own
+		$read = is_array($cgi) ? array_sum(array_column($cgi, 'read')) : -1;
 		$base = 'https://site.example/wp-content/' . Adapter::DIR . '/';
 		$both = [[$base . Prepend::CONSENT, 0], [$base . 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json', 0]];
 		$notice = is_array($cgi) ? (string)($cgi[2]['notices'][0] ?? '') : '';
@@ -1007,7 +1077,7 @@ class Shield extends Test
 			[$both, [], [false, false]],
 		];
 		
-		return $shapes($cgi) === $expected && $shapes($cli) === $expected
+		return $shapes($cgi) === $expected && $shapes($cli) === $expected && $read === 0
 			&& str_contains($notice, 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json') && str_contains($notice, 'CODESAFE_STORE_DIR');
 	}
 	
@@ -1265,35 +1335,45 @@ class Shield extends Test
 	 * RULE: where the web server cannot write the store directory, its files
 	 * still the web server's, a deactivation still switches off the consent
 	 * the early layers read there: it cannot be written whole, so it is
-	 * emptied in place and reads as none; the must-use file goes. Falsify:
-	 * write the consent only where a store directory can be written — the
-	 * early layers keep judging by the consent as it was, switches included.
+	 * written in place with every switch off, a consent that reads at once;
+	 * the must-use file goes. Falsify: write the consent only where a store
+	 * directory can be written — the early layers keep judging by the
+	 * consent as it was, switches included; empty it — every request reads
+	 * a consent that never decodes.
 	 */
 	public function aDeactivationSwitchesOffAConsentInAStoreThatCannotBeWritten(): bool
 	{
 		$answer = json_decode($this->stage('deactivate-readonly', PHP_BINARY), true);
 		
-		return $answer === ['store' => '', 'unreadable' => true, 'size' => 0, 'mu' => false];
+		return is_array($answer) && $answer['store'] === '' && $answer['switches'] === [false, false, false] && $answer['size'] > 0 && $answer['mu'] === false;
 	}
 	
 	/**
-	 * RULE: where the deactivation and the uninstall run in one process, as
-	 * `wp plugin uninstall --deactivate` runs them (the hook, WordPress's
-	 * save, uninstall.php, then the end of the request), nothing that names
-	 * the stub leaves nothing behind: the end of the request writes no
-	 * consent and makes no lock file where the uninstall removed them, and
-	 * still removes a must-use file a request wrote meanwhile; the
-	 * directory goes. Falsify: write the consent off at the end whatever is
-	 * there — a consent file comes back; take the lock for the must-use file
-	 * all the same — its lock file comes back; skip the must-use file where
-	 * the store is gone — it stays; keep the stub always — an inert stub
-	 * tells of a line this site never had.
+	 * RULE: where the deactivation and the uninstall run in one process (the
+	 * hook, WordPress's save, uninstall.php, then the end of the request),
+	 * the end of the request writes no consent and makes no lock file where
+	 * the uninstall removed them, and still removes a must-use file a
+	 * request wrote meanwhile. On a web server's request where nothing
+	 * names the stub the directory goes; on the command line, as `wp plugin
+	 * uninstall --deactivate` runs it, whose configuration says nothing of
+	 * the web server's, the stub alone stays, inert, and WP-CLI is told
+	 * which file and what to do. Through php-cgi and the command line.
+	 * Falsify: write the consent off at the end whatever is there — a
+	 * consent file comes back; take the lock for the must-use file all the
+	 * same — its lock file comes back; skip the must-use file where the
+	 * store is gone — it stays; keep the stub always — an inert stub tells
+	 * of a line this site never had; read the command line's own
+	 * configuration — the stub a front end prepends is deleted and every
+	 * request fails; keep it without a word — nobody learns of the line.
 	 */
 	public function aDeactivationAndAnUninstallInOneProcessLeaveNothing(): bool
 	{
-		$answer = json_decode($this->stage('deactivate-uninstall', PHP_BINARY), true);
+		$fields = ['store' => 0, 'inert' => 0, 'mu' => 0, 'told' => 0];
+		$web = array_intersect_key((array)json_decode($this->stage('deactivate-uninstall', $this->cgiBinary()), true), $fields);
+		$cli = array_intersect_key((array)json_decode($this->stage('deactivate-uninstall', PHP_BINARY), true), $fields);
 		
-		return array_intersect_key((array)$answer, ['store' => 0, 'inert' => 0, 'mu' => 0]) === ['store' => null, 'inert' => false, 'mu' => false];
+		return $web === ['store' => null, 'inert' => false, 'mu' => false, 'told' => []]
+			&& $cli === ['store' => [Prepend::STUB], 'inert' => true, 'mu' => false, 'told' => [true]];
 	}
 	
 	/**
@@ -1653,22 +1733,24 @@ class Shield extends Test
 	
 	/**
 	 * tests/files/adapter-stage.file.php in its $mode, run by $binary — the
-	 * CLI, or php-cgi with no ini but the $ini settings; what it printed,
-	 * the CGI headers left out
+	 * CLI, or php-cgi with no ini but the $ini settings, $given handed on
+	 * beside the mode; what it printed, the CGI headers left out
 	 *
 	 * @param list<string> $ini
+	 * @param array<string, mixed> $given
 	 */
 	protected function stage(
 		string $mode,
 		string $binary,
 		array $ini = [],
+		array $given = [],
 	): string
 	{
 		$file = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'adapter-stage.file.php';
 		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-adapter-stage-' . uniqid();
 		mkdir($dir, 0700, true);
 		$cgi = str_contains(basename($binary), 'cgi');
-		$environment = ['OVOS_ADAPTER_STAGE' => (string)json_encode(['mode' => $mode, 'dir' => $dir])]
+		$environment = ['OVOS_ADAPTER_STAGE' => (string)json_encode(['mode' => $mode, 'dir' => $dir] + $given)]
 			+ ($cgi ? ['GATEWAY_INTERFACE' => 'CGI/1.1', 'SCRIPT_FILENAME' => $file, 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/x.php'] : []);
 		// Windows' own libraries need it in any process
 		if(getenv('SYSTEMROOT') !== false)
@@ -1678,9 +1760,10 @@ class Shield extends Test
 		// no OPcache: on Windows a php-cgi runs the code another php-cgi alive at that moment cached, and code cached while other functions
 		// were disabled calls the wrong ones
 		$command = $cgi ? [$binary, '-n', '-d', 'cgi.force_redirect=0', '-d', 'opcache.enable=0'] : [$binary, '-d', 'opcache.enable_cli=0', $file];
+		// each setting after the binary's own first one: before the script on the command line
 		foreach($ini as $setting)
 		{
-			array_splice($command, 2, 0, ['-d', $setting]);
+			array_splice($command, $cgi ? 2 : 1, 0, ['-d', $setting]);
 		}
 		$output = '';
 		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
@@ -1700,6 +1783,27 @@ class Shield extends Test
 		rmdir($dir);
 		
 		return $cgi ? (explode("\r\n\r\n", $output, 2)[1] ?? '') : $output;
+	}
+	
+	/** $path removed with all it holds; a link is removed, never followed */
+	protected function removed(
+		string $path,
+	): void
+	{
+		if(is_dir($path) && is_link($path) === false)
+		{
+			foreach(array_diff((array)scandir($path), ['.', '..']) as $name)
+			{
+				$this->removed($path . DIRECTORY_SEPARATOR . $name);
+			}
+			rmdir($path);
+			
+			return;
+		}
+		if(is_file($path) || is_link($path))
+		{
+			unlink($path);
+		}
 	}
 	
 	/** php-cgi beside this PHP — the SAPI a site's plugins_loaded runs in; the test is skipped without one */

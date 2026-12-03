@@ -1162,9 +1162,9 @@ class ShieldLoginCookie extends Test
 	
 	/**
 	 * A copy of the plugin below the test's directory, as WordPress keeps it
-	 * in its plugins directory: the main file and the Shield's four files the
-	 * early layers and the adapter load. The copy's Prepend.php, as the stub
-	 * and the must-use file name it
+	 * in its plugins directory: the main file and the Shield's files the
+	 * early layers and the adapter load, Prepend.php's parts with it. The
+	 * copy's Prepend.php, as the stub and the must-use file name it
 	 */
 	protected function stagedPlugin(): string
 	{
@@ -1172,7 +1172,8 @@ class ShieldLoginCookie extends Test
 		$plugin = $this->dir . DIRECTORY_SEPARATOR . 'plugins' . DIRECTORY_SEPARATOR . 'ovos-codesafe';
 		$shield = 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR;
 		mkdir($plugin . DIRECTORY_SEPARATOR . $shield, 0700, true);
-		foreach([Prepend::MAIN_FILE, $shield . 'Prepend.php', $shield . 'Kernel.php', $shield . 'Wordpress.php', $shield . 'Adapter.php'] as $file)
+		foreach([Prepend::MAIN_FILE, $shield . 'Prepend.php', $shield . 'PrependQueue.php', $shield . 'PrependSeen.php', $shield . 'PrependFiles.php',
+			$shield . 'Kernel.php', $shield . 'Wordpress.php', $shield . 'Adapter.php'] as $file)
 		{
 			copy($source . DIRECTORY_SEPARATOR . $file, $plugin . DIRECTORY_SEPARATOR . $file);
 		}

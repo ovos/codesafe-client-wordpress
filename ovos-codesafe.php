@@ -32,9 +32,11 @@ spl_autoload_register(static function ($class) {
 	
 	$file = __DIR__ . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . str_replace('\\', DIRECTORY_SEPARATOR, substr($class, 14)) . '.php';
 	
+	// included, not required: a file an update or uninstall removes after is_file() is a class not found, which the plugin's
+	// Guard turns into a request that goes on, never a fatal
 	if(is_file($file))
 	{
-		require $file;
+		include $file;
 	}
 });
 
