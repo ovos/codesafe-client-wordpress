@@ -3010,6 +3010,12 @@ class ShieldRoute extends Test
 		string $dir,
 	): void
 	{
+		// a test that skipped before making it (no release tags in the checkout) leaves nothing to clear
+		if(is_dir($dir) === false)
+		{
+			return;
+		}
+		
 		foreach(array_diff((array)scandir($dir), ['.', '..']) as $name)
 		{
 			$path = $dir . DIRECTORY_SEPARATOR . $name;

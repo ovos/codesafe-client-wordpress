@@ -410,11 +410,21 @@ class Scan
 	/** the calls data may make (dataOnly()): a guard's defined(), json_decode() of a literal, the translation functions */
 	protected const DATA_CALLS = ['defined', 'json_decode', ...self::I18N];
 	
-	/** the tokens data is made of (dataOnly()), besides the names, a guard's exit and the parentheses */
-	protected const DATA_TOKENS = [T_VARIABLE, T_CONSTANT_ENCAPSED_STRING, T_LNUMBER, T_DNUMBER, T_ARRAY, T_RETURN, T_IF, T_EXIT,
-		T_BOOLEAN_OR, T_LOGICAL_OR, T_BOOLEAN_AND, T_LOGICAL_AND, T_COALESCE, T_DIR, T_FILE, T_LINE, T_START_HEREDOC,
-		T_ENCAPSED_AND_WHITESPACE, T_END_HEREDOC, T_DOUBLE_ARROW, '!', '{', '}', '=', ';', '[', ']', ',', ')', '-', '+', '*', '/',
-		'%', '|', '&', T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG, T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG, '~', '.', '?', ':'];
+	/**
+	 * The tokens data is made of (dataOnly()), besides the names, a guard's exit and the parentheses. A method, not a constant:
+	 * PHP works out every constant of a class at its first `new`, and a T_* name without the tokenizer ends it
+	 *
+	 * @return list<int|string>
+	 */
+	protected static function dataTokens(): array
+	{
+		static $tokens = [T_VARIABLE, T_CONSTANT_ENCAPSED_STRING, T_LNUMBER, T_DNUMBER, T_ARRAY, T_RETURN, T_IF, T_EXIT,
+			T_BOOLEAN_OR, T_LOGICAL_OR, T_BOOLEAN_AND, T_LOGICAL_AND, T_COALESCE, T_DIR, T_FILE, T_LINE, T_START_HEREDOC,
+			T_ENCAPSED_AND_WHITESPACE, T_END_HEREDOC, T_DOUBLE_ARROW, '!', '{', '}', '=', ';', '[', ']', ',', ')', '-', '+', '*', '/',
+			'%', '|', '&', T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG, T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG, '~', '.', '?', ':'];
+		
+		return $tokens;
+	}
 	
 	/** PHP's request input: what a remote caller writes */
 	protected const REQUEST_INPUT = ['$_GET', '$_POST', '$_REQUEST', '$_COOKIE', '$_SERVER', '$_FILES'];
@@ -3640,7 +3650,7 @@ class Scan
 						|| in_array($previous, $values, true) === false,
 					// a name is a call only where DATA_CALLS allows one, else a constant: never called, never a class
 					$name !== null => in_array($name, self::DATA_CALLS, true) ? $next === '(' : $next !== '(' && $next !== T_DOUBLE_COLON,
-					default => in_array($id, self::DATA_TOKENS, true),
+					default => in_array($id, self::dataTokens(), true),
 				};
 				
 				if($allowed === false)
@@ -4164,6 +4174,8 @@ class Scan
 	): array
 	{
 		$runners = array_flip(self::runners());
+		$marks = self::cutMarks();
+		$after = self::cutAfter();
 		$stack = $open;
 		$owned = count(array_filter($open, static fn(array $entry): bool => $entry[0] !== ''));
 		$quotes = [];
@@ -4189,7 +4201,7 @@ class Scan
 				}
 				
 				// a name, a variable, a literal: only the next bracket asks for it
-				if(isset(self::CUT_MARKS[$id]) === false)
+				if(isset($marks[$id]) === false)
 				{
 					$beforeId = $lastId;
 					$lastId = $id;
@@ -4250,7 +4262,7 @@ class Scan
 				$owned++;
 			}
 			
-			if($quotes === [] && isset(self::CUT_AFTER[$id]))
+			if($quotes === [] && isset($after[$id]))
 			{
 				$forced = $index + 1;
 				$operator = $elements || $owned === 0 ? $index + 1 : $operator;
@@ -4326,14 +4338,35 @@ class Scan
 			: [[$bracket, $bracket]];
 	}
 	
-	/** the tokens read() looks at besides the one-character ones: strings' bounds, includes, the closing tag and CUT_AFTER's */
-	protected const CUT_MARKS = [T_START_HEREDOC => 1, T_END_HEREDOC => 1, T_INCLUDE => 1, T_INCLUDE_ONCE => 1, T_REQUIRE => 1, T_REQUIRE_ONCE => 1,
-		T_CLOSE_TAG => 1, T_DOUBLE_ARROW => 1, T_BOOLEAN_AND => 1, T_BOOLEAN_OR => 1, T_LOGICAL_AND => 1, T_LOGICAL_OR => 1, T_COALESCE => 1,
-		T_CONCAT_EQUAL => 1];
+	/**
+	 * The tokens read() looks at besides the one-character ones: strings' bounds, includes, the closing tag and cutAfter()'s.
+	 * A method, as dataTokens() is
+	 *
+	 * @return array<int, int>
+	 */
+	protected static function cutMarks(): array
+	{
+		static $marks = [T_START_HEREDOC => 1, T_END_HEREDOC => 1, T_INCLUDE => 1, T_INCLUDE_ONCE => 1, T_REQUIRE => 1, T_REQUIRE_ONCE => 1,
+			T_CLOSE_TAG => 1, T_DOUBLE_ARROW => 1, T_BOOLEAN_AND => 1, T_BOOLEAN_OR => 1, T_LOGICAL_AND => 1, T_LOGICAL_OR => 1, T_COALESCE => 1,
+			T_CONCAT_EQUAL => 1];
+		
+		return $marks;
+	}
 	
-	/** the tokens after which a slice cut past SLICE_TOKENS may end (cut()): an operator, an opening bracket, a separator */
-	protected const CUT_AFTER = ['.' => 1, '+' => 1, '-' => 1, '*' => 1, '/' => 1, '%' => 1, '=' => 1, '?' => 1, ':' => 1, '(' => 1, '[' => 1,
-		',' => 1, T_DOUBLE_ARROW => 1, T_BOOLEAN_AND => 1, T_BOOLEAN_OR => 1, T_LOGICAL_AND => 1, T_LOGICAL_OR => 1, T_COALESCE => 1, T_CONCAT_EQUAL => 1];
+	/**
+	 * The tokens after which a slice cut past SLICE_TOKENS may end (cut()): an operator, an opening bracket, a separator. A
+	 * method, as dataTokens() is
+	 *
+	 * @return array<int|string, int>
+	 */
+	protected static function cutAfter(): array
+	{
+		static $after = ['.' => 1, '+' => 1, '-' => 1, '*' => 1, '/' => 1, '%' => 1, '=' => 1, '?' => 1, ':' => 1, '(' => 1, '[' => 1,
+			',' => 1, T_DOUBLE_ARROW => 1, T_BOOLEAN_AND => 1, T_BOOLEAN_OR => 1, T_LOGICAL_AND => 1, T_LOGICAL_OR => 1, T_COALESCE => 1,
+			T_CONCAT_EQUAL => 1];
+		
+		return $after;
+	}
 	
 	/** the functions that run what they are given: Database's executors but eval (a language construct), PHP's commands, and the functions that call the callable they are handed (CALLABLES) */
 	protected static function runners(): array
