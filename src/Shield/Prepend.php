@@ -441,8 +441,12 @@ final class Prepend
 	/** the data files write() replaces by a temp (TEMP_PATTERN's first group): pruneTemps() removes no other temp */
 	public const DATA_FILES = [self::CONSENT, self::QUEUE, self::ENTRIES, self::SEEN, self::QUEUE_CLAIM];
 	
-	/** the kernel's temp (`<ruleset>.<24 hex>.tmp`) and failed pull (`<ruleset>.failed`) beside a ruleset: the ruleset's name, then which */
-	public const KERNEL_FILE_PATTERN = '~^(shield-[0-9a-f]{24}\.json)\.(failed|[0-9a-f]{24}\.tmp)$~';
+	/**
+	 * the kernel's temp (`<ruleset>.<24 hex>.tmp`), failed pull
+	 * (`<ruleset>.failed`) and second copy of the record (`<ruleset>.second`,
+	 * Store::SECOND) beside a ruleset: the ruleset's name, then which
+	 */
+	public const KERNEL_FILE_PATTERN = '~^(shield-[0-9a-f]{24}\.json)\.(failed|second|[0-9a-f]{24}\.tmp)$~';
 	
 	/** a temp file older than this, seconds, is no writer at work: the next rewrite of the consent removes it */
 	public const TEMP_AGE = 60;
@@ -1585,12 +1589,12 @@ final class Prepend
 					}
 				}
 			}
-			// the kernel's own files beside a ruleset: a pruned one's temp and failed pull, the kept one's temp, once no
-			// writer can be at work; never the kept one's failed pull, which the kernel still reads
+			// the kernel's own files beside a ruleset: a pruned one's temp, failed pull and second copy, the kept one's temp,
+			// once no writer can be at work; never the kept one's failed pull or second copy, which the kernel still reads
 			foreach(self::listed($dir . DIRECTORY_SEPARATOR . 'shield-*.json.*') as $path)
 			{
 				$name = basename($path);
-				if(preg_match(self::KERNEL_FILE_PATTERN, $name, $match) === 1 && ($match[1] !== $rules || $match[2] !== 'failed')
+				if(preg_match(self::KERNEL_FILE_PATTERN, $name, $match) === 1 && ($match[1] !== $rules || in_array($match[2], ['failed', 'second'], true) === false)
 					&& (int)@filemtime($path) < time() - self::TEMP_AGE)
 				{
 					self::unlinked($path);

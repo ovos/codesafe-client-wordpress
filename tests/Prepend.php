@@ -397,16 +397,17 @@ class Prepend extends Test
 	
 	/**
 	 * RULE: a blocking body rule that cannot read a body whole before
-	 * WordPress — a form value longer than the request's regex budget
-	 * reads, its payload past the part read — neither refuses the request
-	 * nor lets it pass unseen: the verdict observes it with reason `unread`
-	 * and its report says so, with no fragment; the same payload where it
-	 * is read is refused. Falsify: report only a block — the padded request
-	 * passes unseen.
+	 * WordPress — a form value past what the request's regex budget reads,
+	 * every byte a start of the pattern, its payload past the part read —
+	 * never lets it pass unseen: the visitor sent more than any request may
+	 * read, so the verdict refuses it with reason `unread` and its report
+	 * says so, with no fragment; the same payload where it is read is
+	 * refused as a match. Falsify: call the part read clean — the padded
+	 * request passes unseen.
 	 */
-	public function aBodyTheRuleCannotReadWholeIsObservedAsUnread(): bool
+	public function aBodyTheRuleCannotReadWholeIsRefusedAsUnread(): bool
 	{
-		$rules = [['id' => 21, 'origin' => 'manual', 'finding' => '', 'cve' => '', 'field' => 'body', 'op' => 'regex', 'value' => 'union\s+select',
+		$rules = [['id' => 21, 'origin' => 'manual', 'finding' => '', 'cve' => '', 'field' => 'body', 'op' => 'regex', 'value' => '\w{0,1000}\sselect',
 			'ci' => true, 'mode' => 'proven', 'expires_at' => null]];
 		(new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, ''))->write(Ruleset::fromPayload([
 			'contract' => 1,
@@ -417,13 +418,14 @@ class Prepend extends Test
 		BasePrepend::writeConsent($this->dir, self::ENFORCE);
 		$server = ['REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'application/x-www-form-urlencoded'] + $this->server('Mozilla/5.0');
 		$read = BasePrepend::judge($this->dir, $server, ['q' => 'union select']);
-		// past what the JIT's budget reads of one value: the value is cut to its first KiB, which holds no match
+		// every byte a start of the pattern's cost: past what the request's regex budget reads, under the JIT too, the value is cut
+		// to its first KiB, which holds no match
 		$padded = BasePrepend::judge($this->dir, $server, ['pad' => str_repeat('a', 400000), 'q' => 'union select']);
 		$report = $padded['reports'][0] ?? null;
 		
-		return ($read['verdict'] ?? null)?->outcome === Verdict::BLOCK
-			&& ($padded['verdict'] ?? null)?->outcome === Verdict::OBSERVE && $padded['verdict']->reason === Verdict::REASON_UNREAD
-			&& count($padded['reports']) === 1 && $report[0] === Verdict::KIND_OBSERVE && ($report[2]['reason'] ?? null) === Verdict::REASON_UNREAD
+		return ($read['verdict'] ?? null)?->outcome === Verdict::BLOCK && $read['verdict']->reason !== Verdict::REASON_UNREAD
+			&& ($padded['verdict'] ?? null)?->outcome === Verdict::BLOCK && $padded['verdict']->reason === Verdict::REASON_UNREAD
+			&& count($padded['reports']) === 1 && $report[0] === Verdict::KIND_BLOCK && ($report[2]['reason'] ?? null) === Verdict::REASON_UNREAD
 			&& ($report[2]['matched'] ?? null) === '' && ($report[2]['rule'] ?? null) === 21;
 	}
 	

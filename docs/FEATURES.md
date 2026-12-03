@@ -480,9 +480,11 @@ version, but the record the older version wrote carries no revision, which
 every write of this version's kernel adds: the note is forgotten then, in the
 option and in APCu, before the request writes anything onto the record (a
 vouch would give it a revision), and the pull is forced once. The file's name is
-drawn at random and every other file in the directory begins with a PHP
-`exit`, so a server that ignores `.htaccess` (nginx, IIS) serves nothing from
-it; the settings page warns there, and the `CODESAFE_STORE_DIR` constant moves
+drawn at random, and so is its second copy's beside it (`<name>.second`, written
+whole before the file is written in place, and read where the file is
+half-written: no pull renames a file); every other file in the directory begins
+with a PHP `exit`, so a server that ignores `.htaccess` (nginx, IIS) serves
+nothing from it; the settings page warns there, and the `CODESAFE_STORE_DIR` constant moves
 the store to a directory outside the document root (the prepend stub stays
 where PHP's configuration names it). The ruleset kept there is sealed, an
 HMAC under a key derived from the project key over every field of it, the
@@ -530,11 +532,14 @@ codesafe's own screen run, conformance-tested in all three. The regex runs in
 PHP's PCRE, which backtracks, so a pattern that could run slow is dropped:
 among them a group repeated without a bound (`(?:ab)+`), a count of two or
 more without a max (`a{2,}`) and a letter escape PCRE does not know (`\y`).
-Every value a quantified regex reads is charged to one budget per request
-(32 KiB weighted, every rule together); a value past it, one cut where it
-is too long to read whole, or one PCRE gives up on is not read, and the
-rule observes the request with the reason `unread` — never "no match", and
-never a block on what it did not read.
+Every value a quantified regex reads is charged to one budget per request,
+every rule together, weighted by the pattern's cost: 160 MiB with PCRE's JIT,
+as PHP runs by default; without it 9 MiB for a pattern it runs in a line and
+8 KiB for one it backtracks. A value past it, one cut where it is too long to
+read whole, or one PCRE gives up on is not read, and the rule observes the
+request with the reason `unread` — never "no match"; past the budget of a
+pattern PCRE runs in a line the visitor sent more than any request may read,
+and a blocking rule refuses the request with that reason.
 
 **It fails open, always.** A rule the engine cannot run, a codesafe that does
 not answer, a store that cannot be written, an error of any kind — the request

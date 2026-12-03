@@ -161,12 +161,12 @@ final class Lifecycle
 	
 	/**
 	 * The files by pattern the plugin writes there: the slots, a ruleset
-	 * with the kernel's lock, failed pull and temp beside it, a data file's
-	 * temp and a stub's
+	 * with the kernel's lock, failed pull, second copy and temp beside it, a
+	 * data file's temp and a stub's
 	 */
 	public const STORE_PATTERNS = [
 		'~^shield-reports-[0-9]{2}\.php$~',
-		'~^shield(?:-[0-9a-f]{24})?\.json(?:\.lock|\.failed|\.[0-9a-f]{24}\.tmp)?$~',
+		'~^shield(?:-[0-9a-f]{24})?\.json(?:\.lock|\.failed|\.second|\.[0-9a-f]{24}\.tmp)?$~',
 		'~^(?:shield-consent|shield-reports|shield-reports-claimed|entries|entries-seen)\.php\.[0-9a-f]{16}\.tmp\.php$~',
 		'~^(?:codesafe-shield|prepend|ovos-codesafe-shield)\.[0-9a-f]{16}\.tmp$~',
 	];

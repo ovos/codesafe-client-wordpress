@@ -825,18 +825,21 @@ class ShieldStore extends Test
 	
 	/**
 	 * RULE: a consent rewrite leaves the store one ruleset, and with it the
-	 * kernel's files of the pruned ones and the kept one's temp once older
-	 * than 60 s; never the kept one's failed pull, nor a temp a writer may
-	 * still be at. Falsify: leave the kernel's files — they pile up; remove
-	 * the kept one's failed pull — the kernel pulls again at once.
+	 * kernel's files of the pruned ones (temp, failed pull, second copy) and
+	 * the kept one's temp once older than 60 s; never the kept one's failed
+	 * pull or second copy, nor a temp a writer may still be at. Falsify:
+	 * leave the kernel's files — they pile up, a pruned ruleset's second
+	 * copy with its rules; remove the kept one's failed pull — the kernel
+	 * pulls again at once; or its second copy — a write cut short leaves
+	 * the kernel no record.
 	 */
 	public function a16APruneTakesTheKernelsFilesOfPrunedRulesets(): bool
 	{
 		$other = 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json';
 		$old = time() - 120;
 		$files = [
-			'gone' => [$other, $other . '.failed', $other . '.0123456789abcdef01234567.tmp', self::RULES_NAME . '.0123456789abcdef01234567.tmp'],
-			'kept' => [self::RULES_NAME . '.failed'],
+			'gone' => [$other, $other . '.failed', $other . Store::SECOND, $other . '.0123456789abcdef01234567.tmp', self::RULES_NAME . '.0123456789abcdef01234567.tmp'],
+			'kept' => [self::RULES_NAME . '.failed', self::RULES_NAME . Store::SECOND],
 			'fresh' => [self::RULES_NAME . '.89abcdef0123456789abcdef.tmp'],
 		];
 		foreach($files as $state => $names)
@@ -2082,13 +2085,15 @@ class ShieldStore extends Test
 	}
 	
 	/**
-	 * RULE: a refusal before WordPress brings the pool's copy up to the file
-	 * only for a browser session the record vouches for, the one case it
-	 * can have kept an offer: a flood of refusals that carry a login cookie
-	 * nobody vouched for takes the record's lock not once — the lock a
-	 * pull's write, a vouch and a press wait for — nor does one without a
-	 * cookie, and the copy stays behind; the vouched session's refusal
-	 * brings it up. A copy at the file's own revision is never replaced.
+	 * RULE: a refusal before WordPress takes the record's lock to bring the
+	 * pool's copy up to the file only for a browser session the record
+	 * vouches for, the one case it can have kept an offer: a flood of
+	 * refusals that carry a login cookie nobody vouched for takes the lock
+	 * not once — the lock a pull's write, a vouch and a press wait for — nor
+	 * does one without a cookie; their read alone brings the copy up to the
+	 * file's revision (Store::read()), and the vouched session's refusal
+	 * writes its offer onto it. A copy at the file's own revision is never
+	 * replaced.
 	 * Falsify: catch up after every deferred refusal, or after any with a
 	 * login cookie — each of the flood takes the lock; or replace a copy as
 	 * current as the file.
@@ -2146,7 +2151,7 @@ class ShieldStore extends Test
 			apcu_delete(new APCUIterator('~^' . preg_quote($prefix, '~') . '~'));
 		}
 		
-		return $refused === [true, true, true, true, true] && $takes === 0 && $behind === 1 && $offered === true && $caught === [3, 3]
+		return $refused === [true, true, true, true, true] && $takes === 0 && $behind === 2 && $offered === true && $caught === [3, 3]
 			&& $listed === [71] && $same === false && $kept === 'copy';
 	}
 	

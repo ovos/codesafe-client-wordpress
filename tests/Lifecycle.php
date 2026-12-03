@@ -631,6 +631,7 @@ class Lifecycle extends Test
 		}
 		// one of each name pattern the plugin writes
 		$ours = [Prepend::QUEUE_PART . '07.php', 'shield-0123456789abcdef01234567.json.lock', 'shield-0123456789abcdef01234567.json.failed',
+			'shield-0123456789abcdef01234567.json' . Store::SECOND,
 			'shield-0123456789abcdef01234567.json.0123456789abcdef01234567.tmp', Prepend::SEEN . '.0123456789abcdef.tmp.php', 'codesafe-shield.0123456789abcdef.tmp',
 			Prepend::SEEN_LOCK, Prepend::QUEUE_CLAIM, 'entries-seen.json'];
 		foreach($ours as $name)

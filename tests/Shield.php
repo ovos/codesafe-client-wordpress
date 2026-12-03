@@ -710,7 +710,7 @@ class Shield extends Test
 		}
 		finally
 		{
-			foreach([$rules, $input, $script] as $path)
+			foreach([$rules, $rules . Store::SECOND, $input, $script] as $path)
 			{
 				if(is_file($path))
 				{
@@ -803,7 +803,7 @@ class Shield extends Test
 				}
 			}
 			rmdir($copy);
-			foreach([$rules, $input, $script] as $path)
+			foreach([$rules, $rules . Store::SECOND, $input, $script] as $path)
 			{
 				if(is_file($path))
 				{
