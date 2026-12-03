@@ -43,6 +43,7 @@ use function admin_url;
 use function apcu_delete;
 use function apcu_fetch;
 use function apcu_store;
+use function apply_filters;
 use function array_column;
 use function array_diff;
 use function array_diff_key;
@@ -55,11 +56,13 @@ use function array_slice;
 use function array_sum;
 use function array_unique;
 use function array_values;
+use function basename;
 use function call_user_func;
 use function ceil;
 use function check_admin_referer;
 use function class_exists;
 use function constant;
+use function content_url;
 use function count;
 use function ctype_digit;
 use function current_user_can;
@@ -94,6 +97,7 @@ use function htmlspecialchars;
 use function htmlspecialchars_decode;
 use function implode;
 use function in_array;
+use function ini_get;
 use function intdiv;
 use function interface_exists;
 use function is_admin;
@@ -109,11 +113,13 @@ use function is_main_site;
 use function is_multisite;
 use function is_object;
 use function is_scalar;
+use function is_ssl;
 use function is_string;
 use function is_user_logged_in;
 use function is_wp_error;
 use function is_writable;
 use function json_decode;
+use function ltrim;
 use function max;
 use function mb_strlen;
 use function mb_substr;
@@ -125,6 +131,7 @@ use function parse_url;
 use function preg_match;
 use function preg_replace;
 use function property_exists;
+use function rawurlencode;
 use function realpath;
 use function register_shutdown_function;
 use function rest_get_url_prefix;
@@ -132,6 +139,8 @@ use function restore_current_blog;
 use function rtrim;
 use function sanitize_text_field;
 use function set_transient;
+use function setcookie;
+use function site_url;
 use function sprintf;
 use function status_header;
 use function str_contains;
@@ -414,6 +423,24 @@ final class Adapter
 	public const PULLED = 'ovos_codesafe_shield_pulled';
 	
 	/**
+	 * The option, each site's own and autoloaded, naming the stub PHP
+	 * prepended to one of its requests (noteStub()): the uninstall keeps that
+	 * stub where wp-admin's own requests do not show the line
+	 * (Lifecycle::stubNamed())
+	 */
+	public const STUB_SEEN = 'ovos_codesafe_shield_stub';
+	
+	/**
+	 * The site option — the network's on a network — that keeps what the
+	 * last check of the store over HTTP found (checkExposure()): `at`, and
+	 * `exposed`, the store's files the web server handed out with their bytes
+	 */
+	public const EXPOSED = 'ovos_codesafe_shield_exposed';
+	
+	/** seconds between two checks of the store over HTTP */
+	public const EXPOSURE_EVERY = 86400;
+	
+	/**
 	 * Seconds between two pages' drains of the reports queued before
 	 * WordPress (drain()): beside a stream of refusals one page in this time
 	 * hands a batch on, not every page, and a page within it pays one stat.
@@ -422,6 +449,12 @@ final class Adapter
 	 * page hands it on
 	 */
 	public const DRAIN_EVERY = 1;
+	
+	/** the deny .htaccess a store directory is made with (made()): the uninstall removes it only while it holds this */
+	public const STORE_HTACCESS = "# ovos codesafe: the shield's rule cache is read by PHP alone\nRequire all denied\n";
+	
+	/** the index.php a store directory is made with (made()): the uninstall removes it only while it holds this */
+	public const STORE_INDEX = "<?php\n// silence is golden\n";
 	
 	/**
 	 * the kinds a pull names (Kernel::KINDS) for the record to hold what this
@@ -554,6 +587,9 @@ final class Adapter
 		// admin-post fires these for a signed-in user only
 		add_action('admin_notices', self::behindGuard([$this, 'offersNotice']));
 		add_action('network_admin_notices', self::behindGuard([$this, 'offersNotice']));
+		// the store's files a web server hands out, found by a WP-Cron run (checkExposure())
+		add_action('admin_notices', self::behindGuard([self::class, 'exposureNotice']));
+		add_action('network_admin_notices', self::behindGuard([self::class, 'exposureNotice']));
 		add_action('admin_post_' . self::ACTION_STEP_BACK, self::behindGuard([$this, 'handleStepBack']));
 		add_action('admin_post_' . self::ACTION_DISMISS, self::behindGuard([$this, 'handleDismiss']));
 		// a session signed out or destroyed, a user deleted, removed from the site or left without edit_posts by a role: no longer
@@ -609,6 +645,7 @@ final class Adapter
 			// at shutdown before this adapter's own tick runs, and a report handed over
 			// in the tick would have been lost (the bed found exactly that, 2026-09-24)
 			$this->drain();
+			self::noteStub();
 			// another plugin's older kernel, loaded first, lacks what the rest reads: the request goes unjudged without a throw
 			if(self::tooOld() !== '')
 			{
@@ -661,24 +698,76 @@ final class Adapter
 	
 	/**
 	 * The reports the layers before WordPress queued, through the Sender
-	 * (Prepend::drain()), by one page in DRAIN_EVERY seconds at most.
-	 * Never throws: the request is judged whatever the drain did
+	 * (Prepend::drain()), by one page in DRAIN_EVERY seconds at most;
+	 * $unattended, a run nobody waits for (cronDrain()), drains without the
+	 * interval as a page PHP released does. Where the store cannot lock, only
+	 * a WP-Cron run drains (cronRun()): its runs follow one another. Never
+	 * throws: the request is judged whatever the drain did
 	 */
-	public function drain(): void
+	public function drain(
+		bool $unattended = false,
+	): void
 	{
 		try
 		{
 			$dir = self::storeDir();
 			if($dir !== '')
 			{
-				Prepend::drain($dir, fn(string $kind, string $message, array $extra, array $context) => $this->sender->reportRefusal($kind, $message, $extra, self::drained($context)),
-					// a Sender.php older than this file, met while an upgrade copies the files, drains all as it did
-					self::drainLimit(method_exists(Sender::class, 'releasable') === false || Sender::releasable(), Spool::forSite() !== null), self::DRAIN_EVERY);
+				$sender = $this->sender;
+				// a Sender.php older than this file, met while an upgrade copies the files, drains all as it did
+				$releasable = $unattended || method_exists(Sender::class, 'releasable') === false || Sender::releasable();
+				Prepend::drain($dir, static fn(string $kind, string $message, array $extra, array $context) => $sender->reportRefusal($kind, $message, $extra, self::drained($context)),
+					self::drainLimit($releasable, Spool::forSite() !== null), $unattended ? 0 : self::DRAIN_EVERY, self::cronRun());
 			}
 		}
 		catch(Throwable)
 		{
 			// the reports wait for the next request's drain
+		}
+	}
+	
+	/**
+	 * Every report the slots hold, handed to $sender, which posts them at
+	 * the end of this request: the deactivation's, before the slots are
+	 * removed, so a version rolled back to, which reads none of them, loses
+	 * none that the Sender can post or count. How many. Never throws
+	 */
+	public static function drainAll(
+		string $dir,
+		Sender $sender,
+	): int
+	{
+		try
+		{
+			return Prepend::drain($dir, static fn(string $kind, string $message, array $extra, array $context) => $sender->reportRefusal($kind, $message, $extra, self::drained($context)));
+		}
+		catch(Throwable)
+		{
+			return 0;
+		}
+	}
+	
+	/**
+	 * STUB_SEEN set once a site to PHP's auto_prepend_file where it names a
+	 * stub of this plugin's: the uninstall keeps that stub, inert
+	 * (Lifecycle::stubNamed()), where the line is set for the front end
+	 * alone. A request without such a line asks nothing more; the option is
+	 * autoloaded, so one with it costs no query once noted. Never throws
+	 */
+	protected static function noteStub(): void
+	{
+		try
+		{
+			$ini = function_exists('ini_get') ? trim((string)ini_get('auto_prepend_file')) : '';
+			if($ini === '' || in_array(basename(str_replace('\\', '/', $ini)), Prepend::STUB_NAMES, true) === false || get_option(self::STUB_SEEN, '') === $ini)
+			{
+				return;
+			}
+			update_option(self::STUB_SEEN, $ini, true);
+		}
+		catch(Throwable)
+		{
+			// the uninstall reads PHP's configuration and the site's files all the same
 		}
 	}
 	
@@ -804,7 +893,7 @@ final class Adapter
 		$this->remember($request, $ip, $restPrefix, $standing);
 		// a refusal keeps an offer for the browser session that sent it (who())
 		$facts = self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix, $request[5] ?? null, $standing,
-			$this->who($request[0], $request[3]));
+			$this->offerWho($request[0], $request[3]));
 		$verdict = $this->kernel()->judge($facts, $this->consent());
 		if(($caller['known'] ?? true) === false)
 		{
@@ -1123,7 +1212,7 @@ final class Adapter
 		$caller ??= self::caller($server, $get, $post, function_exists('is_user_logged_in') && is_user_logged_in(), false);
 		// the standing caller as plugins_loaded read it: a rule judged as it gives its first answer, which the ledger drops
 		$facts = self::facts($server, $get, $post, $cookies, $files, $caller, $held['ip'], $held['restPrefix'], $held['request'][5] ?? null, $held['standing'] ?? null,
-			$this->who($server, $cookies));
+			$this->offerWho($server, $cookies));
 		$consent = $this->consent();
 		$verdict = $held['verdict'];
 		if($verdict === null)
@@ -1407,7 +1496,7 @@ final class Adapter
 		if($this->outer === null || $this->outerCaller !== $caller)
 		{
 			$this->outer = self::facts($server, $get, $post, $cookies, $files, self::caller($server, $get, $post, $signedIn, false), $snapshot['ip'],
-				$snapshot['restPrefix'], $snapshot['request'][5] ?? null, $snapshot['standing'] ?? null, $this->who($server, $cookies));
+				$snapshot['restPrefix'], $snapshot['request'][5] ?? null, $snapshot['standing'] ?? null, $this->offerWho($server, $cookies));
 			$this->outerCaller = $caller;
 		}
 		$method = strtoupper((string)$request->get_method());
@@ -1536,8 +1625,20 @@ final class Adapter
 	{
 		try
 		{
-			if(PHP_SAPI === 'cli' || $this->isEnabled() === false || self::tooOld() !== '')
+			if($this->isEnabled() === false || self::tooOld() !== '')
 			{
+				return;
+			}
+			// the command line runs no page: a WP-Cron run there drains, nothing else
+			if(PHP_SAPI === 'cli')
+			{
+				$this->cronDrain();
+				// a WP-Cron run on the command line asks the web server too (checkExposure())
+				if(self::cronRun())
+				{
+					$this->checkExposure(self::storeDir());
+				}
+				
 				return;
 			}
 			// a request judge() did not run in; where it did, the answer is kept and nothing is read again
@@ -1558,17 +1659,24 @@ final class Adapter
 			{
 				$this->forgetSteps();
 			}
-			// once a pull interval, never a listing on every request: the temps a dead writer left
+			// once a pull interval, never a listing on every request: the temps a dead writer left, the store's and the stubs'
 			$dir = self::storeDir();
 			if($dir !== '' && in_array($pulled, [Kernel::PULL_SKIPPED, Kernel::PULL_OFF], true) === false)
 			{
 				Prepend::pruneTemps($dir);
+				self::dropStubTemps();
 			}
-			// the queue's files a removal alone clears, where no visitor waits for the page: unlink() empties PHP's realpath cache;
-			// a Prepend.php older than this file, met while an update copies the files, has no tidy
+			// the queue's files a removal alone clears, where no visitor waits for the page: unlink() empties PHP's realpath cache. A
+			// WP-Cron run removes every empty slot, so a version rolled back to, which reads none, finds none; a wp-admin page those
+			// an earlier build left past the 16. A Prepend.php older than this file, met while an update copies the files, has no tidy
 			if($dir !== '' && self::unattended() && method_exists(Prepend::class, 'tidyQueue'))
 			{
-				Prepend::tidyQueue($dir);
+				Prepend::tidyQueue($dir, self::cronRun());
+			}
+			// once a day in a WP-Cron run, where nobody waits for the answer: whether the web server hands out the store's files
+			if(self::cronRun())
+			{
+				$this->checkExposure($dir);
 			}
 		}
 		catch(Throwable)
@@ -1577,11 +1685,200 @@ final class Adapter
 		}
 	}
 	
+	/**
+	 * Whether the web server hands out the store's files, asked of the
+	 * site's own address for them once in EXPOSURE_EVERY, in a WP-Cron run
+	 * (tick()), and noted in EXPOSED for exposureNotice(): the files
+	 * exposedFiles() finds. A time noted ahead of the clock counts as due.
+	 * A store outside the site's folders has no address and is not asked;
+	 * a check that cannot reach the site notes nothing found. Never throws
+	 */
+	protected function checkExposure(
+		string $dir,
+	): void
+	{
+		try
+		{
+			$noted = get_site_option(self::EXPOSED, []);
+			$at = is_array($noted) ? (int)($noted['at'] ?? 0) : 0;
+			$now = time();
+			if($dir === '' || ($at <= $now && $at > $now - self::EXPOSURE_EVERY))
+			{
+				return;
+			}
+			$content = defined('WP_CONTENT_DIR') && function_exists('content_url') ? [[(string)constant('WP_CONTENT_DIR'), (string)content_url()]] : [];
+			$root = defined('ABSPATH') && function_exists('site_url') ? [[(string)constant('ABSPATH'), (string)site_url()]] : [];
+			$url = self::storeUrl($dir, [...$content, ...$root]);
+			// the site's own address: a certificate a loopback cannot check is checked as WordPress's own loopbacks are
+			$verify = (bool)(function_exists('apply_filters') ? apply_filters('https_local_ssl_verify', false) : false);
+			$fetch = static function(string $file) use ($verify): array
+			{
+				$response = wp_remote_get($file, ['timeout' => 3, 'redirection' => 0, 'limit_response_size' => 1024, 'sslverify' => $verify]);
+				
+				return is_wp_error($response) ? [0, ''] : [(int)wp_remote_retrieve_response_code($response), (string)wp_remote_retrieve_body($response)];
+			};
+			$exposed = $url === '' ? [] : self::exposedFiles($dir, $url, $fetch);
+			self::writeShared(self::EXPOSED, ['at' => $now, 'exposed' => $exposed]);
+		}
+		catch(Throwable)
+		{
+			// asked again at the next WP-Cron run
+		}
+	}
+	
+	/**
+	 * The store's address on the web: the folder $bases names that holds
+	 * $dir — [path, its URL], the content folder first — and the rest of the
+	 * path; '' where none holds it (CODESAFE_STORE_DIR outside the site)
+	 *
+	 * @param list<array{0: string, 1: string}> $bases
+	 */
+	public static function storeUrl(
+		string $dir,
+		array $bases,
+	): string
+	{
+		$spelled = static fn(string $path): string => rtrim(str_replace('\\', '/', $path), '/');
+		$store = $spelled((string)(realpath($dir) ?: $dir));
+		foreach($bases as [$path, $url])
+		{
+			$base = $spelled((string)(realpath($path) ?: $path));
+			if($base !== '' && $url !== '' && str_starts_with(strtolower($store) . '/', strtolower($base) . '/'))
+			{
+				$rest = array_filter(explode('/', substr($store, strlen($base))), static fn(string $part): bool => $part !== '');
+				
+				return rtrim($url, '/') . implode('', array_map(static fn(string $part): string => '/' . rawurlencode($part), $rest));
+			}
+		}
+		
+		return '';
+	}
+	
+	/**
+	 * The store's files the web server hands out with their bytes, asked of
+	 * $url, the store's address, through $fetch (a URL to [status, body]):
+	 * the consent, whose GUARD comes back where PHP does not run in the
+	 * folder, and the ruleset, whose JSON comes back where the folder's
+	 * .htaccess is not read
+	 *
+	 * @param callable(string): array{0: int, 1: string} $fetch
+	 * @return list<string>
+	 */
+	public static function exposedFiles(
+		string $dir,
+		string $url,
+		callable $fetch,
+	): array
+	{
+		$exposed = [];
+		// a consent that names no ruleset leaves the consent alone to ask about
+		foreach(array_filter([Prepend::CONSENT => Prepend::GUARD, basename(Prepend::rules($dir)) => '{'], static fn(mixed $start, mixed $name): bool => $name !== '',
+			ARRAY_FILTER_USE_BOTH) as $name => $start)
+		{
+			[$status, $body] = $fetch(rtrim($url, '/') . '/' . rawurlencode((string)$name));
+			if($status === 200 && str_starts_with(ltrim($body), $start))
+			{
+				$exposed[] = (string)$name;
+			}
+		}
+		
+		return $exposed;
+	}
+	
+	/**
+	 * admin_notices, and the network admin's: the store's files the web
+	 * server handed out at the last check (EXPOSED), to those who may change
+	 * the plugin's settings; gone with the next day's check that finds
+	 * none. Never throws
+	 */
+	public static function exposureNotice(): void
+	{
+		try
+		{
+			$capability = function_exists('is_multisite') && is_multisite() ? 'manage_network_options' : 'manage_options';
+			$noted = get_site_option(self::EXPOSED, []);
+			if(current_user_can($capability) === false || is_array($noted) === false)
+			{
+				return;
+			}
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by exposureLine()
+			echo self::exposureLine(is_array($noted['exposed'] ?? null) ? $noted['exposed'] : [], self::storePaths()['store']);
+		}
+		catch(Throwable)
+		{
+			// fail open: the admin page renders without the notice
+		}
+	}
+	
+	/**
+	 * The notice for the store's files the web server hands out ($exposed)
+	 * from the folder $dir, escaped; '' for none
+	 *
+	 * @param list<mixed> $exposed
+	 */
+	public static function exposureLine(
+		array $exposed,
+		string $dir,
+	): string
+	{
+		$names = array_values(array_filter($exposed, 'is_string'));
+		if($names === [])
+		{
+			return '';
+		}
+		
+		return '<div class="notice notice-error"><p>' . esc_html(sprintf(
+			/* translators: 1: file names, 2: a folder on the server */
+			__('codesafe: this web server hands out the Shield\'s store files: %1$s answered over the web with their contents. The folder\'s .htaccess is not read here, or PHP does not run there. Deny %2$s in the server\'s configuration, or move the store out of the web root with CODESAFE_STORE_DIR. This is checked again once a day.', 'ovos-codesafe'),
+			implode(', ', $names), $dir)) . '</p></div>';
+	}
+	
 	/** whether this request is one no visitor waits for: a WP-Cron run, or a wp-admin page that is no AJAX call */
 	protected static function unattended(): bool
 	{
-		return (function_exists('wp_doing_cron') && wp_doing_cron())
-			|| (function_exists('is_admin') && is_admin() && (function_exists('wp_doing_ajax') && wp_doing_ajax()) === false);
+		return self::cronRun() || (function_exists('is_admin') && is_admin() && (function_exists('wp_doing_ajax') && wp_doing_ajax()) === false);
+	}
+	
+	/** whether this request is a WP-Cron run, over HTTP or on the command line */
+	protected static function cronRun(): bool
+	{
+		return function_exists('wp_doing_cron') && wp_doing_cron();
+	}
+	
+	/**
+	 * The end of a WP-Cron run on the command line (a system cron's
+	 * `php wp-cron.php`, WP-CLI's cron commands), where no page drains: the
+	 * reports the early stages queued handed to the Sender, which flushed
+	 * at this shutdown already and so posts them in a flush of its own, then
+	 * every empty slot removed. Nothing for any other command
+	 */
+	protected function cronDrain(): void
+	{
+		$dir = self::cronRun() ? self::storeDir() : '';
+		if($dir === '')
+		{
+			return;
+		}
+		$this->drain(true);
+		$this->sender->flush();
+		if(method_exists(Prepend::class, 'tidyQueue'))
+		{
+			Prepend::tidyQueue($dir, true);
+		}
+	}
+	
+	/** the temps replaceFile() left beside the stub and the must-use file (Prepend::dropStubTemps()) */
+	protected static function dropStubTemps(): void
+	{
+		$stubDir = self::stubDir();
+		if($stubDir !== '')
+		{
+			Prepend::dropStubTemps($stubDir);
+		}
+		if(defined('WPMU_PLUGIN_DIR'))
+		{
+			Prepend::dropStubTemps((string)constant('WPMU_PLUGIN_DIR'));
+		}
 	}
 	
 	/**
@@ -2370,6 +2667,110 @@ final class Adapter
 	}
 	
 	/**
+	 * The token a refusal of this request keeps an offer for (who()), only
+	 * beside the proof that the browser opened wp-admin as the session's
+	 * user (Prepend::provenWho(), proveBrowser()); null otherwise. A copy
+	 * of the adapter's class older than Prepend's method gives the token
+	 * alone, as it did
+	 *
+	 * @param array<string, mixed> $server
+	 * @param array<string, mixed> $cookies
+	 */
+	public function offerWho(
+		array $server,
+		array $cookies,
+	): ?string
+	{
+		try
+		{
+			if(self::offersKept() === false || defined('LOGGED_IN_COOKIE') === false)
+			{
+				return null;
+			}
+			
+			return method_exists(Prepend::class, 'provenWho')
+				? Prepend::provenWho($cookies, $server, Kernel::sealKey($this->config->apiKey()), [(string)LOGGED_IN_COOKIE])
+				: $this->who($server, $cookies);
+		}
+		catch(Throwable)
+		{
+			return null;
+		}
+	}
+	
+	/**
+	 * The proof that this browser opened wp-admin as the user of its login
+	 * cookie (Prepend::browserProof()), set beside that cookie where it lacks
+	 * it, on an admin screen alone: there WordPress signs a user in by the
+	 * auth cookie and never by the login cookie (adminScreen()), so a login
+	 * cookie copied into another browser never gets it, and no refusal of
+	 * that browser keeps an offer (Prepend::provenWho()). For as long as the
+	 * login cookie's own time, on the site's cookie path, HttpOnly, Secure
+	 * where the login cookie is. Nothing once the page has sent its headers.
+	 * What it set, [name, value], null for nothing. Never throws
+	 *
+	 * @param array<string, mixed> $cookies
+	 * @return ?array{0: string, 1: string}
+	 */
+	public function proveBrowser(
+		string $who,
+		array $cookies,
+	): ?array
+	{
+		try
+		{
+			if(self::adminScreen() === false || headers_sent() || method_exists(Prepend::class, 'browserProof') === false)
+			{
+				return null;
+			}
+			$seal = Kernel::sealKey($this->config->apiKey());
+			$name = Prepend::browserCookie($seal);
+			$proof = Prepend::browserProof($who, $seal);
+			if(($cookies[$name] ?? null) === $proof)
+			{
+				return null;
+			}
+			$login = defined('LOGGED_IN_COOKIE') ? $cookies[(string)constant('LOGGED_IN_COOKIE')] ?? '' : '';
+			// as core sets the login cookie: Secure only where the site's home is https too
+			$secure = function_exists('is_ssl') && is_ssl() && function_exists('get_option') && str_starts_with((string)get_option('home'), 'https:');
+			$set = setcookie($name, $proof, [
+				'expires' => (int)(explode('|', is_string($login) ? $login : '')[1] ?? 0),
+				'path' => defined('COOKIEPATH') && is_string(constant('COOKIEPATH')) && constant('COOKIEPATH') !== '' ? (string)constant('COOKIEPATH') : '/',
+				'domain' => defined('COOKIE_DOMAIN') && is_string(constant('COOKIE_DOMAIN')) ? (string)constant('COOKIE_DOMAIN') : '',
+				'secure' => $secure,
+				'httponly' => true,
+				'samesite' => 'Lax',
+			]);
+			
+			return $set ? [$name, $proof] : null;
+		}
+		catch(Throwable)
+		{
+			// the browser's refusals keep no offer until a later admin screen sets it
+			return null;
+		}
+	}
+	
+	/**
+	 * Whether this request is an admin screen — a site's, the network's or a
+	 * user's — where WordPress signs a user in by the auth cookie alone
+	 * (wp_validate_logged_in_cookie() reads no login cookie there);
+	 * admin-ajax.php and admin-post.php are none
+	 */
+	protected static function adminScreen(): bool
+	{
+		foreach(['WP_BLOG_ADMIN', 'WP_NETWORK_ADMIN', 'WP_USER_ADMIN'] as $constant)
+		{
+			if(defined($constant) && constant($constant) === true)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
 	 * The browser session that sent this request vouched for
 	 * (Kernel::vouch()): the kernel keeps an offer only for a vouched
 	 * session's refusal, so a login cookie anyone can make up never fills
@@ -2429,6 +2830,8 @@ final class Adapter
 				
 				return false;
 			}
+			// on an admin screen, the browser's proof beside its login cookie: its refusals keep offers
+			$this->proveBrowser($who, $cookies);
 			// vouched for within the hour: the kernel writes nothing, and nothing is read or written here either
 			if($stored !== null && $stored->withVouch($key, $now) === $stored)
 			{
@@ -2672,9 +3075,11 @@ final class Adapter
 	 * `login` and `roles` as the row shows them. `held` says in plain words
 	 * why no button is shown, '' where they are: the user is still there,
 	 * the session WordPress signed them in with still holds, nothing pins
-	 * the Shield on here ($pinned, pinned()), and on the site the path is
-	 * under ($blog) the user could switch the plugin off themselves
-	 * (answerCapability()) and holds the capability the rule names. Anyone
+	 * the Shield on here ($pinned, pinned()), the user is the one asking (an
+	 * administrator stops their own refusals alone, from any of their
+	 * browsers), and on the site the path is under ($blog) the user could
+	 * switch the plugin off themselves (answerCapability()) and holds the
+	 * capability the rule names. Anyone
 	 * else's refusal is stopped in codesafe, or by an administrator who sends
 	 * the same request from their own browser: `elsewhere` says that alone
 	 * keeps the row from its buttons
@@ -2710,6 +3115,11 @@ final class Adapter
 				? __('Not offered to stop: %s may not switch plugins off on this network. The block can be stopped in codesafe, or here by a network administrator who sends the same request from their own browser.', 'ovos-codesafe')
 				/* translators: %s: a user's login name */
 				: __('Not offered to stop: %s may not switch plugins off on this site. The block can be stopped in codesafe, or here by an administrator who sends the same request from their own browser.', 'ovos-codesafe'),
+				$named['login']),
+			// an administrator stops their own refusals alone, from any of their browsers
+			$named['user'] !== (function_exists('get_current_user_id') ? (int)get_current_user_id() : 0) => sprintf(
+				/* translators: %s: a user's login name */
+				__('Not offered to stop here: it was refused for another user, %s. They can stop it from their own browser, or it can be stopped in codesafe.', 'ovos-codesafe'),
 				$named['login']),
 			self::userCan($named['user'], $offer['can'], $blog) === false => sprintf(
 				/* translators: 1: a user's login name, 2: a WordPress capability, such as edit_posts */
@@ -2948,16 +3358,26 @@ final class Adapter
 		return is_string($cookie) ? (explode('|', $cookie)[2] ?? '') : '';
 	}
 	
-	/** clear_auth_cookie: the session the login cookie of this request names, signed out, no longer vouched for (withdraw()). Never throws */
+	/**
+	 * clear_auth_cookie: the session the login cookie of this request names
+	 * no longer vouched for (withdraw()) where WordPress no longer holds it:
+	 * wp_logout() destroys the session before it clears the cookies, and a
+	 * cookie WordPress refuses names no session it holds. A sign-in page
+	 * asked again (wp-login.php?reauth=1) clears the cookies of a session
+	 * that still holds: its vouch and offers stay. Never throws
+	 */
 	public function signedOut(): void
 	{
 		try
 		{
-			$who = $this->who(wp_unslash($_SERVER), wp_unslash($_COOKIE));
-			if($who !== null)
+			$cookies = wp_unslash($_COOKIE);
+			$who = $this->who(wp_unslash($_SERVER), $cookies);
+			$cookie = defined('LOGGED_IN_COOKIE') ? $cookies[(string)constant('LOGGED_IN_COOKIE')] ?? null : null;
+			if($who === null || (is_string($cookie) && function_exists('wp_validate_auth_cookie') && wp_validate_auth_cookie($cookie, 'logged_in') !== false))
 			{
-				$this->withdraw([hash('sha256', $who)]);
+				return;
 			}
+			$this->withdraw([hash('sha256', $who)]);
 		}
 		catch(Throwable)
 		{
@@ -3282,6 +3702,9 @@ final class Adapter
 			{
 				$answer === false => '',
 				($offer['own'] ?? false) === true => esc_html__('From your browser', 'ovos-codesafe'),
+				// another of this user's signed-in browsers
+				(int)($offer['user'] ?? 0) > 0 && function_exists('get_current_user_id') && (int)$offer['user'] === (int)get_current_user_id()
+					=> esc_html__('From your account, in another browser', 'ovos-codesafe'),
 				/* translators: %s: the user a request was refused for, their login, name and role */
 				default => sprintf(esc_html__('Refused for %s', 'ovos-codesafe'), self::named($offer)),
 			},
@@ -3900,11 +4323,11 @@ final class Adapter
 			}
 			if(is_file($dir . DIRECTORY_SEPARATOR . '.htaccess') === false)
 			{
-				@file_put_contents($dir . DIRECTORY_SEPARATOR . '.htaccess', "# ovos codesafe: the shield's rule cache is read by PHP alone\nRequire all denied\n");
+				@file_put_contents($dir . DIRECTORY_SEPARATOR . '.htaccess', self::STORE_HTACCESS);
 			}
 			if(is_file($dir . DIRECTORY_SEPARATOR . 'index.php') === false)
 			{
-				@file_put_contents($dir . DIRECTORY_SEPARATOR . 'index.php', "<?php\n// silence is golden\n");
+				@file_put_contents($dir . DIRECTORY_SEPARATOR . 'index.php', self::STORE_INDEX);
 			}
 		}
 		catch(Throwable)
@@ -4001,8 +4424,6 @@ final class Adapter
 				Prepend::migrate($stubDir, $dir);
 			}
 		});
-		// a stub or must-use temp a request left dying between its write and its rename
-		self::step(static fn(): int => Prepend::dropStubTemps($stubDir) + (defined('WPMU_PLUGIN_DIR') ? Prepend::dropStubTemps((string)constant('WPMU_PLUGIN_DIR')) : 0));
 		// the stub stays where the operator's configuration names it; it judges
 		// against the data wherever that lives
 		self::step(static fn(): string => Prepend::ensureStub($dir, $dir === $stubDir ? null : $stubDir . DIRECTORY_SEPARATOR . Prepend::STUB));

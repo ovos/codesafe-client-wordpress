@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace Ovos\Codesafe;
 
+use Ovos\Codesafe\Shield\Prepend;
+
 use function __;
 use function add_action;
 use function add_filter;
@@ -43,6 +45,7 @@ use function sanitize_key;
 use function sanitize_text_field;
 use function selected;
 use function sprintf;
+use function str_replace;
 use function str_starts_with;
 use function strtoupper;
 use function submit_button;
@@ -72,6 +75,9 @@ class Settings
 	 * never core's `_wpnonce`, whose id core's own scripts look up on the page
 	 */
 	public const NONCE = 'ovos_codesafe_nonce';
+	
+	/** the headers a proxy or CDN names the visitor's address in, looked for on the settings page's own request (untrustedProxyRow()) */
+	public const FORWARD_HEADERS = ['CF-Connecting-IP', 'X-Forwarded-For', 'X-Real-IP', 'True-Client-IP', 'Forwarded'];
 	
 	protected const LEVELS = [
 		0 => 'emergency',
@@ -209,12 +215,6 @@ class Settings
 			'trusted_proxies' => mb_substr(sanitize_text_field((string)($input['trusted_proxies'] ?? '')), 0, 2000),
 		];
 		
-		// write-only: a blank key keeps the stored one
-		if($clean['api_key'] === '')
-		{
-			$clean['api_key'] = (string)($stored['api_key'] ?? '');
-		}
-		
 		// constants win — never let the form overwrite a locked value; on a
 		// multisite network the Shield's keys are the main site's super admin's
 		// alone (Config::NETWORK_KEYS, security audit 2026-10-03 M14)
@@ -232,6 +232,13 @@ class Settings
 		{
 			$clean['url'] = (string)($stored['url'] ?? '');
 			$this->notice('url_private', __('The codesafe address was not changed: on this network only a network administrator may name a private or reserved host, or a port other than 80, 443 or 8080.', 'ovos-codesafe'));
+		}
+		
+		// write-only: a blank key keeps the stored one; on a network only for the stored address, as it stands now: carried to
+		// another, a site's administrator could read it there
+		if($clean['api_key'] === '' && ($clean['url'] === (string)($stored['url'] ?? '') || is_multisite() === false))
+		{
+			$clean['api_key'] = (string)($stored['api_key'] ?? '');
 		}
 		
 		// a range Config refuses on every read is not saved either, and the admin is told why
@@ -303,7 +310,8 @@ class Settings
 		string $key,
 	): bool
 	{
-		return in_array($key, Config::NETWORK_KEYS, true) && $this->config->mayChangeNetworkKeys() === false;
+		return (in_array($key, Config::NETWORK_KEYS, true) && $this->config->mayChangeNetworkKeys() === false)
+			|| (in_array($key, Config::CONNECTION_KEYS, true) && $this->config->mayChangeConnection() === false);
 	}
 	
 	protected function truthy(
@@ -389,6 +397,7 @@ class Settings
 			__('Trusted proxy ranges', 'ovos-codesafe'), 'text', 'cloudflare',
 			__('The addresses of your proxies, comma-separated — CIDR ranges or single addresses (10.0.0.0/8, 2001:db8::/32), or the word cloudflare for Cloudflare\'s published ranges (bundled, never fetched). A header from anywhere else is ignored: any client can send one. CODESAFE_TRUSTED_PROXIES overrides this field.', 'ovos-codesafe'));
 		$this->proxiesRefusedRow();
+		$this->untrustedProxyRow();
 		
 		echo '</table>';
 		
@@ -717,6 +726,58 @@ class Settings
 	}
 	
 	/**
+	 * Under the trusted proxy ranges, where this page's own request carries
+	 * a forwarding header from an address that is no trusted proxy
+	 * (untrustedForward()): behind a proxy or CDN every visitor then wears
+	 * its address. It changes nothing; the admin names the header and ranges
+	 */
+	protected function untrustedProxyRow(): void
+	{
+		$forward = $this->untrustedForward($_SERVER);
+		if($forward === null)
+		{
+			return;
+		}
+		echo '<tr><th scope="row"></th><td>'
+			. '<p class="description" style="margin: 0;"><strong>' . esc_html(sprintf(
+				/* translators: 1: a header name such as X-Forwarded-For, 2: an IP address */
+				__('This page arrived with a %1$s header from %2$s, which is no trusted proxy: if a proxy or CDN stands in front of this site, every report, rate rule and offender score names it instead of the visitor. Name its header and ranges above.', 'ovos-codesafe'),
+				$forward['header'], sanitize_text_field(wp_unslash($forward['address'])))) . '</strong></p>'
+			. '</td></tr>';
+	}
+	
+	/**
+	 * The first forwarding header (FORWARD_HEADERS) $server carries, and
+	 * the address it came from, where that is no trusted proxy; null where
+	 * it is one, where no such header came, and beside a Prepend.php older
+	 * than this file, met while an update copies the files
+	 *
+	 * @param array<string, mixed> $server
+	 * @return ?array{header: string, address: string}
+	 */
+	protected function untrustedForward(
+		array $server,
+	): ?array
+	{
+		$address = (string)($server['REMOTE_ADDR'] ?? '');
+		foreach(self::FORWARD_HEADERS as $name)
+		{
+			if(trim((string)($server['HTTP_' . strtoupper(str_replace('-', '_', $name))] ?? '')) === '')
+			{
+				continue;
+			}
+			if(method_exists(Prepend::class, 'trustedProxy') === false || Prepend::trustedProxy($address, $this->config->trustedProxies()))
+			{
+				return null;
+			}
+			
+			return ['header' => $name, 'address' => $address];
+		}
+		
+		return null;
+	}
+	
+	/**
 	 * Under Auto-update on codesafe's word, while codesafe's switch-on of
 	 * WordPress' minor releases is kept over WP_AUTO_UPDATE_CORE false
 	 * (CoreUpdate): when, why, and how to end it
@@ -789,7 +850,7 @@ class Settings
 		echo '<h2>' . esc_html($shown['answer'] ? __('Shield: refused requests of signed-in users', 'ovos-codesafe') : __('Shield: refused requests from your browser', 'ovos-codesafe')) . '</h2>';
 		if($shown['answer'])
 		{
-			echo '<p class="description">' . esc_html__('A refusal can be stopped here only where the user it was refused for could switch this plugin off. Any other user\'s is stopped in codesafe, or by an administrator who sends the same request from their own browser.', 'ovos-codesafe') . '</p>';
+			echo '<p class="description">' . esc_html__('A refusal can be stopped here only by the user it was refused for, from any of their browsers, where they could switch this plugin off. Any other user\'s is stopped in codesafe, or by an administrator who sends the same request from their own browser.', 'ovos-codesafe') . '</p>';
 		}
 		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built escaped by Shield\Adapter::offerRows()
 		echo '<div class="notice notice-warning inline">' . $rows . '</div>';
@@ -824,7 +885,7 @@ class Settings
 				__('%s — this server reads the directory\'s deny .htaccess.', 'ovos-codesafe'), $dir),
 			default => sprintf(
 				/* translators: %s: the store directory */
-				__('%s — WARNING: this server does not read .htaccess (nginx, IIS), so the directory is not denied to the web. Each file in it begins with a PHP exit and the ruleset\'s name is drawn at random, so nothing in it is served — but the safest place is outside the document root: define CODESAFE_STORE_DIR in wp-config.php as an absolute path the web server cannot reach, or deny the directory in the server\'s own configuration.', 'ovos-codesafe'), $dir),
+				__('%s — WARNING: this server does not read .htaccess (nginx, IIS), so the directory is not denied to the web. Each .php file in it begins with a PHP exit and the ruleset\'s name is drawn at random, but the ruleset is served to anyone who learns its name, and where PHP does not run in the directory every file is. The safest place is outside the document root: define CODESAFE_STORE_DIR in wp-config.php as an absolute path the web server cannot reach, or deny the directory in the server\'s own configuration.', 'ovos-codesafe'), $dir),
 		};
 		echo '<tr><th scope="row">' . esc_html__('Store', 'ovos-codesafe') . '</th><td>'
 			. '<p class="description" style="margin: 0;">' . esc_html($line) . '</p>'
@@ -964,7 +1025,11 @@ class Settings
 			echo '<p class="description">' . esc_html($description) . '</p>';
 		}
 		
-		if($locked && $this->config->isConstant($key) === false)
+		if($locked && $this->config->isConstant($key) === false && in_array($key, Config::CONNECTION_KEYS, true))
+		{
+			echo '<p class="description">' . esc_html__('On a multisite network the main site\'s connection carries every site\'s Shield: its rules and the reports queued before WordPress. A super admin sets it.', 'ovos-codesafe') . '</p>';
+		}
+		elseif($locked && $this->config->isConstant($key) === false)
 		{
 			echo '<p class="description">' . esc_html__('On a multisite network the Shield, the executed-file watch and the trusted proxy are one for every site — they share one store, and the layer before WordPress cannot tell the sites apart. A super admin sets them on the main site.', 'ovos-codesafe') . '</p>';
 		}

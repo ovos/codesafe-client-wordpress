@@ -30,6 +30,7 @@ use function is_wp_error;
 use function json_decode;
 use function json_encode;
 use function mb_substr;
+use function method_exists;
 use function parse_url;
 use function preg_match;
 use function random_bytes;
@@ -94,10 +95,20 @@ class Connect
 		add_action('admin_post_' . self::ACTION_RETURN, self::behindGuard([$this, 'handleReturn']));
 	}
 	
-	/** whether the settings page offers CONNECT: not while the wp-config holds the connection */
+	/**
+	 * Whether the settings page offers CONNECT: not while the wp-config
+	 * holds the connection, nor to a network's main site's administrator
+	 * who is no super admin (Config::mayChangeConnection())
+	 */
 	public function available(): bool
 	{
-		return $this->config->isConstant('url') === false && $this->config->isConstant('api_key') === false;
+		return $this->config->isConstant('url') === false && $this->config->isConstant('api_key') === false && $this->mayConnect();
+	}
+	
+	/** Config::mayChangeConnection(), true beside a Config older than this file, met while an update copies the files */
+	protected function mayConnect(): bool
+	{
+		return method_exists($this->config, 'mayChangeConnection') === false || $this->config->mayChangeConnection();
 	}
 	
 	/**
@@ -106,7 +117,7 @@ class Connect
 	 */
 	public function handleStart(): void
 	{
-		if(current_user_can('manage_options') === false)
+		if(current_user_can('manage_options') === false || $this->mayConnect() === false)
 		{
 			wp_die(esc_html__('Insufficient permissions.', 'ovos-codesafe'));
 		}
@@ -153,7 +164,7 @@ class Connect
 	 */
 	public function handleReturn(): void
 	{
-		if(current_user_can('manage_options') === false)
+		if(current_user_can('manage_options') === false || $this->mayConnect() === false)
 		{
 			wp_die(esc_html__('Insufficient permissions.', 'ovos-codesafe'));
 		}

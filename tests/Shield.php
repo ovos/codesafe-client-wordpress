@@ -25,6 +25,8 @@ use function apcu_delete;
 use function array_column;
 use function array_diff;
 use function array_filter;
+use function array_intersect_key;
+use function array_map;
 use function array_splice;
 use function basename;
 use function chmod;
@@ -46,6 +48,7 @@ use function get_option;
 use function getenv;
 use function http_build_query;
 use function implode;
+use function is_array;
 use function is_dir;
 use function is_file;
 use function is_resource;
@@ -59,6 +62,7 @@ use function mkdir;
 use function preg_quote;
 use function proc_close;
 use function proc_open;
+use function rawurldecode;
 use function realpath;
 use function rmdir;
 use function rtrim;
@@ -922,16 +926,174 @@ class Shield extends Test
 	/**
 	 * RULE: the queue's files that only a removal clears go at the end of a
 	 * WP-Cron run or a wp-admin page, never at a page a visitor waits for
-	 * nor at an AJAX call: unlink() empties PHP's realpath cache. An earlier
-	 * build's empty slot, made again before each request. Through php-cgi.
-	 * Falsify: tidy at every request's end — the front page removes it;
-	 * take is_admin() alone — the AJAX call does.
+	 * nor at an AJAX call: unlink() empties PHP's realpath cache. A WP-Cron
+	 * run removes every empty slot, so a version rolled back to finds none;
+	 * a wp-admin page those past the 16 alone. Two empty slots, 03 and 42,
+	 * made again before each request. Through php-cgi. Falsify: tidy at
+	 * every request's end — the front page removes them; take is_admin()
+	 * alone — the AJAX call does; keep the 16 in WP-Cron — 03 stays there.
 	 */
 	public function theQueueIsTidiedOnlyWhereNoVisitorWaits(): bool
 	{
 		$answer = json_decode($this->stage('tidy-where', $this->cgiBinary()), true);
 		
-		return $answer === ['kept' => [true, true, false, false]];
+		return $answer === ['kept' => [[true, true], [true, true], [false, false], [true, false]]];
+	}
+	
+	/**
+	 * RULE: a request whose PHP prepends a stub of this plugin's notes it
+	 * once (Adapter::STUB_SEEN), for the uninstall to keep that stub; a
+	 * request with another program's prepend file, or none, notes nothing.
+	 * Through php-cgi. Falsify: note any prepend file — another program's
+	 * keeps the stub at the uninstall; write it at every request — the
+	 * second request writes again.
+	 */
+	public function aRequestNotesTheStubItsPhpPrepends(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-noted-' . uniqid();
+		$stub = $dir . DIRECTORY_SEPARATOR . Adapter::DIR . DIRECTORY_SEPARATOR . Prepend::STUB;
+		$other = $dir . DIRECTORY_SEPARATOR . 'wordfence-waf.php';
+		mkdir(dirname($stub), 0700, true);
+		file_put_contents($stub, "<?php\n");
+		file_put_contents($other, "<?php\n");
+		$answers = [];
+		try
+		{
+			foreach([$stub, $other, ''] as $prepended)
+			{
+				$answers[] = json_decode($this->stage('note-stub', $cgi, $prepended === '' ? [] : ['auto_prepend_file=' . $prepended]), true)['noted'] ?? null;
+			}
+		}
+		finally
+		{
+			unlink($stub);
+			unlink($other);
+			rmdir(dirname($stub));
+			rmdir($dir);
+		}
+		
+		return $answers === [[[$stub, 1], [$stub, 1]], [[null, 0], [null, 0]], [[null, 0], [null, 0]]];
+	}
+	
+	/**
+	 * RULE: whether the web server hands out the store's files is asked of
+	 * the site's own address in a WP-Cron run alone — never at a visitor's
+	 * page or a wp-admin page — once a day, a time noted ahead of the clock
+	 * counted as due: the consent and the ruleset by their addresses under
+	 * the content folder, no redirect followed. The ruleset's JSON coming
+	 * back is noted, and an administrator sees one notice naming it; a user
+	 * without the capability none, and none once the server refuses.
+	 * Through php-cgi and on the command line. Falsify: ask at every page's
+	 * end — the front page asks; ask at every WP-Cron run — the second asks;
+	 * count a time ahead as checked — the third asks nothing; show the
+	 * notice to anyone — the user without the capability sees it.
+	 */
+	public function theStoreIsAskedForOverTheWebOnlyInWpCron(): bool
+	{
+		$cgi = json_decode($this->stage('exposure', $this->cgiBinary()), true);
+		$cli = json_decode($this->stage('exposure', PHP_BINARY), true);
+		$base = 'https://site.example/wp-content/' . Adapter::DIR . '/';
+		$both = [[$base . Prepend::CONSENT, 0], [$base . 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json', 0]];
+		$notice = is_array($cgi) ? (string)($cgi[2]['notices'][0] ?? '') : '';
+		$shapes = static fn(mixed $answers): array => array_map(static fn(array $answer): array => [$answer['asked'], $answer['noted'],
+			array_map(static fn(string $text): bool => $text !== '', $answer['notices'])], is_array($answers) ? $answers : []);
+		$expected = [
+			[[], null, [false, false]],
+			[[], null, [false, false]],
+			[$both, ['shield-cdcdcdcdcdcdcdcdcdcdcdcd.json'], [true, false]],
+			[[], ['shield-cdcdcdcdcdcdcdcdcdcdcdcd.json'], [true, false]],
+			[$both, ['shield-cdcdcdcdcdcdcdcdcdcdcdcd.json'], [true, false]],
+			[$both, [], [false, false]],
+		];
+		
+		return $shapes($cgi) === $expected && $shapes($cli) === $expected
+			&& str_contains($notice, 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json') && str_contains($notice, 'CODESAFE_STORE_DIR');
+	}
+	
+	/**
+	 * RULE: the store's address is the content folder's URL, else the site's,
+	 * with the rest of its path, each part encoded; a store outside both has
+	 * none. A file counts as handed out when it answers 200 with its own
+	 * bytes: the consent's PHP exit (PHP does not run there), the ruleset's
+	 * JSON (the folder's .htaccess is not read); an empty 200, a 403 or a
+	 * 404 does not. Falsify: take any 200 — PHP's empty answer counts;
+	 * look under the site's root first — a content folder of its own
+	 * address is missed.
+	 */
+	public function aStoreFileCountsAsHandedOutByItsOwnBytes(): bool
+	{
+		$dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-exposed-' . uniqid();
+		$root = $dir . DIRECTORY_SEPARATOR . 'site';
+		$content = $root . DIRECTORY_SEPARATOR . 'wp-content';
+		$store = $content . DIRECTORY_SEPARATOR . 'ovos codesafe';
+		$elsewhere = $dir . DIRECTORY_SEPARATOR . 'elsewhere';
+		mkdir($store, 0700, true);
+		mkdir($elsewhere, 0700, true);
+		try
+		{
+			$bases = [[$content, 'https://cdn.example/content/'], [$root, 'https://site.example']];
+			$urls = [Adapter::storeUrl($store, $bases), Adapter::storeUrl($store, [[$root, 'https://site.example']]), Adapter::storeUrl($elsewhere, $bases)];
+			Prepend::writeConsent($store, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => '', 'content' => '', 'plugins' => '',
+				'uploads' => [], 'uploads_guard' => true, 'entries' => false, 'proxy_header' => '', 'proxies' => [], 'rest_prefix' => 'wp-json',
+				'seal' => Kernel::sealKey(self::KEY), 'login_cookie' => '', 'rules' => 'shield-abababababababababababab.json']);
+			$found = [];
+			foreach([
+				'php off' => [Prepend::CONSENT => [200, Prepend::GUARD . '{"detect":true}']],
+				'htaccess ignored' => [Prepend::CONSENT => [200, ''], 'shield-abababababababababababab.json' => [200, '{"rules":[]}']],
+				'denied' => [Prepend::CONSENT => [403, Prepend::GUARD], 'shield-abababababababababababab.json' => [403, '{']],
+			] as $case => $answers)
+			{
+				$found[$case] = Adapter::exposedFiles($store, 'https://site.example/s', static fn(string $url): array => $answers[rawurldecode(basename($url))] ?? [404, '']);
+			}
+		}
+		finally
+		{
+			foreach(array_diff(scandir($store) ?: [], ['.', '..']) as $name)
+			{
+				unlink($store . DIRECTORY_SEPARATOR . $name);
+			}
+			foreach([$store, $content, $root, $elsewhere, $dir] as $made)
+			{
+				rmdir($made);
+			}
+		}
+		
+		return $urls === ['https://cdn.example/content/ovos%20codesafe', 'https://site.example/wp-content/ovos%20codesafe', '']
+			&& $found === ['php off' => [Prepend::CONSENT], 'htaccess ignored' => ['shield-abababababababababababab.json'], 'denied' => []];
+	}
+	
+	/**
+	 * RULE: a WP-Cron run on the command line (`php wp-cron.php`, WP-CLI),
+	 * where no page drains, hands the reports queued before WordPress to the
+	 * Sender, flushes it — its own shutdown flush ran before — and removes
+	 * every empty slot; any other command does none of it. In a store that
+	 * cannot lock, a page's drain hands nothing on and the WP-Cron run does.
+	 * Falsify: return on the command line — the report waits for a page that
+	 * may never come; skip the flush — it is handed on and never posted;
+	 * let the page drain without the lock — it hands the report on.
+	 */
+	public function aCommandLineCronRunDrainsTheQueue(): bool
+	{
+		$answer = json_decode($this->stage('cli-cron', PHP_BINARY), true);
+		
+		return $answer === [['said' => 0], ['said' => 0, 'flushed' => 0, 'slots' => 1], ['said' => 1, 'flushed' => 1, 'slots' => 0]];
+	}
+	
+	/**
+	 * RULE: a steady front page keeps PHP's realpath cache whole: its sync,
+	 * its judge, the drain that hands a waiting report on and the end of the
+	 * request remove and rename nothing, a stub temp a dead writer left
+	 * included, which only the end of a request that pulled removes. A path
+	 * resolved before the page is still cached after each step. Through
+	 * php-cgi. Falsify: drop the stub temps in the sync — the cache is
+	 * emptied there; leave them past the pull — the earlier page's stays.
+	 */
+	public function aSteadyFrontPageKeepsTheRealpathCache(): bool
+	{
+		$answer = json_decode($this->stage('front-realpath', $this->cgiBinary()), true);
+		
+		return $answer === ['kept' => [true, true, true, true, true], 'handed' => 1, 'pruned' => true, 'left' => true];
 	}
 	
 	/**
@@ -1117,34 +1279,40 @@ class Shield extends Test
 	/**
 	 * RULE: where the deactivation and the uninstall run in one process, as
 	 * `wp plugin uninstall --deactivate` runs them (the hook, WordPress's
-	 * save, uninstall.php, then the end of the request), the store keeps
-	 * the inert stub alone: the end of the request writes no consent and
-	 * makes no lock file where the uninstall removed them, and still removes
-	 * a must-use file a request wrote meanwhile. Falsify: write the consent
-	 * off at the end whatever is there — a consent file comes back; take the
-	 * lock for the must-use file all the same — its lock file comes back;
-	 * skip the must-use file where the store is gone — it stays.
+	 * save, uninstall.php, then the end of the request), nothing that names
+	 * the stub leaves nothing behind: the end of the request writes no
+	 * consent and makes no lock file where the uninstall removed them, and
+	 * still removes a must-use file a request wrote meanwhile; the
+	 * directory goes. Falsify: write the consent off at the end whatever is
+	 * there — a consent file comes back; take the lock for the must-use file
+	 * all the same — its lock file comes back; skip the must-use file where
+	 * the store is gone — it stays; keep the stub always — an inert stub
+	 * tells of a line this site never had.
 	 */
-	public function aDeactivationAndAnUninstallInOneProcessLeaveTheInertStubAlone(): bool
+	public function aDeactivationAndAnUninstallInOneProcessLeaveNothing(): bool
 	{
 		$answer = json_decode($this->stage('deactivate-uninstall', PHP_BINARY), true);
 		
-		return $answer === ['store' => [Prepend::STUB], 'inert' => true, 'mu' => false];
+		return array_intersect_key((array)$answer, ['store' => 0, 'inert' => 0, 'mu' => 0]) === ['store' => null, 'inert' => false, 'mu' => false];
 	}
 	
 	/**
-	 * RULE: an uninstall from the dashboard keeps the stub, inert, as
-	 * WP-CLI's does: the admin request's PHP configuration says nothing of
-	 * what the front end's names (its own vhost or pool, a folder's
-	 * .user.ini). Through php-cgi, no prepend file named. Falsify: read this
-	 * request's auto_prepend_file on the web — the stub is deleted, and a
-	 * front end that still names it fails every request.
+	 * RULE: an uninstall, from the command line or the dashboard, keeps the
+	 * stub, inert, where a configuration this request cannot see may name
+	 * it: a request of the site noted its PHP prepending the stub (a front
+	 * end's own pool or vhost), or the site's .user.ini names it; the note
+	 * goes with the other options. Through php-cgi and the command line.
+	 * Falsify: read this request's auto_prepend_file alone — the stub a
+	 * front end prepends is deleted and its every request fails; leave the
+	 * note behind — an option outlives the plugin.
 	 */
-	public function aWebUninstallKeepsTheStubInert(): bool
+	public function anUninstallKeepsTheStubWhereARequestOrTheSitesIniNamesIt(): bool
 	{
-		$answer = json_decode($this->stage('deactivate-uninstall', $this->cgiBinary()), true);
+		$kept = ['store' => [Prepend::STUB], 'inert' => true, 'noted' => false];
+		$answers = [json_decode($this->stage('deactivate-uninstall', PHP_BINARY), true), json_decode($this->stage('deactivate-uninstall', $this->cgiBinary()), true)];
 		
-		return $answer === ['store' => [Prepend::STUB], 'inert' => true, 'mu' => false];
+		return array_map(static fn(mixed $answer): array => array_intersect_key((array)$answer, ['noted' => 0, 'user-ini' => 0]), $answers)
+			=== [['noted' => $kept, 'user-ini' => $kept], ['noted' => $kept, 'user-ini' => $kept]];
 	}
 	
 	/**

@@ -70,9 +70,29 @@ declare(strict_types=1);
  * - `drain-throws` (php-cgi): a report queued before WordPress, the Sender
  *   throwing at the first report it is handed, and a request the prepend
  *   layer marked with two observes: what reached the Sender;
- * - `tidy-where` (php-cgi, since tick() does nothing on the CLI): an empty
- *   slot of an earlier build, and tick() as a front page, an AJAX call, a
- *   WP-Cron run and a wp-admin page, each saying whether the slot stayed;
+ * - `tidy-where` (php-cgi, since tick() runs the CLI's WP-Cron drain alone
+ *   there): an empty slot of this build and one of an earlier build past
+ *   the 16, and tick() as a front page, an AJAX call, a WP-Cron run and a
+ *   wp-admin page, each saying whether each slot stayed;
+ * - `note-stub` (php-cgi, run with an auto_prepend_file or none): two
+ *   requests' judge(): the stub each noted (Adapter::STUB_SEEN) and how
+ *   often the option was written by then;
+ * - `exposure` (php-cgi, or the command line): the store under a site's
+ *   content folder, and tick() as a front page, a wp-admin page, then four
+ *   WP-Cron runs: the second at once, the third with the last check noted
+ *   an hour ahead, the fourth due with the web server refusing: what each
+ *   asked of the site's address, what it noted, and the admin notice for
+ *   an administrator and for a user without the capability;
+ * - `cli-cron`: a refusal's report queued before WordPress in a store that
+ *   cannot lock (a file at the lock's name that is no lock), a page's drain,
+ *   and tick() on the command line as a command and as a WP-Cron run: what
+ *   reached the Sender, its flushes, and the slots left after each;
+ * - `front-realpath` (php-cgi): a steady front page after an earlier one —
+ *   the sync, the judge, the drain of a waiting report and the end of the
+ *   request — beside a stub temp a dead writer left: whether a path
+ *   resolved before stays in PHP's realpath cache after each step, what
+ *   the drain handed on, and whether the end of the earlier page, which
+ *   pulled, and this one's, which did not, left their temp;
  * - `sync-steps` (php-cgi, run with a function disabled): syncPrepend() with
  *   the Shield on: which of the must-use file, the consent and the stub are
  *   there after it;
@@ -116,8 +136,10 @@ declare(strict_types=1);
  * - `deactivate-uninstall`: what `wp plugin uninstall --deactivate` runs in
  *   one process, in its order: the deactivation's hook, WordPress's save,
  *   the uninstall, a must-use file a request wrote meanwhile, then the end
- *   of the request: the files left in the store, whether the stub is the
- *   inert one, whether the must-use file is there;
+ *   of the request: the files left in the store (null: the directory gone),
+ *   whether the stub is the inert one, whether the must-use file is there;
+ *   then the uninstall again over the Shield on where a request noted PHP
+ *   prepending the stub, and where the site's .user.ini names it;
  * - `deactivate-nostore`: Lifecycle::deactivate() where no store directory
  *   can be named (no content directory, no CODESAFE_STORE_DIR) and an
  *   earlier sync's must-use file is there: whether it goes, and whether the
@@ -254,6 +276,7 @@ use function proc_close;
 use function proc_open;
 use function property_exists;
 use function realpath;
+use function realpath_cache_get;
 use function register_shutdown_function;
 use function restore_error_handler;
 use function rmdir;
@@ -841,7 +864,7 @@ if($given['mode'] === 'older-prepend')
 // a released kernel loaded first, as another plugin's copy, and its own module where the test took one too
 $released = in_array($given['mode'], ['real-older', 'real-older-sync', 'real-older-cured'], true);
 if(in_array($given['mode'], ['real-older-sync', 'mu-switches', 'mu-line', 'sync-steps', 'unwritable', 'network-consent', 'switch-on', 'switch-on-unwritable', 'sync-cost',
-	'deactivate', 'deactivate-uninstall'], true))
+	'deactivate', 'deactivate-uninstall', 'front-realpath'], true))
 {
 	$content = $given['site'] . DIRECTORY_SEPARATOR . 'wp-content';
 	define('WP_CONTENT_DIR', $content);
@@ -858,6 +881,11 @@ if($given['mode'] === 'mu-cost')
 	// cannot write
 	define('WP_CONTENT_DIR', $given['site'] . DIRECTORY_SEPARATOR . 'wp-content');
 	define('WPMU_PLUGIN_DIR', StoreProbe::SCHEME . '://' . $given['site'] . DIRECTORY_SEPARATOR . 'wp-content' . DIRECTORY_SEPARATOR . 'mu-plugins');
+}
+if($given['mode'] === 'deactivate-uninstall')
+{
+	// the site's own folder, where its .user.ini is read
+	define('ABSPATH', $given['site'] . DIRECTORY_SEPARATOR);
 }
 if($given['mode'] === 'deactivate-nostore')
 {
@@ -1041,6 +1069,9 @@ $sender = new class extends Sender
 	
 	public int $asked = 0;
 	
+	/** how often the end of the request flushed */
+	public int $flushed = 0;
+	
 	/** throws at the next report it is handed, once, as a Sender of another version mid-update may */
 	public bool $throws = false;
 	
@@ -1070,6 +1101,11 @@ $sender = new class extends Sender
 		$this->asked++;
 		
 		return '203.0.113.9';
+	}
+	
+	public function flush(): void
+	{
+		$this->flushed++;
 	}
 };
 $reports = [];
@@ -1356,17 +1392,135 @@ elseif($given['mode'] === 'drain-every')
 elseif($given['mode'] === 'tidy-where')
 {
 	define('CODESAFE_STORE_DIR', $given['dir']);
-	$slot = $given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_PART . '42.php';
+	$slots = [$given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_PART . '03.php', $given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_PART . '42.php'];
 	$kept = [];
-	// an earlier build's empty slot, made again before each request: a front page, an AJAX call, a WP-Cron run, a wp-admin page
+	// two empty slots, made again before each request: a front page, an AJAX call, a WP-Cron run, a wp-admin page
 	foreach([[false, false, false], [true, false, true], [false, true, false], [true, false, false]] as [$admin, $cron, $ajax])
 	{
-		file_put_contents($slot, Prepend::GUARD);
+		foreach($slots as $slot)
+		{
+			file_put_contents($slot, Prepend::GUARD);
+		}
 		[$GLOBALS['wp']['admin'], $GLOBALS['wp']['doing_cron'], $GLOBALS['wp']['doing_ajax']] = [$admin, $cron, $ajax];
 		$adapter->tick();
-		$kept[] = is_file($slot);
+		$kept[] = array_map(is_file(...), $slots);
 	}
 	echo json_encode(['kept' => $kept]);
+}
+elseif($given['mode'] === 'note-stub')
+{
+	define('CODESAFE_STORE_DIR', $given['dir']);
+	$noted = [];
+	foreach([1, 2] as $request)
+	{
+		$adapter->judge();
+		$noted[] = [$GLOBALS['wp']['options'][Adapter::STUB_SEEN] ?? null, $GLOBALS['wp']['writes'][Adapter::STUB_SEEN] ?? 0];
+	}
+	echo json_encode(['noted' => $noted]);
+}
+elseif($given['mode'] === 'exposure')
+{
+	require __DIR__ . DIRECTORY_SEPARATOR . 'escape.file.php';
+	define('ABSPATH', $given['dir'] . DIRECTORY_SEPARATOR);
+	define('WP_CONTENT_DIR', $given['dir'] . DIRECTORY_SEPARATOR . 'wp-content');
+	// the site's addresses, as WordPress answers them
+	[$GLOBALS['wp']['content_url'], $GLOBALS['wp']['site_url']] = ['https://site.example/wp-content', 'https://site.example'];
+	$folder = Adapter::storeDir();
+	Prepend::writeConsent($folder, ['detect' => true, 'enforce' => true, 'kill' => false, 'prefix' => '', 'root' => '', 'content' => '', 'plugins' => '',
+		'uploads' => [], 'uploads_guard' => true, 'entries' => false, 'proxy_header' => '', 'proxies' => [], 'rest_prefix' => 'wp-json',
+		'seal' => (string)$seal, 'login_cookie' => '', 'rules' => 'shield-cdcdcdcdcdcdcdcdcdcdcdcd.json']);
+	// every address answers JSON: the ruleset's file handed out as it is, the consent's without its PHP exit, so PHP ran it
+	$GLOBALS['wp']['get_headers'] = [];
+	$GLOBALS['wp']['api'] = ['rules' => []];
+	$answers = [];
+	// [wp-admin, WP-Cron, the last check noted this many seconds from now (null: as left), the web server's status]
+	foreach([[false, false, null, 200], [true, false, null, 200], [false, true, null, 200], [false, true, null, 200], [false, true, 3600, 200],
+		[false, true, -86401, 403]] as [$admin, $cron, $at, $status])
+	{
+		[$GLOBALS['wp']['admin'], $GLOBALS['wp']['doing_cron'], $GLOBALS['wp']['get_status'], $GLOBALS['wp']['got']] = [$admin, $cron, $status, []];
+		if($at !== null)
+		{
+			$GLOBALS['wp']['options'][Adapter::EXPOSED] = ['at' => time() + $at, 'exposed' => ['left']];
+		}
+		$adapter->tick();
+		$asked = array_values(array_filter($GLOBALS['wp']['got'], static fn(array $got): bool => str_starts_with($got[0], 'https://site.example/')));
+		$notices = [];
+		foreach([['manage_options'], []] as $caps)
+		{
+			$GLOBALS['wp']['current_caps'] = $caps;
+			ob_start();
+			Adapter::exposureNotice();
+			$notices[] = (string)ob_get_clean();
+		}
+		$answers[] = ['asked' => array_map(static fn(array $got): array => [$got[0], $got[1]['redirection'] ?? null], $asked),
+			'noted' => $GLOBALS['wp']['options'][Adapter::EXPOSED]['exposed'] ?? null, 'notices' => $notices];
+	}
+	// the test removes the files of the stage's own folder alone
+	foreach(array_diff(scandir($folder) ?: [], ['.', '..']) as $name)
+	{
+		unlink($folder . DIRECTORY_SEPARATOR . $name);
+	}
+	rmdir($folder);
+	rmdir(WP_CONTENT_DIR);
+	echo json_encode($answers);
+}
+elseif($given['mode'] === 'cli-cron')
+{
+	define('CODESAFE_STORE_DIR', $given['dir']);
+	Prepend::queue($given['dir'], [Verdict::KIND_BLOCK, 'shield rule 7 refused GET /x.php', ['rule' => 7]], ['ip' => '203.0.113.9']);
+	// another program's file at the lock's name, written before the drain's interval
+	$lock = $given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_LOCK;
+	file_put_contents($lock, str_repeat('another program\'s notes ', 10));
+	touch($lock, time() - 3600);
+	$adapter->drain();
+	$runs = [['said' => count($sender->said)]];
+	// a command that is no WP-Cron run, then a WP-Cron run
+	foreach([false, true] as $cron)
+	{
+		$GLOBALS['wp']['doing_cron'] = $cron;
+		$adapter->tick();
+		$runs[] = ['said' => count($sender->said), 'flushed' => $sender->flushed, 'slots' => count(glob($given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_PART . '*') ?: [])];
+	}
+	echo json_encode($runs);
+}
+elseif($given['mode'] === 'front-realpath')
+{
+	define('CODESAFE_STORE_DIR', $given['dir']);
+	[$config->detects, $config->kills, $config->key] = [true, false, 'stage-key'];
+	// a stub temp a writer that died left, past its age
+	$temp = static function(): string
+	{
+		$path = Adapter::stubDir() . DIRECTORY_SEPARATOR . 'codesafe-shield.0123456789abcdef.tmp';
+		file_put_contents($path, '<?php');
+		touch($path, time() - 3600);
+		
+		return $path;
+	};
+	// the earlier page: its files written, the rules pulled at its end
+	Adapter::syncPrepend($config);
+	$earlier = $temp();
+	$adapter->judge();
+	$adapter->tick();
+	$pruned = is_file($earlier) === false;
+	// a refusal's report waiting since a drain long past
+	Prepend::queueRefused($given['dir'], [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET /a.php', ['rule' => 7]]],
+		['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/a.php', 'REMOTE_ADDR' => '203.0.113.9'], 403, '203.0.113.9');
+	touch($given['dir'] . DIRECTORY_SEPARATOR . Prepend::QUEUE_LOCK, time() - 60);
+	$left = $temp();
+	$said = count($sender->said);
+	$warm = (string)realpath(__FILE__);
+	$cached = static fn(): bool => array_key_exists($warm, realpath_cache_get());
+	$kept = [$cached()];
+	// this page: the sync, the judge, the drain, the end of the request
+	Adapter::syncPrepend($config);
+	$kept[] = $cached();
+	$adapter->judge();
+	$kept[] = $cached();
+	$adapter->drain();
+	$kept[] = $cached();
+	$adapter->tick();
+	$kept[] = $cached();
+	echo json_encode(['kept' => $kept, 'handed' => count($sender->said) - $said, 'pruned' => $pruned, 'left' => is_file($left)]);
 }
 elseif($given['mode'] === 'sync-steps')
 {
@@ -1667,8 +1821,31 @@ elseif(in_array($given['mode'], ['switch-on', 'switch-on-unwritable', 'sync-cost
 		Lifecycle::uninstall();
 		Prepend::ensureMuPlugin($dir, WPMU_PLUGIN_DIR);
 		$atEnd()[0][1]();
-		echo json_encode(['store' => array_values(array_diff((array)scandir($dir), ['.', '..'])),
-			'inert' => (string)file_get_contents($dir . DIRECTORY_SEPARATOR . Prepend::STUB) === Lifecycle::INERT_STUB, 'mu' => is_file($mu)]);
+		$left = static fn(): ?array => is_dir($dir) ? array_values(array_diff((array)scandir($dir), ['.', '..'])) : null;
+		$inert = static fn(): bool => is_file($dir . DIRECTORY_SEPARATOR . Prepend::STUB)
+			&& (string)file_get_contents($dir . DIRECTORY_SEPARATOR . Prepend::STUB) === Lifecycle::INERT_STUB;
+		$answer = ['store' => $left(), 'inert' => $inert(), 'mu' => is_file($mu)];
+		// the Shield on again, then the uninstall where a request noted its PHP prepending the stub, and where the .user.ini names it
+		foreach(['noted', 'user-ini'] as $named)
+		{
+			if(is_dir($dir) === false)
+			{
+				mkdir($dir, 0700, true);
+			}
+			Prepend::writeConsent($dir, Adapter::consentOf($config));
+			Prepend::ensureStub($dir);
+			if($named === 'noted')
+			{
+				$GLOBALS['wp']['options'][Adapter::STUB_SEEN] = $dir . DIRECTORY_SEPARATOR . Prepend::STUB;
+			}
+			else
+			{
+				file_put_contents(ABSPATH . '.user.ini', "; the Shield's early layer\nauto_prepend_file = \"" . $dir . DIRECTORY_SEPARATOR . Prepend::STUB . "\"\n");
+			}
+			Lifecycle::uninstall();
+			$answer[$named] = ['store' => $left(), 'inert' => $inert(), 'noted' => isset($GLOBALS['wp']['options'][Adapter::STUB_SEEN])];
+		}
+		echo json_encode($answer);
 	}
 	elseif($given['mode'] === 'deactivate-nostore')
 	{

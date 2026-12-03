@@ -35,6 +35,9 @@ function wp_shim_reset(): void
 		'transient' => null,
 		// every transient by name, beside the one above (the Updater's tests read that)
 		'transients' => [],
+		// how often each transient was read and written, by name
+		'transient_reads' => [],
+		'transient_writes' => [],
 		// multisite: whether this is a network, whether the current site is its main
 		// one, the user's id (is_super_admin), and the main site's options
 		'multisite' => false,
@@ -47,6 +50,9 @@ function wp_shim_reset(): void
 		'upload_basedir' => '',
 		'user_id' => 0,
 		'main_options' => [],
+		// content_url() and site_url(): '' answers as a site whose addresses the store is not under
+		'content_url' => '',
+		'site_url' => '',
 		// .sig and zip downloads, by URL
 		'sig_by_url' => [],
 		'sig_status' => 200,
@@ -325,6 +331,16 @@ function is_admin(): bool
 	return $GLOBALS['wp']['admin'];
 }
 
+function content_url(): string
+{
+	return $GLOBALS['wp']['content_url'];
+}
+
+function site_url(): string
+{
+	return $GLOBALS['wp']['site_url'];
+}
+
 function _get_cron_array(): array
 {
 	return $GLOBALS['wp']['cron'];
@@ -378,6 +394,8 @@ function get_transient(
 	string $key,
 ): mixed
 {
+	$GLOBALS['wp']['transient_reads'][$key] = ($GLOBALS['wp']['transient_reads'][$key] ?? 0) + 1;
+	
 	return array_key_exists($key, $GLOBALS['wp']['transients'])
 		? $GLOBALS['wp']['transients'][$key]
 		: $GLOBALS['wp']['transient'];
@@ -389,6 +407,7 @@ function set_transient(
 	int $ttl,
 ): bool
 {
+	$GLOBALS['wp']['transient_writes'][$key] = ($GLOBALS['wp']['transient_writes'][$key] ?? 0) + 1;
 	$GLOBALS['wp']['transient'] = $value;
 	$GLOBALS['wp']['transients'][$key] = $value;
 	

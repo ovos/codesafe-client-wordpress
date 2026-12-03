@@ -337,6 +337,20 @@ class Sender
 	protected array $unsent = [];
 	
 	/**
+	 * The budgets' windows as this request counts them: read from their
+	 * transient at the first security event, counted here, and written once
+	 * at the flush (saveSecurity()); null until an event asks. A drain that
+	 * hands on a flood's reports reads and writes the transient once, not
+	 * once for each report
+	 *
+	 * @var ?array<string, mixed>
+	 */
+	protected ?array $windows = null;
+	
+	/** the windows as the transient held them when read: the flush writes only a change */
+	protected array $windowsRead = [];
+	
+	/**
 	 * @var callable|null
 	 */
 	protected $previousErrorHandler = null;
@@ -742,9 +756,7 @@ class Sender
 	): bool
 	{
 		$now = $this->now();
-		$stored = get_transient(self::SECURITY_RATE_KEY);
-		// 1.0.2 kept one plain count here
-		$windows = $this->summariseSecurity(is_array($stored) ? $stored : [], $now);
+		$windows = $this->summariseSecurity($this->windows(), $now);
 		$budget = self::SECURITY_BUDGETS[$kind] ?? null;
 		$allowed = true;
 		
@@ -766,15 +778,50 @@ class Sender
 			
 			$windows[$kind] = $window;
 		}
-		
-		if($windows !== (is_array($stored) ? $stored : []))
-		{
-			// a day, not a minute: the count of a window that closed over its
-			// budget must survive until the next security event carries it
-			set_transient(self::SECURITY_RATE_KEY, $windows, DAY_IN_SECONDS);
-		}
+		$this->windows = $windows;
 		
 		return $allowed;
+	}
+	
+	/**
+	 * The budgets' windows this request counts in: read from the transient
+	 * the first time, then as counted since
+	 *
+	 * @return array<string, mixed>
+	 */
+	protected function windows(): array
+	{
+		if($this->windows === null)
+		{
+			$stored = get_transient(self::SECURITY_RATE_KEY);
+			// 1.0.2 kept one plain count here
+			$this->windowsRead = is_array($stored) ? $stored : [];
+			$this->windows = $this->windowsRead;
+		}
+		
+		return $this->windows;
+	}
+	
+	/**
+	 * The windows this request counted, written to their transient where
+	 * they changed, once a flush, and read again by the next event. A day,
+	 * not a minute: the count of a window that closed over its budget must
+	 * survive until the next security event carries it. Never throws
+	 */
+	protected function saveSecurity(): void
+	{
+		try
+		{
+			if($this->windows !== null && $this->windows !== $this->windowsRead)
+			{
+				set_transient(self::SECURITY_RATE_KEY, $this->windows, DAY_IN_SECONDS);
+			}
+		}
+		catch(Throwable)
+		{
+			// a lost count never breaks the host site
+		}
+		$this->windows = null;
 	}
 	
 	/**
@@ -914,9 +961,15 @@ class Sender
 	{
 		try
 		{
-			// a console and a key: a switched-off plugin still posts the sensor's own words
-			if($this->flushing || $this->isConnected() === false)
+			// a console and a key: a switched-off plugin still posts the sensor's own words; the outer flush writes the windows
+			if($this->flushing)
 			{
+				return;
+			}
+			if($this->isConnected() === false)
+			{
+				$this->countUnsent();
+				
 				return;
 			}
 		}
@@ -1315,28 +1368,28 @@ class Sender
 	 */
 	protected function countUnsent(): void
 	{
-		if($this->unsent === [])
-		{
-			return;
-		}
 		try
 		{
-			$now = $this->now();
-			$stored = get_transient(self::SECURITY_RATE_KEY);
-			$windows = is_array($stored) ? $stored : [];
-			foreach($this->unsent as $kind => $count)
+			if($this->unsent !== [])
 			{
-				$window = is_array($windows[$kind] ?? null) ? $windows[$kind] : ['start' => $now, 'count' => 0, 'over' => 0];
-				$window['over'] = (int)($window['over'] ?? 0) + $count;
-				$windows[$kind] = $window;
+				$now = $this->now();
+				$windows = $this->windows();
+				foreach($this->unsent as $kind => $count)
+				{
+					$window = is_array($windows[$kind] ?? null) ? $windows[$kind] : ['start' => $now, 'count' => 0, 'over' => 0];
+					$window['over'] = (int)($window['over'] ?? 0) + $count;
+					$windows[$kind] = $window;
+				}
+				$this->unsent = [];
+				$this->windows = $windows;
 			}
-			$this->unsent = [];
-			set_transient(self::SECURITY_RATE_KEY, $windows, DAY_IN_SECONDS);
 		}
 		catch(Throwable)
 		{
 			// a lost count never breaks the host site
 		}
+		// what this request counted, in one write
+		$this->saveSecurity();
 	}
 	
 	/**

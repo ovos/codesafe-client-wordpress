@@ -16,6 +16,11 @@ use Throwable;
 use WP_Session_Tokens;
 
 use function add_action;
+use function apcu_add;
+use function apcu_dec;
+use function apcu_enabled;
+use function apcu_fetch;
+use function apcu_inc;
 use function array_filter;
 use function array_is_list;
 use function array_key_exists;
@@ -75,6 +80,7 @@ use function is_array;
 use function is_dir;
 use function is_file;
 use function is_int;
+use function is_link;
 use function is_main_site;
 use function is_multisite;
 use function is_object;
@@ -83,12 +89,14 @@ use function is_string;
 use function is_user_logged_in;
 use function json_decode;
 use function json_encode;
+use function lstat;
 use function max;
 use function md5;
 use function md5_file;
 use function method_exists;
 use function microtime;
 use function mkdir;
+use function opcache_invalidate;
 use function opendir;
 use function parse_str;
 use function preg_match;
@@ -111,6 +119,7 @@ use function stat;
 use function str_contains;
 use function str_ends_with;
 use function str_ireplace;
+use function str_pad;
 use function str_replace;
 use function str_starts_with;
 use function strcspn;
@@ -135,6 +144,7 @@ use function wp_installing;
 use function wp_verify_nonce;
 
 use const DIRECTORY_SEPARATOR;
+use const JSON_HEX_TAG;
 use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const LOCK_EX;
 use const LOCK_NB;
@@ -311,11 +321,36 @@ final class Prepend
 	 */
 	public const QUEUE = 'shield-reports.php';
 	
-	/** the queue file with nothing waiting: an empty list, as 1.0.3 reads it */
-	public const QUEUE_IDLE = self::GUARD . '[]';
+	/** the queue file with nothing waiting, as this build leaves it: an empty list to 1.0.3 */
+	public const QUEUE_IDLE = self::GUARD . "[]\n";
+	
+	/**
+	 * The queue file with nothing waiting as 1.0.3 and the builds before
+	 * this one leave it, one byte shorter than QUEUE_IDLE: their drains and
+	 * marks do not tell of every record this build's slots hold, so the next
+	 * drain reads the slots whatever the file says (drain())
+	 */
+	public const QUEUE_IDLE_OLDER = self::GUARD . '[]';
 	
 	/** the queue file while a slot holds reports: still an empty list to 1.0.3, one byte longer than QUEUE_IDLE */
-	public const QUEUE_WAITING = self::GUARD . "[]\n";
+	public const QUEUE_WAITING = self::GUARD . "[]\n\n";
+	
+	/**
+	 * How many refusal reports were given up where no slot took them (every
+	 * slot full, or none could be written): the GUARD, then the count as
+	 * GIVEN_UP_WIDTH characters, digits then spaces, overwritten in place.
+	 * The next drain hands the count on as one report and sets it to 0
+	 */
+	public const GIVEN_UP = 'shield-reports-given-up.php';
+	
+	/** the width of that count */
+	public const GIVEN_UP_WIDTH = 20;
+	
+	/** where the count is kept when that file cannot be written either: APCu, under this and the store's hash */
+	public const GIVEN_UP_KEY = 'ovos:codesafe:shield:given-up:';
+	
+	/** the report a drain hands on for that count (handedGivenUp()) */
+	public const GIVEN_UP_MESSAGE = 'Reports of refusals given up before WordPress: %d. The plugin\'s store could not keep them (every queue slot full, or the store not writable); the refusals themselves stood.';
 	
 	/** the names before 1.0.3 — plain JSON, served wherever .htaccess is not read — and what each became */
 	public const LEGACY_FILES = [
@@ -330,6 +365,35 @@ final class Prepend
 	
 	/** the file record() and forget() hold an exclusive lock on around their read and write of the seen list; empty */
 	public const SEEN_LOCK = 'entries-seen.lock';
+	
+	/**
+	 * How the seen list's body starts: its `dropped` count comes first, as
+	 * SEEN_COUNTER characters, so a hit past SEEN_MAX overwrites that count
+	 * in place and nothing else of the file (seenCounted())
+	 */
+	public const SEEN_HEAD = '{"dropped":';
+	
+	/** the width of the seen list's dropped count, digits then spaces: JSON reads the spaces as whitespace */
+	public const SEEN_COUNTER = 20;
+	
+	/**
+	 * The most bytes a store file of this plugin holds — a slot, the queue,
+	 * the seen list — read whole: a file there that is larger is no file of
+	 * this plugin's, and is never read nor written
+	 */
+	public const STORE_READ_MAX = 1048576;
+	
+	/** the most bytes a lock file holds: this plugin's are empty */
+	public const LOCK_FILE_MAX = 64;
+	
+	/**
+	 * How JSON goes into a store file: bytes of a request that are no valid
+	 * UTF-8 (a User-Agent, a Referer) as U+FFFD, so the report stays, and
+	 * every `<` as <, so nothing a visitor sent can open PHP again after
+	 * the GUARD's `?>`: fetched over HTTP, the file prints nothing and never
+	 * fails to parse
+	 */
+	public const JSON_FLAGS = JSON_INVALID_UTF8_SUBSTITUTE | JSON_HEX_TAG;
 	
 	/** how long a record waits for the seen list's lock, ms, once a request: past it the record is written without it */
 	public const SEEN_WAIT_MS = 50;
@@ -373,6 +437,9 @@ final class Prepend
 	
 	/** the names replaceFile()'s temps start with: the stubs' and the must-use file's, without `.php` */
 	public const STUB_STEMS = ['codesafe-shield', 'prepend', 'ovos-codesafe-shield'];
+	
+	/** the data files write() replaces by a temp (TEMP_PATTERN's first group): pruneTemps() removes no other temp */
+	public const DATA_FILES = [self::CONSENT, self::QUEUE, self::ENTRIES, self::SEEN, self::QUEUE_CLAIM];
 	
 	/** the kernel's temp (`<ruleset>.<24 hex>.tmp`) and failed pull (`<ruleset>.failed`) beside a ruleset: the ruleset's name, then which */
 	public const KERNEL_FILE_PATTERN = '~^(shield-[0-9a-f]{24}\.json)\.(failed|[0-9a-f]{24}\.tmp)$~';
@@ -448,6 +515,12 @@ final class Prepend
 	
 	/** WordPress's login cookie prefix — a request carrying one is the adapter's to judge */
 	public const LOGIN_COOKIE = 'wordpress_logged_in_';
+	
+	/** what browserProof() hashes before the token, and browserCookie() before its name: neither is of use as a token */
+	public const BROWSER_WORD = 'ovos-codesafe-browser:';
+	
+	/** the start of the name of the cookie that proves a browser opened wp-admin (browserCookie()) */
+	public const BROWSER_COOKIE = 'ovos_codesafe_browser_';
 	
 	/** what whoOf() hashes before the host and the cookie: its token is of no use as another HMAC under the seal key */
 	public const WHO_WORD = 'codesafe-shield-who:';
@@ -593,6 +666,10 @@ final class Prepend
 		}
 		// each step below fails alone: a throw costs that step, never the steps after it, and no
 		// function is called outside a step: any of them may be disabled
+		if(self::attempt(static fn(): bool => self::fetchesStub($dir, $_SERVER)) === true)
+		{
+			return;
+		}
 		if(self::attempt(static fn(): bool => defined(self::RAN)) === true)
 		{
 			self::attempt(static fn() => self::recheck($dir));
@@ -625,6 +702,31 @@ final class Prepend
 			self::attempt(static fn() => register_shutdown_function(static fn() => self::queueAtEnd($dir, $report, $ip)));
 		}
 		self::attempt(static fn() => self::decide($dir, $consent, $ip));
+	}
+	
+	/**
+	 * Whether the request runs a stub of the store $dir as its own script —
+	 * the stub fetched over HTTP where the store's .htaccess is not read:
+	 * run() then does nothing, so such a fetch writes no file of the store
+	 * and judges nothing. By the spelling alone, no file call
+	 *
+	 * @param array<string, mixed> $server
+	 */
+	protected static function fetchesStub(
+		string $dir,
+		array $server,
+	): bool
+	{
+		$script = is_string($server['SCRIPT_FILENAME'] ?? null) ? self::spelled($server['SCRIPT_FILENAME']) : '';
+		foreach(self::STUB_NAMES as $name)
+		{
+			if($script !== '' && $script === self::spelled($dir . DIRECTORY_SEPARATOR . $name))
+			{
+				return true;
+			}
+		}
+		
+		return false;
 	}
 	
 	/**
@@ -892,12 +994,12 @@ final class Prepend
 		// an XML-RPC call is no one until a method signs its caller in, a cookie or Basic credentials included: what runs
 		// before the method — every plugin's init hook — runs as no one, and a rule naming no XML-RPC method is judged so here
 		$standing = $xmlrpc && self::stands() ? ['standing' => ['authed' => false, 'can' => static fn(string $capability): bool => false]] : [];
-		// the browser session a refusal keeps an offer for, by the login cookie's value whether or not it signs anyone in: the
-		// kernel keeps one only for a session the adapter vouched for, and shows it only where the cookie is proven
-		// (Adapter::offersShown()). Inside WordPress a network's site other than the main one hands none: no adapter runs there
-		// to vouch for a session or show an offer (Config::ownsSharedStore())
+		// the browser session a refusal keeps an offer for, by the login cookie's value beside the proof that the browser opened
+		// wp-admin (provenWho()): the kernel keeps one only for a session the adapter vouched for, and shows it only where the
+		// cookie is proven (Adapter::offersShown()). Inside WordPress a network's site other than the main one hands none: no
+		// adapter runs there to vouch for a session or show an offer (Config::ownsSharedStore())
 		$who = self::offers() && ($wordpress !== true || self::attempt(static fn(): bool => is_multisite() === false || is_main_site()) !== false)
-			? self::attempt(static fn(): ?string => self::whoOf($cookies, $server, $seal, self::loginCookieNames($consent['login_cookie'] ?? null)))
+			? self::attempt(static fn(): ?string => self::provenWho($cookies, $server, $seal, self::loginCookieNames($consent['login_cookie'] ?? null)))
 			: null;
 		// before WordPress: no user (the request is anonymous here) and no nonce check — a
 		// virtual patch that needs one only observes; at plugins_loaded the caller WordPress holds (orphan())
@@ -1505,7 +1607,8 @@ final class Prepend
 	/**
 	 * Every data temp a writer left more than TEMP_AGE ago, removed: at a
 	 * rewrite of the consent and at the plugin's shutdown tick once a pull
-	 * interval. Never throws
+	 * interval. Only a temp of one of DATA_FILES: a store CODESAFE_STORE_DIR
+	 * shares with other files keeps theirs. Never throws
 	 */
 	public static function pruneTemps(
 		string $dir,
@@ -1515,7 +1618,8 @@ final class Prepend
 		{
 			foreach(self::listed($dir . DIRECTORY_SEPARATOR . '*.tmp.php') as $path)
 			{
-				if(preg_match(self::TEMP_PATTERN, basename($path)) === 1 && (int)@filemtime($path) < time() - self::TEMP_AGE)
+				if(preg_match(self::TEMP_PATTERN, basename($path), $match) === 1 && in_array($match[1], self::DATA_FILES, true)
+					&& (int)@filemtime($path) < time() - self::TEMP_AGE)
 				{
 					self::unlinked($path);
 				}
@@ -1876,6 +1980,55 @@ final class Prepend
 		$host = rtrim(strtolower((string)preg_replace('~:[0-9]*$~D', '', trim(is_string($server['HTTP_HOST'] ?? null) ? $server['HTTP_HOST'] : ''))), '.');
 		
 		return hash_hmac('sha256', self::WHO_WORD . strlen($host) . ':' . $host . $value, $seal);
+	}
+	
+	/**
+	 * The name of the cookie that proves a browser opened wp-admin as the
+	 * user of its login cookie (browserProof()): one per seal key, so two
+	 * sites on one host never share it
+	 */
+	public static function browserCookie(
+		string $seal,
+	): string
+	{
+		return self::BROWSER_COOKIE . substr(hash_hmac('sha256', self::BROWSER_WORD . 'name', $seal), 0, 16);
+	}
+	
+	/**
+	 * What a browser holds beside its login cookie once it opened wp-admin
+	 * (Adapter::proveBrowser()): a keyed hash of its token (whoOf()) under
+	 * the seal key, which no one without that key can make
+	 */
+	public static function browserProof(
+		string $who,
+		string $seal,
+	): string
+	{
+		return hash_hmac('sha256', self::BROWSER_WORD . $who, $seal);
+	}
+	
+	/**
+	 * The token of the browser session that sent a request (whoOf()), only
+	 * where the request carries the proof that this browser opened wp-admin
+	 * as that session's user (browserProof()): a refusal keeps an offer for
+	 * no other. A login cookie copied into another browser, which wp-admin
+	 * does not sign in without the auth cookie, carries none. Null without it
+	 *
+	 * @param array<string, mixed> $cookies
+	 * @param array<string, mixed> $server
+	 * @param list<string> $names
+	 */
+	public static function provenWho(
+		array $cookies,
+		array $server,
+		string $seal,
+		array $names = [],
+	): ?string
+	{
+		$who = self::whoOf($cookies, $server, $seal, $names);
+		$proof = $cookies[self::browserCookie($seal)] ?? null;
+		
+		return $who !== null && is_string($proof) && hash_equals(self::browserProof($who, $seal), $proof) ? $who : null;
 	}
 	
 	/**
@@ -2374,8 +2527,9 @@ final class Prepend
 	 * plain-JSON file, as a test or an older plugin writes it), null when the
 	 * file is not there or does not parse. A file that is there and does not
 	 * parse is read again, READ_TRIES times a few ms apart: a writer that
-	 * writes in place (write()'s fallback, an older copy of this file) may be
-	 * in the middle of it
+	 * writes in place (write()'s fallback, the seen list, an older copy of
+	 * this file) may be in the middle of it. A link, anything but a regular
+	 * file, or one past STORE_READ_MAX reads as none (plainFile())
 	 */
 	public static function read(
 		string $path,
@@ -2386,7 +2540,7 @@ final class Prepend
 		$tries = isset(self::$unusable[$path]) ? 1 : $tries;
 		for($try = 1; $try <= $tries; $try++)
 		{
-			if(is_file($path) === false)
+			if(self::plainFile($path) === false)
 			{
 				return null;
 			}
@@ -2417,6 +2571,64 @@ final class Prepend
 		}
 		
 		return null;
+	}
+	
+	/**
+	 * Whether $path is a regular file of at most $max bytes, by one lstat():
+	 * false for none, a link (the plugin makes none, and one may name a file
+	 * outside the store), a directory, or a larger file. Never throws
+	 */
+	public static function plainFile(
+		string $path,
+		int $max = self::STORE_READ_MAX,
+	): bool
+	{
+		try
+		{
+			return self::regular(@lstat($path), $max);
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+	}
+	
+	/** whether a stat() answer names a regular file of at most $max bytes */
+	protected static function regular(
+		mixed $stat,
+		int $max,
+	): bool
+	{
+		// S_IFMT and S_IFREG: neither a link, a directory nor a device
+		return is_array($stat) && ((int)$stat['mode'] & 0170000) === 0100000 && (int)$stat['size'] <= $max;
+	}
+	
+	/**
+	 * $path opened in $mode, never through a link: false where it is one,
+	 * or cannot be opened. The caller checks what it opened (regular()) once
+	 * it holds the lock. Never throws
+	 *
+	 * @return resource|false
+	 */
+	protected static function opened(
+		string $path,
+		string $mode,
+	): mixed
+	{
+		try
+		{
+			// a link at one of the store's names would carry a write to the file it names
+			if(function_exists('is_link') && @is_link($path))
+			{
+				return false;
+			}
+			
+			return @fopen($path, $mode);
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
 	}
 	
 	/**
@@ -2451,8 +2663,7 @@ final class Prepend
 		mixed $data,
 	): ?array
 	{
-		// a request's bytes that are no valid UTF-8 (a User-Agent, a Referer) read as U+FFFD: the report stays, never the whole file lost
-		$json = json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE);
+		$json = json_encode($data, self::JSON_FLAGS);
 		if(is_string($json) === false)
 		{
 			return null;
@@ -2561,7 +2772,7 @@ final class Prepend
 	{
 		try
 		{
-			$handle = @fopen($path, 'cb');
+			$handle = self::opened($path, 'cb');
 			if($handle === false)
 			{
 				return false;
@@ -2663,7 +2874,7 @@ final class Prepend
 		foreach($to === $from ? [] : (self::parts($from) ?? []) as $path)
 		{
 			$entries = self::takenSlot($path, 0)['entries'];
-			$json = $entries === [] ? false : json_encode($entries, JSON_INVALID_UTF8_SUBSTITUTE);
+			$json = $entries === [] ? false : json_encode($entries, self::JSON_FLAGS);
 			$carried = (is_string($json) && self::appended($to, $json, PHP_INT_MAX)) || $carried;
 			@unlink($path);
 			$moved++;
@@ -3032,7 +3243,19 @@ final class Prepend
 		string $dir,
 	): array
 	{
-		$decoded = self::read($dir . DIRECTORY_SEPARATOR . self::SEEN);
+		return self::seenOf(self::read($dir . DIRECTORY_SEPARATOR . self::SEEN));
+	}
+	
+	/**
+	 * The seen list out of what its file decodes to: its records, each an
+	 * array, and its dropped count
+	 *
+	 * @return array{paths: array<string, array>, dropped: int}
+	 */
+	protected static function seenOf(
+		mixed $decoded,
+	): array
+	{
 		$paths = is_array($decoded) && is_array($decoded['paths'] ?? null) ? array_filter($decoded['paths'], 'is_array') : [];
 		
 		return ['paths' => $paths, 'dropped' => is_array($decoded) ? max(0, (int)($decoded['dropped'] ?? 0)) : 0];
@@ -3049,16 +3272,16 @@ final class Prepend
 		array $judged,
 	): void
 	{
-		self::seenLocked($dir, static function() use ($dir, $judged): bool
+		self::seenLocked($dir, static fn(): bool => self::seenChanged($dir, static function(array $seen) use ($judged): array
 		{
-			$seen = self::seen($dir);
 			foreach($judged as $relative)
 			{
 				unset($seen['paths'][$relative]);
 			}
+			$seen['dropped'] = 0;
 			
-			return self::write($dir . DIRECTORY_SEPARATOR . self::SEEN, ['paths' => $seen['paths'] === [] ? new stdClass : $seen['paths'], 'dropped' => 0]);
-		});
+			return $seen;
+		}));
 	}
 	
 	/**
@@ -3117,7 +3340,8 @@ final class Prepend
 	}
 	
 	/**
-	 * record()'s read, count and write of the seen list
+	 * record()'s read, count and write of the seen list (seenChanged()): a
+	 * hit past SEEN_MAX counts in the dropped count alone
 	 *
 	 * @param array<string, mixed> $context
 	 * @return ?array<string, mixed>
@@ -3131,21 +3355,25 @@ final class Prepend
 		bool $refused,
 	): ?array
 	{
-		$path = $dir . DIRECTORY_SEPARATOR . self::SEEN;
-		$seen = self::seen($dir);
-		if(isset($seen['paths'][$relative]))
+		$listed = false;
+		self::seenChanged($dir, static function(array $seen) use ($relative, $file, $context, $now, $refused, &$listed): array
 		{
-			$seen['paths'][$relative]['n'] = (int)($seen['paths'][$relative]['n'] ?? 0) + 1;
-			$seen['paths'][$relative]['refused'] = (int)($seen['paths'][$relative]['refused'] ?? 0) + ($refused ? 1 : 0);
-			$seen['paths'][$relative]['last'] = $now;
-			$seen['paths'][$relative]['context'] = $context;
-		}
-		elseif(count($seen['paths']) >= self::SEEN_MAX)
-		{
-			$seen['dropped']++;
-		}
-		else
-		{
+			if(isset($seen['paths'][$relative]))
+			{
+				$seen['paths'][$relative]['n'] = (int)($seen['paths'][$relative]['n'] ?? 0) + 1;
+				$seen['paths'][$relative]['refused'] = (int)($seen['paths'][$relative]['refused'] ?? 0) + ($refused ? 1 : 0);
+				$seen['paths'][$relative]['last'] = $now;
+				$seen['paths'][$relative]['context'] = $context;
+				$listed = true;
+				
+				return $seen;
+			}
+			if(count($seen['paths']) >= self::SEEN_MAX)
+			{
+				$seen['dropped']++;
+				
+				return $seen;
+			}
 			$stat = @stat($file);
 			$md5 = @md5_file($file);
 			$seen['paths'][$relative] = [
@@ -3158,10 +3386,167 @@ final class Prepend
 				'md5' => is_string($md5) ? $md5 : '',
 				'context' => $context,
 			];
-		}
-		self::write($path, $seen);
+			$listed = true;
+			
+			return $seen;
+		});
 		
-		return isset($seen['paths'][$relative]) ? $context : null;
+		return $listed ? $context : null;
+	}
+	
+	/**
+	 * The seen list changed by $change in place, under the caller's lock
+	 * (seenLocked()): opened, made where it is not there, read, and handed
+	 * to $change, which answers the list as it is to be, or null to leave
+	 * it. Where only the dropped count moved and the file starts with
+	 * SEEN_HEAD, those SEEN_COUNTER bytes alone are overwritten; any other
+	 * change writes the whole body (seenBody()) over the file and cuts it to
+	 * its length. A write cut short (a full disk) puts the bytes that were
+	 * there back, which took no new room, so the list stays as it was.
+	 * Never by temp and rename: rename() and unlink() empty PHP's realpath
+	 * cache, and a hit on a stranger is a visitor's request.
+	 * A list unchanged is not written, unless the file is new, damaged or
+	 * of an earlier build (no SEEN_HEAD): then it is written whole once.
+	 * A link, anything but a regular file, one past STORE_READ_MAX, or bytes
+	 * that are no seen list (neither the GUARD nor JSON) are left as they
+	 * are. Whether the file holds $change's list. One look at the name, by
+	 * lstat() under the seen lock, tells a link, anything but a regular file
+	 * and the size to read; opened()'s is_link() reads it from PHP's stat
+	 * cache. Never throws, unless $change does
+	 *
+	 * @param callable(array{paths: array<string, array>, dropped: int}): ?array{paths: array<string, array>, dropped: int} $change
+	 */
+	protected static function seenChanged(
+		string $dir,
+		callable $change,
+	): bool
+	{
+		$path = $dir . DIRECTORY_SEPARATOR . self::SEEN;
+		clearstatcache();
+		$stat = function_exists('lstat') ? @lstat($path) : false;
+		if(is_array($stat) && self::regular($stat, self::STORE_READ_MAX) === false)
+		{
+			return false;
+		}
+		$handle = self::opened($path, 'c+b');
+		if($handle === false)
+		{
+			return false;
+		}
+		try
+		{
+			$raw = self::seenRaw($handle, is_array($stat) ? (int)$stat['size'] : null);
+			if($raw === null)
+			{
+				return false;
+			}
+			$guarded = str_starts_with($raw, self::GUARD);
+			$seen = self::seenOf(json_decode($guarded ? substr($raw, strlen(self::GUARD)) : $raw, true));
+			$new = $change($seen);
+			$head = self::GUARD . self::SEEN_HEAD;
+			if($new === null || ($new === $seen && str_starts_with($raw, $head)))
+			{
+				return $new !== null;
+			}
+			$counter = str_pad((string)max(0, (int)$new['dropped']), self::SEEN_COUNTER);
+			// a hit past the cap: the count's bytes in place, the records as they are
+			$counted = $new['paths'] === $seen['paths'] && str_starts_with($raw, $head)
+				&& preg_match('~^\d+ *,~', substr($raw, strlen($head), self::SEEN_COUNTER + 1)) === 1;
+			$at = $counted ? strlen($head) : 0;
+			$bytes = $counted ? $counter : self::seenBody($new['paths'], $counter);
+			if($bytes === null || @fseek($handle, $at) !== 0)
+			{
+				return false;
+			}
+			// the new bytes over the old, then the rest cut: a reader meanwhile meets a file that does not decode and reads again
+			if(@fwrite($handle, $bytes) === strlen($bytes) && ($counted || @ftruncate($handle, strlen($bytes))) && @fflush($handle))
+			{
+				return true;
+			}
+			// cut short: the old bytes back over what went in, the file at its old length
+			@fseek($handle, 0);
+			@fwrite($handle, $raw);
+			@ftruncate($handle, strlen($raw));
+			@fflush($handle);
+			
+			return false;
+		}
+		catch(Throwable)
+		{
+			return false;
+		}
+		finally
+		{
+			self::close($handle);
+		}
+	}
+	
+	/**
+	 * What the seen list's open file holds: '' for a new one; null for a
+	 * file that is no seen list of this plugin's (anything but a regular
+	 * file, past STORE_READ_MAX, or bytes that are neither the GUARD nor
+	 * JSON). A file behind the GUARD that does not decode is read again,
+	 * READ_TRIES times a few ms apart — a writer without the lock may be in
+	 * the middle of it — and then reads as an empty list. $known is the size
+	 * an lstat() under the lock gave, read on the first try without asking
+	 * the open file; null, and on every later try, fstat() tells it
+	 *
+	 * @param resource $handle
+	 */
+	protected static function seenRaw(
+		mixed $handle,
+		?int $known = null,
+	): ?string
+	{
+		for($try = 1; $try <= self::READ_TRIES; $try++)
+		{
+			// the caller checked $known against the bound already
+			$size = $try === 1 ? $known : null;
+			if($size === null)
+			{
+				$stat = @fstat($handle);
+				if(self::regular($stat, self::STORE_READ_MAX) === false)
+				{
+					return null;
+				}
+				$size = (int)$stat['size'];
+			}
+			// to that size: reading to the end would ask it once more; a file that grew meanwhile reads cut, and again
+			$raw = $size === 0 ? '' : (string)@stream_get_contents($handle, $size, 0);
+			$guarded = str_starts_with($raw, self::GUARD);
+			if($raw === '' || is_array(json_decode($guarded ? substr($raw, strlen(self::GUARD)) : $raw, true)))
+			{
+				return $raw;
+			}
+			if($guarded === false && str_starts_with(self::GUARD, $raw) === false)
+			{
+				return null;
+			}
+			if($try < self::READ_TRIES && self::pause($try * 2000) === false)
+			{
+				break;
+			}
+		}
+		
+		// this plugin's file, damaged: written again from an empty list, as a missing one is
+		return self::GUARD;
+	}
+	
+	/**
+	 * The seen list's whole file: the GUARD, SEEN_HEAD, the dropped count
+	 * $counter (SEEN_COUNTER bytes), the records; null where they do not
+	 * encode
+	 *
+	 * @param array<string, array> $paths
+	 */
+	protected static function seenBody(
+		array $paths,
+		string $counter,
+	): ?string
+	{
+		$json = json_encode($paths === [] ? new stdClass : $paths, self::JSON_FLAGS);
+		
+		return is_string($json) ? self::GUARD . self::SEEN_HEAD . $counter . ',"paths":' . $json . '}' : null;
 	}
 	
 	/**
@@ -3183,17 +3568,16 @@ final class Prepend
 			{
 				return;
 			}
-			self::seenLocked($dir, static function() use ($dir, $relative, $context, $status): bool
+			self::seenLocked($dir, static fn(): bool => self::seenChanged($dir, static function(array $seen) use ($relative, $context, $status): ?array
 			{
-				$seen = self::seen($dir);
 				if(($seen['paths'][$relative]['context'] ?? null) !== $context)
 				{
-					return false;
+					return null;
 				}
 				$seen['paths'][$relative]['context']['status'] = $status;
 				
-				return self::write($dir . DIRECTORY_SEPARATOR . self::SEEN, $seen);
-			});
+				return $seen;
+			}));
 		}
 		catch(Throwable)
 		{
@@ -3237,8 +3621,9 @@ final class Prepend
 	 * cut file would fail every request. $gate, where given, is handed the
 	 * rename once the temp is written, and answers whether it ran: a write
 	 * that must be allowed first asks only where it can be made at all. The
-	 * temp goes also where $gate answers false or throws. Never throws,
-	 * unless $gate does
+	 * temp goes also where $gate answers false or throws. Once renamed, the
+	 * opcode cache's copy is dropped (invalidated()). Never throws, unless
+	 * $gate does
 	 *
 	 * @param ?Closure(Closure(): bool): bool $gate
 	 */
@@ -3261,6 +3646,8 @@ final class Prepend
 			{
 				if(self::moved($temp, $path))
 				{
+					self::invalidated($path);
+					
 					return true;
 				}
 				if(self::pause($try * 1000) === false)
@@ -3284,6 +3671,29 @@ final class Prepend
 		{
 			// a temp the gate kept from its place, or threw over, goes
 			self::unlinked($temp);
+		}
+	}
+	
+	/**
+	 * The opcode cache's copy of $path dropped, so the next request compiles
+	 * the file now there: with opcache.validate_timestamps off PHP would run
+	 * the old stub or must-use file until it restarts. Nothing where the
+	 * opcode cache is off or its API restricted. Never throws
+	 */
+	protected static function invalidated(
+		string $path,
+	): void
+	{
+		try
+		{
+			if(function_exists('opcache_invalidate'))
+			{
+				@opcache_invalidate($path, true);
+			}
+		}
+		catch(Throwable)
+		{
+			// the cached copy goes when PHP restarts
 		}
 	}
 	
@@ -3569,7 +3979,11 @@ final class Prepend
 	/**
 	 * $entries queued: appended as one record to a slot (appended()), a
 	 * refusal's up to SLOT_MAX, an observe's up to half, and the queue file
-	 * marked once the record is there (mark())
+	 * marked once the record is there (mark()) where it is the slot's first:
+	 * a slot that held a record already had a writer before this one, whose
+	 * mark comes after its record, and a drain that meets a slot another
+	 * request holds marks the queue file itself (takenSlot()). A refusal's
+	 * reports no slot took are counted (gaveUp())
 	 *
 	 * @param list<array<string, mixed>> $entries
 	 */
@@ -3579,81 +3993,259 @@ final class Prepend
 		bool $refusal,
 	): void
 	{
-		// a request's bytes that are no valid UTF-8 (a User-Agent, a Referer) read as U+FFFD
-		$json = json_encode($entries, JSON_INVALID_UTF8_SUBSTITUTE);
-		// after the record, never before: a drain clears the mark before it reads the slots (drain())
-		if(is_string($json) && self::appended($dir, $json, $refusal ? self::SLOT_MAX : intdiv(self::SLOT_MAX, 2)))
+		$json = json_encode($entries, self::JSON_FLAGS);
+		if(is_string($json) && self::appended($dir, $json, $refusal ? self::SLOT_MAX : intdiv(self::SLOT_MAX, 2), $first))
 		{
+			// after the record, never before: a drain clears the mark before it reads the slots (drain())
+			if($first)
+			{
+				self::mark($dir);
+			}
+			
+			return;
+		}
+		// an observe given up is the cap's own choice (SLOT_MAX); the hits count it
+		if($refusal)
+		{
+			self::gaveUp($dir, count($entries));
+		}
+	}
+	
+	/**
+	 * $count refusal reports no slot took, counted where the next drain finds
+	 * them: in the store's GIVEN_UP file, else in APCu (GIVEN_UP_KEY), as
+	 * where the store cannot be written. Then the queue file is marked, so
+	 * the next page drains the slots that were full. Where neither can be
+	 * written nothing counts them. Never throws
+	 */
+	protected static function gaveUp(
+		string $dir,
+		int $count,
+	): void
+	{
+		try
+		{
+			if(self::countedInFile($dir, $count) === false)
+			{
+				self::countedInApcu($dir, $count);
+			}
 			self::mark($dir);
 		}
+		catch(Throwable)
+		{
+			// the refusal stands; its report and its count are lost
+		}
+	}
+	
+	/**
+	 * $count more in the store's GIVEN_UP file, in place under its lock (a
+	 * few short waits for it); false where the file cannot be opened or
+	 * written, is no file of this plugin's (a link, anything but a regular
+	 * file, bytes that do not start with the GUARD), or another request held
+	 * the lock past those waits
+	 */
+	protected static function countedInFile(
+		string $dir,
+		int $count,
+	): bool
+	{
+		$handle = self::opened($dir . DIRECTORY_SEPARATOR . self::GIVEN_UP, 'c+b');
+		if($handle === false)
+		{
+			return false;
+		}
+		$locked = null;
+		try
+		{
+			$locked = self::lockedNow($handle);
+			// another request counts at this moment: a millisecond each, three times at most
+			for($wait = 0; $locked === null && $wait < 3 && self::pause(1000); $wait++)
+			{
+				$locked = self::lockedNow($handle);
+			}
+			$was = $locked === null ? null : self::givenUpIn($handle);
+			// removed by the tidy while this request waited for the lock: the count goes to APCu instead (gaveUp())
+			if($was === null || (int)(@fstat($handle)['nlink'] ?? 1) === 0)
+			{
+				return false;
+			}
+			$body = self::GUARD . str_pad((string)($was + $count), self::GIVEN_UP_WIDTH);
+			
+			return @fseek($handle, 0) === 0 && @fwrite($handle, $body) === strlen($body) && @fflush($handle);
+		}
+		finally
+		{
+			self::released($handle, $locked === true);
+		}
+	}
+	
+	/**
+	 * The count a GIVEN_UP file open in $handle holds: 0 for an empty one,
+	 * or one cut inside its GUARD; null for one that is no file of this
+	 * plugin's
+	 *
+	 * @param resource $handle
+	 */
+	protected static function givenUpIn(
+		mixed $handle,
+	): ?int
+	{
+		if(self::regular(@fstat($handle), strlen(self::GUARD) + self::GIVEN_UP_WIDTH) === false)
+		{
+			return null;
+		}
+		$raw = (string)@stream_get_contents($handle, -1, 0);
+		// new, or cut inside its GUARD by a write that failed
+		if(str_starts_with(self::GUARD, $raw))
+		{
+			return 0;
+		}
+		$count = rtrim(substr($raw, strlen(self::GUARD)));
+		
+		return str_starts_with($raw, self::GUARD) && preg_match('~^[0-9]+$~D', $count) === 1 ? (int)$count : null;
+	}
+	
+	/** $count more in APCu (GIVEN_UP_KEY), where APCu runs in this SAPI; false where it does not */
+	protected static function countedInApcu(
+		string $dir,
+		int $count,
+	): bool
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			return false;
+		}
+		$key = self::givenUpKey($dir);
+		// apcu_inc() makes a missing key itself; the add is for an increment that failed
+		if(apcu_inc($key, $count, $success) === false || $success === false)
+		{
+			return apcu_add($key, $count);
+		}
+		
+		return true;
+	}
+	
+	/** the APCu key the given-up count of the store $dir is kept under: two stores in one pool never share it */
+	protected static function givenUpKey(
+		string $dir,
+	): string
+	{
+		return self::GIVEN_UP_KEY . substr(hash('sha256', $dir), 0, 24);
+	}
+	
+	/**
+	 * The given-up count APCu holds for the store $dir, taken: what was read
+	 * is taken off, so a count added meanwhile stays for the next drain. 0
+	 * without APCu
+	 */
+	protected static function takenFromApcu(
+		string $dir,
+	): int
+	{
+		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
+		{
+			return 0;
+		}
+		$key = self::givenUpKey($dir);
+		$count = apcu_fetch($key);
+		if(is_int($count) === false || $count <= 0)
+		{
+			return 0;
+		}
+		apcu_dec($key, $count);
+		
+		return $count;
+	}
+	
+	/**
+	 * The given-up count the store's GIVEN_UP file holds, taken under its
+	 * lock, asked once, and set to 0 in place; 0 while another request
+	 * holds it, where it cannot be written, or for a file that is no
+	 * plugin's
+	 */
+	protected static function takenFromFile(
+		string $dir,
+	): int
+	{
+		$handle = self::opened($dir . DIRECTORY_SEPARATOR . self::GIVEN_UP, 'r+b');
+		if($handle === false)
+		{
+			return 0;
+		}
+		$locked = null;
+		try
+		{
+			$locked = self::lockedNow($handle);
+			$count = $locked === null ? null : self::givenUpIn($handle);
+			if($count === null || $count === 0)
+			{
+				return 0;
+			}
+			$body = self::GUARD . str_pad('0', self::GIVEN_UP_WIDTH);
+			
+			// set to 0 before the count is handed on: a drain that dies after it loses the count, never hands it twice
+			return @fseek($handle, 0) === 0 && @fwrite($handle, $body) === strlen($body) && @fflush($handle) ? $count : 0;
+		}
+		finally
+		{
+			self::released($handle, $locked === true);
+		}
+	}
+	
+	/** $count reports given up, handed to $report as one report of a refusal; how many reports that was, 1 or 0 */
+	protected static function handedGivenUp(
+		callable $report,
+		int $count,
+	): int
+	{
+		if($count <= 0)
+		{
+			return 0;
+		}
+		$report('shield_block', sprintf(self::GIVEN_UP_MESSAGE, $count), ['summary' => true, 'suppressed' => $count, 'given_up' => $count, 'layer' => 'prepend'], []);
+		
+		return 1;
 	}
 	
 	/**
 	 * $json, one request's entries, appended as a record ("\n" and the JSON)
 	 * to the first slot that this request locks without waiting, that still
 	 * has its name (tidyQueue() may have removed it since it was opened) and
-	 * that holds fewer than $cap bytes: slot 00 first, so a quiet site keeps
-	 * one file, then the others from one drawn at random, so refusals at once
-	 * spread over them instead of each trying the slots the others hold. A
-	 * slot that is new, or cut inside its GUARD, starts with the GUARD.
-	 * Nothing another request queued is read, nothing waited for, renamed or
-	 * removed: PHP's unlink() and rename() empty the realpath cache of the
-	 * process or thread that runs them, and the next request it serves
-	 * resolves every path again. A write cut short is cut back off, so no
-	 * partial record stays. False where every slot is full, busy or cannot
-	 * be written: the report is given up
+	 * that holds fewer than $cap bytes, from one drawn at random, so
+	 * refusals at once spread over the slots instead of each trying the ones
+	 * the others hold. A slot that is new, or cut inside its GUARD, starts
+	 * with the GUARD, and $first says the record is its first. A link, or a
+	 * file there that is no slot (anything but a regular file, past $cap, or
+	 * shorter than the GUARD with bytes that are no part of it), is
+	 * passed over and left as it is (appendedTo()). Nothing another request
+	 * queued is read, nothing waited for, renamed or removed: PHP's unlink()
+	 * and rename() empty the realpath cache of the process or thread that
+	 * runs them, and the next request it serves resolves every path again.
+	 * A write cut short is cut back off,
+	 * so no partial record stays. False where every slot is full, busy or
+	 * cannot be written: the report is given up
 	 */
 	protected static function appended(
 		string $dir,
 		string $json,
 		int $cap,
+		?bool &$first = null,
 	): bool
 	{
-		$from = self::drawn(self::QUEUE_SLOTS - 1);
+		$first = false;
+		$from = self::drawn(self::QUEUE_SLOTS);
 		for($try = 0; $try < self::QUEUE_SLOTS; $try++)
 		{
-			// 00, then 01 to the last from the one drawn, round
-			$slot = $try === 0 ? 0 : 1 + ($from + $try - 1) % (self::QUEUE_SLOTS - 1);
-			// appending: on a store that cannot lock, two writers never write over each other
-			$handle = @fopen(self::slotPath($dir, $slot), 'ab');
-			if($handle === false)
+			$path = self::slotPath($dir, ($from + $try) % self::QUEUE_SLOTS);
+			$state = self::appendedTo($path, $json, $cap, false, $first);
+			// shorter than the GUARD: opened again, to be read as well
+			if($state === 'short')
 			{
-				continue;
+				$state = self::appendedTo($path, $json, $cap, true, $first);
 			}
-			$locked = null;
-			try
+			if($state === 'written' || $state === 'failed')
 			{
-				$locked = self::lockedNow($handle);
-				$stat = $locked === null ? false : @fstat($handle);
-				// another request writes or drains it, it was removed since it was opened (tidyQueue()), or it is full: the next
-				if(is_array($stat) === false || (int)$stat['nlink'] === 0 || (int)$stat['size'] >= $cap)
-				{
-					continue;
-				}
-				$size = (int)$stat['size'];
-				$record = "\n" . $json;
-				if($size < strlen(self::GUARD))
-				{
-					// new, or cut inside its GUARD by a writer that died: the GUARD first, so the file prints nothing
-					$size = 0;
-					$record = self::GUARD . $record;
-					if(@ftruncate($handle, 0) === false)
-					{
-						continue;
-					}
-				}
-				if(@fwrite($handle, $record) === strlen($record) && @fflush($handle))
-				{
-					return true;
-				}
-				// a full disk: the part that went in goes again, never a partial record left for the drain
-				@ftruncate($handle, $size);
-				
-				return false;
-			}
-			finally
-			{
-				self::released($handle, $locked === true);
+				return $state === 'written';
 			}
 		}
 		
@@ -3661,14 +4253,105 @@ final class Prepend
 	}
 	
 	/**
+	 * $json appended as a record to the slot at $path, for appended():
+	 * `written`; `failed` where the write was cut short (cut back off);
+	 * `passed` where another request holds the slot, it is a link, no
+	 * regular file, $cap long or longer, removed since it was opened, or
+	 * its bytes are no part of the GUARD; `short` where it is shorter than
+	 * the GUARD but not empty and $read is false. The slot is opened to
+	 * append alone, so no byte of it can be read: a virus scanner that scans
+	 * a changed file each time it is opened to be read (Windows Defender)
+	 * keeps every refusal of a burst waiting on its open, and every refusal
+	 * after a drain that emptied the slots. Only a slot shorter than the
+	 * GUARD is read ($read): cut inside its GUARD by a writer that died, or
+	 * another's short file, told apart by their bytes; an empty one is new,
+	 * and one of the GUARD's length or longer is taken for a slot unread (a
+	 * drain leaves the GUARD alone), while a drain reads and cuts only a
+	 * file that starts with the GUARD
+	 */
+	protected static function appendedTo(
+		string $path,
+		string $json,
+		int $cap,
+		bool $read,
+		?bool &$first,
+	): string
+	{
+		$first = false;
+		// appending: on a store that cannot lock, two writers never write over each other
+		$handle = self::opened($path, $read ? 'a+b' : 'ab');
+		if($handle === false)
+		{
+			return 'passed';
+		}
+		$locked = null;
+		try
+		{
+			$locked = self::lockedNow($handle);
+			$stat = $locked === null ? false : @fstat($handle);
+			// another request writes or drains it, it is no regular file, it is full, or it was removed since it was opened (tidyQueue())
+			if(self::regular($stat, $cap - 1) === false || (int)$stat['nlink'] === 0)
+			{
+				return 'passed';
+			}
+			$size = (int)$stat['size'];
+			if($size > 0 && $size < strlen(self::GUARD) && $read === false)
+			{
+				return 'short';
+			}
+			// the slot's start: the GUARD, a part of it a writer that died left, or nothing yet; any other bytes are another's file
+			$head = match(true)
+			{
+				$size === 0 => '',
+				$read => (string)@stream_get_contents($handle, strlen(self::GUARD), 0),
+				default => self::GUARD,
+			};
+			if(str_starts_with(self::GUARD, $head) === false)
+			{
+				return 'passed';
+			}
+			$first = $size <= strlen(self::GUARD);
+			$record = "\n" . $json;
+			// new, or cut inside its GUARD by a writer that died: the GUARD first, so the file prints nothing
+			if($head !== self::GUARD)
+			{
+				$size = 0;
+				$record = self::GUARD . $record;
+				if(@ftruncate($handle, 0) === false)
+				{
+					$first = false;
+					
+					return 'passed';
+				}
+			}
+			if(@fwrite($handle, $record) === strlen($record) && @fflush($handle))
+			{
+				return 'written';
+			}
+			// a full disk: the part that went in goes again, never a partial record left for the drain
+			@ftruncate($handle, $size);
+			$first = false;
+			
+			return 'failed';
+		}
+		finally
+		{
+			self::released($handle, $locked === true);
+		}
+	}
+	
+	/**
 	 * The queue file set to QUEUE_WAITING in place where it says nothing
-	 * waits (QUEUE_IDLE, not there yet, or cut short), after a record went
-	 * into a slot; one that says reports wait already costs one stat, no
-	 * lock and no write. While another request holds its lock it is left
+	 * waits (QUEUE_IDLE, an older version's QUEUE_IDLE_OLDER, not there yet,
+	 * or cut short), after a record went into a slot; one that says reports
+	 * wait already costs one lstat(), no lock and no write, and the look for
+	 * a link before the open reads that lstat() from PHP's stat cache. While
+	 * another request holds its lock it is left
 	 * as it is: a drain holds it to clear it before it reads the slots, so it
 	 * reads this record too, and a writer holds it to mark it. Anything
 	 * longer is an earlier version's queue, which says already that reports
-	 * wait. Never throws
+	 * wait. A link, or a short file there whose bytes are no part of
+	 * QUEUE_IDLE, is another's, left as it is. Never throws
 	 */
 	protected static function mark(
 		string $dir,
@@ -3677,15 +4360,16 @@ final class Prepend
 		try
 		{
 			$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
-			// the size on disk: a drain sets the file idle before it reads the slots, so the record written before this stat is
+			// the size on disk: a drain sets the file idle before it reads the slots, so the record written before this look is
 			// read by that drain; clearstatcache() without a path keeps the realpath cache
 			clearstatcache();
-			$size = @filesize($path);
-			if(is_int($size) && $size > strlen(self::QUEUE_IDLE))
+			// lstat(), not stat(): opened()'s is_link() is then answered from PHP's stat cache, with no second look at the name
+			$stat = function_exists('lstat') ? @lstat($path) : false;
+			if(is_array($stat) && (int)$stat['size'] > strlen(self::QUEUE_IDLE))
 			{
 				return;
 			}
-			$handle = @fopen($path, 'cb');
+			$handle = self::opened($path, 'c+b');
 			if($handle === false)
 			{
 				return;
@@ -3695,9 +4379,12 @@ final class Prepend
 			{
 				$locked = self::lockedNow($handle);
 				$stat = $locked === null ? false : @fstat($handle);
-				if(is_array($stat) && (int)$stat['size'] <= strlen(self::QUEUE_IDLE))
+				// no longer than QUEUE_IDLE, so read to that length: reading to the end would ask the file's size once more
+				if(self::regular($stat, strlen(self::QUEUE_IDLE))
+					&& str_starts_with(self::QUEUE_IDLE, (string)@stream_get_contents($handle, strlen(self::QUEUE_IDLE), 0)))
 				{
-					// at the start, where 'cb' opens: QUEUE_IDLE's bytes, then the one byte that marks it
+					// at the start: QUEUE_IDLE's bytes, then the one byte that marks it
+					@fseek($handle, 0);
 					@fwrite($handle, self::QUEUE_WAITING);
 					@fflush($handle);
 				}
@@ -3783,14 +4470,18 @@ final class Prepend
 	
 	/**
 	 * The paths of the queue's slots in $dir (QUEUE_PART_PATTERN), by name;
-	 * null where the directory cannot be read
+	 * null where the directory cannot be read. $also names which of the
+	 * queue's other files (QUEUE_CLAIM, GIVEN_UP) the same listing met
 	 *
+	 * @param list<string> $also
 	 * @return ?list<string>
 	 */
 	protected static function parts(
 		string $dir,
+		?array &$also = null,
 	): ?array
 	{
+		$also = [];
 		try
 		{
 			$handle = function_exists('opendir') ? @opendir($dir) : false;
@@ -3806,6 +4497,10 @@ final class Prepend
 					if(preg_match(self::QUEUE_PART_PATTERN, $name) === 1)
 					{
 						$found[] = $name;
+					}
+					elseif($name === self::QUEUE_CLAIM || $name === self::GIVEN_UP)
+					{
+						$also[] = $name;
 					}
 				}
 			}
@@ -3843,9 +4538,11 @@ final class Prepend
 	 * consent's CONSENT_LOCK (consentLocked()). Null when another process
 	 * held the lock past $waitMs (0: asked once): the caller goes on
 	 * without. Where the store cannot lock at all (the lock file cannot be
-	 * opened, or flock() fails with no one holding it, as on some network
-	 * file systems) $work runs without the lock, at once: the drain and
-	 * tidyQueue() run in here
+	 * opened or is no lock of this plugin's, or flock() fails with no one
+	 * holding it, as on some network file systems) $work runs without the
+	 * lock, at once, unless $unlocked is false: then nothing runs and the
+	 * answer is null. $ours says whether the lock file opened is this
+	 * plugin's. The drain and tidyQueue() run in here
 	 *
 	 * @template T
 	 * @param callable(): T $work
@@ -3856,16 +4553,19 @@ final class Prepend
 		callable $work,
 		int $waitMs,
 		string $name = self::QUEUE_LOCK,
+		bool $unlocked = true,
+		?bool &$ours = null,
 	): mixed
 	{
 		$lock = $dir . DIRECTORY_SEPARATOR . $name;
 		$handle = self::lockHandle($lock);
-		// a lock file that cannot be opened, or no flock(): a lock that never comes, so the work runs without it
+		$ours = $handle !== false;
+		// a lock file that cannot be opened, or no flock(): a lock that never comes, so the work runs without it where it may
 		if($handle === false || function_exists('flock') === false)
 		{
 			try
 			{
-				return $work();
+				return $unlocked ? $work() : null;
 			}
 			finally
 			{
@@ -3882,6 +4582,10 @@ final class Prepend
 				// a lock that fails with no one holding it never comes: waiting would cost every refusal $waitMs and its report
 				if($held !== 1)
 				{
+					if($unlocked === false)
+					{
+						return null;
+					}
 					$locked = false;
 					
 					break;
@@ -3912,9 +4616,12 @@ final class Prepend
 	
 	/**
 	 * The lock file $lock (the queue's, the seen list's or the consent's),
-	 * open, made where it is not there; false where it cannot be opened. One
-	 * another user made (PHP under a second account, a CLI run) still locks
-	 * read-only
+	 * open, made where it is not there; false where it cannot be opened, and
+	 * where what is there is no lock of this plugin's: a link, anything but a
+	 * regular file, or one past LOCK_FILE_MAX. One another user made (PHP
+	 * under a second account, a CLI run) still locks read-only. One look at
+	 * the name tells all three: lstat(), whose answer opened()'s is_link()
+	 * reads from PHP's stat cache
 	 *
 	 * @return resource|false
 	 */
@@ -3928,9 +4635,23 @@ final class Prepend
 			{
 				return false;
 			}
-			$handle = @fopen($lock, 'c');
+			clearstatcache();
+			$stat = function_exists('lstat') ? @lstat($lock) : false;
+			if(is_array($stat) && self::regular($stat, self::LOCK_FILE_MAX) === false)
+			{
+				return false;
+			}
+			$handle = self::opened($lock, 'c');
+			$handle = $handle === false ? self::opened($lock, 'r') : $handle;
+			// where lstat() found nothing (a lock made now) or is missing, the open file is looked at instead
+			if($handle !== false && is_array($stat) === false && self::regular(@fstat($handle), self::LOCK_FILE_MAX) === false)
+			{
+				self::close($handle);
+				
+				return false;
+			}
 			
-			return $handle === false ? @fopen($lock, 'r') : $handle;
+			return $handle;
 		}
 		catch(Throwable)
 		{
@@ -4270,7 +4991,18 @@ final class Prepend
 	 * writer left cut is dropped. Nothing is renamed or removed, so the page
 	 * that drains keeps PHP's realpath cache. Where $every is above 0, a
 	 * drain that took the lock less than $every seconds ago (the lock file's
-	 * time, which each drain sets) leaves the reports for a later page
+	 * time, which each drain sets) leaves the reports for a later page; a
+	 * time ahead of the clock (a clock set back, a store on a server whose
+	 * clock is ahead) is no drain's and is set again. Where the store cannot
+	 * lock, nothing is drained unless $unlocked allows it: two drains at once
+	 * could hand on the same records. The queue file as 1.0.3 or an earlier
+	 * build left it idle (QUEUE_IDLE_OLDER) is drained like one that says
+	 * reports wait: after an update, or a version rolled back to and forward
+	 * again, the first page reads every slot, an earlier build's past
+	 * QUEUE_SLOTS too, and the queue an earlier build's drainer claimed
+	 * (QUEUE_CLAIM), which is emptied in place. The refusal reports given up
+	 * (gaveUp()) go first, as one report: APCu's count on every page, at no
+	 * file call, the GIVEN_UP file's with the slots
 	 *
 	 * @param callable(string $kind, string $message, array $extra, array $context): mixed $report
 	 */
@@ -4279,31 +5011,45 @@ final class Prepend
 		callable $report,
 		int $limit = 0,
 		int $every = 0,
+		bool $unlocked = true,
 	): int
 	{
 		$path = $dir . DIRECTORY_SEPARATOR . self::QUEUE;
+		// a store that could not be written counts in APCu alone, and no mark tells of it: asked on every page
+		$handed = self::handedGivenUp($report, self::takenFromApcu($dir));
 		// the size on disk, never one this process noted before; clearstatcache() without a path keeps the realpath cache
 		clearstatcache();
 		$size = @filesize($path);
 		if($size === false || $size === strlen(self::QUEUE_IDLE))
 		{
-			return 0;
+			return $handed;
 		}
 		$lock = $dir . DIRECTORY_SEPARATOR . self::QUEUE_LOCK;
-		if($every > 0 && (int)@filemtime($lock) > time() - $every)
+		$last = (int)@filemtime($lock);
+		$now = time();
+		if($every > 0 && $last <= $now && $last > $now - $every)
 		{
-			return 0;
+			return $handed;
 		}
-		$handed = 0;
-		self::lockedQueue($dir, static function() use ($dir, $path, $limit, $report, $lock, &$handed): bool
+		self::lockedQueue($dir, static function() use ($dir, $path, $limit, $report, $lock, &$handed, &$ours): bool
 		{
-			// this drain's time, which the next one's $every counts from
-			@touch($lock);
+			// this drain's time, which the next one's $every counts from; never on a file that is no lock of this plugin's
+			if($ours)
+			{
+				@touch($lock);
+			}
 			// the queue file first, the slots after: a record written once this has cleared it marks it again (enqueue())
 			$queued = self::takenQueue($path);
 			$left = false;
 			// a directory that cannot be listed still holds this build's slots
-			$slots = self::parts($dir) ?? array_map(static fn(int $slot): string => self::slotPath($dir, $slot), range(0, self::QUEUE_SLOTS - 1));
+			$slots = self::parts($dir, $also) ?? array_map(static fn(int $slot): string => self::slotPath($dir, $slot), range(0, self::QUEUE_SLOTS - 1));
+			// the queue an earlier build's drainer claimed, emptied in place: tidyQueue() removes it where no visitor waits
+			if(in_array(self::QUEUE_CLAIM, $also, true))
+			{
+				$queued = [...$queued, ...self::takenQueue($dir . DIRECTORY_SEPARATOR . self::QUEUE_CLAIM)];
+			}
+			// the count first: the reports after it may meet the Sender's budget
+			$handed += in_array(self::GIVEN_UP, $also, true) ? self::handedGivenUp($report, self::takenFromFile($dir)) : 0;
 			foreach($slots as $slot)
 			{
 				if($limit > 0 && count($queued) >= $limit)
@@ -4334,7 +5080,7 @@ final class Prepend
 			}
 			
 			return true;
-		}, 0);
+		}, 0, self::QUEUE_LOCK, $unlocked, $ours);
 		
 		return $handed;
 	}
@@ -4354,7 +5100,7 @@ final class Prepend
 	{
 		try
 		{
-			$handle = @fopen($path, 'r+b');
+			$handle = self::opened($path, 'r+b');
 			if($handle === false)
 			{
 				return [];
@@ -4363,11 +5109,16 @@ final class Prepend
 			try
 			{
 				$locked = self::lockedNow($handle);
-				if($locked === null)
+				if($locked === null || self::regular(@fstat($handle), self::STORE_READ_MAX) === false)
 				{
 					return [];
 				}
 				$raw = (string)@stream_get_contents($handle, -1, 0);
+				// this plugin's queue file starts with the GUARD, or with a part of it where a write was cut; another's is left as it is
+				if(str_starts_with($raw, self::GUARD) === false && str_starts_with(self::GUARD, $raw) === false)
+				{
+					return [];
+				}
 				$decoded = json_decode(str_starts_with($raw, self::GUARD) ? substr($raw, strlen(self::GUARD)) : $raw, true);
 				// QUEUE_WAITING loses its last byte; an earlier version's list, or a file cut short, is written over
 				$idle = str_starts_with($raw, self::QUEUE_IDLE) ? @ftruncate($handle, strlen(self::QUEUE_IDLE))
@@ -4395,7 +5146,10 @@ final class Prepend
 	 * into the slot (`left`); where they cannot, they are taken too rather
 	 * than lost. A record that does not decode — cut by a writer that died —
 	 * is dropped. Nothing while another request holds the slot, or where it
-	 * cannot be emptied: its records wait for a later drain
+	 * cannot be emptied: its records wait for a later drain, and `left` has
+	 * the queue file marked for it. A link, or a file there that is no slot
+	 * (anything but a regular file, past STORE_READ_MAX, bytes that do not
+	 * start with the GUARD), is never read whole nor cut: left as it is
 	 *
 	 * @return array{entries: list<array<string, mixed>>, left: bool}
 	 */
@@ -4405,9 +5159,10 @@ final class Prepend
 	): array
 	{
 		$none = ['entries' => [], 'left' => false];
+		$waits = ['entries' => [], 'left' => true];
 		try
 		{
-			$handle = @fopen($path, 'r+b');
+			$handle = self::opened($path, 'r+b');
 			if($handle === false)
 			{
 				return $none;
@@ -4416,19 +5171,24 @@ final class Prepend
 			try
 			{
 				$locked = self::lockedNow($handle);
+				// its writer marks the queue file only for a slot's first record: the records of a slot left here are marked by the drain
 				if($locked === null)
+				{
+					return $waits;
+				}
+				if(self::regular(@fstat($handle), self::STORE_READ_MAX) === false)
 				{
 					return $none;
 				}
 				$raw = (string)@stream_get_contents($handle, -1, 0);
-				$guarded = str_starts_with($raw, self::GUARD);
-				if($raw === self::GUARD)
+				// nothing but the GUARD, a part of it a writer finishes, or another's bytes
+				if(str_starts_with($raw, self::GUARD) === false || $raw === self::GUARD)
 				{
 					return $none;
 				}
 				$entries = [];
 				$rest = [];
-				foreach(explode("\n", $guarded ? substr($raw, strlen(self::GUARD)) : $raw) as $line)
+				foreach(explode("\n", substr($raw, strlen(self::GUARD))) as $line)
 				{
 					$record = $line === '' ? null : json_decode($line, true);
 					// an empty line, or a record cut short: never handed on
@@ -4444,12 +5204,11 @@ final class Prepend
 					}
 					$entries = [...$entries, ...array_values(array_filter($record, 'is_array'))];
 				}
-				// emptied before anything is handed on: a drain that dies after this line loses the records, never sends them twice
-				$emptied = @ftruncate($handle, $guarded ? strlen(self::GUARD) : 0) && @fseek($handle, 0, SEEK_END) === 0
-					&& ($guarded || @fwrite($handle, self::GUARD) === strlen(self::GUARD));
-				if($emptied === false)
+				// emptied before anything is handed on: a drain that dies after this line loses the records, never sends them twice;
+				// a slot that cannot be emptied keeps the queue file marked
+				if(@ftruncate($handle, strlen(self::GUARD)) === false || @fseek($handle, 0, SEEK_END) !== 0)
 				{
-					return $none;
+					return $waits;
 				}
 				$back = "\n" . implode("\n", $rest);
 				if($rest !== [] && @fwrite($handle, $back) !== strlen($back))
@@ -4482,7 +5241,8 @@ final class Prepend
 	 * deactivation), since unlink() empties the realpath cache: the claim an
 	 * earlier build's drainer left (QUEUE_CLAIM), once what it holds is in a
 	 * slot; every empty slot past QUEUE_SLOTS (an earlier build's); and with
-	 * $all, at the deactivation, every empty one. An empty slot of the
+	 * $all, in WP-Cron and at the deactivation, every empty one and the
+	 * GIVEN_UP file once its count is handed on. An empty slot of the
 	 * QUEUE_SLOTS stays otherwise: a writer would make it again, and the
 	 * next removal empty a realpath cache again. Each goes under its own
 	 * lock, and a writer that opened it before sees it nameless once it has
@@ -4499,21 +5259,23 @@ final class Prepend
 		try
 		{
 			$claim = $dir . DIRECTORY_SEPARATOR . self::QUEUE_CLAIM;
-			$slots = self::parts($dir) ?? [];
+			$also = [];
+			$slots = self::parts($dir, $also) ?? [];
+			$givenUp = in_array(self::GIVEN_UP, $also, true) ? $dir . DIRECTORY_SEPARATOR . self::GIVEN_UP : '';
 			// nothing of the queue's to look at: not even the lock is asked
-			if($slots === [] && is_file($claim) === false)
+			if($slots === [] && is_file($claim) === false && $givenUp === '')
 			{
 				return 0;
 			}
 			
-			return (int)self::lockedQueue($dir, static function() use ($dir, $claim, $slots, $all): int
+			return (int)self::lockedQueue($dir, static function() use ($dir, $claim, $slots, $all, $givenUp): int
 			{
 				$removed = 0;
 				$waiting = false;
 				if(is_file($claim))
 				{
 					$entries = self::queued($claim);
-					$json = json_encode($entries, JSON_INVALID_UTF8_SUBSTITUTE);
+					$json = json_encode($entries, self::JSON_FLAGS);
 					// kept where its entries found no slot: the next tidy tries again
 					if($entries === [] || (is_string($json) && self::appended($dir, $json, PHP_INT_MAX)))
 					{
@@ -4525,6 +5287,12 @@ final class Prepend
 				{
 					$beyond = (int)substr(basename($path), strlen(self::QUEUE_PART), 2) >= self::QUEUE_SLOTS;
 					$state = self::tidiedSlot($path, $all || $beyond);
+					$removed += $state === 'removed' ? 1 : 0;
+					$waiting = $waiting || $state === 'waiting';
+				}
+				if($givenUp !== '')
+				{
+					$state = self::tidiedGivenUp($givenUp, $all);
 					$removed += $state === 'removed' ? 1 : 0;
 					$waiting = $waiting || $state === 'waiting';
 				}
@@ -4545,14 +5313,17 @@ final class Prepend
 	/**
 	 * One slot, for tidyQueue(): `removed` under its lock where it holds no
 	 * record and $now says so; `waiting` where it holds more than its GUARD;
-	 * `kept` otherwise, and while another request holds it
+	 * `kept` otherwise, while another request holds it, where the store
+	 * cannot lock (a writer may be at work in it), and for a file there that
+	 * is no slot (a link, anything but a regular file, bytes that do not
+	 * start with the GUARD), which is left as it is
 	 */
 	protected static function tidiedSlot(
 		string $path,
 		bool $now,
 	): string
 	{
-		$handle = @fopen($path, 'r+b');
+		$handle = self::opened($path, 'r+b');
 		if($handle === false)
 		{
 			return 'kept';
@@ -4562,17 +5333,57 @@ final class Prepend
 		{
 			$locked = self::lockedNow($handle);
 			$stat = $locked === null ? false : @fstat($handle);
-			if(is_array($stat) === false)
+			if(self::regular($stat, self::STORE_READ_MAX) === false)
 			{
 				return 'kept';
 			}
+			$head = (string)@stream_get_contents($handle, strlen(self::GUARD), 0);
 			if((int)$stat['size'] > strlen(self::GUARD))
+			{
+				return $head === self::GUARD ? 'waiting' : 'kept';
+			}
+			
+			// removed while its lock is held: a writer that opened it before finds it nameless once it has the lock
+			return $now && $locked && str_starts_with(self::GUARD, $head) && @unlink($path) ? 'removed' : 'kept';
+		}
+		finally
+		{
+			self::released($handle, $locked === true);
+		}
+	}
+	
+	/**
+	 * The GIVEN_UP file, for tidyQueue(): `waiting` while it holds a count,
+	 * which the next drain hands on; `removed` under its lock where it holds
+	 * none and $now says so; `kept` otherwise, while another request holds
+	 * it, and for a file there that is no plugin's
+	 */
+	protected static function tidiedGivenUp(
+		string $path,
+		bool $now,
+	): string
+	{
+		$handle = self::opened($path, 'r+b');
+		if($handle === false)
+		{
+			return 'kept';
+		}
+		$locked = null;
+		try
+		{
+			$locked = self::lockedNow($handle);
+			$count = $locked === null ? null : self::givenUpIn($handle);
+			if($count === null)
+			{
+				return 'kept';
+			}
+			if($count > 0)
 			{
 				return 'waiting';
 			}
 			
-			// removed while its lock is held: a writer that opened it before finds it nameless once it has the lock
-			return $now && @unlink($path) ? 'removed' : 'kept';
+			// removed while its lock is held: a request that opened it before counts in APCu once it has the lock (countedInFile())
+			return $now && $locked && @unlink($path) ? 'removed' : 'kept';
 		}
 		finally
 		{
@@ -4967,6 +5778,15 @@ final class Prepend
 		}
 		
 		return $visitor;
+	}
+	
+	/** whether $address is one of the trusted proxy $ranges, by the rule clientIp() reads a header by */
+	public static function trustedProxy(
+		string $address,
+		array $ranges,
+	): bool
+	{
+		return $address !== '' && self::trusted($address, $ranges);
 	}
 	
 	/** whether an address is in one of the ranges */

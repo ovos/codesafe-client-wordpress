@@ -8,7 +8,10 @@ use Ovos\Codesafe\Shield\Prepend;
 use Throwable;
 
 use function add_action;
+use function array_filter;
 use function array_map;
+use function array_unique;
+use function array_values;
 use function class_exists;
 use function constant;
 use function defined;
@@ -21,15 +24,20 @@ use function file_put_contents;
 use function function_exists;
 use function get_option;
 use function get_sites;
+use function implode;
 use function in_array;
+use function ini_get;
 use function is_array;
 use function is_dir;
 use function is_file;
 use function is_link;
 use function is_multisite;
 use function is_object;
+use function is_string;
 use function method_exists;
 use function plugin_basename;
+use function preg_match;
+use function preg_quote;
 use function restore_current_blog;
 use function rmdir;
 use function rtrim;
@@ -57,8 +65,8 @@ use const DIRECTORY_SEPARATOR;
  *
  * Uninstall: every option and transient the plugin ever writes, on every site
  * of a network, and the store with the visitors' addresses and user agents in
- * its queues. The stub alone may survive, rewritten to do nothing, while
- * PHP's configuration still names it — the operator removes the
+ * its queues. The stub alone may survive, rewritten to do nothing, where a
+ * PHP configuration names it (stubNamed()) — the operator removes the
  * auto_prepend_file line, then the directory.
  *
  * @author Marcin Gil <mg@ovos.at>
@@ -87,10 +95,13 @@ final class Lifecycle
 		Rollup::OPTION_REFUSED,
 		CoreUpdate::OPTION,
 		Inventory::OURS,
-		// Adapter::SESSIONS, Adapter::STEPPED and Adapter::PULLED by their values: an opcode cache may keep an Adapter from before them
+		// Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED, Adapter::STUB_SEEN and Adapter::EXPOSED by their values: an opcode cache may
+		// keep an Adapter from before them
 		'ovos_codesafe_shield_sessions',
 		'ovos_codesafe_shield_stepped',
 		'ovos_codesafe_shield_pulled',
+		'ovos_codesafe_shield_stub',
+		'ovos_codesafe_shield_exposed',
 	];
 	
 	/** the network's own options a multisite uninstall removes once, after every site's */
@@ -100,7 +111,11 @@ final class Lifecycle
 		'ovos_codesafe_shield_sessions',
 		'ovos_codesafe_shield_stepped',
 		'ovos_codesafe_shield_pulled',
+		'ovos_codesafe_shield_exposed',
 	];
+	
+	/** the option a request notes the stub its PHP prepends in (Adapter::STUB_SEEN), by its value as OPTIONS names it */
+	protected const STUB_SEEN = 'ovos_codesafe_shield_stub';
 	
 	/**
 	 * The transients with a fixed name: the Updater's release cache and the
@@ -134,6 +149,35 @@ final class Lifecycle
 		. "// then delete this directory. Until then this file does nothing.\n";
 	
 	/**
+	 * The files by name the plugin writes into a store directory, in every
+	 * version: the consent, the queue, the slots' claim, the watch's two
+	 * lists, their locks, the two stubs, 1.0.2's names and the ruleset's
+	 * first. Written out, not read off Prepend: a Prepend.php an opcode
+	 * cache keeps from before an update names fewer
+	 */
+	public const STORE_NAMES = ['shield-consent.php', 'shield-consent.lock', 'shield-reports.php', 'shield-reports.lock', 'shield-reports-claimed.php',
+		'shield-reports-given-up.php', 'entries.php', 'entries-seen.php', 'entries-seen.lock', 'codesafe-shield.php', 'prepend.php', 'shield-consent.json', 'shield-reports.json', 'entries.json',
+		'entries-seen.json', 'shield.json'];
+	
+	/**
+	 * The files by pattern the plugin writes there: the slots, a ruleset
+	 * with the kernel's lock, failed pull and temp beside it, a data file's
+	 * temp and a stub's
+	 */
+	public const STORE_PATTERNS = [
+		'~^shield-reports-[0-9]{2}\.php$~',
+		'~^shield(?:-[0-9a-f]{24})?\.json(?:\.lock|\.failed|\.[0-9a-f]{24}\.tmp)?$~',
+		'~^(?:shield-consent|shield-reports|shield-reports-claimed|entries|entries-seen)\.php\.[0-9a-f]{16}\.tmp\.php$~',
+		'~^(?:codesafe-shield|prepend|ovos-codesafe-shield)\.[0-9a-f]{16}\.tmp$~',
+	];
+	
+	/** the deny files a store directory is made with (Adapter::made()), each removed only while it holds this text */
+	public const STORE_DENY = [
+		'.htaccess' => "# ovos codesafe: the shield's rule cache is read by PHP alone\nRequire all denied\n",
+		'index.php' => "<?php\n// silence is golden\n",
+	];
+	
+	/**
 	 * register_deactivation_hook: the plugin's cached update offer withdrawn,
 	 * since a deactivated plugin verifies no update (Updater::withdraw()); the
 	 * goodbye, while the sender still speaks for a live site; then every box
@@ -157,7 +201,8 @@ final class Lifecycle
 		{
 			// the main file beside src/, named as active_plugins names it
 			Updater::withdraw(plugin_basename(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'ovos-codesafe.php'));
-			self::goodbye($sender ?? Plugin::instance()?->sender);
+			$sender ??= Plugin::instance()?->sender;
+			self::goodbye($sender);
 			if($networkWide !== true && (new Config())->ownsSharedStore() === false)
 			{
 				return;
@@ -173,9 +218,9 @@ final class Lifecycle
 			// WordPress saves its active plugins after this hook, and a request that runs the plugin until then may switch the
 			// layers on again: the end of this request switches them off once more, early at shutdown, before other plugins'
 			// shutdown work can delay or stop it
-			$atEnd = static function() use ($dir): void
+			$atEnd = static function() use ($dir, $sender): void
 			{
-				self::deactivated($dir);
+				self::deactivated($dir, $sender);
 			};
 			// guarded where the Guard loads, hooked even where it does not (behindGuard()): the deactivation must never lose its end
 			add_action('shutdown', self::behindGuard($atEnd), 1, 0);
@@ -207,10 +252,14 @@ final class Lifecycle
 	 * same process (`wp plugin uninstall --deactivate`) removed the store.
 	 * Where the lock file is gone too, no request holds the lock: nothing is
 	 * waited for, and the must-use file goes without the lock, since taking
-	 * it would make the lock file again. Never throws
+	 * it would make the lock file again. Then the report queue: what its
+	 * slots hold handed to $sender (Adapter::drainAll()), which posts it at
+	 * this request's end, and every slot removed, so a version rolled back
+	 * to, which reads none of them, finds none. Never throws
 	 */
 	public static function deactivated(
 		string $dir,
+		?Sender $sender = null,
 	): void
 	{
 		try
@@ -257,10 +306,16 @@ final class Lifecycle
 					self::removeMuPlugin();
 				}
 			}
-			// the layers queue nothing now: every slot without a record goes, so a version rolled back to finds none
+			// the layers queue nothing now: every slot without a record goes, and the queue file is marked for the others, whose
+			// writer may have died before its mark; their records go to the Sender, then their slots. WordPress's shutdown hook runs
+			// before the Sender's flush, which posts them; an Adapter from before an update, kept by an opcode cache, has no such drain
 			if(self::prependHas('tidyQueue'))
 			{
 				Prepend::tidyQueue($dir, true);
+				if($sender !== null && method_exists(Adapter::class, 'drainAll') && Adapter::drainAll($dir, $sender) > 0)
+				{
+					Prepend::tidyQueue($dir, true);
+				}
 			}
 		}
 		catch(Throwable)
@@ -346,15 +401,20 @@ final class Lifecycle
 	}
 	
 	/**
-	 * uninstall.php: the options and transients of every site, then the store
+	 * uninstall.php: the options and transients of every site, then the store.
+	 * The stub stays, inert, only where a configuration names it
+	 * (stubNamed()): the prepend lines each site's requests noted are read
+	 * before the options go
 	 */
 	public static function uninstall(): void
 	{
+		$noted = [];
 		if(function_exists('is_multisite') && is_multisite())
 		{
 			foreach(get_sites(['fields' => 'ids', 'number' => 0]) as $site)
 			{
 				switch_to_blog((int)$site);
+				$noted[] = get_option(self::STUB_SEEN, '');
 				self::forget();
 				restore_current_blog();
 			}
@@ -365,6 +425,7 @@ final class Lifecycle
 		}
 		else
 		{
+			$noted[] = get_option(self::STUB_SEEN, '');
 			self::forget();
 		}
 		
@@ -377,11 +438,64 @@ final class Lifecycle
 		}
 		if($stubDir !== '')
 		{
-			// neither WP-CLI's configuration nor this admin request's says what
-			// every request's is (the front end's own vhost or pool, a folder's
-			// .user.ini, one PHP has not read again yet): the stub is kept, inert
-			self::removeStore($stubDir, null, true);
+			self::removeStore($stubDir, null, self::stubNamed($stubDir, array_values(array_filter($noted, 'is_string'))));
 		}
+	}
+	
+	/**
+	 * Whether a PHP configuration may name a stub in $dir, so the uninstall
+	 * keeps it, inert (removeStore()): removing a file PHP prepends fails
+	 * every request. Named by this request's auto_prepend_file ($ini, PHP's
+	 * own by default); by one a request noted as the stub ran in it ($noted,
+	 * Adapter::STUB_SEEN), as a front end's own pool or vhost may set it
+	 * where wp-admin's requests do not; or by an auto_prepend_file line that
+	 * names a stub of this plugin's folder (Adapter::DIR) in a .user.ini (by
+	 * PHP's user_ini.filename), .htaccess or php.ini of the site's own folder
+	 * or the one above it ($roots, ABSPATH's by default), a commented line
+	 * not counted. Where none does, the stub goes with the store, and no
+	 * file is left that tells of a line no configuration holds
+	 *
+	 * @param list<string> $noted
+	 * @param ?list<string> $roots
+	 */
+	public static function stubNamed(
+		string $dir,
+		array $noted = [],
+		?string $ini = null,
+		?array $roots = null,
+	): bool
+	{
+		$ini ??= function_exists('ini_get') ? (string)ini_get('auto_prepend_file') : '';
+		$same = static fn(string $path): string => strtolower(rtrim(str_replace('\\', '/', trim($path)), '/'));
+		foreach([$ini, ...$noted] as $named)
+		{
+			foreach(Prepend::STUB_NAMES as $name)
+			{
+				if(trim($named) !== '' && $same($named) === $same($dir . DIRECTORY_SEPARATOR . $name))
+				{
+					return true;
+				}
+			}
+		}
+		$roots ??= defined('ABSPATH') ? [(string)constant('ABSPATH'), dirname((string)constant('ABSPATH'))] : [];
+		$userIni = function_exists('ini_get') ? trim((string)ini_get('user_ini.filename')) : '';
+		$stubs = implode('|', array_map(static fn(string $name): string => preg_quote($name, '~'), Prepend::STUB_NAMES));
+		// a line that sets auto_prepend_file (php.ini, .user.ini, an .htaccess php_value) to a stub in the plugin's folder
+		$line = '~^[ \t]*(?:php_(?:admin_)?value[ \t]+)?auto_prepend_file\b[^\r\n]*' . preg_quote(Adapter::DIR, '~') . '[\\\\/](?:' . $stubs . ')~im';
+		foreach($roots as $root)
+		{
+			foreach(array_unique([$userIni === '' ? '.user.ini' : $userIni, '.htaccess', 'php.ini']) as $file)
+			{
+				// a configuration file is small: one past a megabyte is read no further
+				$text = @file_get_contents(rtrim($root, '/\\') . DIRECTORY_SEPARATOR . $file, false, null, 0, 1048576);
+				if(is_string($text) && preg_match($line, $text) === 1)
+				{
+					return true;
+				}
+			}
+		}
+		
+		return false;
 	}
 	
 	/**
@@ -424,9 +538,11 @@ final class Lifecycle
 	 * $keepStub says PHP's configuration cannot be known: then every stub of
 	 * this plugin's stays as INERT_STUB, the one not named too, since another
 	 * directory's configuration may name it and removing a file PHP prepends
-	 * fails every request. Only files directly in $dir are touched, never a
-	 * subdirectory or what a link points at. Returns whether the directory
-	 * itself is gone
+	 * fails every request. Only files directly in $dir that the plugin
+	 * writes (ownsName()) are touched, never a subdirectory, what a link
+	 * points at, or another file CODESAFE_STORE_DIR's directory holds: the
+	 * directory goes only where nothing else is left in it. Returns whether
+	 * the directory itself is gone
 	 */
 	public static function removeStore(
 		string $dir,
@@ -460,7 +576,7 @@ final class Lifecycle
 		foreach(scandir($dir) ?: [] as $name)
 		{
 			$path = $dir . DIRECTORY_SEPARATOR . $name;
-			if($name === '.' || $name === '..' || is_link($path) || is_file($path) === false)
+			if($name === '.' || $name === '..' || is_link($path) || is_file($path) === false || self::ownsName($name, $path) === false)
 			{
 				continue;
 			}
@@ -478,6 +594,32 @@ final class Lifecycle
 		}
 		
 		return $kept === false && @rmdir($dir);
+	}
+	
+	/**
+	 * Whether $name, a file in a store directory, is one the plugin writes
+	 * (STORE_NAMES, STORE_PATTERNS), or the deny .htaccess or index.php
+	 * holding the plugin's own text (STORE_DENY)
+	 */
+	public static function ownsName(
+		string $name,
+		string $path,
+	): bool
+	{
+		if(in_array($name, self::STORE_NAMES, true))
+		{
+			return true;
+		}
+		foreach(self::STORE_PATTERNS as $pattern)
+		{
+			if(preg_match($pattern, $name) === 1)
+			{
+				return true;
+			}
+		}
+		
+		// the two files a folder of another's may hold already: only where each is the text the plugin writes
+		return isset(self::STORE_DENY[$name]) && (string)@file_get_contents($path) === self::STORE_DENY[$name];
 	}
 	
 	/**

@@ -12,12 +12,16 @@ use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use ReflectionMethod;
 
 use function count;
 use function define;
 use function defined;
+use function dirname;
+use function file_get_contents;
 use function implode;
 use function in_array;
+use function preg_match;
 use function str_contains;
 use function wp_shim_reset;
 
@@ -223,6 +227,32 @@ class TrustedProxy extends Test
 			&& $consent['proxies'] === []
 			&& $layer === '203.0.113.9'
 			&& $named === '198.51.100.23';
+	}
+	
+	/**
+	 * RULE: the settings page says in one line when its own request arrived
+	 * with a forwarding header from an address that is no trusted proxy —
+	 * every report, rate rule and offender score then names that address —
+	 * naming the header and the address; nothing for a trusted proxy's
+	 * request nor for one without such a header. It changes nothing else.
+	 * Falsify: print it for every forwarding header — a site behind its
+	 * trusted proxy reads it on every visit; leave it out — an admin behind
+	 * an unnamed CDN never learns why every report names the CDN.
+	 */
+	public function aForwardingHeaderFromAnUntrustedAddressIsSaidOnce(): bool
+	{
+		$GLOBALS['wp']['options']['ovos_codesafe'] = ['trusted_proxy_header' => 'X-Forwarded-For', 'trusted_proxies' => '10.0.0.0/8'];
+		$settings = $this->settings(new Config());
+		$forward = static fn(array $server): ?array => (new ReflectionMethod(Settings::class, 'untrustedForward'))->invoke($settings, $server);
+		$row = (string)file_get_contents(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Settings.php');
+		
+		// the page prints the line under the ranges
+		return $forward(['REMOTE_ADDR' => '198.51.100.7', 'HTTP_CF_CONNECTING_IP' => '203.0.113.9'])
+				=== ['header' => 'CF-Connecting-IP', 'address' => '198.51.100.7']
+			&& $forward(['REMOTE_ADDR' => '198.51.100.7', 'HTTP_FORWARDED' => 'for=203.0.113.9']) === ['header' => 'Forwarded', 'address' => '198.51.100.7']
+			&& $forward(['REMOTE_ADDR' => '10.1.2.3', 'HTTP_X_FORWARDED_FOR' => '203.0.113.9']) === null
+			&& $forward(['REMOTE_ADDR' => '198.51.100.7']) === null
+			&& preg_match('~\$this->proxiesRefusedRow\(\);\s*\$this->untrustedProxyRow\(\);~', $row) === 1;
 	}
 	
 	/**

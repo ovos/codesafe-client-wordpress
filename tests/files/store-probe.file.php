@@ -22,6 +22,7 @@ use function ftruncate;
 use function fwrite;
 use function getmypid;
 use function intdiv;
+use function is_array;
 use function is_dir;
 use function max;
 use function min;
@@ -40,6 +41,7 @@ use const DIRECTORY_SEPARATOR;
 use const LOCK_EX;
 use const LOCK_NB;
 use const LOCK_UN;
+use const STREAM_URL_STAT_LINK;
 
 /**
  * A store directory reached through `ovos-probe://<path>`, for the store tests:
@@ -76,11 +78,21 @@ class StoreProbe
 	/** where 0 or more, each write takes at most this many bytes, as on a full disk */
 	public static int $short = -1;
 	
+	/**
+	 * where 0 or more, a disk with this much room left for each handle: a
+	 * write over bytes the file holds already goes in whole, a write past
+	 * its end takes at most what is left
+	 */
+	public static int $room = -1;
+	
 	/** whether rename() can replace a file here */
 	public static bool $renames = true;
 	
 	/** @var array<string, int> how often each real path was opened to be read */
 	public static array $reads = [];
+	
+	/** @var list<string> each open of a file here, `<mode> <file name>`, in order */
+	public static array $modes = [];
 	
 	/** part of a file name: every open and stat of such a file throws, as a stream layer or an error handler of the host may; '' for none */
 	public static string $throws = '';
@@ -121,6 +133,12 @@ class StoreProbe
 	/** part of a file name whose stats are added to $events too, as `stat <name>`; '' for none */
 	public static string $stats = '';
 	
+	/** part of a file name that reads as a symbolic link to lstat() and is_link(), as one another user put there; '' for none */
+	public static string $links = '';
+	
+	/** part of a file name whose fstat()s are added to $events too, as `fstat <name>`; '' for none */
+	public static string $fstats = '';
+	
 	/** @var resource|null set by PHP */
 	public $context;
 	
@@ -136,6 +154,12 @@ class StoreProbe
 	
 	/** the bytes this handle wrote */
 	protected int $wrote = 0;
+	
+	/** the bytes this handle wrote past the file's end ($room) */
+	protected int $grew = 0;
+	
+	/** whether this handle appends: each write goes to the file's end */
+	protected bool $appends = false;
 	
 	/** @var resource|null a directory opened to be listed */
 	protected $listing = null;
@@ -156,6 +180,7 @@ class StoreProbe
 	): bool
 	{
 		$this->real = self::real($path);
+		self::$modes[] = $mode . ' ' . basename($this->real);
 		$reads = str_contains($mode, 'r') && str_contains($mode, '+') === false;
 		if(self::$throws !== '' && str_contains($this->real, self::$throws))
 		{
@@ -201,6 +226,7 @@ class StoreProbe
 			return false;
 		}
 		$this->handle = $handle;
+		$this->appends = str_contains($mode, 'a');
 		if($there === false)
 		{
 			self::event('made ' . basename($this->real));
@@ -228,6 +254,16 @@ class StoreProbe
 		string $data,
 	): int
 	{
+		if(self::$room >= 0)
+		{
+			// over the file's own bytes nothing new is taken; past its end what room is left
+			$size = (int)(fstat($this->handle)['size'] ?? 0);
+			$inside = max(0, min(strlen($data), $size - ($this->appends ? $size : (int)ftell($this->handle))));
+			$wrote = (int)fwrite($this->handle, substr($data, 0, $inside + max(0, min(strlen($data) - $inside, self::$room - $this->grew))));
+			$this->grew+= max(0, $wrote - $inside);
+			
+			return $wrote;
+		}
 		// a full disk takes the first bytes of a file and then nothing more
 		$room = self::$short >= 0 ? max(0, self::$short - $this->wrote) : strlen($data);
 		$wrote = $room === 0 ? 0 : (int)fwrite($this->handle, substr($data, 0, $room));
@@ -256,6 +292,11 @@ class StoreProbe
 	
 	public function stream_stat(): array|false
 	{
+		if(self::$fstats !== '' && str_contains($this->real, self::$fstats))
+		{
+			self::event('fstat ' . basename($this->real));
+		}
+		
 		return $this->data !== null ? ['size' => strlen($this->data)] : fstat($this->handle);
 	}
 	
@@ -341,6 +382,10 @@ class StoreProbe
 		}
 		
 		$stat = file_exists($real) ? stat($real) : false;
+		if(is_array($stat) && self::$links !== '' && ($flags & STREAM_URL_STAT_LINK) !== 0 && str_contains($real, self::$links))
+		{
+			$stat[2] = $stat['mode'] = ($stat['mode'] & ~0170000) | 0120000;
+		}
 		if(self::$readOnly && is_dir($real))
 		{
 			// no write bit for anyone, as for a directory owned by another user

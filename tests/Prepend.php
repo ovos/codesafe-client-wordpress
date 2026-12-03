@@ -24,6 +24,7 @@ use Tests\Files\StoreProbe;
 use Throwable;
 
 use function apcu_enabled;
+use function array_diff;
 use function array_diff_key;
 use function array_fill;
 use function array_key_exists;
@@ -80,6 +81,7 @@ use function rmdir;
 use function scandir;
 use function set_error_handler;
 use function sleep;
+use function sort;
 use function sprintf;
 use function str_contains;
 use function str_ends_with;
@@ -1328,11 +1330,11 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: a drain given a limit hands on that many, the oldest first, and
-	 * leaves the rest queued in their order for the next drain; reports
-	 * queued after the first drain join behind them. Falsify: hand on the
-	 * whole queue — a page whose visitor waits for the post carries every
-	 * queued report.
+	 * RULE: a drain given a limit hands on that many, the oldest of them
+	 * first, and leaves the rest queued for the next drain, which hands on
+	 * them and the reports queued since: none lost, none twice. Falsify:
+	 * hand on the whole queue — a page whose visitor waits for the post
+	 * carries every queued report.
 	 */
 	public function aDrainWithALimitLeavesTheRestQueued(): bool
 	{
@@ -1347,9 +1349,17 @@ class Prepend extends Test
 		}, 50);
 		BasePrepend::queue($this->dir, [Verdict::KIND_BLOCK, 'report 70', ['rule' => 7]]);
 		$rest = $this->drained();
-		$names = static fn(int $from, int $to): array => array_map(static fn(int $i): string => 'report ' . $i, range($from, $to));
+		$numbers = static fn(array $messages): array => array_map(static fn(string $message): int => (int)substr($message, 7), $messages);
+		$sorted = static function(array $numbers): array
+		{
+			sort($numbers);
+			
+			return $numbers;
+		};
+		$all = [...$numbers($first), ...$numbers($rest)];
 		
-		return $handed === 50 && $first === $names(0, 49) && $rest === $names(50, 70);
+		return $handed === 50 && count($first) === 50 && $numbers($first) === $sorted($numbers($first)) && $numbers($rest) === $sorted($numbers($rest))
+			&& $sorted($all) === range(0, 70);
 	}
 	
 	/**
@@ -1584,6 +1594,8 @@ class Prepend extends Test
 				. (string)json_encode([['kind' => Verdict::KIND_BLOCK, 'message' => 'half ' . $slot, 'extra' => ['pad' => str_repeat('x', intdiv(BasePrepend::SLOT_MAX, 2))],
 					'context' => [], 'at' => time() - 1]]));
 		}
+		// their writers' mark
+		file_put_contents($this->dir . DIRECTORY_SEPARATOR . BasePrepend::QUEUE, BasePrepend::QUEUE_WAITING);
 		BasePrepend::queue($this->dir, [Verdict::KIND_OBSERVE, 'shield rule 8 observed GET /late', ['rule' => 8]], [], false);
 		BasePrepend::queueRefused($this->dir, [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET /late', ['rule' => 7]]], $this->server(self::BOT, '/late'), 403,
 			'203.0.113.9');
@@ -3270,6 +3282,32 @@ class Prepend extends Test
 			&& ($afterObserve['n'] ?? 0) === 2 && ($afterObserve['refused'] ?? -1) === 1
 			&& str_contains($switchedOff, 'shell ran') && $none === []
 			&& str_contains($site, 'site ran') && str_contains($site, 'Status: 403') === false && $nothing === [];
+	}
+	
+	/**
+	 * RULE: the stub fetched as a page of its own — a store under the web
+	 * root whose .htaccess the server does not read — does nothing: the
+	 * executed-file watch records nothing and no file of the store is
+	 * written; a plugin's script through the same stub is recorded.
+	 * Through php-cgi. Falsify: run the layer for the stub's own request —
+	 * the watch writes its seen list.
+	 */
+	public function theStubFetchedDirectlyDoesNothing(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$root = $this->site();
+		$store = $root . DIRECTORY_SEPARATOR . 'wp-content' . DIRECTORY_SEPARATOR . 'ovos-codesafe';
+		mkdir($store, 0700, true);
+		$stub = BasePrepend::ensureStub($store);
+		BasePrepend::writeKnown($store, '7.1.2', '1.0.3', ['wp-admin/admin-ajax.php' => 'core']);
+		BasePrepend::writeConsent($store, ['root' => $root, 'content' => $root . '/wp-content', 'plugins' => $root . '/wp-content/plugins', 'entries' => true] + self::ENFORCE);
+		$files = static fn(): array => array_values(array_diff(scandir($store) ?: [], ['.', '..']));
+		$before = $files();
+		$fetched = $this->runCgi($cgi, $stub, $stub, '/wp-content/ovos-codesafe/' . BasePrepend::STUB);
+		$untouched = $files() === $before;
+		$this->runCgi($cgi, $stub, $root . '/wp-content/plugins/some-plugin/file.php', '/wp-content/plugins/some-plugin/file.php');
+		
+		return $untouched && str_contains($fetched, 'Status: 403') === false && is_file($store . DIRECTORY_SEPARATOR . BasePrepend::SEEN);
 	}
 	
 	/**

@@ -93,6 +93,14 @@ class Config
 		'inventory', 'auto_update_vulnerable', 'scan', 'scan_interval'];
 	
 	/**
+	 * The connection: on a network's main site it carries the whole
+	 * network's Shield — the rule pull, and every site's reports queued
+	 * before WordPress — so there only a super admin may change it
+	 * (mayChangeConnection())
+	 */
+	public const CONNECTION_KEYS = ['url', 'api_key'];
+	
+	/**
 	 * The CIDR ranges `cloudflare` stands for in trusted_proxies — Cloudflare's
 	 * published edge list (cloudflare.com/ips), bundled: the plugin never
 	 * fetches it
@@ -295,6 +303,21 @@ class Config
 		}
 		
 		return $this->ownsSharedStore() && is_super_admin();
+	}
+	
+	/**
+	 * Whether this request's user may change the CONNECTION_KEYS: anyone who
+	 * may open the settings page, but on a network's main site a super
+	 * admin alone; another site of a network connects its own errors
+	 */
+	public function mayChangeConnection(): bool
+	{
+		if(function_exists('is_multisite') === false || is_multisite() === false || $this->ownsSharedStore() === false)
+		{
+			return true;
+		}
+		
+		return is_super_admin();
 	}
 	
 	/**

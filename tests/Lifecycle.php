@@ -18,6 +18,7 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 
 use function addcslashes;
+use function array_diff;
 use function array_filter;
 use function array_keys;
 use function array_merge;
@@ -205,6 +206,51 @@ class Lifecycle extends Test
 			&& $none === true && is_dir($this->dir) === false;
 	}
 	
+	/**
+	 * RULE: a stub is named — and the uninstall keeps it, inert — by this
+	 * request's auto_prepend_file, by one a request noted, or by a line
+	 * that sets auto_prepend_file to a stub of the plugin's folder in a
+	 * .user.ini, .htaccess (php_value) or php.ini of the site's folder or
+	 * the one above it, the site moved or not; a commented line, another
+	 * program's prepend file, or nothing at all names none. Falsify: match
+	 * the line anywhere — the commented one counts; ask the configuration
+	 * this request reads alone — the .htaccess line is missed.
+	 */
+	public function aStubIsNamedOnlyByALineThatSetsIt(): bool
+	{
+		$root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-lifecycle-root-' . uniqid();
+		$above = $root . DIRECTORY_SEPARATOR . 'public';
+		mkdir($above, 0700, true);
+		$stub = $this->dir . DIRECTORY_SEPARATOR . Prepend::STUB;
+		$lines = [
+			'user ini' => ['.user.ini', 'auto_prepend_file = "/srv/old-host/wp-content/' . Adapter::DIR . '/' . Prepend::STUB . '"'],
+			'htaccess' => ['.htaccess', "<IfModule mod_php.c>\n  php_value auto_prepend_file /srv/wp/wp-content/" . Adapter::DIR . '/' . Prepend::STUB_OLD . "\n</IfModule>"],
+			'commented' => ['.user.ini', '; auto_prepend_file = "/srv/wp/wp-content/' . Adapter::DIR . '/' . Prepend::STUB . '"'],
+			'commented htaccess' => ['.htaccess', '# php_value auto_prepend_file /srv/wp/wp-content/' . Adapter::DIR . '/' . Prepend::STUB],
+			'another program' => ['.user.ini', 'auto_prepend_file = "/srv/wp/wordfence-waf.php"'],
+		];
+		$seen = [];
+		try
+		{
+			foreach($lines as $case => [$file, $line])
+			{
+				file_put_contents($root . DIRECTORY_SEPARATOR . $file, $line . "\n");
+				$seen[$case] = BaseLifecycle::stubNamed($this->dir, [], '', [$above, $root]);
+				unlink($root . DIRECTORY_SEPARATOR . $file);
+			}
+		}
+		finally
+		{
+			rmdir($above);
+			rmdir($root);
+		}
+		
+		return $seen === ['user ini' => true, 'htaccess' => true, 'commented' => false, 'commented htaccess' => false, 'another program' => false]
+			&& BaseLifecycle::stubNamed($this->dir, [], $stub, []) === true
+			&& BaseLifecycle::stubNamed($this->dir, ['', '/srv/elsewhere/' . Prepend::STUB, $stub], '', []) === true
+			&& BaseLifecycle::stubNamed($this->dir, ['/srv/elsewhere/' . Prepend::STUB], '/srv/wp/wordfence-waf.php', []) === false;
+	}
+	
 	/** every option and named transient through WordPress, the suffixed transients by prefix */
 	public function uninstallForgetsEveryOptionAndTransient(): bool
 	{
@@ -253,18 +299,21 @@ class Lifecycle extends Test
 	
 	/**
 	 * RULE: codesafe's kept switch-on of core's minor releases, and the
-	 * Shield's sessions and step backs, are site options: a single site forgets them with
+	 * Shield's sessions, step backs, pulled version and the store's last
+	 * check over the web, are site options: a single site forgets them with
 	 * its own options, a network's uninstall removes them once, after every
-	 * site's. Falsify: list one with the per-site options only — a network
-	 * keeps it after the plugin is gone.
+	 * site's. The stub a request saw prepended is each site's own. Falsify:
+	 * list one with the per-site options only — a network keeps it after
+	 * the plugin is gone.
 	 */
 	public function theNetworksOwnOptionGoesOnce(): bool
 	{
 		// core's kept switch-on and the automatic updates codesafe switched on: the network's, removed once
-		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS, Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED]
+		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS, Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED, Adapter::EXPOSED]
 			&& in_array(CoreUpdate::OPTION, BaseLifecycle::OPTIONS, true)
 			&& in_array(Inventory::OURS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true)
-			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::PULLED, BaseLifecycle::OPTIONS, true);
+			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::PULLED, BaseLifecycle::OPTIONS, true)
+			&& in_array(Adapter::EXPOSED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::STUB_SEEN, BaseLifecycle::OPTIONS, true);
 	}
 	
 	/**
@@ -272,12 +321,14 @@ class Lifecycle extends Test
 	 * are written out, never read off the Adapter — an opcode cache may keep
 	 * an Adapter from before an update while this file is new — and are the
 	 * Adapter's own: its sessions, its step backs, the version it last
-	 * pulled with, the answer to an offer's button, the vouch not taken. Falsify: leave one out or misspell it —
-	 * the uninstall leaves it behind.
+	 * pulled with, the stub a request saw prepended, the store's last check
+	 * over the web, the answer to an offer's button, the vouch not taken.
+	 * Falsify: leave one out or misspell it — the uninstall leaves it behind.
 	 */
 	public function theShieldsNamesAreTheAdaptersOwn(): bool
 	{
-		return in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::SITE_OPTIONS, true)
+		return in_array(Adapter::STUB_SEEN, BaseLifecycle::OPTIONS, true) && in_array(Adapter::EXPOSED, BaseLifecycle::SITE_OPTIONS, true)
+			&& in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::SITE_OPTIONS, true)
 			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::STEPPED, BaseLifecycle::SITE_OPTIONS, true)
 			&& in_array(Adapter::PULLED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::PULLED, BaseLifecycle::SITE_OPTIONS, true)
 			&& in_array(Adapter::OUTCOME, BaseLifecycle::TRANSIENT_PREFIXES, true) && in_array(Adapter::VOUCH_FAILED, BaseLifecycle::TRANSIENT_PREFIXES, true);
@@ -304,7 +355,9 @@ class Lifecycle extends Test
 			// the field the scan's Continue posts
 			'ovos_codesafe_scan_continue',
 			// the update errors that keep the plugin's folder: a package without the main file, a refused move
-			'ovos_codesafe_package', 'ovos_codesafe_folder'];
+			'ovos_codesafe_package', 'ovos_codesafe_folder',
+			// the start of the cookie that proves a browser opened wp-admin: the browser keeps it, for as long as its login
+			'ovos_codesafe_browser_'];
 		$known = array_merge(BaseLifecycle::OPTIONS, BaseLifecycle::TRANSIENTS, $storesNothing);
 		$src = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src';
 		$files = array_merge(glob($src . DIRECTORY_SEPARATOR . '*.php') ?: [], glob($src . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . '*.php') ?: []);
@@ -522,22 +575,26 @@ class Lifecycle extends Test
 	}
 	
 	/**
-	 * RULE: the end of the deactivating request removes every slot of the
-	 * report queue that holds no record, whatever its age, and every one an
-	 * earlier build left past the fixed set, so a version rolled back to
-	 * finds none of them; a slot that holds a record stays and the queue
-	 * file is marked, so the next version's drain hands it on. Falsify:
-	 * leave the tidy out — the empty slots stay; take every slot — the
-	 * record is lost.
+	 * RULE: the end of the deactivating request hands every record the
+	 * report queue's slots hold to the Sender, which posts it at the end of
+	 * that request — a record whose writer died before its mark too — and
+	 * removes every slot, whatever its age, the ones an earlier build left
+	 * past the fixed set too: a version rolled back to finds none of them,
+	 * and no report waits for a version that never reads it. Falsify: leave
+	 * the drain out — the record's slot stays with its report; leave the
+	 * tidy out — the empty slots stay; drain before the tidy's mark — the
+	 * unmarked record is not handed on.
 	 */
-	public function theEndOfTheDeactivatingRequestRemovesTheEmptySlots(): bool
+	public function theEndOfTheDeactivatingRequestHandsOnAndRemovesTheSlots(): bool
 	{
 		$slot = fn(int $number): string => $this->dir . DIRECTORY_SEPARATOR . sprintf('%s%02d.php', Prepend::QUEUE_PART, $number);
 		file_put_contents($slot(0), Prepend::GUARD);
-		file_put_contents($slot(1), Prepend::GUARD . "\n" . json_encode([['kind' => 'shield_block', 'message' => 'kept', 'extra' => [], 'context' => [],
+		// a record whose writer died before it marked the queue file
+		file_put_contents($slot(1), Prepend::GUARD . "\n" . json_encode([['kind' => 'shield_block', 'message' => 'kept', 'extra' => ['rule' => 7], 'context' => [],
 			'at' => time() - 1]]));
 		file_put_contents($slot(20), Prepend::GUARD);
-		BaseLifecycle::deactivate(false, $this->recorder(), $this->dir);
+		$sender = $this->recorder();
+		BaseLifecycle::deactivate(false, $sender, $this->dir);
 		$atEnd = array_values(array_filter($GLOBALS['wp']['hooked'], static fn(array $hook): bool => $hook[0] === 'shutdown'))[0][1];
 		// no database to ask: the deactivation counts as done
 		$GLOBALS['wpdb'] = null;
@@ -547,8 +604,49 @@ class Lifecycle extends Test
 		{
 			$handed[] = $message;
 		});
+		$refusals = array_values(array_filter($sender->said, static fn(array $said): bool => $said['kind'] === 'shield_block'));
 		
-		return is_file($slot(0)) === false && is_file($slot(20)) === false && $handed === ['kept'];
+		return is_file($slot(0)) === false && is_file($slot(1)) === false && is_file($slot(20)) === false && $handed === []
+			&& count($refusals) === 1 && ($refusals[0]['extra']['rule'] ?? null) === 7;
+	}
+	
+	/**
+	 * RULE: the uninstall removes from the store directory only the files
+	 * the plugin writes, by their names, and the deny .htaccess and
+	 * index.php only while each holds the plugin's own text: another
+	 * program's files in a directory CODESAFE_STORE_DIR names stay, and so
+	 * does the directory. The names are written out in Lifecycle, so a
+	 * Prepend.php an opcode cache keeps from before an update cannot narrow
+	 * them; each of this version's names is among them. Falsify: remove
+	 * every regular file — another program's notes go; take any .htaccess —
+	 * the operator's own rules go.
+	 */
+	public function uninstallRemovesOnlyThePluginsOwnFiles(): bool
+	{
+		$this->fill();
+		$theirs = ['notes.txt' => 'kept', '.htaccess' => "Require ip 10.0.0.0/8\n", 'index.php' => "<?php\n// another program's\n", 'backup.tmp.php' => '<?php'];
+		foreach($theirs as $name => $text)
+		{
+			file_put_contents($this->dir . DIRECTORY_SEPARATOR . $name, $text);
+		}
+		// one of each name pattern the plugin writes
+		$ours = [Prepend::QUEUE_PART . '07.php', 'shield-0123456789abcdef01234567.json.lock', 'shield-0123456789abcdef01234567.json.failed',
+			'shield-0123456789abcdef01234567.json.0123456789abcdef01234567.tmp', Prepend::SEEN . '.0123456789abcdef.tmp.php', 'codesafe-shield.0123456789abcdef.tmp',
+			Prepend::SEEN_LOCK, Prepend::QUEUE_CLAIM, 'entries-seen.json'];
+		foreach($ours as $name)
+		{
+			file_put_contents($this->dir . DIRECTORY_SEPARATOR . $name, '');
+		}
+		$gone = BaseLifecycle::removeStore($this->dir, '');
+		$left = $this->names();
+		sort($left);
+		$expected = array_keys($theirs);
+		sort($expected);
+		$named = [Prepend::CONSENT, Prepend::CONSENT_LOCK, Prepend::QUEUE, Prepend::QUEUE_LOCK, Prepend::QUEUE_CLAIM, Prepend::ENTRIES, Prepend::SEEN,
+			Prepend::SEEN_LOCK, Prepend::RULES, ...Prepend::STUB_NAMES, ...array_keys(Prepend::LEGACY_FILES)];
+		
+		return $gone === false && $left === $expected && array_diff($named, BaseLifecycle::STORE_NAMES) === []
+			&& BaseLifecycle::STORE_DENY === ['.htaccess' => Adapter::STORE_HTACCESS, 'index.php' => Adapter::STORE_INDEX];
 	}
 	
 	/**
@@ -702,8 +800,10 @@ class Lifecycle extends Test
 		Prepend::queue($this->dir, ['shield_block', 'm', ['rule' => 7]], ['ip' => '203.0.113.9', 'ua' => 'zz-bot']);
 		Prepend::writeKnown($this->dir, '6.8', '1.0.3', []);
 		file_put_contents($this->dir . DIRECTORY_SEPARATOR . self::RULES, '{}');
-		file_put_contents($this->dir . DIRECTORY_SEPARATOR . '.htaccess', "Require all denied\n");
-		file_put_contents($this->dir . DIRECTORY_SEPARATOR . 'index.php', "<?php\n");
+		foreach(BaseLifecycle::STORE_DENY as $name => $text)
+		{
+			file_put_contents($this->dir . DIRECTORY_SEPARATOR . $name, $text);
+		}
 	}
 	
 	/** the names in the store directory, dot files included */

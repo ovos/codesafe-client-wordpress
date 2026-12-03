@@ -2039,6 +2039,9 @@ class ShieldRoute extends Test
 			'REMOTE_ADDR' => '203.0.113.9', 'SCRIPT_FILENAME' => $root . '/index.php', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_SEC_FETCH_MODE' => 'navigate',
 			'HTTP_SEC_FETCH_DEST' => 'document'];
 		$cookies = ['wordpress_logged_in_' . md5('x') => 'editor|1999999999|token|hmac'];
+		// beside it the proof that this browser opened wp-admin, which an offer asks
+		$cookies[Prepend::browserCookie(Kernel::sealKey($key))] = Prepend::browserProof((string)Prepend::whoOf($cookies, $work, Kernel::sealKey($key)),
+			Kernel::sealKey($key));
 		$results = [];
 		try
 		{

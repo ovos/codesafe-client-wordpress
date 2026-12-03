@@ -22,27 +22,36 @@ use function array_key_exists;
 use function array_keys;
 use function array_replace;
 use function array_unique;
+use function array_values;
+use function clearstatcache;
 use function count;
 use function dirname;
 use function escapeshellarg;
 use function exec;
 use function file_get_contents;
 use function file_put_contents;
+use function filesize;
 use function in_array;
+use function intdiv;
 use function is_dir;
 use function md5;
 use function mkdir;
 use function preg_grep;
 use function preg_match;
 use function preg_match_all;
+use function preg_replace;
 use function realpath;
+use function realpath_cache_get;
 use function rmdir;
 use function scandir;
 use function str_contains;
+use function str_ends_with;
+use function str_repeat;
 use function str_replace;
 use function str_starts_with;
 use function stream_wrapper_register;
 use function stream_wrapper_unregister;
+use function strlen;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
@@ -495,8 +504,7 @@ class Entries extends Test
 	 * RULE: the seen list holds SEEN_MAX paths: past them only the dropped
 	 * count grows; a list that cannot be written (a disk that takes a few
 	 * bytes) loses that record and keeps the list as it was. Falsify: grow
-	 * past the cap — a flood narrates itself; write the list in place — it
-	 * is cut and every record before is lost.
+	 * past the cap — a flood narrates itself.
 	 */
 	public function a34TheSeenListFullOrUnwritableLosesTheRecord(): bool
 	{
@@ -532,6 +540,188 @@ class Entries extends Test
 		return count($seen['paths']) === Prepend::SEEN_MAX
 			&& $seen['dropped'] === 3
 			&& $before !== $freed && (string)file_get_contents($path) === $freed;
+	}
+	
+	/**
+	 * RULE: a hit on a stranger past SEEN_MAX writes the dropped count's
+	 * SEEN_COUNTER bytes in place and nothing else: with a disk that takes
+	 * no more than those bytes the count still moves, and no file is made,
+	 * renamed or removed. Read off the store's own record. Falsify: write
+	 * the whole list past the cap — the write is cut and the count stays;
+	 * write it by temp and rename — a file made and a rename show among the
+	 * events.
+	 */
+	public function aHitPastTheCapWritesTheCountAlone(): bool
+	{
+		$this->clearQueue();
+		$consent = $this->consent();
+		for($i = 0; $i <= Prepend::SEEN_MAX; $i++)
+		{
+			$this->stranger('wp-content/uploads/capped/' . $i . '.php');
+			Prepend::entry($this->dir, $this->server('wp-content/uploads/capped/' . $i . '.php'), $consent);
+		}
+		$before = Prepend::seen($this->dir);
+		$size = filesize($this->dir . DIRECTORY_SEPARATOR . Prepend::SEEN);
+		@stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		[StoreProbe::$short, StoreProbe::$events] = [Prepend::SEEN_COUNTER, []];
+		try
+		{
+			$this->stranger('wp-content/uploads/capped/past.php');
+			Prepend::entry(StoreProbe::SCHEME . '://' . $this->dir, $this->server('wp-content/uploads/capped/past.php'), $consent);
+			$events = StoreProbe::$events;
+		}
+		finally
+		{
+			[StoreProbe::$short, StoreProbe::$events] = [-1, null];
+			stream_wrapper_unregister(StoreProbe::SCHEME);
+		}
+		$after = Prepend::seen($this->dir);
+		
+		return $before['dropped'] === 1 && $after['dropped'] === 2 && array_keys($after['paths']) === array_keys($before['paths'])
+			&& filesize($this->dir . DIRECTORY_SEPARATOR . Prepend::SEEN) === $size
+			&& array_filter($events, static fn(string $event): bool => preg_match('~^(?:made|rename|remove) ~', $event) === 1) === [];
+	}
+	
+	/**
+	 * RULE: a hit on a stranger looks once at the seen list and once at its
+	 * lock, each by one lstat() of the name before it is opened, and never
+	 * at the open files: the lstat() tells a link, anything but a regular
+	 * file and the size to read. Read off the store's own record. Falsify:
+	 * read the list to its end — PHP asks its size; look at the open lock —
+	 * an fstat() more.
+	 */
+	public function aHitLooksAtTheSeenListAndItsLockOnceEach(): bool
+	{
+		$this->clearQueue();
+		$consent = $this->consent();
+		$this->stranger('wp-content/uploads/looks/one.php');
+		Prepend::entry($this->dir, $this->server('wp-content/uploads/looks/one.php'), $consent);
+		$this->stranger('wp-content/uploads/looks/two.php');
+		@stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		$stem = (string)preg_replace('~\.php$~', '', Prepend::SEEN);
+		[StoreProbe::$stats, StoreProbe::$fstats, StoreProbe::$events] = [$stem, $stem, []];
+		try
+		{
+			Prepend::entry(StoreProbe::SCHEME . '://' . $this->dir, $this->server('wp-content/uploads/looks/two.php'), $consent);
+			$events = StoreProbe::$events;
+		}
+		finally
+		{
+			[StoreProbe::$stats, StoreProbe::$fstats, StoreProbe::$events] = ['', '', null];
+			stream_wrapper_unregister(StoreProbe::SCHEME);
+		}
+		$looks = array_values(array_filter($events, static fn(string $event): bool => preg_match('~^f?stat ~', $event) === 1));
+		
+		return $looks === ['stat ' . Prepend::SEEN_LOCK, 'stat ' . Prepend::SEEN] && count(Prepend::seen($this->dir)['paths']) === 2;
+	}
+	
+	/**
+	 * RULE: a seen list past STORE_READ_MAX, or a link at its name, is no
+	 * list of this plugin's: a hit never opens it, records nothing into it
+	 * and it keeps every byte. Read off the store's own record. Falsify:
+	 * take the size lstat() gave without its bound — the file is opened and
+	 * read whole on a visitor's request.
+	 */
+	public function aSeenListThatIsNoListIsLeftAsItIs(): bool
+	{
+		$this->clearQueue();
+		$consent = $this->consent();
+		$path = $this->dir . DIRECTORY_SEPARATOR . Prepend::SEEN;
+		$big = Prepend::GUARD . '{"paths":{' . str_repeat('"x":', intdiv(Prepend::STORE_READ_MAX, 4) + 1);
+		$small = Prepend::GUARD . '{"paths":{},"dropped":0}';
+		file_put_contents($path, $big);
+		$this->stranger('wp-content/uploads/past/one.php');
+		$this->stranger('wp-content/uploads/past/two.php');
+		@stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		StoreProbe::$modes = [];
+		try
+		{
+			Prepend::entry(StoreProbe::SCHEME . '://' . $this->dir, $this->server('wp-content/uploads/past/one.php'), $consent);
+			$opened = array_filter(StoreProbe::$modes, static fn(string $mode): bool => str_ends_with($mode, ' ' . Prepend::SEEN));
+			clearstatcache();
+			$kept = (string)file_get_contents($path) === $big;
+			file_put_contents($path, $small);
+			StoreProbe::$links = Prepend::SEEN;
+			Prepend::entry(StoreProbe::SCHEME . '://' . $this->dir, $this->server('wp-content/uploads/past/two.php'), $consent);
+		}
+		finally
+		{
+			[StoreProbe::$links, StoreProbe::$modes] = ['', []];
+			stream_wrapper_unregister(StoreProbe::SCHEME);
+		}
+		
+		return $opened === [] && $kept && strlen($big) > Prepend::STORE_READ_MAX && (string)file_get_contents($path) === $small;
+	}
+	
+	/**
+	 * RULE: a seen list a full disk cuts while it is written in place gets
+	 * its old bytes back: the list stays as it was, reads whole, and the
+	 * record is lost alone. The disk takes the file's own bytes and 10
+	 * past its end. Falsify: leave what went in — the list is cut and every
+	 * record before is lost.
+	 */
+	public function aSeenListCutByAFullDiskKeepsItsOldBytes(): bool
+	{
+		$this->clearQueue();
+		$consent = $this->consent();
+		foreach(['one', 'two', 'three'] as $name)
+		{
+			$this->stranger('wp-content/uploads/disk/' . $name . '.php');
+			Prepend::entry($this->dir, $this->server('wp-content/uploads/disk/' . $name . '.php'), $consent);
+		}
+		$path = $this->dir . DIRECTORY_SEPARATOR . Prepend::SEEN;
+		$before = (string)file_get_contents($path);
+		$this->stranger('wp-content/uploads/disk/four.php');
+		@stream_wrapper_register(StoreProbe::SCHEME, StoreProbe::class);
+		StoreProbe::$room = 10;
+		try
+		{
+			Prepend::entry(StoreProbe::SCHEME . '://' . $this->dir, $this->server('wp-content/uploads/disk/four.php'), $consent);
+		}
+		finally
+		{
+			StoreProbe::$room = -1;
+			stream_wrapper_unregister(StoreProbe::SCHEME);
+		}
+		
+		return (string)file_get_contents($path) === $before && count(Prepend::seen($this->dir)['paths']) === 3;
+	}
+	
+	/**
+	 * RULE: a hit on a stranger keeps PHP's realpath cache: the seen list is
+	 * written in place, never by rename or unlink, which empty the cache of
+	 * the process that runs them. A path resolved before the hit is still
+	 * cached after it, and after the plugin's forget(). Falsify: write the
+	 * list by temp and rename — the cache is empty after the hit.
+	 */
+	public function aHitOnAStrangerKeepsTheRealpathCache(): bool
+	{
+		$this->clearQueue();
+		$consent = $this->consent();
+		$this->stranger('wp-content/uploads/cache/shell.php');
+		// the list there already, as on a site that recorded before
+		Prepend::entry($this->dir, $this->server('wp-content/uploads/cache/other.php'), $consent);
+		$warm = (string)realpath(__FILE__);
+		$cached = static fn(): bool => array_key_exists($warm, realpath_cache_get());
+		$before = $cached();
+		$recorded = Prepend::entry($this->dir, $this->server('wp-content/uploads/cache/shell.php'), $consent) !== null;
+		$afterHit = $cached();
+		Prepend::forget($this->dir, ['wp-content/uploads/cache/shell.php']);
+		
+		return $before && $recorded && $afterHit && $cached();
+	}
+	
+	/** a file nobody shipped at $relative under the site's root */
+	protected function stranger(
+		string $relative,
+	): void
+	{
+		$path = $this->root . '/' . $relative;
+		if(is_dir(dirname($path)) === false)
+		{
+			mkdir(dirname($path), 0700, true);
+		}
+		file_put_contents($path, '<?php');
 	}
 	
 	/**

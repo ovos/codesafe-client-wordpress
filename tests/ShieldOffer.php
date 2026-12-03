@@ -22,6 +22,7 @@ use function array_filter;
 use function array_intersect;
 use function array_keys;
 use function array_map;
+use function array_replace;
 use function array_slice;
 use function array_unique;
 use function basename;
@@ -57,6 +58,7 @@ use function str_ends_with;
 use function str_pad;
 use function str_repeat;
 use function str_replace;
+use function str_starts_with;
 use function stream_get_contents;
 use function substr;
 use function substr_count;
@@ -195,7 +197,7 @@ class ShieldOffer extends Test
 		$notice = (string)($results[1] ?? '');
 		$elsewhere = 'Not offered to stop: o&#039;brien may not switch plugins off on this site. The block can be stopped in codesafe, or here by an administrator who sends the same request from their own browser.';
 		$rows = str_contains($notice, '<p>Request, as the browser sent it: “<bdi>GET /a/</bdi>”</p>') && str_contains($notice, '“<bdi>GET /b/</bdi>”')
-			&& preg_match('~<p>From your browser · [^<]*rule 83</p>.*?GET /a/.*?<p>Refused for <bdi>admin</bdi> \(<bdi>Ada Admin</bdi>, Administrator\) · .*?GET /c/'
+			&& preg_match('~<p>From your browser · [^<]*rule 83</p>.*?GET /a/.*?<p>From your account, in another browser · .*?GET /c/'
 				. '.*?<p>Refused for <bdi>o&#039;brien</bdi> \(<bdi>Pat O&#039;Brien</bdi>, Editor\) · .*?GET /b/~s', $notice) === 1
 			&& substr_count($notice, 'From your browser') === 1 && str_contains($notice, '<code>') === false
 			&& str_contains($notice, 'rule 81 · CVE-2026-0001 · &lt;b&gt;F-1&lt;/b&gt;') && str_contains($notice, '<b>') === false
@@ -215,7 +217,7 @@ class ShieldOffer extends Test
 			&& str_contains($own, 'From your browser') === false;
 		$settings = (string)($results[8] ?? '');
 		$editorsSection = (string)($results[9] ?? '');
-		$who = 'A refusal can be stopped here only where the user it was refused for could switch this plugin off. Any other user&#039;s is stopped in codesafe, or by an administrator who sends the same request from their own browser.';
+		$who = 'A refusal can be stopped here only by the user it was refused for, from any of their browsers, where they could switch this plugin off. Any other user&#039;s is stopped in codesafe, or by an administrator who sends the same request from their own browser.';
 		
 		return ($results[0] ?? null) === [true, [[83, true, ''], [85, false, ''], [81, false, '']]] && $rows && $keys && $nonces
 			&& ($results[2] ?? null) === [false, [[81, true, '']]] && $read
@@ -913,7 +915,8 @@ class ShieldOffer extends Test
 			['rule' => 81, 'cookie' => self::STRANGER, 'age' => 180], ['rule' => 81, 'cookie' => self::EDITOR, 'age' => 150],
 			['rule' => 85, 'cookie' => self::ADMIN_OTHER, 'age' => 120]]);
 		$rows = static fn(mixed $view): array => array_slice(explode('<div class="ovos-codesafe-shield-offer">', (string)$view), 1);
-		$administrator = '<p>Refused for <bdi>admin</bdi> (<bdi>Ada Admin</bdi>, Administrator) · ';
+		// the administrator's other browser, read by the administrator
+		$administrator = '<p>From your account, in another browser · ';
 		$editor = '<p>Refused for <bdi>o&#039;brien</bdi> (<bdi>Pat O&#039;Brien</bdi>, Editor) · ';
 		// why, then Dismiss alone
 		$held = static fn(string $row, string $why): bool => str_contains($row, '<p>' . $why . '</p><div><form') && substr_count($row, '<form') === 1
@@ -942,6 +945,104 @@ class ShieldOffer extends Test
 	}
 	
 	/**
+	 * RULE: an administrator stops their own refusals alone, from any of
+	 * their browsers: another administrator's refusal is shown with whose it
+	 * is and why it is not offered to stop, and Dismiss alone, and its step
+	 * back pressed all the same changes nothing. A row says "From your
+	 * browser" for this browser session's refusal and "From your account,
+	 * in another browser" for another of the user's own sessions. Falsify:
+	 * offer every administrator's refusal to every administrator — the other
+	 * administrator's row carries a Stop button and its press steps the
+	 * rule back.
+	 */
+	public function anotherAdministratorsRefusalOffersDismissAlone(): bool
+	{
+		$root = 'root|1999999999|eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee|hmac';
+		$users = self::USERS + ['root' => [2, 'root@site.example', self::ADMIN_CAPS, 'Rob Root', ['administrator']]];
+		$seeds = [['rule' => 81, 'cookie' => $root, 'age' => 60], ['rule' => 83, 'cookie' => self::ADMIN_OTHER, 'age' => 30]];
+		$results = $this->stage([
+			['op' => 'notice', 'pagenow' => 'index.php'] + $this->admin(),
+			$this->press(true, $this->admin(), self::key($root)),
+			['op' => 'state'],
+		], $seeds, users: $users, owners: self::OWNERS + [$root => 2]);
+		$notice = (string)($results[0] ?? '');
+		$rows = explode('<div class="ovos-codesafe-shield-offer">', $notice);
+		$other = (string)($rows[1] ?? '');
+		$own = (string)($rows[2] ?? '');
+		
+		return count($rows) === 3 && str_contains($other, '<p>Refused for <bdi>root</bdi> (<bdi>Rob Root</bdi>, Administrator) · ')
+			&& str_contains($other, '<p>Not offered to stop here: it was refused for another user, root. They can stop it from their own browser, or it can be stopped in codesafe.</p>')
+			&& substr_count($other, '<form') === 1 && str_contains($other, 'Stop blocking') === false
+			&& str_contains($own, '<p>From your account, in another browser · ') && str_contains($own, '>Stop blocking this here</button>')
+			&& ($results[1] ?? null) === 'held' && ($results[2] ?? null) === ['stepped' => [], 'offers' => [81, 83]];
+	}
+	
+	/**
+	 * RULE: a refusal keeps an offer only for a browser that opened wp-admin
+	 * as the session's user: an admin screen, where WordPress signs a user
+	 * in by the auth cookie alone, sets the proof beside the login cookie
+	 * (a keyed hash of the session's token), and the early layers and the
+	 * adapter keep an offer only where the request carries it. A login
+	 * cookie copied into a fresh browser, which wp-admin does not sign in,
+	 * carries none: its refusal plants nothing, though the session is
+	 * vouched for. A front page sets no proof, nor a second admin screen of
+	 * a browser that holds it. Through php-cgi, whose headers the stage
+	 * reads. Falsify: keep an offer for the login cookie alone — the copied
+	 * cookie plants one; set the proof on any page WordPress proved the
+	 * session on — the front page that copied cookie opens sets it.
+	 */
+	public function aCopiedLoginCookieKeepsNoOffer(): bool
+	{
+		$refused = ['op' => 'prepend', 'wordpress' => true, 'server' => ['REQUEST_URI' => '/?action=fx_offer', 'HTTP_SEC_FETCH_SITE' => 'same-origin',
+			'HTTP_SEC_FETCH_MODE' => 'navigate', 'HTTP_SEC_FETCH_DEST' => 'document'], 'get' => ['action' => 'fx_offer']];
+		$copied = $this->stage([
+			// a fresh browser: the login cookie alone
+			['op' => 'load', 'bare' => true] + $this->admin(),
+			['op' => 'cookies_set'],
+			$refused + ['bare' => true] + $this->admin(),
+			['op' => 'state'],
+			['op' => 'vouched', 'bare' => true] + $this->admin(),
+			// the adapter judging at plugins_loaded, as where no early layer runs
+			$this->refusal(['bare' => true] + $this->admin()),
+			['op' => 'state'],
+		]);
+		$opened = $this->stage([
+			['op' => 'load', 'define' => ['WP_BLOG_ADMIN'], 'bare' => true, 'server' => ['REQUEST_URI' => '/wp-admin/']] + $this->admin(),
+			['op' => 'cookies_set'],
+			['op' => 'prove', 'server' => ['REQUEST_URI' => '/wp-admin/']] + $this->admin(),
+			$refused + $this->admin(),
+			['op' => 'state'],
+		]);
+		
+		$named = (string)($opened[1][0] ?? '');
+		
+		return $copied === [null, [], [81, true], ['stepped' => [], 'offers' => []], [1, true], ['died', '403'], ['stepped' => [], 'offers' => []]]
+			&& count($opened[1] ?? []) === 1 && str_starts_with($named, Prepend::BROWSER_COOKIE)
+			&& array_replace($opened, [1 => $named]) === [null, $named, null, [81, true], ['stepped' => [], 'offers' => [81]]];
+	}
+	
+	/**
+	 * RULE: a sign-in page asked again (wp-login.php?reauth=1) clears the
+	 * cookies of a session WordPress still holds: its vouch and its offers
+	 * stay. A real sign-out, which destroys the session before it clears the
+	 * cookies, and a cookie WordPress refuses, drop them. Falsify: withdraw
+	 * at every clear_auth_cookie — the reauth page erases the session's
+	 * offers.
+	 */
+	public function aReauthPageKeepsTheSessionsOffers(): bool
+	{
+		$seeds = [['rule' => 81, 'cookie' => self::EDITOR, 'age' => 120], ['rule' => 83, 'cookie' => self::OTHER, 'age' => 60]];
+		$results = $this->stage([
+			['op' => 'signout'] + $this->session(),
+			['op' => 'state'],
+			['op' => 'signout'] + $this->session(proven: false),
+			['op' => 'state'],
+		], $seeds);
+		
+		return $results === [null, ['stepped' => [], 'offers' => [81, 83]], null, ['stepped' => [], 'offers' => [83]]];
+	}
+	
+	/**
 	 * RULE: a session that signs out, every session of a user deleted, and
 	 * every session of a user whose new role may no longer edit posts are no
 	 * longer vouched for: the record drops them with every offer they kept,
@@ -958,7 +1059,8 @@ class ShieldOffer extends Test
 			['rule' => 83, 'cookie' => self::ADMIN, 'age' => 30]];
 		$signedOut = $this->stage([
 			['op' => 'sessions'],
-			['op' => 'signout'] + $this->session(),
+			// wp_logout() destroys the session before it clears the cookies: the cookie names none WordPress holds
+			['op' => 'signout'] + $this->session(proven: false),
 			['op' => 'sessions'],
 			['op' => 'state'],
 			['op' => 'vouched'] + $this->session(),

@@ -43,6 +43,8 @@ declare(strict_types=1);
  * - `state`: the rules stepped back in the record, and its offers' rules;
  *   `kept`: the step backs the plugin keeps beside the record;
  * - `who`: the adapter's token for the request's browser session;
+ * - `prove`: what Adapter::proveBrowser() sets for the request's session;
+ *   `cookies_set`: the names of the cookies this process set so far;
  * - `signout`: the request's session signs out (clear_auth_cookie);
  * - `hold`: the record's lock held, as by another process; `release`: let
  *   go;
@@ -752,6 +754,12 @@ namespace Tests\Files
 				$_POST[$step['nonce_field'] ?? Adapter::NONCE] = $step['nonce'];
 			}
 		}
+		// a browser that opened wp-admin holds its proof beside the login cookie (Adapter::proveBrowser()); `bare` sends the
+		// login cookie alone, as a browser it was copied into
+		if(($step['bare'] ?? false) === false && is_string($_COOKIE[LOGGED_IN_COOKIE] ?? null))
+		{
+			$_COOKIE[Prepend::browserCookie($seal)] ??= Prepend::browserProof((string)Prepend::whoOf($_COOKIE, $_SERVER, $seal, [LOGGED_IN_COOKIE]), $seal);
+		}
 		// a settings form's nonce, made for its action under the field the step names
 		if(isset($step['form_nonce']))
 		{
@@ -894,6 +902,9 @@ namespace Tests\Files
 				})(),
 				'kept' => get_site_option(Adapter::STEPPED, []),
 				'who' => $adapter->who($_SERVER, $_COOKIE),
+				'prove' => $adapter->proveBrowser((string)$adapter->who($_SERVER, $_COOKIE), $_COOKIE),
+				'cookies_set' => array_values(array_filter(array_map(static fn(string $header): string => preg_match('~^Set-Cookie: ([^=]+)=~i', $header, $match) === 1
+					? $match[1] : '', headers_list()))),
 				'signout' => $adapter->signedOut(),
 				// the record's lock taken as another process takes it, held to the stage's end
 				'hold' => (static function() use ($dir): bool

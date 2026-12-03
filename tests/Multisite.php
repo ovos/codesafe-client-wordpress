@@ -112,6 +112,52 @@ class Multisite extends Test
 	}
 	
 	/**
+	 * RULE: on a network the main site's codesafe address and key carry
+	 * every site's Shield, so an administrator there who is no super admin
+	 * cannot change them: the form keeps both and CONNECT is not offered. A
+	 * super admin may, and a subsite's administrator still connects that
+	 * site. On a network a changed address takes the key typed with it,
+	 * never the stored one; a single site keeps its stored key as before.
+	 * Falsify: lock the network's switches alone — the main site's
+	 * administrator aims the rule pull and every site's reports at another
+	 * host; keep the stored key for a changed address on a network — the key
+	 * is carried to that host.
+	 */
+	public function onlyASuperAdminChangesTheMainSitesConnection(): bool
+	{
+		$stored = ['url' => 'https://codesafe.example', 'api_key' => 'stored-key', 'scan_interval' => 7];
+		$saved = function(bool $main, array $supers, bool $multisite, array $input) use ($stored): array
+		{
+			$GLOBALS['wp']['options']['ovos_codesafe'] = $stored;
+			$GLOBALS['wp']['current_caps'] = ['manage_options'];
+			$this->network(main: $main);
+			[$GLOBALS['wp']['multisite'], $GLOBALS['wp']['super_admins']] = [$multisite, $supers];
+			$clean = $this->settings()->sanitize($input + ['scan_interval' => '7']);
+			
+			return [$clean['url'], $clean['api_key']];
+		};
+		$offered = function(bool $main, array $supers): bool
+		{
+			$this->network(main: $main);
+			$GLOBALS['wp']['super_admins'] = $supers;
+			$config = new Config();
+			
+			return (new Connect($config, new Sender($config), $this->settings()))->available();
+		};
+		$moved = ['url' => 'https://other.example', 'api_key' => ''];
+		$typed = ['url' => 'https://other.example', 'api_key' => 'typed'];
+		
+		return $saved(true, [], true, $moved) === ['https://codesafe.example', 'stored-key']
+			&& $saved(true, [], true, $typed) === ['https://codesafe.example', 'stored-key']
+			&& $saved(true, [7], true, $moved) === ['https://other.example', '']
+			&& $saved(true, [7], true, $typed) === ['https://other.example', 'typed']
+			&& $saved(true, [7], true, ['url' => 'https://codesafe.example', 'api_key' => '']) === ['https://codesafe.example', 'stored-key']
+			&& $saved(false, [], true, $moved) === ['https://other.example', '']
+			&& $saved(false, [], false, $moved) === ['https://other.example', 'stored-key']
+			&& $offered(true, []) === false && $offered(true, [7]) === true && $offered(false, []) === true;
+	}
+	
+	/**
 	 * RULE: on a network a site's administrator cannot point codesafe's
 	 * address at a private or reserved host, or a port core refuses: the
 	 * form keeps the stored address and says why, Connect ends at

@@ -2075,7 +2075,10 @@ class Scan
 	 */
 	protected static function storeDataNames(): array
 	{
-		return [Prepend::CONSENT, Prepend::QUEUE, Prepend::QUEUE_CLAIM, Prepend::ENTRIES, Prepend::SEEN];
+		// a Prepend.php older than this file, met while an update copies the files, keeps no count of reports given up
+		$givenUp = defined(Prepend::class . '::GIVEN_UP') ? [(string)constant(Prepend::class . '::GIVEN_UP')] : [];
+		
+		return [Prepend::CONSENT, Prepend::QUEUE, Prepend::QUEUE_CLAIM, Prepend::ENTRIES, Prepend::SEEN, ...$givenUp];
 	}
 	
 	/** whether $name is one of the store's data files: a name storeDataNames() lists, or a slot of the report queue */

@@ -219,6 +219,8 @@ class SecurityBudget extends Test
 		$failures = $this->of($sender, 'auth_failure');
 		$summary = array_values(array_filter($failures,
 			static fn(array $payload): bool => ($payload['extra']['summary'] ?? false) === true));
+		// the windows are written once, at the flush
+		$sender->flush();
 		$window = $GLOBALS['wp']['transients']['ovos_codesafe_security_rate']['auth_failure'] ?? [];
 		
 		return count($failures) === 2
@@ -229,6 +231,38 @@ class SecurityBudget extends Test
 			&& ($window['count'] ?? null) === 1
 			&& $this->of($sender, 'csrf_reject') === []
 			&& $this->of($sender, 'permission_denied') === [];
+	}
+	
+	/**
+	 * RULE: a request reads the budgets' transient once, at its first
+	 * security event, counts every event in memory, and writes it once, at
+	 * the flush: 200 refusals a drain hands on cost one read and one write,
+	 * and the next request reads the counts this one wrote. A flush with
+	 * nothing counted writes nothing. Falsify: read and write the transient
+	 * at each event — 200 reads and writes; write nothing at the flush —
+	 * the next request starts its windows afresh.
+	 */
+	public function aRequestReadsTheBudgetsOnceAndWritesThemOnce(): bool
+	{
+		$key = 'ovos_codesafe_security_rate';
+		$sender = $this->sender();
+		for($event = 0; $event < 200; $event++)
+		{
+			$sender->reportRefusal('shield_block', 'shield rule 7 refused GET /x', ['rule' => 7]);
+		}
+		$before = [$GLOBALS['wp']['transient_reads'][$key] ?? 0, $GLOBALS['wp']['transient_writes'][$key] ?? 0];
+		$sender->flush();
+		$after = [$GLOBALS['wp']['transient_reads'][$key] ?? 0, $GLOBALS['wp']['transient_writes'][$key] ?? 0];
+		$stored = $GLOBALS['wp']['transients'][$key]['shield_block'] ?? [];
+		// the next request, and a flush with nothing counted
+		$next = $this->sender();
+		$next->flush();
+		$idle = $GLOBALS['wp']['transient_writes'][$key] ?? 0;
+		$next->reportRefusal('shield_block', 'shield rule 7 refused GET /y', ['rule' => 7]);
+		$next->flush();
+		
+		return $before === [1, 0] && $after === [1, 1] && ($stored['count'] ?? 0) + ($stored['over'] ?? 0) === 200 && $idle === 1
+			&& (($GLOBALS['wp']['transients'][$key]['shield_block']['count'] ?? 0) + ($GLOBALS['wp']['transients'][$key]['shield_block']['over'] ?? 0)) === 201;
 	}
 	
 	/** the count 1.0.2 kept in the same transient is read as no window at all */

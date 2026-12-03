@@ -126,7 +126,8 @@ class KeyHeader extends Test
 		ksort($sites);
 		
 		// Checksums asks wordpress.org, and the Updater GitHub, whose release assets are served through a redirect
-		return $follows === 0 && $sites === ['Adapter.php:1' => true, 'Checksums.php:1' => false, 'Connect.php:1' => true, 'Inventory.php:1' => true,
+		// Adapter's second asks the site's own address for the Shield's store: no key, and no redirect followed either
+		return $follows === 0 && $sites === ['Adapter.php:1' => true, 'Adapter.php:2' => true, 'Checksums.php:1' => false, 'Connect.php:1' => true, 'Inventory.php:1' => true,
 			'ScanRunner.php:1' => true, 'Sender.php:1' => true, 'Sender.php:2' => true, 'Sender.php:3' => true, 'Sender.php:4' => true, 'Sender.php:5' => true,
 			'Updater.php:1' => false, 'Updater.php:2' => false];
 	}
