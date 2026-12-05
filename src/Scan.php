@@ -5344,8 +5344,7 @@ class Scan
 	 * installed plugin's directory, or a known root file whose plugin is
 	 * installed (Wordfence's prepend), or this plugin's own prepend stub in
 	 * its store directory (wp-content/ovos-codesafe/, or ovos-console/ under its
-	 * first name) while the plugin is installed, under its own directory name
-	 * or the one it runs from. Anything else is nobody's.
+	 * first name) while the plugin is installed. Anything else is nobody's.
 	 */
 	protected function ownerOfPath(
 		string $target,
@@ -5356,16 +5355,10 @@ class Scan
 		
 		// wp-content/ovos-console/ is the same directory under the plugin's first
 		// name: its stub may still be what PHP prepends, and runs this plugin
-		if(str_starts_with($target, $this->roots['content'] . '/ovos-codesafe/') || str_starts_with($target, $this->roots['content'] . '/ovos-console/'))
+		if((str_starts_with($target, $this->roots['content'] . '/ovos-codesafe/') || str_starts_with($target, $this->roots['content'] . '/ovos-console/'))
+			&& (is_dir($this->roots['plugins'] . '/ovos-codesafe') || is_dir($this->roots['mu'] . '/ovos-codesafe')))
 		{
-			// the plugin by its own name, or by the directory it runs from, which a site may name otherwise
-			foreach(array_unique(['ovos-codesafe', basename(dirname(__DIR__))]) as $directory)
-			{
-				if(is_dir($this->roots['plugins'] . '/' . $directory) || is_dir($this->roots['mu'] . '/' . $directory))
-				{
-					return 'plugin:' . $directory;
-				}
-			}
+			return 'plugin:ovos-codesafe';
 		}
 		
 		if(isset(self::ROOT_OWNERS[$name]))

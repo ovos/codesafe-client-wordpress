@@ -1693,27 +1693,59 @@ class Scan extends Test
 	}
 	
 	/**
-	 * RULE: the plugin's prepend stub is its own under the directory the
-	 * plugin runs from, whatever a site named it: a site-wide prepend naming
-	 * the stub is directive_owned INFO, owned by that directory, and with no
-	 * plugin directory of either name it is directive_prepend URGENT.
-	 * Falsify: know the plugin by `ovos-codesafe` alone (the renamed
-	 * install's stub turns URGENT).
+	 * RULE: a prepend into the plugin's store is owned only where the plugin
+	 * stands under its own name, ovos-codesafe. On a site that runs it from a
+	 * directory of another name the directive is directive_prepend URGENT,
+	 * whichever file of the store it names. The stub itself is judged by its
+	 * text all the same: the stub
+	 * 1.0.2 and 1.0.3 wrote and this version's have no finding, and the
+	 * earlier text with one byte more is store_modified URGENT. Falsify: know
+	 * the plugin by the directory it runs from too (the directive that
+	 * prepends a shell in the store turns directive_owned INFO, the shell
+	 * itself only content_php HIGH).
 	 */
-	public function thePluginsStubIsItsOwnUnderAnyDirectoryName(): bool
+	public function aPrependIntoTheStoreIsOwnedOnlyUnderThePluginsOwnName(): bool
 	{
-		$own = $this->roots['content'] . '/ovos-codesafe';
-		$store = ['store' => $own, 'stub' => $own, 'legacy' => $this->roots['content'] . '/ovos-console'];
-		$this->write($this->root . '/.user.ini', "auto_prepend_file = \"" . $own . '/' . Prepend::STUB . "\"\n");
-		$nobody = $this->walk($store, ['root']);
+		$content = $this->roots['content'];
+		$own = $content . '/ovos-codesafe';
+		$store = ['store' => $own, 'stub' => $own, 'legacy' => $content . '/ovos-console'];
 		// the checkout the tests run from stands for the directory a site installed the plugin under
-		$running = basename(dirname(__DIR__));
-		mkdir($this->roots['plugins'] . '/' . $running, 0700, true);
-		$renamed = $this->walk($store, ['root']);
+		mkdir($this->roots['plugins'] . '/' . basename(dirname(__DIR__)), 0700, true);
+		$earlier = new ReflectionMethod(PluginScan::class, 'stubTextV1');
+		$text = (string)$earlier->invoke(null, Prepend::source(), '__DIR__');
+		$stubs = [
+			'earlier' => $text,
+			'current' => Prepend::stubText(Prepend::source(), '__DIR__'),
+			'longer' => $text . ' ',
+		];
+		$this->write($this->root . '/.user.ini', "auto_prepend_file = \"" . $own . '/' . Prepend::STUB . "\"\n");
+		$renamed = [];
 		
-		return $this->verdicts($nobody, '.user.ini') === ['directive_prepend urgent']
-			&& $this->verdicts($renamed, '.user.ini') === ['directive_owned info']
-			&& $this->detail($renamed, '.user.ini') === 'auto_prepend_file owned by plugin:' . $running;
+		foreach($stubs as $label => $stub)
+		{
+			$this->write($own . '/' . Prepend::STUB, $stub);
+			$renamed[$label] = $this->found($this->walk($store, ['root', 'content']));
+		}
+		
+		// the directive names a shell beside the stub
+		$this->write($own . '/' . Prepend::STUB, $stubs['current']);
+		$this->write($own . '/other.php', "<?php system(\$_GET['c']);\n");
+		$this->write($this->root . '/.user.ini', "auto_prepend_file = \"" . $own . "/other.php\"\n");
+		$shell = $this->found($this->walk($store, ['root', 'content']));
+		
+		// the plugin under its own name beside it
+		$this->write($this->root . '/.user.ini', "auto_prepend_file = \"" . $own . '/' . Prepend::STUB . "\"\n");
+		unlink($own . '/other.php');
+		mkdir($this->roots['plugins'] . '/ovos-codesafe', 0700, true);
+		$named = $this->found($this->walk($store, ['root', 'content']));
+		
+		$nobodys = 'root .user.ini directive_prepend urgent';
+		
+		return $renamed['earlier'] === [$nobodys]
+			&& $renamed['current'] === [$nobodys]
+			&& $renamed['longer'] === [$nobodys, 'content ovos-codesafe/' . Prepend::STUB . ' store_modified urgent']
+			&& $shell === [$nobodys, 'content ovos-codesafe/other.php content_php high']
+			&& $named === ['root .user.ini directive_owned info'];
 	}
 	
 	/**
