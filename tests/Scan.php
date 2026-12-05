@@ -57,6 +57,7 @@ use function realpath;
 use function rmdir;
 use function scandir;
 use function serialize;
+use function sort;
 use function str_contains;
 use function str_ends_with;
 use function str_pad;
@@ -255,7 +256,8 @@ class Scan extends Test
 	
 	/**
 	 * A scanner over the temp tree whose core lists are $lists by locale, each
-	 * one a fetch of the chunk's budget the first time it is asked for, and
+	 * one a fetch of the chunk's budget the first time it is asked for (every
+	 * time where the cache does not hold: $holds false), and
 	 * whose file system tells owners apart: a file's uid is $uids' by its
 	 * name, 1000 for any other
 	 *
@@ -265,15 +267,17 @@ class Scan extends Test
 	protected function coreScanner(
 		array $lists,
 		array $uids = [],
+		bool $holds = true,
 	): PluginScan
 	{
-		$sums = new class($lists) extends Checksums
+		$sums = new class($lists, $holds) extends Checksums
 		{
 			/** @var list<string> the locales whose list was fetched, in order */
 			public array $asked = [];
 			
 			public function __construct(
 				protected array $lists,
+				protected bool $holds,
 			)
 			{
 				parent::__construct();
@@ -298,7 +302,7 @@ class Scan extends Test
 				string $locale,
 			): bool
 			{
-				return in_array($locale, $this->asked, true);
+				return $this->holds && in_array($locale, $this->asked, true);
 			}
 		};
 		
@@ -781,20 +785,17 @@ class Scan extends Test
 	}
 	
 	/**
-	 * RULE: on a de_DE site a core file the locale's list names with another
-	 * md5 is held against the en_US list before it is core_modified — a site
-	 * updated from the English package holds its files — and is verified when
-	 * equal there; a file equal in neither stays core_modified URGENT. The
-	 * en_US list costs a fetch of the chunk's own budget: a background chunk
-	 * that spent its one on the locale's list yields at that file, uncounted,
-	 * and the next fetches it and judges the file once. A pass whose files all
-	 * match the locale's list fetches nothing more. Falsify: judge by the
-	 * locale's list alone (both English files are core_modified); ignore the
-	 * budget (the first chunk fetches both lists); keep the yielded file's
-	 * count (the root reads three files); hold every core file against en_US
-	 * (the German pass fetches it).
+	 * RULE: a core file is judged by its locale's list alone, in the chunk
+	 * that reads it: one the list names with another md5 is core_modified
+	 * URGENT, a file from the English package on a de_DE site too. No second
+	 * list is waited for, so a pass ends and reports a backdoored core file
+	 * even where the list cache holds nothing from one chunk to the next.
+	 * Falsify: hold a mismatch against the en_US list within the chunk's
+	 * fetch budget (the English files verify, and with a cache that never
+	 * holds the pass yields at the first of them for ever, the backdoor
+	 * unreported).
 	 */
-	public function aCoreFileFromTheEnglishPackageIsVerifiedUnderAnyLocale(): bool
+	public function aCoreFileIsJudgedByItsLocalesListAlone(): bool
 	{
 		$files = [
 			'index.php' => "<?php\n// the front controller\n",
@@ -812,24 +813,31 @@ class Scan extends Test
 		$english = $shipped;
 		$german = ['wp-config-sample.php' => md5("<?php\n// deutsches Beispiel\n"),
 			'wp-includes/version.php' => md5("<?php\n\$wp_version = '7.1.4';\n\$wp_local_package = 'de_DE';\n")] + $shipped;
+		$modified = [
+			'root wp-config-sample.php core_modified urgent',
+			'core wp-includes/plugin.php core_modified urgent',
+			'core wp-includes/version.php core_modified urgent',
+		];
 		
 		$scan = $this->coreScanner(['de_DE' => $german, 'en_US' => $english]);
 		$chunks = $this->corePass($scan, 'de_DE');
-		$first = $chunks[0];
 		$last = $chunks[count($chunks) - 1];
+		$found = $this->found($last);
+		sort($found);
+		sort($modified);
 		
-		// the site on the German package throughout
-		$local = $this->coreScanner(['de_DE' => ['wp-config-sample.php' => md5($files['wp-config-sample.php']),
-			'wp-includes/version.php' => md5($files['wp-includes/version.php']), 'wp-includes/plugin.php' => md5($files['wp-includes/plugin.php'])] + $shipped,
-			'en_US' => $english]);
-		$localPass = $this->corePass($local, 'de_DE');
+		// a cache that holds nothing: every chunk fetches the locale's list again
+		$leaky = $this->coreScanner(['de_DE' => $german, 'en_US' => $english], holds: false);
+		$leakyChunks = $this->corePass($leaky, 'de_DE');
+		$leakyLast = $leakyChunks[count($leakyChunks) - 1];
+		$leakyFound = $this->found($leakyLast);
+		sort($leakyFound);
 		
-		return $first['done'] === false && $first['areas']['root']['files'] === 1
-			&& $last['done'] && $this->found($last) === ['core wp-includes/plugin.php core_modified urgent']
-			&& $scan->lists->asked === ['de_DE', 'en_US']
-			&& $last['areas']['root']['files'] === 2 && $last['areas']['root']['verified'] === 2
-			&& $last['areas']['core']['verified'] === 2 && $last['areas']['core']['modified'] === 1
-			&& $this->found($localPass[count($localPass) - 1]) === [] && $local->lists->asked === ['de_DE'];
+		return $last['done'] && $found === $modified
+			&& $scan->lists->asked === ['de_DE']
+			&& $last['areas']['core']['modified'] === 2 && $last['areas']['core']['verified'] === 1
+			&& $leakyLast['done'] && $leakyFound === $modified
+			&& in_array('en_US', $leaky->lists->asked, true) === false;
 	}
 	
 	/**

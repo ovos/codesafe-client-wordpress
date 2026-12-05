@@ -1275,23 +1275,12 @@ class Scan
 			}
 			
 			$large = $this->checkpoint($area, $path);
-			$tally = $state['areas'][$area];
 			$stat = $this->inspect($state, $area, $path, $name, $flags + ['asset' => $asset]);
 			
 			if($large)
 			{
 				// judged: a chunk that dies from here on has no file to blame
 				$this->mark(null);
-			}
-			
-			// a verdict that waits for a list this chunk may not fetch (verify()): the next chunk judges the file again, counted once
-			if($state['yield'])
-			{
-				$state['areas'][$area] = $tally;
-				unset($names[$name]);
-				$state['stack'][] = [$area, $dir, $flags + ['done' => array_keys($names)]];
-				
-				return;
 			}
 			
 			// what a bounded walk finds is read again by a later pass that does not reach it
@@ -2192,9 +2181,7 @@ class Scan
 	 * A file under a root wordpress.org vouches for, against a list: listed
 	 * and equal → verified; listed and different → MODIFIED; not listed →
 	 * FOREIGN — the two verdicts with authority behind them. With no list
-	 * this pass, nothing is said. A core file the locale's list does not
-	 * match is held against the en_US list too (englishCore()), fetched within
-	 * the chunk's budget or yielded for; a core file found equal is named to
+	 * this pass, nothing is said. A core file found equal is named to
 	 * ownerAnomaly() as vouched for.
 	 *
 	 * @param string $key the list's own path for the file
@@ -2249,19 +2236,7 @@ class Scan
 			return;
 		}
 		
-		$listed = Checksums::matches($list, $key, $md5);
-		// a site updated from the English package holds its files whatever its locale
-		$english = $kind === 'core' && $listed === false ? $this->englishCore($state) : false;
-		
-		if($english === null)
-		{
-			// no verdict without it: the chunk yields, and the next one fetches it and judges the file again
-			$state['yield'] = true;
-			
-			return;
-		}
-		
-		if($listed || ($english !== false && Checksums::matches($english, $key, $md5)))
+		if(Checksums::matches($list, $key, $md5))
 		{
 			$state['areas'][$area]['verified']++;
 			
@@ -2277,31 +2252,6 @@ class Scan
 		
 		$this->finding($state, $area, $path, $kind . '_modified', $tier,
 			'md5 differs from the wordpress.org list for this version', $meta);
-	}
-	
-	/**
-	 * The en_US core list, for a core file the locale's list does not match:
-	 * false when the pass's list is en_US's already or the list is
-	 * unavailable, null when this chunk may fetch no more
-	 */
-	protected function englishCore(
-		array $state,
-	): array|false|null
-	{
-		$version = (string)$state['core_version'];
-		$locale = (string)(($state['checksums']['core_locale'] ?? '') !== '' ? $state['checksums']['core_locale'] : $state['locale']);
-		
-		if($this->sums === null || $locale === 'en_US')
-		{
-			return false;
-		}
-		
-		if($this->sums->coreCached($version, 'en_US') === false && $this->sums->fetches >= $this->fetchLimit)
-		{
-			return null;
-		}
-		
-		return $this->sums->core($version, 'en_US') ?? false;
 	}
 	
 	/**

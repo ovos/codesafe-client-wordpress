@@ -909,32 +909,35 @@ class Entries extends Test
 	}
 	
 	/**
-	 * RULE: on a site whose locale is not en_US, a core file the locale's
-	 * list names with another md5 is held against the en_US list before it is
-	 * executed_core_modified — a site updated from the English package holds
-	 * its files — and is shipped, learnt, when equal there. The en_US list
-	 * costs the drain's one fetch like any list: past it the path waits. A
-	 * file equal in the locale's list, or a site on en_US, fetches nothing
-	 * more; a file equal in neither stays modified. Falsify: judge by the
-	 * locale's list alone (the English file is modified); fetch en_US for
-	 * every file (the German one spends a fetch).
+	 * RULE: a core file that ran is judged by its locale's list alone, in
+	 * the pass that first has the list: one the list names with another md5
+	 * is executed_core_modified, a file from the English package on a de_DE
+	 * site too, and no pass waits for a second list — not even where the
+	 * list cache holds nothing from one pass to the next. Falsify: hold a
+	 * mismatch against the en_US list within the drain's one fetch (the
+	 * English file is shipped; with a cache that never holds, a modified core
+	 * file that ran waits for ever).
 	 */
-	public function aCoreFileFromTheEnglishPackageIsShippedUnderAnyLocale(): bool
+	public function aCoreFileThatRanIsJudgedByItsLocalesListAlone(): bool
 	{
-		$lists = static fn(): Checksums => new class extends Checksums
+		$lists = static fn(bool $holds): Checksums => new class($holds) extends Checksums
 		{
 			/** @var list<string> the locales whose list was fetched, in order */
 			public array $asked = [];
+			
+			public function __construct(
+				protected bool $holds,
+			)
+			{
+				parent::__construct();
+			}
 			
 			public function core(
 				string $version,
 				string $locale,
 			): ?array
 			{
-				if(in_array($locale, $this->asked, true) === false)
-				{
-					$this->asked[] = $locale;
-				}
+				$this->asked[] = $locale;
 				
 				return ['wp-includes/version.php' => md5($locale === 'en_US' ? 'en' : 'de')];
 			}
@@ -944,31 +947,25 @@ class Entries extends Test
 				string $locale,
 			): bool
 			{
-				return in_array($locale, $this->asked, true);
+				return $this->holds && in_array($locale, $this->asked, true);
 			}
 		};
 		$GLOBALS['wp']['locale'] = 'de_DE';
 		
-		$german = $lists();
+		$german = $lists(true);
 		$local = $this->judge('wp-includes/version.php', $this->record(md5('de')), $this->entries(lists: $german));
+		$english = $this->judge('wp-includes/version.php', $this->record(md5('en')), $this->entries(lists: $german));
 		
-		$shared = $lists();
-		$waiting = $this->judge('wp-includes/version.php', $this->record(md5('en')), $this->entries(lists: $shared));
-		$entries = $this->entries(lists: $shared);
-		$english = $this->judge('wp-includes/version.php', $this->record(md5('en')), $entries);
-		$modified = $this->judge('wp-includes/version.php', $this->record(md5('x')), $entries);
-		
-		$GLOBALS['wp']['locale'] = 'en_US';
-		$site = $lists();
-		$plain = $this->judge('wp-includes/version.php', $this->record(md5('x')), $this->entries(lists: $site));
+		// each pass a judge of its own, as each request makes one
+		$leaky = $lists(false);
+		$modified = $this->judge('wp-includes/version.php', $this->record(md5('x')), $this->entries(lists: $leaky));
 		unset($GLOBALS['wp']['locale']);
 		
-		return $local['finding'] === null && $local['learn'] && $german->asked === ['de_DE']
-			&& $waiting['wait'] && $waiting['finding'] === null
-			&& $english['finding'] === null && $english['learn'] && $english['wait'] === false
-			&& ($modified['finding']['detector'] ?? '') === 'executed_core_modified'
-			&& $shared->asked === ['de_DE', 'en_US']
-			&& ($plain['finding']['detector'] ?? '') === 'executed_core_modified' && $site->asked === ['en_US'];
+		return $local['finding'] === null && $local['learn']
+			&& ($english['finding']['detector'] ?? '') === 'executed_core_modified' && $english['wait'] === false
+			&& in_array('en_US', $german->asked, true) === false
+			&& ($modified['finding']['detector'] ?? '') === 'executed_core_modified' && $modified['wait'] === false
+			&& in_array('en_US', $leaky->asked, true) === false;
 	}
 	
 	/**
