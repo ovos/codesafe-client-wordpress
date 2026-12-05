@@ -449,8 +449,9 @@ and `::$DATA` gone; a `not_` test reads the path as sent. The login name a
 script in any case. A virtual patch's `request:` condition reads the query's and
 the form's values, then whatever PHP's `$_REQUEST` holds beside them — the
 cookies, on a host whose `request_order` takes them in. A JSON body is
-decoded up to 1 MiB (1,048,576 bytes), and so is a PUT, PATCH or DELETE
-form, which PHP leaves out of `$_POST` and the kernel parses itself; a POST
+decoded up to 4 MiB (4,194,304 bytes; past 1 MiB only while it holds at most
+131,072 values), and a PUT, PATCH or DELETE form up to 1 MiB (1,048,576
+bytes), which PHP leaves out of `$_POST` and the kernel parses itself; a POST
 form is read whole, as PHP parsed it, and the uploads' contents within a
 16 MiB budget for the whole request. The kernel cannot see past these caps.
 A larger body sent to the handler a blocking virtual patch pins, where a
