@@ -64,7 +64,6 @@ use function str_repeat;
 use function str_replace;
 use function str_starts_with;
 use function stream_get_contents;
-use function strlen;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
@@ -733,50 +732,29 @@ class Scan extends Test
 	}
 	
 	/**
-	 * RULE: a directory guard is a stub: header() and http_response_code()
-	 * over literals joined by `.` ($_SERVER['SERVER_PROTOCOL'] the one read),
-	 * then at most an exit or die, bare or with one literal — the two guards
-	 * backup and form plugins write under uploads, byte for byte, walk
-	 * without a finding. Any other read, call, include, output or code after
-	 * the exit is code, and a redirect is no guard, by header or by the page
-	 * die prints. Without the tokenizer a guard is no stub. Falsify: judge
-	 * comments alone as before (both guards turn uploads_php URGENT); drop the
-	 * redirect test (the Location guard passes).
+	 * RULE: a directory guard is no stub. PHP that sends a header and exits
+	 * is code: a header can hand a file of the server to the visitor
+	 * (X-Sendfile, X-Accel-Redirect), set a cookie on the site, or serve the
+	 * text its exit prints as a script with the site as its scope. The two
+	 * guards backup and form plugins write under uploads are uploads_php
+	 * URGENT, with or without the tokenizer. Falsify: take a header() call
+	 * over literals for a stub (every file here walks without a finding).
 	 */
-	public function aDirectoryGuardIsAStub(): bool
+	public function aDirectoryGuardIsNoStub(): bool
 	{
 		$guards = [
 			'backwpup-a1b2c3-backups/index.php' => "<?php\nheader( \$_SERVER['SERVER_PROTOCOL'] . ' 404 Not Found' );\nheader( 'Status: 404 Not Found' );\n",
 			'wpforms/cache/index.php' => "<?php header('HTTP/1.0 403 Forbidden'); die('<h1>Forbidden</h1>');",
-		];
-		$code = [
-			"<?php header(\$_GET['x']);",
-			"<?php header('X: ' . \$_SERVER['HTTP_X']);",
-			"<?php die(file_get_contents('x'));",
-			"<?php exit(system('id'));",
-			"<?php header('Location: http://evil.example/'); exit;",
-			"<?php header('Loca' . 'tion: http://evil.example/');",
-			"<?php header(\"\\u{4c}ocation: http://evil.example/\");",
-			"<?php die('<meta http-equiv=\"refresh\" content=\"0;url=http://evil.example/\">');",
-			"<?php header('HTTP/1.0 403 Forbidden'); eval(\$_POST['x']);",
-			"<?php header('HTTP/1.0 403 Forbidden'); include 'x.png';",
-			"<?php header('HTTP/1.0 403 Forbidden'); echo 'x';",
-			"<?php header('HTTP/1.0 403 Forbidden'); `id`;",
-			"<?php header('HTTP/1.0 403 Forbidden'); die(); system('id');",
-			"<?php header('HTTP/1.0 403 Forbidden'); system('id'); die();",
+			'sent/index.php' => "<?php header('X-Sendfile: /var/www/html/wp-config.php'); exit;",
+			'passed/index.php' => "<?php header('X-Accel-Redirect: /wp-content/debug.log');",
+			'cookie/index.php' => "<?php header('Set-Cookie: sid=fixed; Path=/'); die('ok');",
+			'worker/index.php' => "<?php header('Content-Type: text/javascript'); header('Service-Worker-Allowed: /'); die('self.addEventListener(\"fetch\", () => {})');",
+			'bare/index.php' => "<?php exit;",
 		];
 		
 		foreach($guards as $source)
 		{
-			if(PluginScan::stubShaped($source) === false || PluginScan::stubShaped($source, tokenizer: false))
-			{
-				return false;
-			}
-		}
-		
-		foreach($code as $source)
-		{
-			if(PluginScan::stubShaped($source))
+			if(PluginScan::stubShaped($source) || PluginScan::stubShaped($source, tokenizer: false))
 			{
 				return false;
 			}
@@ -786,13 +764,20 @@ class Scan extends Test
 		{
 			$this->write($this->roots['uploads'] . '/' . $path, $source);
 		}
-		$this->write($this->roots['uploads'] . '/fw-backup/index.php', $code[4]);
+		$this->write($this->roots['uploads'] . '/silent/index.php', "<?php\n// Silence is golden.\n");
 		$walked = $this->walk($this->noStore(), ['uploads']);
 		
-		return strlen($guards['backwpup-a1b2c3-backups/index.php']) === 99 && strlen($guards['wpforms/cache/index.php']) === 66
-			&& $this->verdict($walked, 'backwpup-a1b2c3-backups/index.php') === ''
-			&& $this->verdict($walked, 'wpforms/cache/index.php') === ''
-			&& $this->verdict($walked, 'fw-backup/index.php') === 'uploads_php urgent';
+		foreach($guards as $path => $source)
+		{
+			if($path !== 'bare/index.php' && $this->verdict($walked, $path) !== 'uploads_php urgent')
+			{
+				return false;
+			}
+		}
+		
+		// a bare exit stops before any code runs: listed, not urgent
+		return $this->verdict($walked, 'bare/index.php') === 'inert_php info'
+			&& $this->verdict($walked, 'silent/index.php') === '';
 	}
 	
 	/**

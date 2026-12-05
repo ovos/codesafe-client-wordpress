@@ -512,15 +512,6 @@ class Scan
 	 */
 	protected const STUB_STRICT = '~^\s*<\?php(?:\s|//(?:[^\r\n?]|\?(?!>))*+|/\*.*?\*/)*+(?:\?>\s*)?$~s';
 	
-	/** a header a directory guard may not send: a redirect sends the visitor elsewhere, it guards nothing */
-	protected const GUARD_REDIRECT = '~(?:^|[\r\n])\s*(?:location|refresh)\s*:~i';
-	
-	/**
-	 * What a directory guard's exit may print: text and a few tags without
-	 * attributes, so no script, frame or refresh rides along
-	 */
-	protected const GUARD_PAGE = '~^(?:[^<]|</?(?:html|head|title|body|h[1-6]|p|b|i|em|strong|center|div|span|br|hr)\s*/?>)*+$~i';
-	
 	/**
 	 * Drop-ins and other wp-content files WordPress or a plugin writes, and
 	 * the plugins that write them. A file here with none of its owners
@@ -5553,10 +5544,9 @@ class Scan
 	
 	/**
 	 * Whether $source is a stub by what PHP would run: an opener, comments and
-	 * whitespace, an optional closer with only whitespace after it, and in
-	 * between at most a directory guard (guardShaped()). The tokenizer judges
-	 * because a pattern cannot: PHP ends a `//` comment at a bare CR or at
-	 * `?>`, and a `#[` line is an attribute. Without it a guard is no stub
+	 * whitespace, an optional closer with only whitespace after it. The
+	 * tokenizer judges because a pattern cannot: PHP ends a `//` comment at a
+	 * bare CR or at `?>`, and a `#[` line is an attribute
 	 */
 	public static function stubShaped(
 		string $source,
@@ -5570,8 +5560,6 @@ class Scan
 		
 		// 0 before the opener, 1 inside PHP, 2 after the closer
 		$phase = 0;
-		// the PHP block's tokens but whitespace and comments
-		$code = [];
 		
 		foreach(token_get_all($source) as $token)
 		{
@@ -5590,186 +5578,14 @@ class Scan
 			elseif($phase === 1 && $id === T_CLOSE_TAG)
 			{
 				$phase = 2;
-				// the closer ends a statement as `;` does
-				$code[] = ';';
 			}
-			elseif($phase !== 1)
-			{
-				return false;
-			}
-			elseif(in_array($id, [T_COMMENT, T_DOC_COMMENT, T_WHITESPACE], true) === false)
-			{
-				$code[] = $token;
-			}
-		}
-		
-		return $phase !== 0 && self::guardShaped($code);
-	}
-	
-	/**
-	 * Whether a stub's code is no code, or a directory guard: header() and
-	 * http_response_code() calls whose arguments are literals joined by `.`
-	 * ($_SERVER['SERVER_PROTOCOL'] the one read allowed), then at most an exit
-	 * or die, bare or with one literal, and nothing after it. A redirect is no
-	 * guard, sent as a header or printed as a page
-	 *
-	 * @param list<array{0: int, 1: string, 2: int}|string> $code the PHP block's tokens but whitespace and comments
-	 */
-	protected static function guardShaped(
-		array $code,
-	): bool
-	{
-		$at = 0;
-		$exited = false;
-		
-		while(isset($code[$at]))
-		{
-			$token = $code[$at];
-			
-			if($token === ';')
-			{
-				$at++;
-				
-				continue;
-			}
-			
-			// a guard stops at its exit: code after it, even code that never runs, is no guard's
-			if($exited)
-			{
-				return false;
-			}
-			
-			if(is_array($token) && $token[0] === T_EXIT)
-			{
-				$exited = true;
-				$at++;
-				
-				if(($code[$at] ?? null) === '(')
-				{
-					$printed = self::guardLiteral($code[$at + 1] ?? null);
-					$close = $printed === null ? $at + 1 : $at + 2;
-					
-					if(($code[$close] ?? null) !== ')' || ($printed !== null && preg_match(self::GUARD_PAGE, $printed) !== 1))
-					{
-						return false;
-					}
-					
-					$at = $close + 1;
-				}
-			}
-			elseif(is_array($token) && $token[0] === T_STRING && in_array(strtolower($token[1]), ['header', 'http_response_code'], true)
-				&& ($code[$at + 1] ?? null) === '(')
-			{
-				$at += 2;
-				$line = self::guardArguments($code, $at);
-				
-				if($line === null || preg_match(self::GUARD_REDIRECT, $line) === 1)
-				{
-					return false;
-				}
-			}
-			else
-			{
-				return false;
-			}
-			
-			// a statement ends at `;` or at the closer
-			if(($code[$at] ?? null) !== ';')
+			elseif($phase !== 1 || in_array($id, [T_COMMENT, T_DOC_COMMENT, T_WHITESPACE], true) === false)
 			{
 				return false;
 			}
 		}
 		
-		return true;
-	}
-	
-	/**
-	 * A guard call's arguments from $at, just past its `(`, to its `)`: the
-	 * first argument's text when every argument is literals joined by `.`,
-	 * $_SERVER['SERVER_PROTOCOL'] read as a protocol; null for anything else.
-	 * $at is left past the `)`
-	 *
-	 * @param list<array{0: int, 1: string, 2: int}|string> $code
-	 */
-	protected static function guardArguments(
-		array $code,
-		int &$at,
-	): ?string
-	{
-		$first = null;
-		$text = '';
-		
-		while(isset($code[$at]))
-		{
-			$value = self::guardLiteral($code[$at]);
-			
-			if($value !== null)
-			{
-				$at++;
-			}
-			elseif(is_array($code[$at]) && $code[$at][0] === T_VARIABLE && $code[$at][1] === '$_SERVER'
-				&& ($code[$at + 1] ?? null) === '[' && self::guardLiteral($code[$at + 2] ?? null) === 'SERVER_PROTOCOL' && ($code[$at + 3] ?? null) === ']')
-			{
-				$value = 'HTTP/1.1';
-				$at += 4;
-			}
-			else
-			{
-				return null;
-			}
-			
-			$text.= $value;
-			$next = $code[$at] ?? null;
-			$at++;
-			
-			if($next === '.')
-			{
-				continue;
-			}
-			
-			$first ??= $text;
-			$text = '';
-			
-			if($next === ')')
-			{
-				return $first;
-			}
-			
-			if($next !== ',')
-			{
-				return null;
-			}
-		}
-		
-		return null;
-	}
-	
-	/**
-	 * A guard's literal token as PHP reads it: a number as written, a string
-	 * unquoted (literal()); null for any other token, and for a double-quoted
-	 * string with an escape, which can spell what a plain reading misses
-	 * (`\u{4c}ocation`)
-	 */
-	protected static function guardLiteral(
-		array|string|null $token,
-	): ?string
-	{
-		if(is_array($token) === false)
-		{
-			return null;
-		}
-		
-		if($token[0] === T_LNUMBER || $token[0] === T_DNUMBER)
-		{
-			return $token[1];
-		}
-		
-		if($token[0] !== T_CONSTANT_ENCAPSED_STRING || (ltrim($token[1], 'bB')[0] === '"' && str_contains($token[1], '\\')))
-		{
-			return null;
-		}
-		
-		return self::literal($token[1]);
+		return $phase !== 0;
 	}
 	
 	/**
