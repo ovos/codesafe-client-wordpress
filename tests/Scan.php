@@ -3,12 +3,15 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use FilesystemIterator;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Database;
 use Ovos\Codesafe\Scan as PluginScan;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use RuntimeException;
 
 use function array_column;
@@ -16,6 +19,7 @@ use function array_count_values;
 use function array_filter;
 use function array_keys;
 use function array_map;
+use function array_pop;
 use function array_sum;
 use function array_values;
 use function basename;
@@ -31,6 +35,7 @@ use function in_array;
 use function is_array;
 use function is_dir;
 use function ksort;
+use function ltrim;
 use function md5;
 use function mkdir;
 use function pack;
@@ -49,6 +54,7 @@ use function str_starts_with;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
+use function token_get_all;
 use function touch;
 use function uniqid;
 use function unlink;
@@ -59,6 +65,18 @@ use const DIRECTORY_SEPARATOR;
 use const FILE_APPEND;
 use const SORT_STRING;
 use const STR_PAD_LEFT;
+use const T_CLASS;
+use const T_COMMENT;
+use const T_CURLY_OPEN;
+use const T_DOC_COMMENT;
+use const T_DOLLAR_OPEN_CURLY_BRACES;
+use const T_DOUBLE_COLON;
+use const T_ENUM;
+use const T_INTERFACE;
+use const T_NAME_FULLY_QUALIFIED;
+use const T_STRING;
+use const T_TRAIT;
+use const T_WHITESPACE;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 
@@ -2193,5 +2211,98 @@ class Scan extends Test
 			&& $this->verdicts($walked, 'comet-cache/src/includes/.load.php') === []
 			&& $this->verdicts($walked, 'comet-cache/src/includes/.x.php') === ['hidden_php high']
 			&& $walked['areas']['plugins']['verified'] === 1;
+	}
+	
+	/**
+	 * RULE: no class constant, property default or enum case in src names a
+	 * T_* constant: PHP works them out at a class's first use, and where it
+	 * runs without the tokenizer a T_* name there ends the class for every
+	 * caller, the ones that ask for the tokenizer first too. Read off the
+	 * tokens of every file; the reader is shown to find them. Falsify: keep
+	 * the tokens dataOnly() reads in a class constant — found here.
+	 */
+	public function noClassConstantNamesATokenizerConstant(): bool
+	{
+		$src = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src';
+		$src = new RecursiveDirectoryIterator($src, FilesystemIterator::SKIP_DOTS);
+		foreach(new RecursiveIteratorIterator($src) as $file)
+		{
+			$path = (string)$file;
+			if(str_ends_with($path, '.php') && self::tokenNamesDeclared((string)file_get_contents($path)) !== [])
+			{
+				return false;
+			}
+		}
+		$sample = "<?php\nclass A\n{\n\tconst B = [T_STRING, A::class];\n\tprotected array \$c = [\\T_COMMENT];\n"
+			. "\tpublic function d(\$e = T_WHITESPACE)\n\t{\n\t\tstatic \$f = [T_ARRAY];\n\t}\n}\n"
+			. "enum G: int\n{\n\tcase H = T_LNUMBER;\n}\n\$i = new class\n{\n\tconst J = T_DIR;\n};\n";
+		
+		return self::tokenNamesDeclared($sample) === ['T_STRING', 'T_COMMENT', 'T_LNUMBER', 'T_DIR'];
+	}
+	
+	/**
+	 * The T_* names $source spells directly in a class body, outside any
+	 * parentheses: in its constants, property defaults and enum cases. A
+	 * method's body, its parameters and an attribute's arguments are left
+	 * out: PHP works them out only when they run
+	 *
+	 * @return list<string>
+	 */
+	protected static function tokenNamesDeclared(
+		string $source,
+	): array
+	{
+		$found = [];
+		$depth = 0;
+		$parens = 0;
+		// the brace depth of each class body open; whether the next `{` opens one
+		$bodies = [];
+		$opens = false;
+		$previous = null;
+		foreach(token_get_all($source) as $token)
+		{
+			$id = is_array($token) ? $token[0] : $token;
+			if(in_array($id, [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true))
+			{
+				continue;
+			}
+			// `A::class` names a class, it opens none
+			$names = in_array($id, [T_CLASS, T_TRAIT, T_INTERFACE, T_ENUM], true) && $previous !== T_DOUBLE_COLON;
+			$opens = $opens || $names;
+			$parens+= match($id)
+			{
+				'(' => 1,
+				')' => -1,
+				default => 0,
+			};
+			if(in_array($id, ['{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES], true))
+			{
+				$depth++;
+				if($opens && $id === '{')
+				{
+					$bodies[] = $depth;
+					$opens = false;
+				}
+			}
+			if($id === '}')
+			{
+				// the class body this brace closes
+				if($depth === end($bodies))
+				{
+					array_pop($bodies);
+				}
+				$depth--;
+			}
+			$body = $bodies !== [] && end($bodies) === $depth && $parens === 0;
+			$text = is_array($token) ? ltrim($token[1], '\\') : '';
+			$name = in_array($id, [T_STRING, T_NAME_FULLY_QUALIFIED], true);
+			if($body && $name && preg_match('~^T_[A-Z0-9_]+$~', $text) === 1)
+			{
+				$found[] = $text;
+			}
+			$previous = $id;
+		}
+		
+		return $found;
 	}
 }

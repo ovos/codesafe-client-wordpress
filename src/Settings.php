@@ -918,6 +918,15 @@ class Settings
 			'unavailable' => __('not available — the store directory under wp-content could not be written.', 'ovos-codesafe'),
 			default => __('BASIC — the Shield judges the requests WordPress runs, at plugins_loaded; files WordPress never loads, such as direct hits on plugin files, pass unjudged. For FULL, which judges every anonymous request before WordPress exists and refuses one for the cost of a file read, paste ONE of the lines below into your PHP configuration, then reload this page.', 'ovos-codesafe'),
 		};
+		// a stub that runs on a store it cannot read anew judges by older rules or none; an Adapter.php older than this
+		// file, met while an update copies the files, cannot tell
+		$stuck = method_exists(Shield\Adapter::class, 'storeState')
+			&& in_array($status['state'], ['active', 'legacy'], true)
+			&& in_array(Shield\Adapter::storeState()['state'], Shield\Adapter::STORE_STUCK, true);
+		if($stuck)
+		{
+			$line.= ' ' . __('But its store cannot be written or read, so it judges by old rules or none: see the Shield status above.', 'ovos-codesafe');
+		}
 		if($this->config->entryWatch())
 		{
 			$line .= ' ' . __('The executed-file watch below rides the same layer.', 'ovos-codesafe');

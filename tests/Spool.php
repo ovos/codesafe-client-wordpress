@@ -274,6 +274,117 @@ class Spool extends Test
 	}
 	
 	/**
+	 * RULE: an answer lost after the batch went out leaves it unknown whether
+	 * codesafe stored it: counted as delivered, never posted again, no kept
+	 * batch taken along, and the posts back off — the next batch of the same
+	 * flush is kept without a post. Falsify: keep the batch — codesafe may
+	 * store it twice; or post on — every batch waits for the same timeout.
+	 */
+	public function aLostAnswerCountsAsDeliveredAndBacksOff(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		$spool->clear();
+		$spool->keep('old');
+		$lost = $this->sender([[0, true], [202, true]], true);
+		$lost->sendOne('own');
+		$after = [$lost->posted, $lost->holds(), $spool->backingOff(), $spool->size()];
+		$lost->sendOne('next');
+		
+		return $after === [['own'], true, true, 1]
+			&& $lost->posted === ['own']
+			&& $lost->paused === 0
+			&& $spool->size() === 2
+			&& $spool->take() === 'old'
+			&& $spool->take() === 'next';
+	}
+	
+	/**
+	 * RULE: any other answer — a 5xx other than 502, 503 and 504, a 3xx —
+	 * leaves it unknown whether codesafe stored the batch: counted as
+	 * delivered, never posted again, no kept batch taken along, the flush
+	 * posts nothing more and the posts back off. Falsify: keep it as one
+	 * not taken — it is stored twice; or take a kept batch along — it is
+	 * posted into the same failure.
+	 */
+	public function anUnknownOutcomeCountsAsDeliveredAndBacksOff(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		foreach([[500, true], [501, true], [505, true], [301, true], [302, true]] as $answer)
+		{
+			$spool->clear();
+			$spool->keep('old');
+			$sender = $this->sender([$answer, [202, true]], true);
+			$sender->sendOne('own');
+			$seen = [$sender->posted, $sender->holds(), $spool->backingOff(), $spool->size(), $spool->take()];
+			if($seen !== [['own'], true, true, 1, 'old'])
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: a 4xx is final: the batch is dropped, never posted again, takes
+	 * no kept batch along, and the posts go on without backing off. Falsify:
+	 * back off on it — one malformed batch holds every report back; or take
+	 * a kept batch along — a refusal reads as codesafe taking.
+	 */
+	public function aRefusalForGoodIsDroppedAndHoldsNothingBack(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		foreach([400, 401, 404, 413, 422, 499] as $status)
+		{
+			$spool->clear();
+			$spool->keep('old');
+			$sender = $this->sender([[$status, true], [202, true]], true);
+			$sender->sendOne('own');
+			$seen = [$sender->posted, $sender->holds(), $spool->backingOff(), $spool->size(), $spool->take()];
+			if($seen !== [['own'], false, false, 1, 'old'])
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: the kept batch that follows a 2xx meets the same rule: certainly
+	 * not taken, it is kept again and the posts back off; a 4xx drops it;
+	 * any other answer drops it and the posts back off. Falsify: keep it on
+	 * a 4xx — it is posted into the same refusal every request; or drop it
+	 * on a 503 — a restart loses it.
+	 */
+	public function aKeptBatchThatFollowsMeetsTheSameRule(): bool
+	{
+		$spool = new CodesafeSpool(self::PREFIX);
+		// [the kept batch's answer, kept after, backing off after]
+		$cases = [
+			[[0, false], 1, true],
+			[[503, true], 1, true],
+			[[400, true], 0, false],
+			[[0, true], 0, true],
+			[[500, true], 0, true],
+		];
+		foreach($cases as [$answer, $size, $backingOff])
+		{
+			$spool->clear();
+			$spool->keep('old');
+			$sender = $this->sender([[202, true], $answer], true);
+			$sender->sendOne('own');
+			$seen = [$sender->posted, $spool->size(), $spool->backingOff(), $spool->take()];
+			if($seen !== [['own', 'old'], $size, $backingOff, $size === 1 ? 'old' : null])
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
 	 * A sender whose transport answers $answers in turn ([status, sent]),
 	 * released or not, its spool under the fixture prefix
 	 *
@@ -304,6 +415,12 @@ class Spool extends Test
 			): void
 			{
 				$this->send($json);
+			}
+			
+			/** whether this flush posts nothing more */
+			public function holds(): bool
+			{
+				return $this->holding;
 			}
 			
 			protected function release(): bool

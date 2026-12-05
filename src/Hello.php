@@ -54,6 +54,8 @@ final class Hello
 	 * null asks this site (prependState())
 	 * @param ?bool $cli whether this is a command-line run (WP-CLI, cron);
 	 * null asks the SAPI (fromCli())
+	 * @param ?string $store the state of the Shield's store
+	 * (Adapter::storeState()); null asks this site (storeState())
 	 */
 	public function __construct(
 		protected Config $config,
@@ -61,6 +63,7 @@ final class Hello
 		protected ?bool $apcu = null,
 		protected ?string $prepend = null,
 		protected ?bool $cli = null,
+		protected ?string $store = null,
 	)
 	{
 	}
@@ -87,13 +90,22 @@ final class Hello
 	 * detect — enforce alone is inert (Config::shieldEnforce); the rollups
 	 * only where APCu lets them count. `shield_prepend` says whether PHP's
 	 * auto_prepend_file runs the Shield before WordPress, whatever its boxes
-	 * say: codesafe reads it beside shield_detect
+	 * say: codesafe reads it beside shield_detect. Where the Shield runs,
+	 * `shield_store` says whether the store the layers before WordPress read
+	 * can be written and read; where it cannot, they judge by older rules or
+	 * none, and `shield_prepend` reads false too
 	 *
 	 * @return array<string, bool>
 	 */
 	public function features(): array
 	{
 		$detect = $this->config->shieldDetect() && $this->config->shieldKill() === false;
+		$store = $detect ? $this->storeState() : '';
+		// an Adapter.php older than this file, met while an update copies the files, tells no state and lists none
+		$stuck = $store !== ''
+			&& method_exists(Adapter::class, 'storeState')
+			&& in_array($store, Adapter::STORE_STUCK, true);
+		$layer = in_array($this->prepend ?? self::prependState(), ['active', 'legacy'], true);
 		
 		return [
 			// the plugin's own switch: off, and the site reports nothing — said rather than left to silence
@@ -109,10 +121,26 @@ final class Hello
 			'shield_enforce' => $detect && $this->config->shieldEnforce(),
 			// the Shield off by the server's constant — codesafe says so instead of a silent site
 			'shield_kill' => $this->config->shieldKill(),
-			// an older stub PHP still names (this plugin's prepend.php, ovos-console's) runs the layer: live as well
-			'shield_prepend' => in_array($this->prepend ?? self::prependState(), ['active', 'legacy'], true),
+			// an older stub PHP still names (this plugin's prepend.php, ovos-console's) runs the layer: live as well;
+			// a store it cannot read anew leaves it judging by older rules or none
+			'shield_prepend' => $layer && $stuck === false,
 			'js' => $this->config->jsEnabled(),
-		];
+		] + ($detect ? ['shield_store' => $store === ''] : []);
+	}
+	
+	/**
+	 * The Shield's store as every page finds it (Adapter::storeState()),
+	 * its state word; '' where an Adapter.php older than this file, met
+	 * while an update copies the files, cannot tell
+	 */
+	protected function storeState(): string
+	{
+		if($this->store !== null)
+		{
+			return $this->store;
+		}
+		
+		return method_exists(Adapter::class, 'storeState') ? Adapter::storeState()['state'] : '';
 	}
 	
 	/**

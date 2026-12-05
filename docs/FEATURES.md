@@ -520,7 +520,27 @@ login cookie names, one for each host such a site URL is built for. Where it
 cannot be rewritten (its owner or
 permissions changed, a read-only filesystem) the settings page's Shield status
 says so, and a layer that cannot read the rules leaves every request to
-`plugins_loaded`. A codesafe that goes
+`plugins_loaded`. A ruleset file the web server may not write in place —
+another user's, readable or not, as a deploy or a restore as root leaves it
+— is replaced by the next pull wherever the store's directory can be
+written, and nothing is said of it. Where the directory cannot be written
+(its owner changed after setup: a deploy as another user, a restore, a
+hardening script), or the file refuses the pull's record all the same (one
+made read-only on Windows, which renames nothing over it), the layers before
+WordPress judge by the record they read there last, or by none. The
+plugin's own stage then keeps its rules in the system's temp directory:
+always where the directory cannot be written, and from the pull whose write
+the file refused (noted in the `ovos_codesafe_shield_store` option, written
+when that changes) until a later pull's write takes, each pull trying the
+file again. A pull codesafe does not answer notes nothing. The plugin's
+stage takes an earlier layer's verdict only where that layer judged by the
+plugin stage's own file, by the same rules, or by rules pulled no earlier
+than the plugin stage's; otherwise it judges the request again, from the
+request after its pull, and drops the earlier layer's reports. The Shield
+status and Site Health's test of the store say it with the folder and the
+fix, and the hello says `shield_store` and `shield_prepend` off until the
+store takes the rules again. A
+codesafe that goes
 silent for a day lifts the rules: a stale shield is not a shield. Of what
 codesafe serves a site keeps at most 25 match and rate rules, 100 virtual
 patches and 5 000 threat addresses — the rest is dropped — and no match rule

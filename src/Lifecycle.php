@@ -98,13 +98,14 @@ final class Lifecycle
 		Rollup::OPTION_REFUSED,
 		CoreUpdate::OPTION,
 		Inventory::OURS,
-		// Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED, Adapter::STUB_SEEN and Adapter::EXPOSED by their values: an opcode cache may
-		// keep an Adapter from before them
+		// Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED, Adapter::STUB_SEEN, Adapter::EXPOSED and
+		// Adapter::STORE_NOTED by their values: an opcode cache may keep an Adapter from before them
 		'ovos_codesafe_shield_sessions',
 		'ovos_codesafe_shield_stepped',
 		'ovos_codesafe_shield_pulled',
 		'ovos_codesafe_shield_stub',
 		'ovos_codesafe_shield_exposed',
+		'ovos_codesafe_shield_store',
 	];
 	
 	/** the network's own options a multisite uninstall removes once, after every site's */
@@ -115,6 +116,7 @@ final class Lifecycle
 		'ovos_codesafe_shield_stepped',
 		'ovos_codesafe_shield_pulled',
 		'ovos_codesafe_shield_exposed',
+		'ovos_codesafe_shield_store',
 	];
 	
 	/**
@@ -128,6 +130,7 @@ final class Lifecycle
 		'ovos_codesafe_shield_stepped',
 		'ovos_codesafe_shield_pulled',
 		'ovos_codesafe_shield_exposed',
+		'ovos_codesafe_shield_store',
 	];
 	
 	/** the transients of TRANSIENT_PREFIXES that 1.0.3 knows nothing of, removed with NEWER_OPTIONS */

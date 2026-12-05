@@ -58,12 +58,13 @@ class Hello extends Test
 	/**
 	 * The switches in codesafe's words — and the Shield's two only where the
 	 * adapter runs: enforce without detect, or under the kill constant, is
-	 * inert; the rollups only where APCu counts them. The defaults are on
+	 * inert; the rollups only where APCu counts them; the Shield's store only
+	 * where the Shield runs. The defaults are on
 	 */
 	public function theSwitchesAreToldInCodesafesWords(): bool
 	{
 		$features = (new PluginHello($this->config(['enabled' => true, 'report_404' => true, 'inventory' => true, 'shield_detect' => true,
-			'shield_enforce' => true]), $this->sender(), cli: false))->features();
+			'shield_enforce' => true]), $this->sender(), cli: false, store: ''))->features();
 		$off = (new PluginHello($this->config(['rollups' => false, 'security_events' => false, 'auto_update_vulnerable' => false,
 			'scan' => false]), $this->sender(), cli: false))->features();
 		$killed = (new PluginHello($this->config(['shield_detect' => true, 'shield_enforce' => true, 'shield_kill' => true]),
@@ -84,9 +85,11 @@ class Hello extends Test
 				'shield_kill' => false,
 				'shield_prepend' => false,
 				'js' => true,
+				'shield_store' => true,
 			]
 			&& $off['rollups'] === false && $off['security'] === false && $off['auto_update'] === false && $off['files'] === false
 			&& $killed['shield_detect'] === false && $killed['shield_enforce'] === false && $killed['shield_kill'] === true
+			&& isset($killed['shield_store']) === false
 			&& $inert['shield_enforce'] === false;
 	}
 	

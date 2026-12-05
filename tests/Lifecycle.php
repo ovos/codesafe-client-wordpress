@@ -385,8 +385,8 @@ class Lifecycle extends Test
 	
 	/**
 	 * RULE: codesafe's kept switch-on of core's minor releases, and the
-	 * Shield's sessions, step backs, pulled version and the store's last
-	 * check over the web, are site options: a single site forgets them with
+	 * Shield's sessions, step backs, pulled version, the store's last
+	 * check over the web and the store's state its last pull found, are site options: a single site forgets them with
 	 * its own options, a network's uninstall removes them once, after every
 	 * site's. The stub a request saw prepended is each site's own. Falsify:
 	 * list one with the per-site options only — a network keeps it after
@@ -395,8 +395,19 @@ class Lifecycle extends Test
 	public function theNetworksOwnOptionGoesOnce(): bool
 	{
 		// core's kept switch-on and the automatic updates codesafe switched on: the network's, removed once
-		return BaseLifecycle::SITE_OPTIONS === [CoreUpdate::OPTION, Inventory::OURS, Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED, Adapter::EXPOSED]
+		$network = [
+			CoreUpdate::OPTION,
+			Inventory::OURS,
+			Adapter::SESSIONS,
+			Adapter::STEPPED,
+			Adapter::PULLED,
+			Adapter::EXPOSED,
+			Adapter::STORE_NOTED,
+		];
+		
+		return BaseLifecycle::SITE_OPTIONS === $network
 			&& in_array(CoreUpdate::OPTION, BaseLifecycle::OPTIONS, true)
+			&& in_array(Adapter::STORE_NOTED, BaseLifecycle::OPTIONS, true)
 			&& in_array(Inventory::OURS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true)
 			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::PULLED, BaseLifecycle::OPTIONS, true)
 			&& in_array(Adapter::EXPOSED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::STUB_SEEN, BaseLifecycle::OPTIONS, true);
@@ -408,7 +419,8 @@ class Lifecycle extends Test
 	 * an Adapter from before an update while this file is new — and are the
 	 * Adapter's own: its sessions, its step backs, the version it last
 	 * pulled with, the stub a request saw prepended, the store's last check
-	 * over the web, the answer to an offer's button, the vouch not taken.
+	 * over the web, the store's state its last pull found, the answer to an
+	 * offer's button, the vouch not taken.
 	 * Falsify: leave one out or misspell it — the uninstall leaves it behind.
 	 */
 	public function theShieldsNamesAreTheAdaptersOwn(): bool
@@ -417,6 +429,9 @@ class Lifecycle extends Test
 			&& in_array(Adapter::SESSIONS, BaseLifecycle::OPTIONS, true) && in_array(Adapter::SESSIONS, BaseLifecycle::SITE_OPTIONS, true)
 			&& in_array(Adapter::STEPPED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::STEPPED, BaseLifecycle::SITE_OPTIONS, true)
 			&& in_array(Adapter::PULLED, BaseLifecycle::OPTIONS, true) && in_array(Adapter::PULLED, BaseLifecycle::SITE_OPTIONS, true)
+			&& in_array(Adapter::STORE_NOTED, BaseLifecycle::OPTIONS, true)
+			&& in_array(Adapter::STORE_NOTED, BaseLifecycle::SITE_OPTIONS, true)
+			&& in_array(Adapter::STORE_NOTED, BaseLifecycle::NEWER_OPTIONS, true)
 			&& in_array(Adapter::OUTCOME, BaseLifecycle::TRANSIENT_PREFIXES, true) && in_array(Adapter::VOUCH_FAILED, BaseLifecycle::TRANSIENT_PREFIXES, true);
 	}
 	
@@ -438,6 +453,8 @@ class Lifecycle extends Test
 			'ovos_codesafe_nonce', 'ovos_codesafe_shield_nonce',
 			// the REST error a refused handler answers with
 			'ovos_codesafe_shield',
+			// the Site Health test of the Shield's store
+			'ovos_codesafe_shield_health',
 			// the field the scan's Continue posts
 			'ovos_codesafe_scan_continue',
 			// the update errors that keep the plugin's folder: a package without the main file, a refused move
@@ -710,7 +727,14 @@ class Lifecycle extends Test
 	 */
 	public function aDeactivationRemovesWhatTheVersionBeforeDoesNotKnow(): bool
 	{
-		$newer = ['ovos_codesafe_lost_class', Adapter::SESSIONS, Adapter::STEPPED, Adapter::PULLED, Adapter::EXPOSED];
+		$newer = [
+			'ovos_codesafe_lost_class',
+			Adapter::SESSIONS,
+			Adapter::STEPPED,
+			Adapter::PULLED,
+			Adapter::EXPOSED,
+			Adapter::STORE_NOTED,
+		];
 		$seed = static function() use ($newer): void
 		{
 			foreach([...$newer, Adapter::STUB_SEEN, Config::OPTION, Hello::OPTION] as $option)

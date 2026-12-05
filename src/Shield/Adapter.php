@@ -77,8 +77,10 @@ use function esc_html;
 use function esc_html__;
 use function esc_url;
 use function explode;
+use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function fopen;
 use function function_exists;
 use function get_current_blog_id;
 use function get_current_user_id;
@@ -130,6 +132,8 @@ use function method_exists;
 use function mkdir;
 use function parse_str;
 use function parse_url;
+use function posix_geteuid;
+use function posix_getpwuid;
 use function preg_match;
 use function preg_replace;
 use function property_exists;
@@ -450,6 +454,35 @@ final class Adapter
 	public const EXPOSURE_EVERY = 86400;
 	
 	/**
+	 * The site option — the network's on a network — that keeps what the
+	 * last pull's write found of the ruleset file the layers before WordPress
+	 * read (noteWrite()): storeState()'s `state`, `dir` and `file`
+	 */
+	public const STORE_NOTED = 'ovos_codesafe_shield_store';
+	
+	/** storeState(): no store directory at all — none could be made — so no layer before WordPress runs */
+	public const STORE_MISSING = 'missing';
+	
+	/**
+	 * storeState(): the store directory cannot be written, or the ruleset's
+	 * file refused the last pull's record — the layers before WordPress judge
+	 * by what they read there last
+	 */
+	public const STORE_FROZEN = 'frozen';
+	
+	/**
+	 * storeState(): as STORE_FROZEN, and the ruleset's file cannot be read
+	 * or is not there — the layers before WordPress judge nothing
+	 */
+	public const STORE_UNREADABLE = 'unreadable';
+	
+	/** the states of storeState() in which a layer before WordPress runs on rules other than this stage's */
+	public const STORE_STUCK = [self::STORE_FROZEN, self::STORE_UNREADABLE];
+	
+	/** the Site Health test of the store (healthTests()) */
+	public const HEALTH_TEST = 'ovos_codesafe_shield_health';
+	
+	/**
 	 * Seconds between two pages' drains of the reports queued before
 	 * WordPress (drain()): beside a stream of refusals one page in this time
 	 * hands a batch on, not every page, and a page within it pays one stat.
@@ -616,6 +649,8 @@ final class Adapter
 		// the store's files a web server hands out, found by a WP-Cron run (checkExposure())
 		add_action('admin_notices', self::behindGuard([self::class, 'exposureNotice']));
 		add_action('network_admin_notices', self::behindGuard([self::class, 'exposureNotice']));
+		// whether the layers before WordPress can read what this stage pulls, among Site Health's tests
+		add_filter('site_status_tests', self::behindGuard([self::class, 'healthTests']));
 		add_action('admin_post_' . self::ACTION_STEP_BACK, self::behindGuard([$this, 'handleStepBack']));
 		add_action('admin_post_' . self::ACTION_DISMISS, self::behindGuard([$this, 'handleDismiss']));
 		// the press's mark leaves the address bar as WordPress's own do
@@ -697,10 +732,14 @@ final class Adapter
 			$ip = $this->sender->clientIp();
 			// kept before an earlier layer's verdict is counted against it
 			$this->remember($request, $ip, $restPrefix, $standing);
+			// a layer before WordPress judged this request: its verdict stands only where it judged by the
+			// rules this stage holds (earlyStands()); a store it cannot read anew leaves it on older ones
+			$early = defined(Prepend::MARK) || defined(Prepend::JUDGED);
+			$stands = $early && $this->earlyStands();
 			// the prepend layer judged this request already: one verdict, one count —
 			// this hook only lends it the Sender, with the request's full context;
 			// claiming the stash tells the layer's shutdown that it need not queue it
-			if(defined(Prepend::MARK))
+			if($stands && defined(Prepend::MARK))
 			{
 				$this->sendClaimed();
 				$this->tallyRequest($request, $caller, $ip, $restPrefix, $xmlrpc, $standing);
@@ -709,11 +748,16 @@ final class Adapter
 			}
 			// the mu-plugin or the prepend judged it and passed it: judged again
 			// here, a rate rule would count it twice — only its evidence is counted
-			if(defined(Prepend::JUDGED))
+			if($stands)
 			{
 				$this->tallyRequest($request, $caller, $ip, $restPrefix, $xmlrpc, $standing);
 				
 				return;
+			}
+			// judged again by this stage's newer rules: the layer's reports, of rules as they were, go nowhere
+			if($early)
+			{
+				$this->dropClaimed();
 			}
 			$this->judgeRequest($request, $caller, $ip, $restPrefix, $xmlrpc, $standing);
 		}
@@ -818,6 +862,57 @@ final class Adapter
 	): int
 	{
 		return $releasable && $spooled ? 0 : Sender::MAX_BATCH;
+	}
+	
+	/**
+	 * Whether the verdict a layer before WordPress reached for this request
+	 * stands: it read this stage's own ruleset file, one record for both
+	 * (Prepend::judgedBy()), or rules this stage holds none newer than
+	 * (takesEarly()). Where its store cannot be written this stage keeps
+	 * its record in the temp copy (file()) and pulls there, and the layer
+	 * judges by what it read in the store last
+	 */
+	protected function earlyStands(): bool
+	{
+		$kernel = $this->kernel();
+		// a Prepend.php older than this file, met while an update copies the files, may lack either: it tells no record
+		if(self::prependHas('judgedBy') && Prepend::judgedBy($kernel->store()->file) !== null)
+		{
+			return true;
+		}
+		$early = self::prependHas('judgedRules') ? Prepend::judgedRules() : null;
+		// this stage's record is read only where it can change the answer
+		$own = $early === null ? null : $kernel->ruleset();
+		
+		return self::takesEarly($early, $own);
+	}
+	
+	/**
+	 * Pure: whether this stage takes the verdict of a layer that judged by
+	 * $early, holding $own itself — yes where either is not known (a layer
+	 * of an older build tells none; this stage has no record yet, and the
+	 * layer's is the best the request has), where both hold the same rules
+	 * (the door's digest), or where $own was pulled no later than $early;
+	 * no where this stage pulled other rules since
+	 */
+	public static function takesEarly(
+		?Ruleset $early,
+		?Ruleset $own,
+	): bool
+	{
+		if($early === null || $own === null)
+		{
+			return true;
+		}
+		
+		return $own->digest === $early->digest || $own->fetchedAt <= $early->fetchedAt;
+	}
+	
+	/** the stash of a layer before WordPress claimed and left unsent: its shutdown queues none of it */
+	protected function dropClaimed(): void
+	{
+		// a Prepend.php older than this file, met while an update copies the files, has claim() alone
+		method_exists(Prepend::class, 'claimAll') ? Prepend::claimAll() : Prepend::claim();
 	}
 	
 	/**
@@ -1700,9 +1795,16 @@ final class Adapter
 			{
 				$this->forgetSteps();
 			}
+			$asked = in_array($pulled, [Kernel::PULL_SKIPPED, Kernel::PULL_OFF], true) === false;
+			// once a pull interval: whether the ruleset's file the layers before WordPress read took what this stage
+			// pulled
+			if($asked)
+			{
+				$this->noteWrite($pulled);
+			}
 			// once a pull interval, never a listing on every request: the temps a dead writer left, the store's and the stubs'
 			$dir = self::storeDir();
-			if($dir !== '' && in_array($pulled, [Kernel::PULL_SKIPPED, Kernel::PULL_OFF], true) === false)
+			if($dir !== '' && $asked)
 			{
 				Prepend::pruneTemps($dir);
 				self::dropStubTemps();
@@ -2154,7 +2256,8 @@ final class Adapter
 	 * them are set to BLOCK and so may block, when the ruleset was pulled, and
 	 * whether this site blocks. Read off the store alone, no network, and only
 	 * a record sealed under this site's key counts; a consent file the early
-	 * layers judge by that the plugin could not rewrite is said with it.
+	 * layers judge by that the plugin could not rewrite is said with it, and
+	 * a store they read that cannot be written or read (storeWords()).
 	 * Beside another plugin's kernel too old for this adapter, that copy
 	 * alone (tooOldLine()). Where neither layer before the plugins runs, the
 	 * pages WordPress serves without them are said unjudged (earlyLine()).
@@ -2188,10 +2291,15 @@ final class Adapter
 		$dir ??= self::storeDir();
 		$consent = $dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
 		$muDir ??= defined('WPMU_PLUGIN_DIR') ? (string)constant('WPMU_PLUGIN_DIR') : '';
-		
+		// a store there that cannot be written or read: what the layers before WordPress judge by, and the fix
+		$state = self::storeState();
+		$user = self::processUser();
+		$stuck = in_array($state['state'], self::STORE_STUCK, true) ? self::storeWords($state, $user) : '';
 		// no store directory on a WordPress that has a content directory: none could be made or written
-		$line = match($dir === '' && defined('WP_CONTENT_DIR') ? 'store' : self::staleConsent($this->config, $dir))
+		$kind = $dir === '' && defined('WP_CONTENT_DIR') ? 'store' : self::staleConsent($this->config, $dir);
+		$line = match($stuck !== '' ? 'stuck' : $kind)
 		{
+			'stuck' => $line . ' ' . $stuck,
 			'store' => $line . ' ' . __('WARNING: no store directory can be written (wp-content/ovos-codesafe/, or the one CODESAFE_STORE_DIR names), so the plugin cannot write the consent the layers before WordPress (the auto_prepend_file stub, the must-use plugin) read. Where one is still there they keep judging by it as it was last written, switches included; where there is none they judge nothing and requests are judged at plugins_loaded. Check that the web server can write that directory.', 'ovos-codesafe'),
 			'unreadable' => $line . ' ' . sprintf(
 				/* translators: %s: the consent file's path */
@@ -4347,15 +4455,23 @@ final class Adapter
 	 * The durable tier: the ruleset in the store directory under the name the
 	 * consent drew (Prepend::rules) — JSON that is never included, and that no
 	 * one can ask a web server for by name. With no store or no consent yet,
-	 * the system temp dir under a name of the install and the key
-	 * (tempFile()), never APCu alone: an idle eviction (apc.ttl) would empty
-	 * it, and past the ceiling a site cut off from codesafe holds its
+	 * or a ruleset file there that refused the last pull's record
+	 * (noteWrite()), the system temp dir under a name of the install and the
+	 * key (tempFile()), never APCu alone: an idle eviction (apc.ttl) would
+	 * empty it, and past the ceiling a site cut off from codesafe holds its
 	 * blocking rules only while there is a record to hold them
 	 */
 	public function file(): string
 	{
 		$dir = self::storeDir();
 		$file = $dir === '' ? '' : Prepend::rules($dir);
+		$noted = $file === '' ? null : self::storeNoted();
+		// a ruleset file that refused the last pull's record: the temp copy keeps the rules current, and each pull
+		// tries the file again (noteWrite())
+		if($noted !== null && $noted['state'] !== '' && $noted['file'] === $file)
+		{
+			$file = '';
+		}
 		
 		return $file !== '' ? $file : self::tempFile($this->prefix(), $this->config->apiKey());
 	}
@@ -4465,6 +4581,303 @@ final class Adapter
 	public static function readsHtaccess(): bool
 	{
 		return ($GLOBALS['is_apache'] ?? false) === true;
+	}
+	
+	/**
+	 * The store the layers before WordPress read, as every page asks it (the
+	 * hello, the status line, Site Health): where no store directory can be
+	 * written, found now (storeFolder()) — a healthy site never pays for it;
+	 * else as the last pull's write found the ruleset's file (noteWrite()):
+	 * a file the kernel may not write in place it replaces where the folder
+	 * can be written, so only a write it could not make is said. `dir` the
+	 * store directory, `file` the ruleset's file ('' where none is named).
+	 * Never throws
+	 *
+	 * @return array{state: string, dir: string, file: string}
+	 */
+	public static function storeState(): array
+	{
+		try
+		{
+			return self::storeDir() === '' ? self::storeFolder() : self::storeNoted();
+		}
+		catch(Throwable)
+		{
+			return ['state' => '', 'dir' => '', 'file' => ''];
+		}
+	}
+	
+	/**
+	 * The store where no store directory can be written (storeDir() ''),
+	 * its ruleset's file opened and never written: STORE_MISSING where no
+	 * store directory is there at all, STORE_FROZEN where its ruleset's file
+	 * reads — the layers before WordPress judge by it —, STORE_UNREADABLE
+	 * where it does not or is not there
+	 *
+	 * @return array{state: string, dir: string, file: string}
+	 */
+	protected static function storeFolder(): array
+	{
+		$dir = self::storeLeft();
+		if($dir === '')
+		{
+			return ['state' => self::STORE_MISSING, 'dir' => self::storePaths()['stub'], 'file' => ''];
+		}
+		$file = Prepend::rules($dir);
+		$reads = $file !== '' && is_file($file) && self::opens($file, 'rb');
+		
+		return ['state' => $reads ? self::STORE_FROZEN : self::STORE_UNREADABLE, 'dir' => $dir, 'file' => $file];
+	}
+	
+	/**
+	 * The store directory the layers before WordPress read where none can be
+	 * written (storeDir() ''): CODESAFE_STORE_DIR's, else the stub's, the
+	 * first that is a directory; '' where neither is
+	 */
+	protected static function storeLeft(): string
+	{
+		$named = defined('CODESAFE_STORE_DIR') ? rtrim(trim((string)constant('CODESAFE_STORE_DIR')), '/\\') : '';
+		foreach([$named, self::storePaths()['stub']] as $dir)
+		{
+			if($dir !== '' && is_dir($dir))
+			{
+				return $dir;
+			}
+		}
+		
+		return '';
+	}
+	
+	/** whether the file $path opens in $mode: a probe, closed at once and never written */
+	protected static function opens(
+		string $path,
+		string $mode,
+	): bool
+	{
+		$handle = @fopen($path, $mode);
+		if($handle === false)
+		{
+			return false;
+		}
+		fclose($handle);
+		
+		return true;
+	}
+	
+	/**
+	 * What noteWrite() kept (STORE_NOTED), a state of '' where nothing is.
+	 * On a single site read among the autoloaded options, as it is written:
+	 * every page asks, and an option never written would be a query on each
+	 *
+	 * @return array{state: string, dir: string, file: string}
+	 */
+	protected static function storeNoted(): array
+	{
+		$network = function_exists('is_multisite') && is_multisite();
+		$stored = match(true)
+		{
+			$network => get_site_option(self::STORE_NOTED, []),
+			function_exists('wp_load_alloptions') => wp_load_alloptions()[self::STORE_NOTED] ?? [],
+			default => [],
+		};
+		$stored = is_string($stored) ? maybe_unserialize($stored) : $stored;
+		$stored = is_array($stored) ? $stored : [];
+		$state = $stored['state'] ?? '';
+		
+		return [
+			'state' => in_array($state, self::STORE_STUCK, true) ? $state : '',
+			'dir' => is_string($stored['dir'] ?? null) ? $stored['dir'] : '',
+			'file' => is_string($stored['file'] ?? null) ? $stored['file'] : '',
+		];
+	}
+	
+	/**
+	 * What the write of this request's pull ($pulled, Kernel::pull()) found
+	 * of the store's ruleset file, noted for the pages after it
+	 * (storeState(), file()), autoloaded and written only where it changed:
+	 * a record the file refused (Store::fileRefused(): a file made read-only
+	 * on Windows, where nothing is renamed over it; elsewhere the kernel
+	 * replaces a file it may not write in place) as STORE_FROZEN, or
+	 * STORE_UNREADABLE where the file does not read either; a record it took
+	 * clears the note. A pull that wrote nothing — codesafe not answering,
+	 * another process's lock — notes nothing. Where this stage keeps its
+	 * rules in the temp copy for such a file, the record a pull wrote there
+	 * is written to the store's file too: the file heals by itself once it
+	 * takes one. Never throws
+	 */
+	protected function noteWrite(
+		string $pulled,
+	): void
+	{
+		try
+		{
+			$dir = self::storeDir();
+			$file = $dir === '' ? '' : Prepend::rules($dir);
+			// a store directory that cannot be written is found on every page (storeFolder()); without a ruleset's name
+			// nothing was written
+			if($file === '')
+			{
+				return;
+			}
+			$store = $this->kernel()->store();
+			$wrote = in_array($pulled, [Kernel::PULL_FRESH, Kernel::PULL_UNCHANGED, Kernel::PULL_REFUSED], true);
+			// the temp copy took this pull (file()): the store's file is given the same record, under its own lock
+			if($store->file !== $file)
+			{
+				$record = $wrote && $store->fileRefused() === false ? $store->read() : null;
+				$store = new Store($file, '', false);
+				if($record === null || $store->hold() === false)
+				{
+					return;
+				}
+				try
+				{
+					$store->write($record);
+				}
+				finally
+				{
+					$store->release();
+				}
+			}
+			$refused = $store->fileRefused();
+			if($refused === false && $wrote === false)
+			{
+				return;
+			}
+			$reads = $refused && self::opens($file, 'rb');
+			$state = match(true)
+			{
+				$refused === false => ['state' => '', 'dir' => '', 'file' => ''],
+				$reads => ['state' => self::STORE_FROZEN, 'dir' => $dir, 'file' => $file],
+				default => ['state' => self::STORE_UNREADABLE, 'dir' => $dir, 'file' => $file],
+			};
+			$noted = self::storeNoted();
+			if($state['state'] === $noted['state'] && $state['file'] === $noted['file'])
+			{
+				return;
+			}
+			self::writeShared(self::STORE_NOTED, $state, true);
+		}
+		catch(Throwable)
+		{
+			// asked again at the next pull
+		}
+	}
+	
+	/**
+	 * What a store in state $state (storeState()) does to the Shield and how
+	 * to set it right, in plain words, with the path and the user PHP runs
+	 * as ($user, processUser()) where it is known; '' for a store that is fine
+	 *
+	 * @param array{state: string, dir: string, file: string} $state
+	 */
+	public static function storeWords(
+		array $state,
+		string $user = '',
+	): string
+	{
+		$as = $user === '' ? '' : sprintf(
+			/* translators: %s: the user name PHP runs as, such as www-data */
+			__(' (user %s)', 'ovos-codesafe'), $user);
+		$fix = $user === ''
+			? sprintf(
+				/* translators: %s: a folder on the server */
+				__('give the web server\'s user read and write access to %s and the files in it again',
+					'ovos-codesafe'), $state['dir'])
+			: sprintf(
+				/* translators: 1: the user name PHP runs as, 2: a folder on the server */
+				__('make %2$s and the files in it the web server\'s own again, for example: chown -R %1$s %2$s',
+					'ovos-codesafe'), $user, $state['dir']);
+		
+		return match($state['state'])
+		{
+			self::STORE_FROZEN => sprintf(
+				/* translators: 1: " (user www-data)" or nothing, 2: a folder on the server, 3: what to do */
+				__('WARNING: the web server%1$s cannot write the Shield\'s store %2$s. The layers before WordPress (the auto_prepend_file stub, the must-use plugin) keep judging by the rules they read there last: rules codesafe sent since are judged only once WordPress loads the plugins, and a direct hit on a plugin file is judged by the old rules. To fix it, %3$s.', 'ovos-codesafe'), $as, $state['dir'], $fix),
+			self::STORE_UNREADABLE => sprintf(
+				/* translators: 1: " (user www-data)" or nothing, 2: a folder on the server, 3: what to do */
+				__('WARNING: the web server%1$s cannot read the Shield\'s rules in its store %2$s. The layers before WordPress (the auto_prepend_file stub, the must-use plugin) judge nothing: direct hits on plugin files pass unjudged, and requests are judged only once WordPress loads the plugins. To fix it, %3$s.', 'ovos-codesafe'), $as, $state['dir'], $fix),
+			self::STORE_MISSING => sprintf(
+				/* translators: 1: " (user www-data)" or nothing, 2: a folder on the server */
+				__('The web server%1$s could not make the Shield\'s store %2$s, so no layer runs before WordPress: requests are judged once WordPress loads the plugins, and direct hits on plugin files pass unjudged. To fix it, let the web server write the folder that holds it, or define CODESAFE_STORE_DIR in wp-config.php as a folder it can write outside the document root.', 'ovos-codesafe'), $as, $state['dir']),
+			default => '',
+		};
+	}
+	
+	/** the user PHP runs as, where POSIX can tell it; '' elsewhere (Windows, PHP without its posix functions) */
+	public static function processUser(): string
+	{
+		if(function_exists('posix_geteuid') === false || function_exists('posix_getpwuid') === false)
+		{
+			return '';
+		}
+		$entry = posix_getpwuid(posix_geteuid());
+		
+		return is_array($entry) && is_string($entry['name'] ?? null) ? $entry['name'] : '';
+	}
+	
+	/** site_status_tests: the Shield's store among Tools › Site Health's tests (storeHealth()) */
+	public static function healthTests(
+		mixed $tests,
+	): mixed
+	{
+		if(is_array($tests) === false)
+		{
+			return $tests;
+		}
+		$tests['direct'][self::HEALTH_TEST] = [
+			'label' => __('The Shield\'s store', 'ovos-codesafe'),
+			'test' => [self::class, 'storeHealth'],
+		];
+		
+		return $tests;
+	}
+	
+	/**
+	 * The store as Site Health reports a direct test's result: good where
+	 * the layers before WordPress read what this stage pulls, critical
+	 * where they judge by older rules or none (STORE_STUCK), recommended
+	 * where there is no store; $state and $user as this request finds them
+	 * when null
+	 *
+	 * @param ?array{state: string, dir: string, file: string} $state
+	 * @return array{label: string, status: string, badge: array{label: string, color: string}, description: string,
+	 *     actions: string, test: string}
+	 */
+	public static function storeHealth(
+		?array $state = null,
+		?string $user = null,
+	): array
+	{
+		$state??= self::storeState();
+		$status = match($state['state'])
+		{
+			'' => 'good',
+			self::STORE_MISSING => 'recommended',
+			default => 'critical',
+		};
+		$label = match($state['state'])
+		{
+			self::STORE_FROZEN => __('The Shield\'s store cannot be written: its early checks use old rules',
+				'ovos-codesafe'),
+			self::STORE_UNREADABLE => __('The Shield\'s store cannot be read: its early checks judge nothing',
+				'ovos-codesafe'),
+			self::STORE_MISSING => __('The Shield has no store: it judges once WordPress loads plugins',
+				'ovos-codesafe'),
+			default => __('The Shield\'s store can be read and written', 'ovos-codesafe'),
+		};
+		$words = $status === 'good'
+			? __('The layers before WordPress judge by the rules the plugin pulls from codesafe.', 'ovos-codesafe')
+			: self::storeWords($state, $user ?? self::processUser());
+		
+		return [
+			'label' => $label,
+			'status' => $status,
+			'badge' => ['label' => __('Security', 'ovos-codesafe'), 'color' => $status === 'good' ? 'blue' : 'red'],
+			'description' => '<p>' . esc_html($words) . '</p>',
+			'actions' => '',
+			'test' => self::HEALTH_TEST,
+		];
 	}
 	
 	/** a store directory, made with its deny .htaccess and index.php when it is not there; '' when it cannot be */

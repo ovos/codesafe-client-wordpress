@@ -1097,6 +1097,17 @@ class Prepend
 	}
 	
 	/**
+	 * The record judge() judged this request by, whatever file it read it
+	 * from: the adapter takes this layer's verdict only where it holds the
+	 * same rules or none newer (Adapter::takesEarly()). Null where no judge
+	 * read a record in this request
+	 */
+	public static function judgedRules(): ?Ruleset
+	{
+		return self::$judged[1] ?? null;
+	}
+	
+	/**
 	 * Whether the record $kernel judged by vouches for browser session $who
 	 * (Kernel::vouch()), the one case a refusal keeps an offer for it: false
 	 * for no session, a token the kernel keeps none for (Facts::WHO_MAX), or
