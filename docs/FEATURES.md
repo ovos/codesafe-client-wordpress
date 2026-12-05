@@ -686,13 +686,14 @@ in codesafe, or here by an administrator who sends the same request from their
 own browser) and has **Dismiss** alone. Otherwise: "codesafe's Shield refused
 this request. Stop blocking it only if it was work someone here meant to do: the
 request then goes through on this site for everyone, visitors who are not signed
-in included, and the rule only reports it. If no one here meant to send it,
-dismiss it: a link, an image or a script on a page can make a browser send a
-request its user never chose." (on a network: on every site of this network); a
-primary button **Dismiss** and a secondary one, **Stop blocking this here** (on
-a network **Stop blocking this on every site**). Below the rows: codesafe is
-told who stopped a block, the block returns when codesafe sets the rule again,
-and there is no undo on the site. A signed-in user without that capability whose
+in included, and the rule only reports it for 30 days, or until codesafe sets it
+again. If no one here meant to send it, dismiss it: a link, an image or a script
+on a page can make a browser send a request its user never chose." (on a
+network: on every site of this network); a primary button **Dismiss** and a
+secondary one, **Stop blocking this here** (on a network **Stop blocking this on
+every site**). Below the rows: codesafe is told who stopped a block, the block
+returns after 30 days, or sooner when codesafe sets the rule again, and there is
+no undo on the site. A signed-in user without that capability whose
 own browser session has an offer sees the same row without whose browser and
 without buttons, and "codesafe's Shield refused this request from your browser.
 If it was your own work, the block can be stopped in codesafe, or by an
@@ -728,8 +729,10 @@ anything. A step back holds only while the row would show its Stop button.
 **Stop blocking this here** writes the step back into the sealed ruleset, file
 and APCu, drops every offer of the rule and reports one `shield_observe` tagged
 `stepped` with the user's id: the rule then only observes on this site, in every
-layer, until codesafe serves it under a new decision. **Dismiss** drops that
-offer, and the rule keeps refusing. The browser goes back to the admin page it
+layer, for 30 days from the stop (the kernel's `Ruleset::STEP_LIFE`), or until
+codesafe serves it under a new decision. After the 30 days it blocks again, its
+next refusal is offered again, and a new stop lasts another 30 days. **Dismiss**
+drops that offer, and the rule keeps refusing. The browser goes back to the admin page it
 came from (a page of this site on its own host and port; the dashboard
 otherwise), which says once, to that user alone, what happened in plain words:
 stopped, dismissed, no longer offered (answered already, past its hour, or
@@ -749,12 +752,13 @@ the Shield killed — never steps a block back: only this screen confirms one.
 The Shield status line on the settings page says how many rules set to BLOCK an
 administrator may stop here, and that a rule refusing `admin-post.php` leaves
 its offers unanswered; it counts a stopped rule apart — "1 stopped here by an
-administrator who confirmed it" — never among those set to BLOCK. The plugin
-keeps each step back in an option of its own too (the network's on a network):
-where a block stopped here refuses again under the very decision it was
-stopped under — the record that kept the step back was lost or pulled whole,
-and codesafe still serves the block — the line names the rule and says to stop
-it again from its next refusal, or in codesafe; a user who may answer offers
+administrator who confirmed it: it only reports on this site for 30 days from
+the stop, or until codesafe sets it again" — never among those set to BLOCK.
+The plugin keeps each step back in an option of its own too (the network's on a
+network): where a block stopped here refuses again under the very decision it
+was stopped under — the stop ended after its 30 days, or the record that kept
+it was lost or pulled whole, and codesafe still serves the block — the line
+names the rule and says to stop it again from its next refusal, or in codesafe; a user who may answer offers
 reads the same sentence in the admin notice on every other admin page. A pull
 that brings the rule served to observe, or under a new decision, drops it from
 that option, as the record's own step back goes then.

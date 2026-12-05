@@ -75,8 +75,9 @@ declare(strict_types=1);
  *   one refusal: whether the spool's class was loaded after each;
  * - `pull-side` (php-cgi, since tick() pulls on no command line): the
  *   plugin's Kernel.php with a pull side whose fault is `fault` (paired()
- *   and pairFault() as round 6's kernel has them; none at all where
- *   `fault` is null), and a page whose pull fails: the missed class kept;
+ *   and pairFault() stubbed to say it, the kernel's own renamed out of
+ *   reach; none at all where `fault` is null), and a page whose pull
+ *   fails: the missed class kept;
  * - `tidy-where` (php-cgi, since tick() runs the CLI's WP-Cron drain alone
  *   there): an empty slot of this build and one of an earlier build past
  *   the 16, and tick() as a front page, an AJAX call, a WP-Cron run and a
@@ -905,6 +906,8 @@ if($given['mode'] === 'older-kernel')
 	$older = $given['dir'] . DIRECTORY_SEPARATOR . 'older-kernel-' . getmypid() . '.php';
 	file_put_contents($older, (string)preg_replace('~\t/\*\*\n(?:\t \*[^\n]*\n)*\t \*/\n\tpublic function rejudge\(.*?\n\t\}\n~s', '',
 		(string)file_get_contents($src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php'), 1));
+	// its pull side beside it, by the name the copy loads it by (Kernel::pullFile()); the stage's folder goes with the test
+	copy($src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel-pull.php', substr($older, 0, -4) . '-pull.php');
 	require $older;
 	unlink($older);
 }
@@ -914,8 +917,12 @@ if($given['mode'] === 'pull-side')
 	$paired = $given['dir'] . DIRECTORY_SEPARATOR . 'paired-kernel-' . getmypid() . '.php';
 	$methods = "\tpublic static function paired(): bool\n\t{\n\t\treturn \\Ovos\\Codesafe\\Shield\\Kernel::pairFault() === '';\n\t}\n\t\n"
 		. "\tpublic static function pairFault(): string\n\t{\n\t\treturn (string)getenv('OVOS_STAGE_FAULT');\n\t}\n\t\n";
-	$source = (string)file_get_contents($src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php');
+	// the kernel's own answers and its calls of them under other names: the stubs answer the plugin, and the kernel pulls as the
+	// pull side beside it lets it
+	$source = (string)preg_replace('~\b(paired|pairFault)\(~', '$1Gone(', (string)file_get_contents($src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel.php'));
 	file_put_contents($paired, $given['fault'] === null ? $source : str_replace("\nfinal class Kernel\n{\n", "\nfinal class Kernel\n{\n" . $methods, $source));
+	// its pull side beside it, by the name the copy loads it by (Kernel::pullFile()); the stage's folder goes with the test
+	copy($src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel-pull.php', substr($paired, 0, -4) . '-pull.php');
 	putenv('OVOS_STAGE_FAULT=' . (string)$given['fault']);
 	require $paired;
 	unlink($paired);
@@ -1036,6 +1043,13 @@ foreach($renamed as $name => $members)
 	}
 	$copy = $copies . DIRECTORY_SEPARATOR . ($tooOld ? $name . '.php' : 'older-' . $name . '-' . getmypid() . '.php');
 	file_put_contents($copy, $text);
+	if($name === 'Kernel')
+	{
+		// its pull side beside it, by the name the copy loads it by (Kernel::pullFile()), the same members gone; the stage's folder goes
+		// with the test
+		file_put_contents(substr($copy, 0, -4) . '-pull.php', (string)preg_replace(array_keys($members), array_values($members),
+			(string)file_get_contents($src . 'Shield' . DIRECTORY_SEPARATOR . 'Kernel-pull.php')));
+	}
 	require $copy;
 	unlink($copy);
 }

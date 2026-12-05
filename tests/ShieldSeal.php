@@ -471,7 +471,7 @@ class ShieldSeal extends Test
 		}
 		
 		return str_contains($stepped, '2 rules live, 1 of them set to BLOCK')
-			&& str_contains($stepped, '1 stopped here by an administrator who confirmed it: it only reports on this site until codesafe sets it again.')
+			&& str_contains($stepped, '1 stopped here by an administrator who confirmed it: it only reports on this site for 30 days from the stop, or until codesafe sets it again.')
 			&& str_contains($stepped, 'may stop blocking') === false
 			&& str_contains($decided, '2 rules live, 2 of them set to BLOCK') && str_contains($decided, 'stopped here') === false
 			&& str_contains($decided, '1 of them an administrator may stop blocking here: when it refuses a request from the browser of a user who writes here, an admin notice shows it to those who may switch plugins off,')
@@ -562,10 +562,48 @@ class ShieldSeal extends Test
 			$GLOBALS['wp']['multisite'] = false;
 		}
 		
-		return str_contains($lost, 'Rules 7, 8, which administrators stopped here, block again: the record that kept the step backs was replaced (lost, or pulled whole from codesafe) and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.')
+		return str_contains($lost, 'Rules 7, 8, which administrators stopped here, block again: the stops ended (a stop lasts 30 days) or the record that kept them was replaced, and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.')
 			&& str_contains($kept, '2 stopped here by administrators who confirmed them') && str_contains($kept, 'again:') === false
 			&& str_contains($served, 'again:') === false
-			&& str_contains($network, 'Rule 7, which a network administrator stopped, blocks again: the record that kept the step back was replaced (lost, or pulled whole from codesafe) and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.');
+			&& str_contains($network, 'Rule 7, which a network administrator stopped, blocks again: the stop ended (a stop lasts 30 days) or the record that kept it was replaced, and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.');
+	}
+	
+	/**
+	 * RULE: a stop ends Ruleset::STEP_LIFE after it was written, its record
+	 * kept whole: the next pull drops the step back, the block refuses again
+	 * under the very decision it was stopped under, and the Shield line
+	 * names it, the stop's end among the causes; a younger stop holds
+	 * through the same pull, counted apart, and no block is named. Falsify:
+	 * carry a step back whatever its age — a stop holds for good and the
+	 * line never names the block; or keep the old sentence — the line names
+	 * a replaced record the site never saw.
+	 */
+	public function statusSaysABlockStoppedHereRefusesAgainOnceItsStopEnded(): bool
+	{
+		$trial = ['at' => 1789990000, 'can' => 'edit_posts'];
+		$rules = [self::RULE + ['trial' => $trial]];
+		$GLOBALS['wp']['options'][Adapter::STEPPED] = [7 => $trial['at']];
+		// a record stopped at $since, then the pull that brings the same block under the same decision
+		$pulled = function(int $since) use ($rules, $trial): array
+		{
+			$record = $this->ruleset($rules)->toRecord(Kernel::sealKey(self::KEY));
+			$record['stepped'] = [['rule' => 7, 'at' => $trial['at'], 'since' => $since]];
+			$record['seal'] = Ruleset::seal($record, Kernel::sealKey(self::KEY));
+			$this->adapter()->kernel()->store()->write($record);
+			$this->door($rules);
+			$adapter = $this->adapter();
+			$result = $adapter->kernel()->pull($adapter->consent(), force: true);
+			
+			return [$result, $this->adapter()->status()];
+		};
+		[$youngPull, $young] = $pulled(time() - Ruleset::STEP_LIFE + 3600);
+		[$agedPull, $aged] = $pulled(time() - Ruleset::STEP_LIFE - 60);
+		
+		return $youngPull === Kernel::PULL_FRESH && $agedPull === Kernel::PULL_FRESH
+			&& str_contains($young, '1 stopped here by an administrator who confirmed it: it only reports on this site for 30 days from the stop, or until codesafe sets it again.')
+			&& str_contains($young, 'again:') === false
+			&& str_contains($aged, 'stopped here by an administrator who confirmed it') === false
+			&& str_contains($aged, 'Rule 7, which an administrator stopped here, blocks again: the stop ended (a stop lasts 30 days) or the record that kept it was replaced, and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.');
 	}
 	
 	/**

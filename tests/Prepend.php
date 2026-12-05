@@ -404,16 +404,22 @@ class Prepend extends Test
 	}
 	
 	/**
-	 * RULE: a blocking body rule that cannot read a body whole before
-	 * WordPress — a form value past what the request's regex budget reads,
-	 * every byte a start of the pattern, its payload past the part read —
-	 * never lets it pass unseen: the visitor sent more than any request may
-	 * read, so the verdict refuses it with reason `unread` and its report
-	 * says so, with no fragment; the same payload where it is read is
-	 * refused as a match. Falsify: call the part read clean — the padded
-	 * request passes unseen.
+	 * RULE: a blocking body match rule never lets a padded body pass unseen
+	 * before WordPress, and each engine gives its own verdict. A form value
+	 * of 400 KB, every byte a start of the pattern, its payload in the value
+	 * after it, hides nothing: both engines read past it and refuse the
+	 * payload as a match. A padding of the pattern's own literal (`aselect`,
+	 * 140 KB) is one the interpreter cannot read through within the
+	 * request's budget (REGEX_WHOLE_BUDGET_INTERPRETED): without the JIT the
+	 * request is refused `unread` and its report says so, with no fragment —
+	 * a blocking match rule refuses what it could not read whole (the
+	 * kernel's REFUSE_UNREAD names UNREAD_MATCH); the JIT reads it whole and
+	 * refuses the payload as a match. The payload alone is refused as a
+	 * match on both.
+	 * Falsify: call the part read clean — the literal's padding passes
+	 * unseen without the JIT; or swap the engines' verdicts.
 	 */
-	public function aBodyTheRuleCannotReadWholeIsRefusedAsUnread(): bool
+	public function aBodyTheRuleMayNotReadWholeNeverPassesUnseen(): bool
 	{
 		$rules = [['id' => 21, 'origin' => 'manual', 'finding' => '', 'cve' => '', 'field' => 'body', 'op' => 'regex', 'value' => '\w{0,1000}\sselect',
 			'ci' => true, 'mode' => 'proven', 'expires_at' => null]];
@@ -426,15 +432,34 @@ class Prepend extends Test
 		BasePrepend::writeConsent($this->dir, self::ENFORCE);
 		$server = ['REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'application/x-www-form-urlencoded'] + $this->server('Mozilla/5.0');
 		$read = BasePrepend::judge($this->dir, $server, ['q' => 'union select']);
-		// every byte a start of the pattern's cost: past what the request's regex budget reads, under the JIT too, the value is cut
-		// to its first KiB, which holds no match
-		$padded = BasePrepend::judge($this->dir, $server, ['pad' => str_repeat('a', 400000), 'q' => 'union select']);
-		$report = $padded['reports'][0] ?? null;
+		// the payload in the value after a padding
+		$post = static fn(string $pad): array => ['pad' => $pad, 'q' => 'union select'];
+		// every byte a start of the pattern
+		$padded = BasePrepend::judge($this->dir, $server, $post(str_repeat('a', 400000)));
+		// every seventh byte the pattern's literal: past what the request's regex budget reads without the JIT
+		$dense = BasePrepend::judge($this->dir, $server, $post(str_repeat('aselect', 20000)));
+		// the request's one report, by rule 21
+		$reported = static fn(?array $judged): array => count($judged['reports'] ?? []) === 1
+			? $judged['reports'][0]
+			: [null, '', []];
+		// refused as a match on the payload
+		$matched = static fn(?array $judged): bool => ($judged['verdict'] ?? null)?->outcome === Verdict::BLOCK
+			&& $judged['verdict']->reason === ''
+			&& $reported($judged)[0] === Verdict::KIND_BLOCK
+			&& ($reported($judged)[2]['matched'] ?? null) === 'union select';
+		// refused `unread`, the report saying so with no fragment
+		$unread = static fn(?array $judged): bool => ($judged['verdict'] ?? null)?->outcome === Verdict::BLOCK
+			&& $judged['verdict']->reason === Verdict::REASON_UNREAD
+			&& $reported($judged)[0] === Verdict::KIND_BLOCK
+			&& ($reported($judged)[2]['reason'] ?? null) === Verdict::REASON_UNREAD
+			&& ($reported($judged)[2]['matched'] ?? null) === '';
 		
-		return ($read['verdict'] ?? null)?->outcome === Verdict::BLOCK && $read['verdict']->reason !== Verdict::REASON_UNREAD
-			&& ($padded['verdict'] ?? null)?->outcome === Verdict::BLOCK && $padded['verdict']->reason === Verdict::REASON_UNREAD
-			&& count($padded['reports']) === 1 && $report[0] === Verdict::KIND_BLOCK && ($report[2]['reason'] ?? null) === Verdict::REASON_UNREAD
-			&& ($report[2]['matched'] ?? null) === '' && ($report[2]['rule'] ?? null) === 21;
+		return ($read['verdict'] ?? null)?->outcome === Verdict::BLOCK
+			&& $read['verdict']->reason !== Verdict::REASON_UNREAD
+			&& $matched($padded)
+			&& (Facts::jit() ? $matched($dense) : $unread($dense))
+			&& ($reported($padded)[2]['rule'] ?? null) === 21
+			&& ($reported($dense)[2]['rule'] ?? null) === 21;
 	}
 	
 	/**

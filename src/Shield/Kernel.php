@@ -2,9 +2,10 @@
 declare(strict_types=1);
 
 /**
- * ovos/codesafe Shield kernel — zero dependencies, vendor this file.
+ * ovos/codesafe Shield kernel — zero dependencies, vendor this file and the
+ * pull side beside it (Shield-pull.php: this file's name with `-pull`).
  *
- *   require_once __DIR__ . '/Shield.php';
+ *   require_once __DIR__ . '/Shield.php';                // loads Shield-pull.php itself, when a pull needs it
  *   require_once __DIR__ . '/Shield/Wordpress.php';     // a WordPress host only, always after this file
  *   use Ovos\Codesafe\Shield\{Kernel, Store, Facts, Consent, Verdict, Wordpress};
  *
@@ -99,28 +100,33 @@ declare(strict_types=1);
  * `who` is anyone,
  * anonymous or lacks:<capability>, and a nonce test asks the platform: a
  * blocking vpatch whose who or nonce the adapter cannot answer, or that
- * reads what the kernel could not (an upload the host cannot read; an
- * upload past Facts::FILE_BUDGET, a JSON body past Facts::JSON_CAP or a
- * decode step's values past Facts::DECODED_BUDGET on a handler none of its
- * other entries pins; a WordPress batch whose body it could not read), is
- * held with the reason `unanswered`
- * (Verdict::REASON_UNANSWERED), never blocked. On the handler its other
- * entries pin, what the kernel did not read whole is taken to carry what the
- * condition looks for, and the verdict says `unread` (Verdict::REASON_UNREAD):
- * the app reads it whole, padding must never turn a block into an observe,
- * and an honest heavy save refused there is reported as not read, never as
- * an exploit. A WordPress batch of more requests than the kernel reads
- * (Wordpress::BATCH_MAX) is taken to reach the REST handler a vpatch's `rest`
- * entry names, for the caller `who` names: WordPress refuses a batch past
- * its own count regardless.
+ * reads an upload the host cannot read, is held with the reason
+ * `unanswered` (Verdict::REASON_UNANSWERED), never blocked; so is one that
+ * reads what the kernel could not where Kernel::REFUSE_UNREAD does not
+ * name the place (a pattern kept at the floor alone, past what the floor
+ * read, on a handler none of its other entries pins). On the handler its
+ * other entries pin, and where REFUSE_UNREAD names the place (a JSON body
+ * past Facts::JSON_CAP, a decode step's values past Facts::DECODED_BUDGET,
+ * a WordPress batch whose body it could not read or an upload past
+ * Facts::FILE_BUDGET, on a handler nothing pins), what the
+ * kernel did not read whole is taken to carry what the condition looks
+ * for, and the verdict says `unread` (Verdict::REASON_UNREAD): the app
+ * reads it whole, padding must never turn a block into an observe, and an
+ * honest heavy save refused there is reported as not read, never as an
+ * exploit. A WordPress batch whose requests the kernel did not all read
+ * (more than Wordpress::BATCH_MAX, or a body past the cap) is taken to
+ * reach every vpatch one of its requests could meet
+ * (Wordpress::batchReaches()), for the caller `who` names: WordPress
+ * refuses a batch past its own count regardless.
  * Every vpatch a request reaches is counted per minute beside the hits,
  * whether or not it decided the verdict: `entry` (its selecting entries
- * held, Ruleset::selects()), `match` (it held, who included), `authed`
- * (a match by a caller signed in or one the host cannot tell) and `spared`
- * (it let the request pass, the request read whole, from a caller it is
- * for, every condition it tests beyond its entry point given a value that
- * is not empty: Kernel::tallied()) — the evidence codesafe reads an
- * observing rule by. Every request the counting ran on is also an `entry`
+ * held, Ruleset::selects()), `match` (it held on what it read whole, who
+ * included), `authed` (a match by a caller signed in or one the host
+ * cannot tell), `spared` (it let the request pass, the request read whole,
+ * from a caller it is for, every condition it tests beyond its entry point
+ * given a value that is not empty) and `unread` (it held only on what was
+ * not read whole, a batch past what the kernel reads among it:
+ * Kernel::tallied()) — the evidence codesafe reads an observing rule by. Every request the counting ran on is also an `entry`
  * of rule 0 (HEARTBEAT): against the site's request count it tells
  * codesafe this site counts, so a vpatch's zero is a zero and not a site
  * that cannot say; its `spared` is its `entry` (Store::takeHits()), which
@@ -177,10 +183,26 @@ declare(strict_types=1);
  * next pull when it differs — a rule switched off in codesafe lands on the
  * next tick after the site's next report, not at the interval.
  *
- * PHP 8.3 floor. codesafe's own suite tests this file (Tests\Shield\KernelSync
- * holds the vendored copies to it); consumers keep it byte-identical
- * (sha1-compare after sync) and load
- * it with require_once — like any PHP class file, a second include is a
+ * The pull side — the regex gate (RegexGate) and what only a pull runs of
+ * the rules' intake (Pull) — lives in the file beside this one, named as
+ * this one with `-pull` (Shield-pull.php; Kernel-pull.php beside a
+ * Kernel.php). This file loads it (loadPull()) the first time a pull, a
+ * record another kernel version wrote or a caller of those classes needs
+ * it, through an autoloader it registers ahead of the others: a request
+ * that only judges never compiles it. Copy both files together; they name
+ * one build (PAIR). Where the pull file is missing, unreadable or of
+ * another build (paired(), pairFault()) the kernel asks the door nothing,
+ * logs why once per RETRY and judges by the ruleset it kept: a record of
+ * this version as ever, one another version wrote in a reduced way —
+ * every pattern weighed at its worst (weighs()), a value it read only in
+ * part refused where REFUSE_UNREAD names the place, observed elsewhere —
+ * and with no ruleset kept, by no rules at all. The next request after
+ * both files are in place pulls.
+ *
+ * PHP 8.3 floor. codesafe's own suite tests both files (Tests\Shield\KernelSync
+ * holds the vendored copies and the pair's stamp to them); consumers keep
+ * them byte-identical (sha1-compare after sync) and load
+ * this one with require_once — like any PHP class file, a second include is a
  * fatal error (the classes bind at compile time, so no guard can help). A
  * module is loaded the same way and after this file: it implements the
  * Platform interface declared here, which is no file a PSR-4 autoloader finds.
@@ -193,23 +215,22 @@ namespace Ovos\Codesafe\Shield;
 use APCUIterator;
 use Closure;
 use LengthException;
-use OverflowException;
-use RuntimeException;
 use Throwable;
 
 use function abs;
 use function apcu_add;
+use function apcu_cas;
 use function apcu_delete;
 use function apcu_enabled;
 use function apcu_exists;
 use function apcu_fetch;
 use function apcu_inc;
+use function apcu_sma_info;
 use function apcu_store;
 use function array_column;
 use function array_combine;
 use function array_diff;
 use function array_diff_key;
-use function array_fill;
 use function array_filter;
 use function array_is_list;
 use function array_key_exists;
@@ -217,30 +238,37 @@ use function array_keys;
 use function array_map;
 use function array_merge;
 use function array_pop;
-use function array_reduce;
 use function array_replace;
 use function array_search;
 use function array_slice;
 use function array_unique;
 use function array_values;
 use function base64_decode;
+use function basename;
+use function bin2hex;
 use function ceil;
 use function chmod;
+use function chown;
 use function chr;
 use function class_exists;
 use function count;
-use function ctype_digit;
+use function count_chars;
+use function decbin;
 use function dirname;
 use function curl_exec;
 use function curl_getinfo;
 use function curl_init;
 use function curl_setopt_array;
+use function error_log;
 use function explode;
 use function fclose;
 use function fflush;
+use function file_exists;
 use function file_get_contents;
+use function filesize;
 use function filter_var;
 use function flock;
+use function floor;
 use function gmmktime;
 use function ini_get;
 use function fopen;
@@ -253,6 +281,7 @@ use function getmyuid;
 use function hash;
 use function hash_equals;
 use function hash_hmac;
+use function hex2bin;
 use function hexdec;
 use function hrtime;
 use function http_get_last_response_headers;
@@ -260,6 +289,7 @@ use function implode;
 use function in_array;
 use function inet_ntop;
 use function inet_pton;
+use function ini_set;
 use function intdiv;
 use function is_array;
 use function is_bool;
@@ -275,6 +305,7 @@ use function is_readable;
 use function is_scalar;
 use function is_string;
 use function is_uploaded_file;
+use function is_writable;
 use function json_decode;
 use function json_encode;
 use function json_last_error;
@@ -293,11 +324,14 @@ use function preg_quote;
 use function preg_replace;
 use function preg_replace_callback;
 use function preg_split;
+use function random_bytes;
 use function rawurldecode;
 use function realpath;
+use function rename;
 use function rtrim;
 use function serialize;
 use function sort;
+use function spl_autoload_register;
 use function sprintf;
 use function str_contains;
 use function str_ends_with;
@@ -327,6 +361,7 @@ use function time;
 use function tmpfile;
 use function trim;
 use function umask;
+use function unlink;
 use function urldecode;
 use function usleep;
 
@@ -341,7 +376,6 @@ use const CURLOPT_URL;
 use const CURLOPT_USERAGENT;
 use const DIRECTORY_SEPARATOR;
 use const FILTER_VALIDATE_BOOLEAN;
-use const FILTER_VALIDATE_IP;
 use const JSON_BIGINT_AS_STRING;
 use const JSON_ERROR_DEPTH;
 use const JSON_PRESERVE_ZERO_FRACTION;
@@ -364,7 +398,7 @@ use const PREG_OFFSET_CAPTURE;
  * `platforms`), it is asked where the core's own reading ends; a kernel
  * without it drops its rules at the pull and reads none of its words.
  *
- * Seven members are optional, asked only of a module that has them, so a
+ * Eight members are optional, asked only of a module that has them, so a
  * module written before them still loads: `prefixes(): list<string>`, its
  * targets that take a name (`xmlrpc:<path>`), read like a core parameter
  * and never a frame; `unread(string $target, Facts $facts): bool`, whether
@@ -384,7 +418,11 @@ use const PREG_OFFSET_CAPTURE;
  * `behindSignIn(array $rule, Facts $facts): bool`, whether a rule's code is
  * a handler its app runs only once it has signed the caller in, so the rule
  * is judged as the caller the host tells and never as the one the request
- * stands as (Kernel::callerOf()) — a module without it says no
+ * stands as (Kernel::callerOf()) — a module without it says no;
+ * `decidesMethods(Facts $facts): bool`, whether it names the handler the
+ * request reached and every method that handler runs as (a dispatch), so
+ * a HEAD runs as GET only where its appMethods() say so (Kernel::values())
+ * — a module without it says no
  */
 interface Platform
 {
@@ -444,7 +482,8 @@ interface Platform
 	/**
 	 * whether the requests inside this one run past the count the kernel reads,
 	 * which the platform itself refuses to run: a vpatch they may reach fails
-	 * closed, where a body the kernel could not read only holds unanswered
+	 * closed, where a body the kernel could not read refuses only where
+	 * Kernel::REFUSE_UNREAD names its place
 	 */
 	public function overflows(
 		Facts $facts,
@@ -477,10 +516,32 @@ final class Facts
 	
 	/**
 	 * a JSON body past this is not decoded (jsonUnread()): its json: conditions
-	 * hold as answered where the rule's other entries pin the handler, else
-	 * unanswered (Kernel::patched()) — padding never hides one
+	 * hold as answered where the rule's other entries pin the handler and,
+	 * where Kernel::REFUSE_UNREAD names UNREAD_UNPINNED, where nothing pins it
+	 * (Kernel::patched()) — padding never hides one. 4 MiB reads an
+	 * editor's batch of 25 posts of 150 KiB whole; what decoding the bytes
+	 * past JSON_UNCOUNTED_MAX costs is bounded by JSON_VALUES_MAX
 	 */
-	public const JSON_CAP = 1048576;
+	public const JSON_CAP = 4194304;
+	
+	/**
+	 * the bytes of a JSON text decoded whatever its count of values, as
+	 * 1.0.3 decoded every text up to its cap of 1 MiB: JSON_VALUES_MAX
+	 * counts only a text past it
+	 */
+	public const JSON_UNCOUNTED_MAX = 1048576;
+	
+	/**
+	 * the `[`, `{` and `,` a JSON text past JSON_UNCOUNTED_MAX holds at most
+	 * to be decoded, counted before decoding (jsonTooLarge()): json_decode()
+	 * builds every value, a one-element list about 240 bytes of memory, and
+	 * every json: rule tests every leaf, so a megabyte of `[[0],…]` takes
+	 * 72 MiB and a second. Past it the text is unread as one past JSON_CAP;
+	 * a `,` inside a string counts too, which only leaves a text unread.
+	 * Honest JSON runs 29 to 39 bytes a count: a 4 MiB save holds about
+	 * 110000
+	 */
+	public const JSON_VALUES_MAX = 131072;
 	
 	/**
 	 * how deep JSON may nest, as json_decode() counts it (512 holds containers
@@ -501,39 +562,56 @@ final class Facts
 	 * the body as sent that a platform module parses as its app does
 	 * (raw(): WordPress's XML-RPC server) is read up to this, PHP's default
 	 * post_max_size, so a host on PHP's defaults receives none larger; past
-	 * it the module's targets are unread, held on the handler the rule's
-	 * other entries pin, observed elsewhere
+	 * it the module's targets are unread, refused on the handler the rule's
+	 * other entries pin and where Kernel::REFUSE_UNREAD names the place,
+	 * observed elsewhere
 	 */
 	public const RAW_CAP = 8388608;
+	
+	/** the largest size a report's body_bytes names (bodyBytes()): 1 GiB, past any upload limit a site sets */
+	public const BODY_BYTES_MAX = 1073741824;
 	
 	/** a path segment shaped as a Windows short name (8.3: `WP-CON~1`, `UPLOAD~1.PHP`): a `~` and a digit in it (longNamed()) */
 	public const SHORT_NAME = '~/[^/]*\~[0-9]~';
 	
 	/**
-	 * the upload bytes a request's file-content tests read in all, every
-	 * condition of every rule together, judge and tally alike
-	 * (Kernel::contents()): an upload is read whole, once, by the first test
-	 * that can afford it, and each test spends its size times its weight
-	 * (FILE_WEIGHTS), so a request holds at most this much of its uploads and
-	 * stays under 200 ms whatever the rule count (a literal test 3.3 ms a MiB
-	 * at worst); past it a condition is cut (Kernel::patched())
+	 * the upload bytes a request holds, every condition of every rule
+	 * together, judge and tally alike (Kernel::contents()): an upload is read
+	 * whole, once, by the first test that can afford it, and charged once at
+	 * its size times the heaviest weight a test read it with (FILE_WEIGHTS);
+	 * what the tests scan of it in all is FILE_READS_BUDGET's; past either a
+	 * condition is cut (Kernel::patched())
 	 */
 	public const FILE_BUDGET = 16777216;
+	
+	/**
+	 * the weighted upload bytes a request's file-content tests scan in all:
+	 * each test its upload's size times its weight, in full however many
+	 * tests read that upload before it (spendFile()), as each scans it again.
+	 * Four times FILE_BUDGET, so the dozen tests a ruleset may hold over an
+	 * upload of a few MiB are all read; a request reads its uploads for up
+	 * to about 210 ms then whatever the rule count, 250 ms without the
+	 * JIT; past it a condition is cut (Kernel::patched())
+	 */
+	public const FILE_READS_BUDGET = 4 * self::FILE_BUDGET;
 	
 	/** the least one test over one upload spends, as opening a small file costs more than its bytes: a request reads 256 small uploads at most */
 	public const FILE_TEST_MIN = 65536;
 	
 	/**
 	 * what a test over an upload's bytes weighs against a literal one where
-	 * PCRE runs with its JIT, as PHP does by default: the markup and URL tests
-	 * run up to 46 ms a MiB and copy the value twice, the host's HTML filter
+	 * PCRE runs with its JIT, as PHP does by default: the markup test runs up
+	 * to 46 ms a MiB and copies the value twice; the URL test (offsite) up to
+	 * 17 ms a MiB, with the JIT or without (a value of tabs and newlines,
+	 * dropped once in each of its two readings), so 8 MiB of it alone takes
+	 * 120 ms and 16 MiB would take 270 ms; the host's HTML filter
 	 * (wp_kses_post()) up to 6 s; every other test weighs 1, a regex too: the
 	 * JIT runs `+` in a line, and a pattern at the gate's ceiling
 	 * (`\w{0,1023}x`) costs 0.57 s a MiB, so one such test over a 16 MiB
 	 * upload takes 9 s. A regex the JIT runs without its early exit
 	 * (RegexGate::loops()) weighs as without the JIT (fileWeight())
 	 */
-	public const FILE_WEIGHTS = ['has_markup' => 4, 'offsite' => 4, 'unsafe_html' => 512];
+	public const FILE_WEIGHTS = ['has_markup' => 4, 'offsite' => 2, 'unsafe_html' => 512];
 	
 	/**
 	 * the weights where PCRE runs without its JIT (pcre.jit off, or a PHP
@@ -541,8 +619,9 @@ final class Facts
 	 * admits quadratically — `[a-z]+[0-9]*x` over 16 KiB of `a` takes 3.9 s,
 	 * over 1 KiB 15 ms — so a regex with `+` reads 2 KiB of a request's
 	 * uploads, one of counts alone weighs this times its cost over
-	 * RegexGate::RUN_COST_MAX (Kernel::weighted()); has_markup's own
-	 * patterns run 340 ms over 4 MiB there
+	 * Kernel::RUN_COST_MAX (Kernel::weighted()); has_markup's own
+	 * patterns run 340 ms over 4 MiB there; offsite weighs as with the JIT
+	 * (FILE_WEIGHTS), its worst the same
 	 */
 	public const FILE_WEIGHTS_INTERPRETED = ['regex' => 8192, 'not_regex' => 8192, 'has_markup' => 8];
 	
@@ -553,11 +632,13 @@ final class Facts
 	 * REGEX_WHOLE_BUDGET_INTERPRETED), as the
 	 * Node twin does: the interpreter backtracks the shapes the gate admits
 	 * quadratically and pcre.backtrack_limit counts a start at a time, so it
-	 * never stops them (`\w+x` over 64 KiB: 27 s). Past the cut a vpatch's
-	 * condition that matched nothing is unread (the pinned handler refuses,
-	 * any other observes), a match rule matches nothing; a pattern without a
-	 * quantifier reads any value whole, and with the JIT every pattern does
-	 * but one it runs without its early exit (RegexGate::loops())
+	 * never stops them (`\w+x` over 64 KiB: 27 s). Past the cut a value that
+	 * matched nothing is unread: a blocking vpatch refuses it at the handler
+	 * it pins and where nothing pins one (UNREAD_UNPINNED in REFUSE_UNREAD),
+	 * and a blocking match rule refuses it too (UNREAD_MATCH); a pattern
+	 * without a quantifier reads any value whole, and with the JIT every
+	 * pattern does but one it runs without its
+	 * early exit (RegexGate::loops())
 	 */
 	public const REGEX_SUBJECT_CAP = 1024;
 	
@@ -587,31 +668,6 @@ final class Facts
 	public const REGEX_WHOLE_BUDGET_INTERPRETED = 8192;
 	
 	/**
-	 * the weighted bytes (Kernel::weighted()) a request's quantified regexes
-	 * read of values up to REGEX_SUBJECT_CAP and of the KiB a cut reads,
-	 * every condition and match rule together, JIT or not — each value
-	 * tested is charged, a small one by its few bytes; past it a test is a
-	 * give-up, held as unread (never "no match"). An honest request reads a
-	 * few KiB of it: a URI, a user agent and a form's fields under the rules
-	 * that name them. A save of thousands of values under a quantified regex
-	 * at the handler a vpatch pins is refused unread there, as a body past
-	 * DECODED_BUDGET is. Only a pattern PCRE runs as its interpreter does
-	 * reads against it (a quantified one that is not lean without the JIT,
-	 * one without the JIT's early exit with it): a quarter of the Node
-	 * twin's REGEX_READ_BUDGET, as a KiB the interpreter backtracks costs it
-	 * up to 7 ms — values of a KiB under `\w+x` stop at 52 ms
-	 */
-	public const REGEX_READ_BUDGET = 8192;
-	
-	/**
-	 * the least a read is charged against REGEX_READ_BUDGET, in weighted
-	 * bytes a KiB: a pattern the cost model weighs light (chained small
-	 * counts, `\w{1,2}\w{1,2}\w{1,2}\w{1,2}x` at 16) runs up to 2.5 times
-	 * its weight in the interpreter
-	 */
-	public const READ_COST_MIN = 64;
-	
-	/**
 	 * what a byte weighs beside a pattern's cost to a quantified regex that
 	 * runs in a line here (Kernel::linearWeighted()), under the JIT: a
 	 * pattern whose early exit it keeps (RegexGate::loops() false), or one
@@ -624,16 +680,51 @@ final class Facts
 	public const LINEAR_BASE_JIT = 11;
 	
 	/**
+	 * what a weighted byte weighs under the JIT where PCRE runs a read as
+	 * slowly as without it (Kernel::wordRead(), wordsRead(), gapRead()): a
+	 * weighted MiB takes the interpreter 16.8 ms at worst
+	 * (LINEAR_BASE_INTERPRETED) and the JIT 0.91 ms (LINEAR_BASE_JIT), so
+	 * such a byte weighs as many of the JIT's
+	 */
+	public const INTERPRETED_WEIGHT_JIT = 18;
+	
+	/**
 	 * the weighted bytes (LINEAR_BASE_JIT) a request's quantified regexes
-	 * read whole under the JIT, every condition and match rule together:
-	 * 160 weighted MiB, about 150 ms at worst — an 8 MiB body under one
-	 * pattern of cost 1 and 5 MiB more, 160 KiB at the gate's ceiling. Past
-	 * it the value is unread because the visitor sent more than the request
-	 * may read: a blocking match rule refuses it (Kernel::decide()), as a
-	 * vpatch's pinned handler does. The spellings and path readings beyond
-	 * the URI decoded whole spend as much again of their own
+	 * read whole under the JIT above what the floor reads (a raw body past
+	 * BODY_CAP, a lean pattern that loops), every condition and match rule
+	 * together, every read charged in full (spendLinear()): 160 weighted
+	 * MiB, about 75 ms at worst — an 8 MiB body under a body rule
+	 * of cost 8, 160 KiB at the gate's ceiling. Past it the read falls
+	 * back to the floor (Kernel::regexFind()). The spellings and path
+	 * readings beyond the URI decoded whole spend as much again of their
+	 * own; the reads by words' starts spend a pool of their own
+	 * (WORDS_BUDGET_JIT, WORDS_BUDGET_INTERPRETED), and the reads by two
+	 * words' places another (GAP_BUDGET_JIT, GAP_BUDGET_INTERPRETED)
 	 */
 	public const REGEX_LINEAR_BUDGET_JIT = 167772160;
+	
+	/**
+	 * the weighted bytes (LINEAR_BASE_JIT) the floor reads under the JIT
+	 * (Kernel::regexRead()), every condition and match rule together, each
+	 * read charged in full (floorCut()): 480 weighted MiB, about 225 ms at
+	 * worst. A pattern at the gate's ceiling reads a MiB at the floor in
+	 * about half a second, so without it a request's floor would read as
+	 * long as its rules are many. Past it the floor reads a value's first
+	 * bytes what is left pays for, and no match there leaves it unread
+	 */
+	public const FLOOR_BUDGET_JIT = 503316480;
+	
+	/**
+	 * the least match limit a read whole within the linear budget runs with
+	 * (Kernel::regexRun()): PHP's default for pcre.backtrack_limit. Above it
+	 * the read's own weight is the limit: under the JIT `\S+[a-z]` over a
+	 * MiB of `%` passes the default in 1.4 ms, where its weight is twelve
+	 * a byte
+	 */
+	public const MATCH_LIMIT_MIN = 1000000;
+	
+	/** the most: PCRE takes the limit as a 32-bit count */
+	public const MATCH_LIMIT_MAX = 4294967295;
 	
 	/**
 	 * LINEAR_BASE_JIT where PCRE runs without its JIT, or a pattern without
@@ -654,11 +745,104 @@ final class Facts
 	public const LINEAR_COST_MIN_INTERPRETED = 32;
 	
 	/**
-	 * REGEX_LINEAR_BUDGET_JIT without the JIT: 9 weighted MiB, about 150 ms
-	 * at worst — an 8 MiB body under one pattern without a quantifier that
-	 * starts on `<`, 4 MiB under one of cost 1, 9 KiB at the gate's ceiling
+	 * what one start of a pattern read a start at a time weighs beside what
+	 * it reads (Kernel::wordRead()): the search for the next place its word
+	 * stands and the call that runs it there
 	 */
-	public const REGEX_LINEAR_BUDGET_INTERPRETED = 9437184;
+	public const WORD_START_WEIGHT = 64;
+	
+	/**
+	 * the scanned bytes one stop of a word's search weighs
+	 * (Kernel::wordsRead()): the search stops at each byte its word opens
+	 * with, up to 5.6 ns each (`sr` repeated under `src=`), as long as the
+	 * budgets give 11 scanned bytes without the JIT and 19 under it
+	 * (NEEDS_SCAN_BYTES_INTERPRETED, NEEDS_SCAN_BYTES_JIT)
+	 */
+	public const WORD_HIT_BYTES = 24;
+	
+	/**
+	 * what one place of a word weighs in a read by two words' places
+	 * (Kernel::gapRead()) beside one for every 8 bytes of the longer word:
+	 * the search for the next place, the step to it and the compare of the
+	 * word there; a search for the next byte the gap leaves out weighs as
+	 * much. Measured at a place on every byte of a MiB, a place takes up
+	 * to 105 ns with a word of 6 bytes and 150 ns with one of 40, 6.6 and
+	 * 9.4 weighted bytes without the JIT
+	 */
+	public const GAP_PLACE_WEIGHT = 8;
+	
+	/**
+	 * what the reads a start at a time around the places a lean pattern's
+	 * words stand (Kernel::wordsRead()) may spend under the JIT, a pool of
+	 * their own of 160 weighted MiB: a read that fits spends it only where
+	 * it weighs more than a share of what is left (HEAVY_READ_SHARE), so one
+	 * heavy rule does not leave the rules after it short, and a request
+	 * that spends it reads for up to about 150 ms more, the pool at the rate
+	 * the budget is weighed at; a rule at the pool's edge takes 32 ms. The
+	 * reads by two words' places spend a pool of their own beside it
+	 * (GAP_BUDGET_JIT), and the reads of an upload past what its test's
+	 * weight reads another (UPLOAD_READ_BUDGET_JIT), so a request reads for
+	 * up to about 150 ms, 37 ms and 37 ms more in all
+	 */
+	public const WORDS_BUDGET_JIT = 167772160;
+	
+	/**
+	 * WORDS_BUDGET_JIT without the JIT: 18 weighted MiB, up to about 300 ms
+	 * more at the rate the budget is weighed at
+	 */
+	public const WORDS_BUDGET_INTERPRETED = 18874368;
+	
+	/**
+	 * the share of what the request may still spend on reads in a line
+	 * (Facts::linearLeft()) past which a read whole is heavy: one that has a
+	 * cheaper way, its two words' places or its words' starts where they cost
+	 * less than its read in a line, takes it first, from that way's own pool
+	 * (Kernel::sideRead()), and reads in a line only where the way ends
+	 * short. The budget is spent by every rule in turn, so one rule that
+	 * weighs most of what is left would leave the rules after it short. An
+	 * upload's read past its weight (readUpload()) has one pool for all
+	 * three, so there no read is heavy
+	 */
+	public const HEAVY_READ_SHARE = 4;
+	
+	/**
+	 * what the reads by two words' places (Kernel::gapRead()) may spend
+	 * under the JIT, a pool of their own, a quarter of WORDS_BUDGET_JIT: a
+	 * read that fits spends it only where it weighs more than a share of
+	 * what is left (HEAVY_READ_SHARE), the reads by words' starts never, and
+	 * a request that spends this pool reads for up to about 37 ms more, at
+	 * the rate the budget is weighed at. Measured at the pool's edge, a
+	 * request takes 37 ms more without the JIT and 42 ms with it
+	 */
+	public const GAP_BUDGET_JIT = self::WORDS_BUDGET_JIT / 4;
+	
+	/** GAP_BUDGET_JIT without the JIT, an eighth of WORDS_BUDGET_INTERPRETED */
+	public const GAP_BUDGET_INTERPRETED = self::WORDS_BUDGET_INTERPRETED / 8;
+	
+	/**
+	 * what the reads of an upload past what its test's weight reads
+	 * (readUpload(), Kernel::contents()) may spend under the JIT, a pool of
+	 * their own, a quarter of WORDS_BUDGET_JIT: every charge such a read makes
+	 * is this pool's, never the budget a value's read spends nor the words'
+	 * or the gap's pool, so every rule reads as it would without them, and a
+	 * request that spends it reads for up to about 37 ms more, at the rate
+	 * the budget is weighed at: about 150 ms, 37 ms and 37 ms more in all.
+	 * Measured at the pool's edge, a request takes 28 ms more without
+	 * the JIT; with it no shape measured reaches this pool: a pattern weighs
+	 * 1 there, or needs a whole read, which this pool refuses
+	 */
+	public const UPLOAD_READ_BUDGET_JIT = self::WORDS_BUDGET_JIT / 4;
+	
+	/** UPLOAD_READ_BUDGET_JIT without the JIT, an eighth of WORDS_BUDGET_INTERPRETED */
+	public const UPLOAD_READ_BUDGET_INTERPRETED = self::WORDS_BUDGET_INTERPRETED / 8;
+	
+	/**
+	 * REGEX_LINEAR_BUDGET_JIT without the JIT: 27 weighted MiB, about
+	 * 175 ms at worst — an 8 MiB body under three patterns without a
+	 * quantifier that start on `<`, 4 MiB under three of cost 1, 27 KiB
+	 * at the gate's ceiling
+	 */
+	public const REGEX_LINEAR_BUDGET_INTERPRETED = 28311552;
 	
 	/**
 	 * what a pattern without a quantifier weighs (Kernel::widthWeighted()):
@@ -730,14 +914,14 @@ final class Facts
 	
 	protected bool $jsonUnread = false;
 	
-	/** whether the JSON went unread because of what the visitor sent (jsonPadded()) */
-	protected bool $jsonPadded = false;
-	
 	/** @var ?array<string, mixed> the form the kernel parsed itself (form()), once a rule asked */
 	protected ?array $formParsed = null;
 	
 	/** whether the form the kernel parsed itself ran past FORM_CAP: what lies past is unread */
 	protected bool $formCut = false;
+	
+	/** whether the host's input threw when the kernel parsed the form itself (formThrew()) */
+	protected bool $formThrew = false;
 	
 	/** @var array<string, string|int|null> the uploads asked for, by temp path: the bytes, the length of one not read, null where the host cannot read it */
 	protected array $fileContents = [];
@@ -773,16 +957,41 @@ final class Facts
 	public const DECODED_BUDGET = 131072;
 	
 	/**
-	 * the keys and nodes the json: targets of a request walk at most, every
-	 * target together (Kernel::jsonPicked()): a wildcard spelled a hundred
-	 * ways over one document walks it once within this, past it the walk is
-	 * cut as the visitor's padding; a value it reaches is charged
-	 * DECODED_BUDGET again where a test reads it
+	 * the bytes of a decode step's values a literal test reads at once, joined
+	 * by NUL (Kernel::joinedRead()), that cost the budget what one value read
+	 * alone does: the joined read takes about a nanosecond a byte, a value
+	 * read alone about a microsecond
 	 */
-	public const WALK_BUDGET = 131072;
+	public const JOINED_BYTES = 1024;
 	
 	/** what a value the host's filter judges (unsafe_html) costs the budget: wp_kses_post() takes 2 to 33 µs where a literal test takes one */
 	public const HOST_TEST_WEIGHT = 32;
+	
+	/**
+	 * the work a request's conditions do at most, every condition of every
+	 * rule together, judge and tally alike (spendWork()): a condition handed
+	 * its values costs one, each value one more for every rule that reads
+	 * it, a test other than a regex's one more for every WORK_BYTES of a
+	 * value it reads (Kernel::conditionNow()), and each sub-request built
+	 * WORK_SUB (Kernel::subRequests()). Past it the conditions left hold
+	 * unread as a cut does and the report says `work` (Verdict::TAG_WORK).
+	 * Above the largest honest request measured (4,560,501); a unit takes about 2.2 µs on PHP, 1.1 µs on Node
+	 */
+	public const WORK_BUDGET = 4718592;
+	
+	/** the bytes of a value a test other than a regex's reads that cost the work count one more (WORK_BUDGET) */
+	public const WORK_BYTES = 4096;
+	
+	/** what a sub-request built costs the work count beside its conditions (WORK_BUDGET), as every rule judges it */
+	public const WORK_SUB = 32;
+	
+	/**
+	 * the fewest values whose work sum is kept for the request
+	 * (Kernel::workOf()): fewer are summed where they are asked, for less
+	 * than a kept sum's key and keep cost here (about 250 ns a keep, 50 ns a
+	 * value)
+	 */
+	public const WORK_KEPT_MIN = 4;
 	
 	/**
 	 * what the count of a spared request may decode of its own over the
@@ -801,11 +1010,26 @@ final class Facts
 	/** the budget spent so far (spend()); a sub-request's and a copy's is its request's */
 	protected int $spent = 0;
 	
-	/** the keys and nodes json: walks visited so far (spendWalk()); a sub-request's and a copy's is its request's */
-	protected int $walked = 0;
+	/** the work count spent so far (spendWork()); a sub-request's and a copy's is its request's */
+	protected int $workSpent = 0;
+	
+	/** the limits the request is judged under (limitWith()); a sub-request's and a copy's are its request's */
+	protected ?array $limits = null;
+	
+	/** the work count the request may spend (limits()); a sub-request's and a copy's is its request's */
+	protected int $workBudget = self::WORK_BUDGET;
 	
 	/** the upload bytes spent so far (spendFile()); a sub-request's and a copy's is its request's */
 	protected int $fileSpent = 0;
+	
+	/** @var array<string, int> the upload budget each upload was charged so far (spendFile()), by its temp path */
+	protected array $fileCharged = [];
+	
+	/**
+	 * the weighted upload bytes the tests scanned so far, each in full
+	 * (spendFile()); a sub-request's and a copy's is its request's
+	 */
+	protected int $fileRead = 0;
 	
 	/** the weighted bytes quantified regexes read whole so far without the JIT (spendRegex()); a sub-request's and a copy's is its request's */
 	protected int $regexSpent = 0;
@@ -816,8 +1040,20 @@ final class Facts
 	/** the weighted bytes quantified regexes that run in a line read whole so far (spendLinear()), and the same by the spellings beyond the URI decoded whole */
 	protected array $regexLinearSpent = [0, 0];
 	
-	/** the weighted bytes quantified regexes read of values up to the cap so far (spendRead()); a sub-request's and a copy's is its request's */
-	protected int $regexReadSpent = 0;
+	/** the weighted bytes the floor read so far under the JIT (floorCut()); a sub-request's and a copy's is its request's */
+	protected int $floorSpent = 0;
+	
+	/** the weighted bytes the reads by words' starts spent so far (spendWords()); a sub-request's and a copy's is its request's */
+	protected int $wordsSpent = 0;
+	
+	/** the weighted bytes the reads by two words' places spent so far (spendGap()); a sub-request's and a copy's is its request's */
+	protected int $gapSpent = 0;
+	
+	/** the weighted bytes the reads of an upload past its weight spent so far (readUpload()); a sub-request's and a copy's is its request's */
+	protected int $uploadReadSpent = 0;
+	
+	/** whether a read of an upload past its weight runs (readUpload()): every regex charge is its pool's then */
+	protected bool $uploadRead = false;
 	
 	/** what the count decoded of its own so far (spendSpared()); a sub-request's and a copy's is its request's */
 	protected int $sparedSpent = 0;
@@ -842,8 +1078,9 @@ final class Facts
 	 * @param ?Closure(string): ?bool $kses whether the host's HTML filter would change a value (WordPress:
 	 *     wp_kses_post()); null when the host cannot say
 	 * @param array<string, mixed> $uploads field => the upload's temp path (or paths), nested as $files nests the names
-	 * @param ?Closure(string, int): (string|int|null) $fileReader an upload's bytes by its temp path when it is at most the int long,
-	 *     else its length, unread; null when the host cannot read it
+	 * @param ?Closure(string, int, bool): (string|int|null) $fileReader an upload's bytes by its temp path when it
+	 *     is at most the int long, else its length, unread; with true its first bytes up to the int (fileHead()),
+	 *     where the host can read a head; null when the host cannot read it
 	 * @param list<Platform> $platforms the platform modules the kernel was given (Kernel::platforms()); anything else is ignored
 	 * @param array<string, mixed> $options what a platform module reads of the host, by the module's own key (WordPress's REST prefix;
 	 *     at a REST dispatch, the route its server matched)
@@ -1098,40 +1335,93 @@ final class Facts
 		return max(0, self::DECODED_BUDGET - ($this->root ?? $this)->spent);
 	}
 	
-	/** what json: walks may still visit of WALK_BUDGET, every target of the request together */
-	public function walkRemaining(): int
-	{
-		return max(0, self::WALK_BUDGET - ($this->root ?? $this)->walked);
-	}
-	
-	/** spends the keys and nodes a json: walk visited */
-	public function spendWalk(
-		int $cost,
-	): void
-	{
-		$root = $this->root ?? $this;
-		$root->walked+= $cost;
-	}
-	
-	/** whether the request's upload budget still covers a test of this cost, which is spent only then: an upload cut leaves the rest to the next */
-	public function spendFile(
+	/**
+	 * Whether the request's work count still covers this cost, which is
+	 * spent: false past WORK_BUDGET, where the conditions left hold unread
+	 */
+	public function spendWork(
 		int $cost,
 	): bool
 	{
 		$root = $this->root ?? $this;
-		if($cost > self::FILE_BUDGET - $root->fileSpent)
+		$root->workSpent+= $cost;
+		
+		return $root->workSpent <= $root->workBudget;
+	}
+	
+	/** what the work count left (spendWork()): below zero once a cost ran past it */
+	public function workLeft(): int
+	{
+		$root = $this->root ?? $this;
+		
+		return $root->workBudget - $root->workSpent;
+	}
+	
+	/**
+	 * The limits of the ruleset the request is judged under
+	 * (Ruleset::limitsOf()), as the judge handed them (limitWith()); the
+	 * shipped ones (Ruleset::LIMITS) before. A copy's and a sub-request's
+	 * are its request's
+	 *
+	 * @return array<string, int|bool>
+	 */
+	public function limits(): array
+	{
+		return ($this->root ?? $this)->limits ?? Ruleset::LIMITS;
+	}
+	
+	/** hands the request the limits of the ruleset it is judged under (Ruleset::limitsOf()), before a rule reads it */
+	public function limitWith(
+		array $limits,
+	): void
+	{
+		$root = $this->root ?? $this;
+		$root->limits = $limits;
+		$root->workBudget = $limits['work_budget'];
+	}
+	
+	/**
+	 * Whether the request's upload budgets still cover a test of this cost,
+	 * which is spent only then: an upload cut leaves the rest to the next.
+	 * An upload's $path is charged FILE_BUDGET once at the heaviest cost a
+	 * test read it with, so every rule reading one upload holds what the
+	 * costliest of them weighs it at; FILE_READS_BUDGET is charged the cost
+	 * in full each time, as each test scans the upload again
+	 */
+	public function spendFile(
+		int $cost,
+		?string $path = null,
+	): bool
+	{
+		$root = $this->root ?? $this;
+		$charged = $path === null ? 0 : ($root->fileCharged[$path] ?? 0);
+		if($cost - $charged > self::FILE_BUDGET - $root->fileSpent)
 		{
 			return false;
 		}
-		$root->fileSpent+= $cost;
+		// a test scans the upload whatever an earlier one held of it
+		if($cost > self::FILE_READS_BUDGET - $root->fileRead)
+		{
+			return false;
+		}
+		$root->fileSpent+= max(0, $cost - $charged);
+		$root->fileRead+= $cost;
+		if($path !== null)
+		{
+			$root->fileCharged[$path] = max($charged, $cost);
+		}
 		
 		return true;
 	}
 	
-	/** the upload budget left: the most a test of weight 1 may still read */
-	public function fileRemaining(): int
+	/** the upload budget left: the most a test of weight 1 may still read, of $path what was charged for it already too */
+	public function fileRemaining(
+		?string $path = null,
+	): int
 	{
-		return self::FILE_BUDGET - ($this->root ?? $this)->fileSpent;
+		$root = $this->root ?? $this;
+		
+		return self::FILE_BUDGET - $root->fileSpent + ($path === null ? 0 : ($root->fileCharged[$path] ?? 0));
 	}
 	
 	/** whether what the count may decode of its own still covers this cost, which is spent only then (SPARED_DECODE_BUDGET) */
@@ -1156,48 +1446,219 @@ final class Facts
 	}
 	
 	/**
-	 * Whether a quantified regex may read a value of at most
-	 * REGEX_SUBJECT_CAP bytes, or the KiB a cut reads, of these weighted
-	 * bytes, which are spent only then: against REGEX_READ_BUDGET, every
-	 * condition and match rule of the request together
-	 */
-	public function spendRead(
-		int $bytes,
-	): bool
-	{
-		$root = $this->root ?? $this;
-		if($bytes > self::REGEX_READ_BUDGET - $root->regexReadSpent)
-		{
-			return false;
-		}
-		$root->regexReadSpent+= $bytes;
-		
-		return true;
-	}
-	
-	/**
 	 * Whether a quantified regex that runs in a line here may read a value
 	 * of these weighted bytes (Kernel::linearWeighted()) whole, which are
 	 * spent only then: against REGEX_LINEAR_BUDGET_JIT under the JIT,
 	 * REGEX_LINEAR_BUDGET_INTERPRETED without it, a spelling or path
 	 * reading beyond the URI decoded whole ($extra) against a budget of its
-	 * own
+	 * own. Every read is charged in full, so the budget bounds what every
+	 * rule reads, however many read one body. $spend false asks alone.
+	 * While an upload past its weight is read (readUpload()), every charge
+	 * is that read's pool's
 	 */
 	public function spendLinear(
 		int $bytes,
 		bool $extra = false,
 		?bool $jit = null,
+		bool $spend = true,
 	): bool
 	{
 		$root = $this->root ?? $this;
-		$kind = $extra ? 1 : 0;
-		if($bytes > (($jit ?? self::jit()) ? self::REGEX_LINEAR_BUDGET_JIT : self::REGEX_LINEAR_BUDGET_INTERPRETED) - $root->regexLinearSpent[$kind])
+		if($bytes > $this->linearLeft($extra, $jit))
 		{
 			return false;
 		}
-		$root->regexLinearSpent[$kind]+= $bytes;
+		if($spend === false)
+		{
+			return true;
+		}
+		if($root->uploadRead)
+		{
+			$root->uploadReadSpent+= $bytes;
+		}
+		else
+		{
+			$root->regexLinearSpent[$extra ? 1 : 0]+= $bytes;
+		}
 		
 		return true;
+	}
+	
+	/** what the request may still spend on reads in a line (spendLinear()); while an upload past its weight is read, what its pool left */
+	public function linearLeft(
+		bool $extra = false,
+		?bool $jit = null,
+	): int
+	{
+		$root = $this->root ?? $this;
+		if($root->uploadRead)
+		{
+			return $this->uploadReadLeft($jit);
+		}
+		
+		return (($jit ?? self::jit()) ? self::REGEX_LINEAR_BUDGET_JIT : self::REGEX_LINEAR_BUDGET_INTERPRETED) - $root->regexLinearSpent[$extra ? 1 : 0];
+	}
+	
+	/**
+	 * How many of a value's first $bytes the floor reads (Kernel::regexRead()),
+	 * its read of all $length bytes weighing $weighted: under the JIT those
+	 * FLOOR_BUDGET_JIT still pays for, spent then, and the first
+	 * REGEX_SUBJECT_CAP at least; without the JIT all of them, the host's
+	 * pcre.backtrack_limit bounding the read. $spend false asks alone
+	 */
+	public function floorCut(
+		int $bytes,
+		int $length,
+		int $weighted,
+		bool $jit,
+		bool $spend = true,
+	): int
+	{
+		if($jit === false)
+		{
+			return $bytes;
+		}
+		$root = $this->root ?? $this;
+		// what a byte weighs, a start's own cost in it
+		$each = max(intdiv($weighted, max($length, 1)), 1);
+		$paid = min($bytes, intdiv($this->floorLeft(), $each));
+		if($spend)
+		{
+			$root->floorSpent+= $paid * $each;
+		}
+		
+		return max($paid, min($bytes, self::REGEX_SUBJECT_CAP));
+	}
+	
+	/** what the floor may still read under the JIT (floorCut()) */
+	public function floorLeft(): int
+	{
+		return self::FLOOR_BUDGET_JIT - ($this->root ?? $this)->floorSpent;
+	}
+	
+	/**
+	 * Whether a read by a lean pattern's words' starts (Kernel::wordsRead())
+	 * may spend these weighted bytes, spent only then: against
+	 * WORDS_BUDGET_JIT under the JIT and WORDS_BUDGET_INTERPRETED without it,
+	 * a pool no other read spends; while an upload past its weight is read,
+	 * that read's pool (readUpload()). Every read is charged in full, as
+	 * spendLinear() charges it
+	 */
+	public function spendWords(
+		int $bytes,
+		?bool $jit = null,
+	): bool
+	{
+		$root = $this->root ?? $this;
+		if($bytes > $this->wordsLeft($jit))
+		{
+			return false;
+		}
+		if($root->uploadRead)
+		{
+			$root->uploadReadSpent+= $bytes;
+		}
+		else
+		{
+			$root->wordsSpent+= $bytes;
+		}
+		
+		return true;
+	}
+	
+	/** what the reads by words' starts may still spend (spendWords()); while an upload past its weight is read, what its pool left */
+	public function wordsLeft(
+		?bool $jit = null,
+	): int
+	{
+		$root = $this->root ?? $this;
+		
+		return $root->uploadRead ? $this->uploadReadLeft($jit)
+			: (($jit ?? self::jit()) ? self::WORDS_BUDGET_JIT : self::WORDS_BUDGET_INTERPRETED) - $root->wordsSpent;
+	}
+	
+	/**
+	 * Whether a read by two words' places (Kernel::gapRead()) may spend
+	 * these weighted bytes, spent only then: against GAP_BUDGET_JIT under the
+	 * JIT and GAP_BUDGET_INTERPRETED without it, a pool no other read spends,
+	 * the reads by words' starts' pool neither; while an upload past its
+	 * weight is read, that read's pool (readUpload()). Each read is charged in
+	 * full, a subject's scans as often as a rule reads it, so the pool
+	 * bounds what the request reads this way
+	 */
+	public function spendGap(
+		int $bytes,
+		?bool $jit = null,
+	): bool
+	{
+		$root = $this->root ?? $this;
+		if($bytes > $this->gapLeft($jit))
+		{
+			return false;
+		}
+		if($root->uploadRead)
+		{
+			$root->uploadReadSpent+= $bytes;
+		}
+		else
+		{
+			$root->gapSpent+= $bytes;
+		}
+		
+		return true;
+	}
+	
+	/** what the reads by two words' places may still spend (spendGap()); while an upload past its weight is read, what its pool left */
+	public function gapLeft(
+		?bool $jit = null,
+	): int
+	{
+		$root = $this->root ?? $this;
+		
+		return $root->uploadRead ? $this->uploadReadLeft($jit)
+			: (($jit ?? self::jit()) ? self::GAP_BUDGET_JIT : self::GAP_BUDGET_INTERPRETED) - $root->gapSpent;
+	}
+	
+	/**
+	 * $read run as a read of an upload past what its test's weight reads
+	 * (Kernel::contents()): every charge it makes to the linear budget, the
+	 * words' pool or the gap's (spendLinear(), spendWords(), spendGap()) is
+	 * UPLOAD_READ_BUDGET_JIT's or UPLOAD_READ_BUDGET_INTERPRETED's, and a
+	 * whole read without the JIT (spendRegex()) is refused, so no other read
+	 * spends what it spends
+	 */
+	public function readUpload(
+		Closure $read,
+	): mixed
+	{
+		$root = $this->root ?? $this;
+		$was = $root->uploadRead;
+		$root->uploadRead = true;
+		try
+		{
+			return $read();
+		}
+		finally
+		{
+			$root->uploadRead = $was;
+		}
+	}
+	
+	/**
+	 * whether a read of an upload past its weight runs (readUpload()): the
+	 * linear budget and both pools are its one pool then
+	 */
+	public function readsUpload(): bool
+	{
+		return ($this->root ?? $this)->uploadRead;
+	}
+	
+	/** what the reads of an upload past its weight may still spend (readUpload()) */
+	public function uploadReadLeft(
+		?bool $jit = null,
+	): int
+	{
+		return (($jit ?? self::jit()) ? self::UPLOAD_READ_BUDGET_JIT : self::UPLOAD_READ_BUDGET_INTERPRETED) - ($this->root ?? $this)->uploadReadSpent;
 	}
 	
 	/**
@@ -1212,6 +1673,11 @@ final class Facts
 	): bool
 	{
 		$root = $this->root ?? $this;
+		// a read of an upload past its weight reads nothing whole here: this budget is the values' (readUpload())
+		if($root->uploadRead)
+		{
+			return false;
+		}
 		$spent = $extra ? $root->regexExtraSpent : $root->regexSpent;
 		if($bytes > self::REGEX_WHOLE_BUDGET_INTERPRETED - $spent)
 		{
@@ -1242,7 +1708,7 @@ final class Facts
 	/**
 	 * What a test over an upload's bytes weighs on the engine that runs it:
 	 * PCRE's interpreter where its JIT is off or not built in, a regex there
-	 * by its $pattern (Kernel::weighs()) — its atoms when it holds no
+	 * by its $pattern as the pull weighed it ($stored: Kernel::unpacked()) — its atoms when it holds no
 	 * quantifier, else FILE_WEIGHTS_INTERPRETED weighted by its cost; a
 	 * regex test without a pattern weighs as one with `+`
 	 */
@@ -1250,22 +1716,24 @@ final class Facts
 		string $test,
 		?string $pattern = null,
 		bool $ci = true,
+		mixed $stored = null,
 	): int
 	{
+		$weighs = $pattern !== null && ($test === 'regex' || $test === 'not_regex') ? Kernel::unpacked($stored, $pattern, $ci) : null;
 		// the JIT runs a pattern without its early exit as slowly as the interpreter does (RegexGate::loops())
-		$loops = $pattern !== null && ($test === 'regex' || $test === 'not_regex') && Kernel::weighs($pattern, $ci)['loops'];
+		$loops = $weighs !== null && $weighs['loops'];
 		if((self::jit() === false || $loops) && isset(self::FILE_WEIGHTS_INTERPRETED[$test]))
 		{
 			if(($test !== 'regex' && $test !== 'not_regex') || $pattern === null)
 			{
 				return self::FILE_WEIGHTS_INTERPRETED[$test];
 			}
-			$width = Kernel::weighs($pattern, $ci)['width'];
+			$width = $weighs['width'];
 			
 			// a pattern without a quantifier reads each start once over: its atoms set its cost, never past a quantified one's
 			return $width !== null
 				? min(self::FILE_WEIGHTS_INTERPRETED[$test], max(1, self::LINEAR_ATOM_WEIGHT * $width))
-				: Kernel::weighted(self::FILE_WEIGHTS_INTERPRETED[$test], $pattern, $ci);
+				: Kernel::weighted(self::FILE_WEIGHTS_INTERPRETED[$test], $pattern, $ci, $weighs);
 		}
 		
 		return self::FILE_WEIGHTS[$test] ?? 1;
@@ -1285,6 +1753,29 @@ final class Facts
 		return $this->kept[$key];
 	}
 	
+	/**
+	 * What $compute answered for this request under a key, kept beside what
+	 * it read ($reads): asked again with identical reads (===), the kept
+	 * answer; with other reads it computes again and keeps nothing, so the
+	 * kept answer stays the one for the first reads
+	 */
+	public function keptAs(
+		string $key,
+		array $reads,
+		Closure $compute,
+	): mixed
+	{
+		if(array_key_exists($key, $this->kept) === false)
+		{
+			$answer = $compute();
+			$this->kept[$key] = [$reads, $answer];
+			
+			return $answer;
+		}
+		
+		return $this->kept[$key][0] === $reads ? $this->kept[$key][1] : $compute();
+	}
+	
 	/** the same, shared with the request this one derives from (its batch, the request it copies): a value decoded once whichever reads it */
 	public function keptShared(
 		string $key,
@@ -1302,13 +1793,13 @@ final class Facts
 		return array_key_exists($key, ($this->root ?? $this)->kept);
 	}
 	
-	/** this request's JSON body as a copy's reader hands it over (withPlatforms()): unread there too, padded as here */
+	/** this request's JSON body as a copy's reader hands it over (withPlatforms()): unread there too */
 	protected function jsonThrough(): mixed
 	{
 		$json = $this->json();
 		if($this->jsonUnread())
 		{
-			throw $this->jsonPadded() ? new LengthException('a JSON body past what the kernel reads') : new RuntimeException('a JSON body not read');
+			throw new LengthException('a JSON body past what the kernel reads');
 		}
 		
 		return $json;
@@ -1348,7 +1839,13 @@ final class Facts
 		string $hostPort,
 	): string
 	{
-		$host = (string)preg_replace('~:[0-9]*$~D', '', trim($hostPort));
+		$host = trim($hostPort);
+		// the port: digits alone after the last `:`, found from its end; a regex would start at every `:`
+		$colon = strrpos($host, ':');
+		if($colon !== false && strspn($host, '0123456789', $colon + 1) === strlen($host) - $colon - 1)
+		{
+			$host = substr($host, 0, $colon);
+		}
 		
 		return rtrim(strtolower($host), '.');
 	}
@@ -1365,8 +1862,8 @@ final class Facts
 	 * @param ?callable(string, string): ?bool $nonce whether a nonce is valid for an action (a vpatch's nonce test)
 	 * @param bool $callerKnown whether the host could tell who the caller is (Facts::$callerKnown)
 	 * @param ?callable(string): ?bool $kses whether the host's HTML filter would change a value (a vpatch's unsafe_html)
-	 * @param ?callable(string, int): (string|int|null) $fileReader an upload's bytes by its temp path, its length past the int;
-	 *     null reads PHP's own (uploadReader())
+	 * @param ?callable(string, int, bool): (string|int|null) $fileReader an upload's bytes by its temp path, its
+	 *     length past the int, with true its head up to the int; null reads PHP's own (uploadReader())
 	 * @param list<Platform> $platforms the platform modules the kernel was given (Kernel::platforms())
 	 * @param array<string, scalar> $options what a platform module reads of the host (Facts::$options)
 	 * @param ?array<string, mixed> $request the host's request bag ($_REQUEST), read by a request: target beside the query and the form
@@ -1683,13 +2180,21 @@ final class Facts
 	/** PHP's own temp files, read by fileBytes(): a path PHP did not write for this request's upload is never opened */
 	public static function uploadReader(): Closure
 	{
-		return static fn(string $path, int $max = self::FILE_BUDGET): string|int|null => is_uploaded_file($path) ? self::fileBytes($path, $max) : null;
+		return static fn(
+			string $path,
+			int $max = self::FILE_BUDGET,
+			bool $head = false,
+		): string|int|null => is_uploaded_file($path) ? self::fileBytes($path, $max, $head) : null;
 	}
 	
-	/** a file's bytes when it is at most $max long, else its length, unread; null when it cannot be read */
+	/**
+	 * a file's bytes when it is at most $max long, else its length, unread; with $head its first $max bytes, its head
+	 * (fileHead()); null when it cannot be read
+	 */
 	public static function fileBytes(
 		string $path,
 		int $max = self::FILE_BUDGET,
+		bool $head = false,
 	): string|int|null
 	{
 		$handle = is_file($path) && is_readable($path) ? fopen($path, 'rb') : false;
@@ -1701,8 +2206,8 @@ final class Facts
 		{
 			$stat = fstat($handle);
 			$size = $stat === false ? 0 : (int)$stat['size'];
-			// longer than the test may read: the length answers, the bytes stay on disk
-			if($size > $max)
+			// longer than the test may read: the length answers, the bytes stay on disk, but for a head
+			if($size > $max && $head === false)
 			{
 				return $size;
 			}
@@ -1717,8 +2222,26 @@ final class Facts
 		{
 			return null;
 		}
+		if($head)
+		{
+			return substr($bytes, 0, $max);
+		}
 		
 		return strlen($bytes) > $max ? strlen($bytes) : $bytes;
+	}
+	
+	/**
+	 * Whether a JSON text is past what the kernel decodes: its bytes past
+	 * $cap, or past JSON_UNCOUNTED_MAX with its `[`, `{` and `,` past
+	 * JSON_VALUES_MAX
+	 */
+	public static function jsonTooLarge(
+		string $text,
+		int $cap = self::JSON_CAP,
+	): bool
+	{
+		return strlen($text) > $cap
+			|| (strlen($text) > self::JSON_UNCOUNTED_MAX && substr_count($text, '[') + substr_count($text, '{') + substr_count($text, ',') > self::JSON_VALUES_MAX);
 	}
 	
 	/**
@@ -1726,7 +2249,7 @@ final class Facts
 	 * a JSON type, or of any other that is not multipart where it parses as
 	 * JSON, whatever its Content-Type says (a handler decodes php://input as
 	 * it likes, a urlencoded form's too: only multipart empties it); past
-	 * the cap it throws, and json() says the body went unread — a JSON
+	 * the cap or the count (jsonTooLarge()) it throws, and json() says the body went unread — a JSON
 	 * type's, and another type's that opens like a document (`{`, `[`) — as
 	 * it does for a document nested past Facts::JSON_DEPTH, which an app
 	 * decoding with a larger depth still reads
@@ -1746,19 +2269,20 @@ final class Facts
 		{
 			return null;
 		}
-		$typed = self::jsonType($contentType, $platforms);
 		
-		return static function() use ($input, $cap, $typed): mixed
+		// the cap is the lower of $cap and the one the body is read with (limits())
+		return static function(int $limit = self::JSON_CAP) use ($input, $cap, $contentType, $platforms): mixed
 		{
 			$raw = $input();
-			// the app may still decode what the kernel will not: unread, never "no JSON"
-			if(is_string($raw) && strlen($raw) > $cap && ($typed || in_array($raw[strspn($raw, " \t\n\r")] ?? '', ['{', '['], true)))
+			$large = is_string($raw) && self::jsonTooLarge($raw, min($cap, $limit));
+			// the app may still decode what the kernel will not: unread, never "no JSON"; the type is weighed for such a body alone
+			if($large && (in_array($raw[strspn($raw, " \t\n\r")] ?? '', ['{', '['], true) || self::jsonType($contentType, $platforms)))
 			{
 				throw new LengthException('a JSON body past the cap');
 			}
 			
-			// past the cap and no document: none
-			if(is_string($raw) === false || strlen($raw) > $cap)
+			// past the cap or the count and no document: none
+			if(is_string($raw) === false || $large)
 			{
 				return null;
 			}
@@ -1806,7 +2330,8 @@ final class Facts
 	 * Whether a body of this content type is JSON to a rule: `application/json`
 	 * or a `+json` type as PHP's SAPI or WordPress's REST server reads it
 	 * (mediaType(), restType()) — an app may read it either way — or one a
-	 * platform module given reads as JSON (Platform::jsonType())
+	 * platform module given reads as JSON (Platform::jsonType()), or one that
+	 * throws answering
 	 *
 	 * @param list<Platform> $platforms
 	 */
@@ -1824,8 +2349,16 @@ final class Facts
 		}
 		foreach($platforms as $platform)
 		{
-			if($platform instanceof Platform && $platform->jsonType($contentType))
+			try
 			{
+				if($platform instanceof Platform && $platform->jsonType($contentType))
+				{
+					return true;
+				}
+			}
+			catch(Throwable)
+			{
+				// a module that fails answering takes the body for JSON: one past the cap is unread, never "no JSON"
 				return true;
 			}
 		}
@@ -1929,10 +2462,12 @@ final class Facts
 			return null;
 		}
 		
-		return static function() use ($input, $cap): array
+		// the cap is the lower of $cap and the one the body is read with (limits())
+		return static function(int $limit = self::RAW_CAP) use ($input, $cap): array
 		{
 			$raw = $input();
 			$raw = is_string($raw) ? $raw : '';
+			$cap = min($cap, $limit);
 			$capped = strlen($raw) > $cap;
 			
 			return [self::decodeOnce($capped ? substr($raw, 0, $cap) : $raw), $capped];
@@ -2046,7 +2581,7 @@ final class Facts
 				}
 				elseif($this->bodyReader !== null)
 				{
-					[$this->body, $this->bodyCapped] = ($this->bodyReader)();
+					[$this->body, $this->bodyCapped] = ($this->bodyReader)($this->limits()['raw_cap']);
 				}
 			}
 			catch(Throwable)
@@ -2091,6 +2626,38 @@ final class Facts
 	public function bodyWasCapped(): bool
 	{
 		return $this->bodyCapped;
+	}
+	
+	/**
+	 * The body's size in bytes, which a report on what was not read whole
+	 * names (Kernel::reportOne()): the bytes of a body read whole as sent
+	 * (bodyRaw(), read by a rule and not past RAW_CAP), else the
+	 * Content-Length the request declares — a body past the cap, a form the
+	 * host parsed, a body no rule read; null where neither is known. At most
+	 * BODY_BYTES_MAX. Nothing is read for it that judging did not read
+	 */
+	public function bodyBytes(): ?int
+	{
+		$whole = $this->bodyRead
+			&& $this->bodyCapped === false
+			&& $this->bodyRaw();
+		// the input is read once (readOnce()): raw() hands the bytes the body was read from
+		$raw = $whole ? $this->raw() : null;
+		if(is_string($raw))
+		{
+			return min(strlen($raw), self::BODY_BYTES_MAX);
+		}
+		$declared = $this->headers['content-length'] ?? null;
+		// digits alone are a size
+		$valid = is_string($declared) && preg_match('~^[0-9]+$~D', $declared) === 1;
+		
+		return $valid ? min((int)$declared, self::BODY_BYTES_MAX) : null;
+	}
+	
+	/** whether the body a rule reads is the input as sent (JSON, XML, any type but a form's), whose floor is BODY_CAP (Kernel::matched()) */
+	public function bodyRaw(): bool
+	{
+		return self::formType((string)($this->headers['content-type'] ?? '')) === false;
 	}
 	
 	/**
@@ -2167,7 +2734,7 @@ final class Facts
 			catch(Throwable)
 			{
 				// an input that cannot be read leaves the host's fields, and what the app parses beside them unread
-				[$this->formParsed, $this->formCut] = [$this->form, true];
+				[$this->formParsed, $this->formCut, $this->formThrew] = [$this->form, true, true];
 			}
 		}
 		
@@ -2182,6 +2749,17 @@ final class Facts
 		return $this->formCut;
 	}
 	
+	/**
+	 * whether the form went unread because the host's input threw: no cut
+	 * the visitor's size made, so nothing pins it (Kernel::patchedNow())
+	 */
+	public function formThrew(): bool
+	{
+		$this->form();
+		
+		return $this->formThrew;
+	}
+	
 	/** a JSON body, decoded; null when there is none, or none the kernel read (jsonUnread()) */
 	public function json(): mixed
 	{
@@ -2190,18 +2768,17 @@ final class Facts
 			$this->jsonRead = true;
 			try
 			{
-				$this->json = $this->jsonReader === null ? null : ($this->jsonReader)();
+				$this->json = $this->jsonReader === null ? null : ($this->jsonReader)($this->limits()['json_cap']);
 			}
 			catch(LengthException)
 			{
-				// past the cap or the depth: a document the app may still decode, unread, never "no JSON", and the visitor's doing
+				// past the cap or the depth: a document the app may still decode, unread, never "no JSON"
 				$this->jsonUnread = true;
-				$this->jsonPadded = true;
 			}
 			catch(Throwable)
 			{
-				// a reader that throws: unread, the host's failure
-				$this->jsonUnread = true;
+				// a reader that fails otherwise read no document
+				$this->json = null;
 			}
 		}
 		
@@ -2214,19 +2791,6 @@ final class Facts
 		$this->json();
 		
 		return $this->jsonUnread;
-	}
-	
-	/**
-	 * Whether the JSON went unread because of what the visitor sent — past
-	 * Facts::JSON_CAP, or nested past Facts::JSON_DEPTH — so a blocking
-	 * vpatch's json: condition refuses it wherever the rule runs; a reader
-	 * that throws for any other reason is not
-	 */
-	public function jsonPadded(): bool
-	{
-		$this->json();
-		
-		return $this->jsonPadded;
 	}
 	
 	/** whether the signed-in user has a capability; null when the host cannot say */
@@ -2288,6 +2852,33 @@ final class Facts
 		}
 		
 		return $this->fileContents[$path];
+	}
+	
+	/**
+	 * An upload's first $bytes, asked of the host's reader as its head: all of an upload no longer, the first $bytes
+	 * of a longer one; null where the reader reads no head — one that takes no third argument answers a longer
+	 * upload's length — or cannot read it. An upload read whole already answers from its bytes; a head is never kept
+	 */
+	public function fileHead(
+		string $path,
+		int $bytes,
+	): ?string
+	{
+		$known = $this->fileContents[$path] ?? null;
+		if(is_string($known))
+		{
+			return substr($known, 0, $bytes);
+		}
+		try
+		{
+			$read = $this->fileReader === null ? null : ($this->fileReader)($path, $bytes, true);
+		}
+		catch(Throwable)
+		{
+			$read = null;
+		}
+		
+		return is_string($read) ? substr($read, 0, $bytes) : null;
 	}
 	
 	/** whether the host's HTML filter would change a value; null when the host cannot say */
@@ -2685,9 +3276,12 @@ final class Verdict
 	/**
 	 * A verdict decided on what the kernel did not read whole — a JSON body
 	 * past Facts::JSON_CAP, a decode step's values past Facts::DECODED_BUDGET,
-	 * a batch past the count it reads — on the handler the rule pins: a padded
-	 * exploit, or an honest heavy save at a patched handler, which codesafe
-	 * must not read as an exploit (the report says so)
+	 * a batch past the count it reads, a value a regex read only in part, an
+	 * upload past Facts::FILE_BUDGET. A blocking rule refuses it on the
+	 * handler a vpatch pins and where Kernel::REFUSE_UNREAD names the place:
+	 * a padded exploit, or an honest heavy save, which codesafe must not read
+	 * as an exploit (the report says so); elsewhere it only observes it
+	 * (Kernel::decide()). Nothing it matched is shown
 	 */
 	public const REASON_UNREAD = 'unread';
 	
@@ -2697,6 +3291,9 @@ final class Verdict
 	 * lift nor change while the site does not reach it
 	 */
 	public const TAG_STALE = 'stale';
+	
+	/** the tag beside `unread` of a report whose request ran past its work count (Facts::WORK_BUDGET) */
+	public const TAG_WORK = 'work';
 	
 	/**
 	 * A machine's block a signed-in user confirmed stepping back on this site
@@ -2964,6 +3561,28 @@ final class Ruleset
 	/** the seconds an offer holds, on the kernel's clock */
 	public const OFFER_LIFE = 3600;
 	
+	/** the seconds a step back lives from its `since`, on the kernel's clock: the first pull past them drops it */
+	public const STEP_LIFE = 2592000;
+	
+	/**
+	 * the limits a ruleset's `limits` section may lower (limitsOf()), as
+	 * this kernel ships them: Kernel::REFUSE_UNREAD's UNREAD_MATCH and
+	 * UNREAD_UPLOAD, Facts::WORK_BUDGET, Wordpress::BATCH_MAX,
+	 * Facts::RAW_CAP and Facts::JSON_CAP
+	 */
+	public const LIMITS = ['unread_match' => true, 'unread_upload' => true, 'work_budget' => Facts::WORK_BUDGET,
+		'batch_max' => 1000, 'raw_cap' => Facts::RAW_CAP, 'json_cap' => Facts::JSON_CAP];
+	
+	/**
+	 * the least a section may set each to: past every honest request's
+	 * work count under the production rules; WordPress's own batch limit
+	 * (rest_get_max_batch_size()); Facts::FORM_CAP, which every parsed
+	 * reading keeps whole; Facts::JSON_UNCOUNTED_MAX, within which any
+	 * document is decoded
+	 */
+	public const LIMIT_FLOORS = ['work_budget' => 262144, 'batch_max' => 25, 'raw_cap' => Facts::FORM_CAP,
+		'json_cap' => Facts::JSON_UNCOUNTED_MAX];
+	
 	/**
 	 * the browser sessions a record keeps vouched for at most
 	 * (Kernel::vouch()): past it the one vouched for longest ago leaves. Only
@@ -3049,6 +3668,7 @@ final class Ruleset
 		public readonly array $offers = [],
 		public readonly int $revision = 0,
 		public readonly array $vouched = [],
+		public readonly array $limits = self::LIMITS,
 	)
 	{
 	}
@@ -3078,19 +3698,7 @@ final class Ruleset
 		return $this->usable === false && $this->digest === '';
 	}
 	
-	/**
-	 * The door's payload, checked: contract and dialect this kernel knows,
-	 * every rule with an int id, a field and an op off the lists, a
-	 * non-empty value under VALUE_MAX, a mode — anything else is left out.
-	 * The digest is the door's (X-Shield-Sha256) or, absent, the sha256 of
-	 * the rules as received — the same bytes the door hashes. The version is
-	 * the door's X-Shield-Version, '' when it said none. The threat section is
-	 * kept only whole — a mode, pass paths, addresses PHP can read (threats()).
-	 * A rule in the words of a platform module not given is left out too, and
-	 * every rule left out is named by its id (dropped)
-	 *
-	 * @param list<Platform> $platforms the modules whose words a rule may use
-	 */
+	/** kept for its callers: Pull::fromPayload(), in the pull file */
 	public static function fromPayload(
 		array $payload,
 		int $fetchedAt,
@@ -3099,57 +3707,7 @@ final class Ruleset
 		array $platforms = [],
 	): self
 	{
-		$usable = ($payload['contract'] ?? null) === self::CONTRACT
-			&& ($payload['dialect'] ?? null) === self::DIALECT
-			&& is_array($payload['rules'] ?? null);
-		// the store keeps only these: fromRecord() checks the seal, not the rules, and a malformed rate rule would throw in judge() on every request (the Node twin checks on read)
-		$rules = [];
-		$dropped = [];
-		if($usable)
-		{
-			// the gate's work over every pattern within one budget (RegexGate::pulling()): a rule past it is dropped
-			[$rules, $dropped] = RegexGate::pulling(static function() use ($payload, $platforms): array
-			{
-				[$rules, $dropped] = [[], []];
-				// the door's caps, in the door's order: what is past them is dropped
-				$kept = ['match' => 0, 'vpatch' => 0];
-				foreach($payload['rules'] as $rule)
-				{
-					// a match rule that would refuse every visitor is no door's to serve
-					$left = self::wellFormed($rule, $platforms) === false
-						|| (self::isVpatch($rule) === false && self::isRate($rule) === false && self::reachesEverything($rule));
-					$slot = $left === false && self::isVpatch($rule) ? 'vpatch' : 'match';
-					if($left || $kept[$slot] >= ($slot === 'vpatch' ? self::VPATCHES_MAX : self::RULES_MAX))
-					{
-						// said at the next pull, so the door's count of what a site holds is the site's
-						if(is_array($rule) && is_int($rule['id'] ?? null) && count($dropped) < self::DROPPED_MAX)
-						{
-							$dropped[] = $rule['id'];
-						}
-						
-						continue;
-					}
-					$kept[$slot]++;
-					$rules[] = self::weighed($rule);
-				}
-				
-				return [$rules, $dropped];
-			});
-		}
-		if(preg_match('~^[0-9a-f]{64}$~', $digest) !== 1)
-		{
-			// the rules, the threats and the sign-in lists as they came
-			$digest = hash('sha256', (string)json_encode(is_array($payload['rules'] ?? null) ? $payload['rules'] : [], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
-				. (isset($payload['threats']) ? (string)json_encode($payload['threats'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : '')
-				. (isset($payload['sign_in']) ? (string)json_encode($payload['sign_in'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : ''));
-		}
-		
-		return new self($rules, $digest, $fetchedAt, $usable, is_string($payload['project'] ?? null) ? $payload['project'] : '',
-			self::isVersion($version) ? $version : '', $usable ? self::threats($payload['threats'] ?? null) : null,
-			// an entry that is no module names nothing, as it keeps no rule (targetOf())
-			array_values(array_map(static fn(Platform $platform): string => $platform->name(),
-				array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform))), $dropped,
-			$usable ? self::signIn($payload['sign_in'] ?? null) : null, [], self::skewOf($payload['generated_at'] ?? null, $fetchedAt), self::soonestOf($rules));
+		return Pull::fromPayload($payload, $fetchedAt, $digest, $version, $platforms);
 	}
 	
 	/**
@@ -3189,7 +3747,7 @@ final class Ruleset
 		}
 		
 		return new self(
-			// weighed by another kernel's gate: weighed again here, lazily (Kernel::weighs())
+			// weighed by another kernel's gate: held to this kernel's checks and weighed again where a kernel reads it (Kernel::rulesetOf())
 			($record['weighing'] ?? null) === Kernel::WEIGHING ? $record['rules'] : array_map(self::unweighed(...), $record['rules']),
 			is_string($record['sha256'] ?? null) ? $record['sha256'] : '',
 			// a fetched_at ahead of the clock (the clock ran ahead at the write) reads as now: the pull would skip the record for as long as it lies ahead, and the ceiling would never lift it
@@ -3211,52 +3769,9 @@ final class Ruleset
 			self::offersOf($record['offers'] ?? null),
 			self::revisionOf($record),
 			self::vouchedOf($record['vouched'] ?? null),
+			// read again as the pull read them; a record from before the section has the shipped ones
+			self::limitsOf($record['limits'] ?? null),
 		);
-	}
-	
-	/**
-	 * A kept rule with what each of its patterns weighs (Kernel::weighs())
-	 * beside it, `weighs` on the regex match rule or condition, encoded
-	 * (Kernel::packed()) so a request decodes only the patterns it runs; and
-	 * `walks` on a vpatch that reads a wildcard (Kernel::walksWildcard()),
-	 * which a request orders by: weighed once at the pull, so no request
-	 * weighs it again. A `weighs` or `walks` the door sent is never taken, on
-	 * a rule or condition of any test
-	 */
-	protected static function weighed(
-		array $rule,
-	): array
-	{
-		unset($rule['weighs'], $rule['walks']);
-		if(isset($rule['conditions']) === false)
-		{
-			return ($rule['op'] ?? null) === self::OP_REGEX
-				? $rule + ['weighs' => Kernel::packed(Kernel::weighs($rule['value'], ($rule['ci'] ?? true) === true))]
-				: $rule;
-		}
-		foreach($rule['conditions'] as $at => $entry)
-		{
-			if(isset($entry[self::GROUP_ANY]))
-			{
-				$rule['conditions'][$at][self::GROUP_ANY] = array_map(self::conditionWeighed(...), $entry[self::GROUP_ANY]);
-				
-				continue;
-			}
-			$rule['conditions'][$at] = self::conditionWeighed($entry);
-		}
-		
-		return Kernel::walksWildcard($rule) ? $rule + ['walks' => true] : $rule;
-	}
-	
-	/** a condition with what its pattern weighs beside it, a regex or not_regex test's (weighed()) */
-	protected static function conditionWeighed(
-		array $condition,
-	): array
-	{
-		unset($condition['weighs']);
-		$regex = ($condition['test'] ?? null) === 'regex' || ($condition['test'] ?? null) === 'not_regex';
-		
-		return $regex ? $condition + ['weighs' => Kernel::packed(Kernel::weighs($condition['value'], ($condition['ci'] ?? true) === true))] : $condition;
 	}
 	
 	/** a stored rule without the weighing another kernel's gate put beside it (weighed()), its wildcard walk read again here */
@@ -3288,55 +3803,12 @@ final class Ruleset
 		return Kernel::walksWildcard($rule) ? $rule + ['walks' => true] : $rule;
 	}
 	
-	/**
-	 * The door's threat section, checked: a mode off the list, at most
-	 * PASSES_MAX pass paths (each `/…`, under PASS_MAX bytes) of each kind —
-	 * `pass` (the end of the script's path) and `pass_exact` (the whole
-	 * path), the second kept only when one is left — at most THREATS_MAX
-	 * addresses in their canonical
-	 * form as a lookup map — an address PHP cannot read is left out. Null
-	 * when there is none
-	 *
-	 * @return ?array{mode: string, pass: list<string>, pass_exact?: list<string>, addresses: array<string, int>}
-	 */
+	/** kept for its callers: Pull::threats(), in the pull file */
 	public static function threats(
 		mixed $section,
 	): ?array
 	{
-		if(is_array($section) === false || in_array($section['mode'] ?? null, [self::MODE_OBSERVE, self::MODE_BLOCK, self::MODE_PROVEN], true) === false
-			|| is_array($section['addresses'] ?? null) === false)
-		{
-			return null;
-		}
-		$passes = ['pass' => [], 'pass_exact' => []];
-		foreach($passes as $kind => $kept)
-		{
-			foreach(is_array($section[$kind] ?? null) ? $section[$kind] : [] as $path)
-			{
-				if(is_string($path) && str_starts_with($path, '/') && strlen($path) <= self::PASS_MAX && count($kept) < self::PASSES_MAX)
-				{
-					$kept[] = $path;
-				}
-			}
-			$passes[$kind] = $kept;
-		}
-		$addresses = [];
-		foreach($section['addresses'] as $address)
-		{
-			$canonical = is_string($address) ? self::canonical($address) : '';
-			if($canonical !== '')
-			{
-				$addresses[$canonical] = 1;
-			}
-			if(count($addresses) >= self::THREATS_MAX)
-			{
-				break;
-			}
-		}
-		
-		// `pass_exact` only where an exact path is kept: a section without one holds its `pass` paths alone
-		return ['mode' => $section['mode'], 'pass' => $passes['pass']]
-			+ ($passes['pass_exact'] === [] ? [] : ['pass_exact' => $passes['pass_exact']]) + ['addresses' => $addresses];
+		return Pull::threats($section);
 	}
 	
 	/**
@@ -3376,6 +3848,7 @@ final class Ruleset
 			'usable' => $this->usable,
 			'dropped' => $this->dropped,
 			'sign_in' => $this->signIn,
+			'limits' => $this->limits,
 			'stepped' => $this->stepped,
 			'offers' => $this->offers,
 			'vouched' => $this->vouched,
@@ -3437,7 +3910,40 @@ final class Ruleset
 	{
 		return new self($this->rules, $this->digest, $fetchedAt, $this->usable, $this->project,
 			self::isVersion($version) ? $version : $this->version, $this->threats, $this->platforms, $this->dropped, $this->signIn, $this->stepped,
-			$this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched);
+			$this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched,
+			$this->limits);
+	}
+	
+	/**
+	 * This ruleset with its rules held to this kernel's checks again, as a
+	 * pull keeps them (fromPayload()): a record another kernel version wrote
+	 * is read as this kernel would have pulled it, as that kernel's gate may
+	 * have kept a pattern this one refuses (Kernel::rulesetOf()). Each rule
+	 * left out joins dropped, which the next pull tells the door. Its digest
+	 * is not offered, an unusable record's neither: the next pull asks for
+	 * the whole ruleset, which this kernel's checks decide rule by rule,
+	 * where a 304 would renew what the writer kept. Without the pull side
+	 * (Kernel::paired()) the ruleset as it is
+	 *
+	 * @param list<Platform> $platforms the kernel's platform modules
+	 */
+	public function regated(
+		array $platforms,
+	): self
+	{
+		// without the pull side the rules stand as the record holds them, each weighed at its worst (Kernel::weighs())
+		if(Kernel::paired() === false)
+		{
+			return $this;
+		}
+		$checked = Pull::fromPayload(['contract' => self::CONTRACT, 'dialect' => self::DIALECT, 'rules' => $this->rules], $this->fetchedAt, $this->digest, '',
+			$platforms);
+		
+		// no digest, so the next pull is answered whole (an unusable record has no rules to check)
+		return new self($checked->rules, '', $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
+			array_slice(array_values(array_unique([...$this->dropped, ...$checked->dropped])), 0, self::DROPPED_MAX), $this->signIn, $this->stepped,
+			$this->skew, $checked->soonest, $this->offers, $this->revision, $this->vouched,
+			$this->limits);
 	}
 	
 	/**
@@ -3486,7 +3992,8 @@ final class Ruleset
 			$rules[] = $trial !== null && $steps[$rule['id']] === $trial ? array_replace($rule, ['mode' => self::MODE_OBSERVE, 'stepped' => $trial]) : $rule;
 		}
 		$ruleset = new self($rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched);
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched,
+			$this->limits);
 		$this->judged = ['from' => $from, 'until' => $until, 'ruleset' => $ruleset];
 		
 		return $ruleset;
@@ -3528,17 +4035,19 @@ final class Ruleset
 		}
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched);
+			$this->dropped, $this->signIn, $stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched,
+			$this->limits);
 	}
 	
 	/**
 	 * A pulled ruleset with the step backs, the offers and the vouches of the
 	 * record before it that still hold: a step back while the rule is served
-	 * again to block, with a trial of the same `at`; an offer as offerHolds()
-	 * reads it at $now on these rules; a vouch while it lives
-	 * (vouchedHeld()), whatever the rules. A rule served to observe, no
-	 * longer served, or under a new decision of the machine loses its step
-	 * back and its offers
+	 * again to block, with a trial of the same `at` — a step back lives
+	 * STEP_LIFE from its `since`, and one as far ahead of the clock ends
+	 * too; an offer as offerHolds() reads it at $now on these rules; a vouch
+	 * while it lives (vouchedHeld()), whatever the rules. A rule served to
+	 * observe, no longer served, or under a new decision of the machine
+	 * loses its step back and its offers
 	 */
 	public function carrying(
 		?self $before,
@@ -3546,14 +4055,18 @@ final class Ruleset
 	): self
 	{
 		$rules = array_column($this->rules, null, 'id');
+		// a step back ends STEP_LIFE from its `since`: one confirmation does not switch a block off for good
 		$held = array_values(array_filter($before?->stepped ?? [], static fn(array $entry): bool => isset($rules[$entry['rule']])
-			&& self::blocks($rules[$entry['rule']]['mode'] ?? '') && (self::trialOf($rules[$entry['rule']])['at'] ?? null) === $entry['at']));
+			&& self::blocks($rules[$entry['rule']]['mode'] ?? '')
+			&& (self::trialOf($rules[$entry['rule']])['at'] ?? null) === $entry['at']
+			&& abs($now - $entry['since']) < self::STEP_LIFE));
 		// the offers read against the step backs carried: an offer of a rule stepped back holds nothing
 		$carried = new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
 			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $before?->offers ?? [], $this->revision, $this->vouched);
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $carried->offersHeld($now), $this->revision, $before?->vouchedHeld($now) ?? []);
+			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $carried->offersHeld($now), $this->revision, $before?->vouchedHeld($now) ?? [],
+			$this->limits);
 	}
 	
 	/**
@@ -3577,7 +4090,8 @@ final class Ruleset
 	{
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
 			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers,
-			min(self::REVISION_MAX, max($this->revision, $revision) + 1), $this->vouched);
+			min(self::REVISION_MAX, max($this->revision, $revision) + 1), $this->vouched,
+			$this->limits);
 	}
 	
 	/** the rule of this id the ruleset holds as served; null for none */
@@ -3691,7 +4205,8 @@ final class Ruleset
 		}
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, [...array_values($held), $offer], $this->revision, $this->vouched);
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, [...array_values($held), $offer], $this->revision, $this->vouched,
+			$this->limits);
 	}
 	
 	/**
@@ -3710,7 +4225,8 @@ final class Ruleset
 		}
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $offers, $this->revision, $this->vouched);
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $offers, $this->revision, $this->vouched,
+			$this->limits);
 	}
 	
 	/** whether browser session $who, its sha256 as an offer keeps it, is vouched for at $now (vouchedHeld()) */
@@ -3769,7 +4285,8 @@ final class Ruleset
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
 			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision,
-			array_slice([...$others, ['who' => $who, 'ts' => $now]], -self::VOUCHED_MAX));
+			array_slice([...$others, ['who' => $who, 'ts' => $now]], -self::VOUCHED_MAX),
+			$this->limits);
 	}
 	
 	/**
@@ -3789,7 +4306,8 @@ final class Ruleset
 		}
 		
 		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $offers, $this->revision, $vouched);
+			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $offers, $this->revision, $vouched,
+			$this->limits);
 	}
 	
 	/**
@@ -3815,6 +4333,33 @@ final class Ruleset
 		$can = $trial['can'] ?? null;
 		
 		return ['at' => $at] + (is_string($can) && $can !== '' && strlen($can) <= self::CAN_MAX ? ['can' => $can] : []);
+	}
+	
+	/**
+	 * The door's `limits` section, read key by key: a JSON integer from its
+	 * floor (LIMIT_FLOORS) to the shipped value (LIMITS) is taken, anything
+	 * else gives the shipped value; `unread_match` and `unread_upload`
+	 * false clear their place, anything else keeps it; other keys are left
+	 * out. A float JSON writes whole is its integer, as the Node twin reads it
+	 *
+	 * @return array<string, int|bool>
+	 */
+	public static function limitsOf(
+		mixed $section,
+	): array
+	{
+		$given = is_array($section) ? $section : [];
+		$limits = self::LIMITS;
+		foreach(self::LIMIT_FLOORS as $key => $floor)
+		{
+			$value = $given[$key] ?? null;
+			$whole = is_int($value) || (is_float($value) && floor($value) === $value);
+			$limits[$key] = $whole && $value >= $floor && $value <= $limits[$key] ? (int)$value : $limits[$key];
+		}
+		$limits['unread_match'] = ($given['unread_match'] ?? null) !== false;
+		$limits['unread_upload'] = ($given['unread_upload'] ?? null) !== false;
+		
+		return $limits;
 	}
 	
 	/**
@@ -4084,7 +4629,8 @@ final class Ruleset
 			&& self::holdsAt($rule['expires_at'] ?? null, $now - $this->skew)));
 		
 		return new self($held, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, null, $this->platforms, $this->dropped,
-			$this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched);
+			$this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched,
+			$this->limits);
 	}
 	
 	/** whether a rule's expires_at lies ahead of $now: null never expires; anything but the door's UTC `Y-m-d H:i:s` from 1970 has */
@@ -4102,54 +4648,13 @@ final class Ruleset
 		return $expiry !== null && $now < $expiry;
 	}
 	
-	/** @param list<Platform> $platforms the modules whose words a vpatch may use */
+	/** kept for its callers: Pull::wellFormed(), in the pull file */
 	public static function wellFormed(
 		mixed $rule,
 		array $platforms = [],
 	): bool
 	{
-		if(is_array($rule) && self::isVpatch($rule))
-		{
-			return self::vpatchWellFormed($rule, $platforms);
-		}
-		
-		return is_array($rule)
-			&& is_int($rule['id'] ?? null)
-			&& in_array($rule['field'] ?? null, self::FIELDS, true)
-			&& in_array($rule['op'] ?? null, self::OPS, true)
-			&& is_string($rule['value'] ?? null) && trim($rule['value']) !== '' && strlen($rule['value']) <= self::VALUE_MAX
-			&& (isset($rule['ci']) === false || is_bool($rule['ci']))
-			&& is_string($rule['mode'] ?? null)
-			&& (isset($rule['kind']) === false || in_array($rule['kind'], self::KINDS, true))
-			&& (self::isRate($rule) === false || self::rateWellFormed($rule['rate'] ?? null))
-			// a pattern the dialect's gate refuses never reaches the engine, whoever served it
-			&& ($rule['op'] !== self::OP_REGEX || RegexGate::refusal($rule['value'], ($rule['ci'] ?? true) === true) === null);
-	}
-	
-	/**
-	 * Whether a match rule would refuse every visitor: it holds on an
-	 * ordinary request (ORDINARY) or names an address range wider than a /8
-	 * (a /32 of IPv6). Such a rule is no patch but the site down, whoever set
-	 * it or served it, and a kernel keeps none. A rate rule over every
-	 * request is a site's ceiling and is not asked
-	 */
-	public static function reachesEverything(
-		array $rule,
-	): bool
-	{
-		$value = trim((string)$rule['value']);
-		if($rule['op'] === self::OP_CIDR)
-		{
-			[$address, $bits] = explode('/', $value, 2) + [1 => null];
-			$packed = filter_var($address, FILTER_VALIDATE_IP) === false ? false : inet_pton($address);
-			
-			// a bare address, or no address at all, is no range
-			return $packed !== false && is_string($bits) && ctype_digit($bits)
-				&& (int)$bits < (strlen($packed) === 4 ? self::CIDR_V4_MIN : self::CIDR_V6_MIN);
-		}
-		$ordinary = self::ORDINARY[$rule['field']] ?? null;
-		
-		return $ordinary !== null && Kernel::match($rule, $ordinary) !== null;
+		return Pull::wellFormed($rule, $platforms);
 	}
 	
 	public static function isVpatch(
@@ -4329,190 +4834,21 @@ final class Ruleset
 		return $mode === self::MODE_BLOCK || $mode === self::MODE_PROVEN;
 	}
 	
-	/**
-	 * A vpatch: an int id, a mode, a `who` off the vocabulary, 1 to
-	 * CONDITIONS_MAX entries each well formed
-	 *
-	 * @param list<Platform> $platforms the modules whose words it may use
-	 */
-	public static function vpatchWellFormed(
-		array $rule,
-		array $platforms = [],
-	): bool
-	{
-		$conditions = $rule['conditions'] ?? null;
-		if(is_int($rule['id'] ?? null) === false || is_string($rule['mode'] ?? null) === false
-			|| self::whoWellFormed($rule['who'] ?? null) === false
-			|| is_array($conditions) === false || array_is_list($conditions) === false
-			|| count($conditions) < 1 || count($conditions) > self::CONDITIONS_MAX)
-		{
-			return false;
-		}
-		foreach($conditions as $condition)
-		{
-			if(self::entryWellFormed($condition, $platforms) === false)
-			{
-				return false;
-			}
-		}
-		
-		return true;
-	}
-	
-	/**
-	 * A vpatch's entry: a plain condition, or a group of GROUP_MIN to
-	 * GROUP_MAX plain conditions under `any` and nothing else
-	 *
-	 * @param list<Platform> $platforms
-	 */
-	public static function entryWellFormed(
-		mixed $entry,
-		array $platforms = [],
-	): bool
-	{
-		if(is_array($entry) && array_key_exists(self::GROUP_ANY, $entry))
-		{
-			$members = $entry[self::GROUP_ANY];
-			if(count($entry) !== 1 || is_array($members) === false || array_is_list($members) === false
-				|| count($members) < self::GROUP_MIN || count($members) > self::GROUP_MAX)
-			{
-				return false;
-			}
-			foreach($members as $member)
-			{
-				// no group in a group, nothing the host answers or reads: one unanswered branch would answer for the others
-				if(is_array($member) === false || array_key_exists(self::GROUP_ANY, $member)
-					|| in_array($member['test'] ?? null, self::HOST_TESTS, true)
-					|| (is_string($member['target'] ?? null) && str_starts_with($member['target'], 'file-content:'))
-					|| self::conditionWellFormed($member, $platforms) === false)
-				{
-					return false;
-				}
-			}
-			
-			return true;
-		}
-		
-		return self::conditionWellFormed($entry, $platforms);
-	}
-	
+	/** kept for its callers: Pull::whoWellFormed(), in the pull file */
 	public static function whoWellFormed(
 		mixed $who,
 	): bool
 	{
-		return $who === self::WHO_ANYONE || $who === self::WHO_ANONYMOUS
-			|| (is_string($who) && preg_match('~^lacks:[a-z0-9_]{1,64}$~D', $who) === 1);
+		return Pull::whoWellFormed($who);
 	}
 	
-	/**
-	 * A target off the vocabulary; a decode list off its own; a value the
-	 * test can read — a list, a count, or a bounded string
-	 *
-	 * @param list<Platform> $platforms the modules whose targets and steps count too
-	 */
-	public static function conditionWellFormed(
-		mixed $condition,
-		array $platforms = [],
-	): bool
-	{
-		if(is_array($condition) === false || self::targetWellFormed($condition['target'] ?? null, $platforms) === false
-			|| in_array($condition['test'] ?? null, self::TESTS, true) === false
-			|| (isset($condition['ci']) && is_bool($condition['ci']) === false))
-		{
-			return false;
-		}
-		$decode = $condition['decode'] ?? [];
-		if(is_array($decode) === false || array_is_list($decode) === false || count($decode) > self::DECODE_STEPS_MAX)
-		{
-			return false;
-		}
-		foreach($decode as $step)
-		{
-			if(self::decodeWellFormed($step, $platforms) === false)
-			{
-				return false;
-			}
-		}
-		$test = $condition['test'];
-		$value = $condition['value'] ?? null;
-		if(in_array($test, self::BARE_TESTS, true))
-		{
-			return true;
-		}
-		if(in_array($test, self::LIST_TESTS, true))
-		{
-			if(is_array($value) === false || array_is_list($value) === false || $value === [] || count($value) > self::LIST_MAX)
-			{
-				return false;
-			}
-			foreach($value as $item)
-			{
-				if(is_string($item) === false || strlen($item) > self::VALUE_MAX)
-				{
-					return false;
-				}
-			}
-			
-			return true;
-		}
-		if($test === 'longer_than')
-		{
-			return is_int($value) && $value >= 0 && $value <= Facts::BODY_CAP;
-		}
-		if($test === 'greater_than' || $test === 'less_than')
-		{
-			return is_int($value) && abs($value) <= self::NUMBER_MAX;
-		}
-		
-		if(is_string($value) === false || trim($value) === '' || strlen($value) > self::VALUE_MAX)
-		{
-			return false;
-		}
-		
-		// a pattern the dialect's gate refuses never reaches the engine, whoever served it
-		return ($test !== 'regex' && $test !== 'not_regex') || RegexGate::refusal($value, ($condition['ci'] ?? true) === true) === null;
-	}
-	
-	/**
-	 * A decode step: one of DECODES, `json:` and a path the json: target
-	 * would take, or one of a module's own (Platform::decodes())
-	 *
-	 * @param list<Platform> $platforms
-	 */
-	public static function decodeWellFormed(
-		mixed $step,
-		array $platforms = [],
-	): bool
-	{
-		return in_array($step, self::DECODES, true)
-			|| (is_string($step) && str_starts_with($step, 'json:') && $step !== 'json:' && self::targetWellFormed($step))
-			|| self::decoderOf($step, $platforms) !== null;
-	}
-	
-	/**
-	 * `method`, `path`, a module's own (`rest`, `xmlrpc:0`), or a prefix and
-	 * a name (`query:file`); the keys targets may name the top level ('')
-	 *
-	 * @param list<Platform> $platforms
-	 */
+	/** kept for its callers: Pull::targetWellFormed(), in the pull file */
 	public static function targetWellFormed(
 		mixed $target,
 		array $platforms = [],
 	): bool
 	{
-		if(is_string($target) === false || strlen($target) > 200)
-		{
-			return false;
-		}
-		if(self::isFrame($target, $platforms) || self::targetOf($target, $platforms) !== null)
-		{
-			return true;
-		}
-		// a target without ':' has no name (null)
-		[$prefix, $name] = explode(':', $target, 2) + [1 => null];
-		
-		return in_array($prefix, self::TARGET_PREFIXES, true) && is_string($name)
-			&& ($name !== '' || $prefix === 'query-keys' || $prefix === 'body-keys');
+		return Pull::targetWellFormed($target, $platforms);
 	}
 	
 	/** no `kind` key is a match rule — every rule a kernel older than rate rules ever saw */
@@ -4523,3417 +4859,19 @@ final class Ruleset
 		return ($rule['kind'] ?? self::KIND_MATCH) === self::KIND_RATE;
 	}
 	
-	public static function rateWellFormed(
-		mixed $rate,
-	): bool
-	{
-		return is_array($rate)
-			&& in_array($rate['key'] ?? null, self::RATE_KEYS, true)
-			&& is_int($rate['limit'] ?? null) && $rate['limit'] >= 1 && $rate['limit'] <= self::RATE_LIMIT_MAX
-			&& is_int($rate['window'] ?? null) && $rate['window'] >= 1 && $rate['window'] <= self::RATE_WINDOW_MAX;
-	}
-}
-
-/**
- * The regex gate of the rule dialect: the RE2-safe subset both engines read
- * alike, and nothing a backtracking engine runs in more than polynomial
- * time: no nested quantifier, no alternation inside a repeated group, at
- * most UNBOUNDED_MAX unbounded quantifiers, none that overlap, none of
- * the shapes the cost cannot weigh (shape()) or PCRE's JIT runs without
- * its early exit behind a group of varying count (behindVarying()), and
- * no start that costs more than RUN_COST_MAX (cost()). codesafe's
- * gate (Codesafe\Shield\Dialect::checkRegex()) answers with this class, and
- * a kernel holds every pulled regex to it (Ruleset::wellFormed(),
- * Ruleset::conditionWellFormed()), so a pattern an outdated, mistaken or
- * hostile codesafe serves never runs here: in PHP it fails open at
- * pcre.backtrack_limit, and in the Node twin (client-node/shield.mjs) it
- * would hold the event loop. Pure; the gate is asked at a pull, width()
- * and cost() by the byte budgets too, once per pattern (Kernel::weighs())
- */
-final class RegexGate
-{
-	/**
-	 * Unbounded quantifiers (`*`, `+`, `{n,}`) one regex may carry. Each
-	 * one beside another that can match the same text multiplies the work a
-	 * backtracking engine does on a near-miss: `.*.*.*.*.*.*.*.*z` is
-	 * O(n^8), and V8 has no backtracking limit to stop it. Two keep the
-	 * shapes the catalog uses (`\bon\w+\s*=`, a `\s*` either side of an
-	 * optional slash) at O(n^2) at worst
-	 */
-	public const UNBOUNDED_MAX = 2;
-	
-	/**
-	 * A count `{n,m}` (lazy or not) with m at least this many is unbounded to
-	 * the gate — in the UNBOUNDED_MAX count and in the overlap check alike:
-	 * `\w{0,300}\w{0,300}\w{0,300}x` carries no `*` or `+` and backtracks as
-	 * badly in V8. An exact `{n}` has no choice to backtrack over and is
-	 * never unbounded here, whatever its n; cost() weighs both by what they
-	 * read: `\w{1,8}\w{0,500}x` and `\w{1,8}\w{500}x` read 4000 ways a start
-	 */
-	public const LARGE_COUNT = 16;
-	
-	/**
-	 * The most choices a run of overlapping items may multiply to, an
-	 * alternation's branches and an unbounded item's LARGE_COUNT among them:
-	 * `\w+(?:a|b)(?:a|b)(?:a|b)(?:a|b)` (256) passes, `\w{1,8}` three times
-	 * over (512) does not
-	 */
-	public const BOUNDED_CHOICES_MAX = 256;
-	
-	/**
-	 * The most choices the counts in an overlapping run may multiply to on
-	 * their own — a small count's m-n+1, an optional item or group 2, an
-	 * alternation's branches and an unbounded item none: a near-miss tries
-	 * every split of the run at every byte, so `\w{1,4}\w{1,4}` (16) costs
-	 * 18 ms a MiB under PCRE's JIT, `\w{1,15}\w{1,15}` (225) 220 ms and V8
-	 * the same. A large count is RUN_COST_MAX's to weigh
-	 */
-	public const COUNT_CHOICES_MAX = 16;
-	
-	/**
-	 * The most one start of a pattern may cost (cost()): a near-miss pays it
-	 * at every byte. At 1024, the weights calibrated on each engine timed
-	 * alone, a MiB costs PCRE's JIT about 0.47 s (up to 0.8 s in a worker
-	 * where the compiled code lands badly) and V8 3.6 s, PCRE's
-	 * interpreter 21 ms over its 2 KiB read; the live rules reach 716 (rule
-	 * 109, its `=src=` prefix credited). 512 would refuse two of them
-	 */
-	public const RUN_COST_MAX = 1024;
-	
-	/**
-	 * the most bytes firstBytes() names: three letters in both cases, as a
-	 * handler pattern's `on…=`, `formaction` and `javascript:` start
-	 */
-	public const FIRST_BYTES_MAX = 6;
-	
-	/** the most byte sets needs() names, each a scan of the subject at worst */
-	public const NEEDS_MAX = 3;
-	
-	/** the most bytes a set needs() names holds: a letter in both cases, or two of them */
-	public const NEEDS_BYTES_MAX = 4;
-	
-	/** the longest run literals() names: a tag, a function's name, a handler attribute */
-	public const LITERAL_MAX = 32;
-	
-	/** the most branches literals() names a run for, each a search of the subject at worst */
-	public const LITERALS_MAX = 4;
-	
-	/** the longest group name PCRE compiles before 10.44 (MAX_NAME_SIZE): the Node twin's gate refuses a longer one too */
-	public const GROUP_NAME_MAX = 32;
-	
-	/** the largest count PCRE compiles (`{65535}`); V8 takes any */
-	public const COUNT_MAX = 65535;
-	
-	/** the deepest PCRE nests groups (PCRE2's parens_nest_limit); V8 nests deeper */
-	public const NESTING_MAX = 250;
-	
-	/**
-	 * What an unbounded quantifier (`*`, `+`, `{n,}`) weighs in the gate's
-	 * cost: four ways may share its run (`\w+\d{0,3}=`), five may not
-	 * (`\w{1,5}\w+x`). The byte budgets weigh it RUN_COST_MAX, as it reads
-	 * the rest of the subject
-	 */
-	public const UNBOUNDED_REACH = 256;
-	
-	/**
-	 * What a count right behind a separator its set cannot match multiplies
-	 * its run by, whatever the count: the separator fixes where it starts,
-	 * so `[\w.]{0,200}\.\w{1,8}x` costs about four times `[\w.]{0,200}`
-	 * (3.6 under PCRE's JIT, the worst measured), not eight
-	 */
-	public const SEPARATED_WAYS = 4;
-	
-	/**
-	 * The most atoms the body of a repeated group (`(…){n}`, `{n,m}`, `*`,
-	 * `+`) may hold: each repetition reads them all again, so the body
-	 * multiplies what one start reads. The live rules repeat three
-	 * (`(\.\.[/\\]){3}`), the drafts none
-	 */
-	public const REPEATED_GROUP_ATOMS_MAX = 4;
-	
-	/**
-	 * What one unit of a count's reach weighs in cost(), in eighths: a
-	 * multiple of the unit, a count over a shorthand, `.` or a negated byte
-	 * whose backtrack compares one byte or nothing it holds (`\w{0,1023}x`,
-	 * `[^/]{0,1023}=`; per unit and MiB of a near-miss PCRE's JIT 0.45 ms,
-	 * V8 3.5, the interpreter 11.7). Each is the slowest engine's multiple
-	 * behind seven count sets at 255 and 1023, every engine timed alone —
-	 * PCRE's JIT throughout: V8 stays under 2.3, the interpreter under 7
-	 */
-	protected const WEIGHTS = [
-		'unit' => 8,
-		// the count's set is a class of two or more members (`[a-z]`, `[\w.]`): 1.1-1.6
-		'class' => 14,
-		// a repeated group (`(?:\w)*`): the interpreter 1.3-1.7 a count's time
-		'repeat' => 14,
-		// a lazy count: 1.5-2.7, whatever it tests
-		'lazy' => 23,
-		// each step of the backtrack tests `$`: 1.0-3.0
-		'end' => 25,
-		// a class, a shorthand or a negated byte it holds (`[xy]`, `\d`, `[^a]`): 2.1-3.6; behind a count, a byte it holds
-		// with more of the pattern behind, which each step passes where a near-miss repeats it: 2.5-3.4 a way, whatever the
-		// row's length (`a#`, `ax`, `aax`, `abcx`), so shared over the compares the row counts
-		'test' => 28,
-		// `\b`: 4.9-6.1
-		'boundary' => 52,
-		// an optional byte, then what follows it (`x?=`, `-?x`): 2.7-3.6, half of it the row's second way
-		'optional' => 20,
-		// a count it holds, exact or not (`x{2}`, `[a-z]{1,2}`): 2.3-3.5 a way it makes
-		'count' => 32,
-		// an alternation of 2, 4, 8 branches: 3.3-4.6, 4.3-5.2, 6.8-8.9, so 4 and 0.75 a way into it
-		'group' => 32,
-		'way' => 6,
-	];
-	
-	/**
-	 * What one start of a branch anchored at `^` is spread over in cost(): a
-	 * kernel runs a rule's regex once from the subject's start, without the
-	 * `m` flag (Kernel::regexPattern()), so the branch starts there alone. Its
-	 * unbounded quantifiers read this many bytes, and its cost grows with
-	 * them at most once over (two multiplied pass COST_SATURATION), so a
-	 * longer subject costs no more a byte
-	 */
-	protected const ANCHORED_BYTES = 1024;
-	
-	/**
-	 * The most atoms and texts of a branch's literal prefix period() reads:
-	 * the first atoms of a prefix are one too, and no period passes the
-	 * shortest text. The live rules open with up to 10 texts
-	 * (`=["']?(?:href|src|action|extsrc|asyncsrc)=`)
-	 */
-	protected const PREFIX_ATOMS_MAX = 16;
-	
-	protected const PREFIX_TEXTS_MAX = 16;
-	
-	/** a class of one member, `^` captured: its byte, or every byte but it */
-	protected const ONE_MEMBER = '~\G\[(\^?)(?:\\\\x[0-9a-fA-F]{2}|\\\\[^dDwWsS]|[^\\\\\]])\]~';
-	
-	/** where a cost stops growing: far past RUN_COST_MAX, and an integer in both twins */
-	protected const COST_SATURATION = 1048576;
-	
-	/** the overlap walk's conflicts: two unbounded quantifiers meeting, or a run past BOUNDED_CHOICES_MAX; a run of counts past COUNT_CHOICES_MAX */
-	protected const CONFLICT_OVERLAP = 'overlap';
-	
-	protected const CONFLICT_COUNTS = 'counts';
-	
-	/** the walk ran past STEPS_MAX (step()) */
-	protected const CONFLICT_STEPS = 'steps';
-	
-	/**
-	 * The steps one walk of a pattern may take, the overlap walk and each
-	 * cost() alike (step()): an item, a branch, a pair of branches or texts
-	 * compared, an item a count's backtrack is tested against. Past them the
-	 * gate refuses the pattern and a kernel weighs it as the costliest, so
-	 * no pattern holds a pull or a request in the gate's own work
-	 */
-	public const STEPS_MAX = 40000;
-	
-	/** what a branch weighs in steps: its 256 first bytes added up, its exit merged */
-	protected const STEP_BRANCH = 32;
-	
-	/** what an item of a sequence weighs in steps: its runs carried on, its row read */
-	protected const STEP_ITEM = 16;
-	
-	/** the steps left to the walk under way, null while none runs (step()) */
-	protected static ?int $stepsLeft = null;
-	
-	/**
-	 * The gate's work one pull may do, in steps (refusal()): a pattern's
-	 * bytes at STEP_BYTE each, its overlap walk, and its cost walk three
-	 * times over. Past it the pull's other patterns are refused and their
-	 * rules left out (Ruleset::fromPayload()), so the gate's work in a pull
-	 * stays bounded however many patterns the ruleset holds: at most about
-	 * 2 s in PHP and 0.5 s in Node, where 125 live-style patterns charge
-	 * some 130,000
-	 */
-	public const PULL_STEPS_MAX = 4000000;
-	
-	/** what a pattern's byte weighs in a pull's steps: its parse, and the checks that read it once */
-	protected const STEP_BYTE = 16;
-	
-	/** the steps left to the pull under way, null while none runs (pulling()) */
-	protected static ?int $pullLeft = null;
-	
-	/** the steps the last overlap walk took, and the cost walks since refusal() began */
-	protected static int $overlapSteps = 0;
-	
-	protected static int $costSteps = 0;
-	
-	/** @var array<string, array{0: ?string, 1: int}> refusal()'s verdicts by case and pattern, each with the steps its first ask charged */
-	protected static array $refusals = [];
-	
-	/** @var array<string, bool> the patterns the pull under way charged (pulling()): true where the pattern fit its budget */
-	protected static array $charged = [];
-	
-	/** the most verdicts kept: more than a ruleset's patterns (Ruleset::RULES_MAX, VPATCHES_MAX) */
-	protected const REFUSALS_KEPT = 4096;
-	
-	/** parsed patterns by case and pattern (tree()): the walks of one pattern share one parse */
-	protected static array $trees = [];
-	
-	/** the most parsed patterns kept: one pattern is weighed at a time, and a parse of 600 bytes holds a few hundred KiB */
-	protected const TREES_KEPT = 4;
-	
-	/**
-	 * a POSIX class's opening, or a `[` that PCRE reads as one (`[=a=]`, `[.a.]`, `[:a:]`, inside a class or not), which
-	 * it refuses to compile and JavaScript takes as plain members: read where the classes still stand, as it is a class's own spelling
-	 */
-	protected const POSIX_CLASS = '~\[\[:|\[([:.=])[^\]]*?\1\]~';
-	
-	/** a character class, read as one atom by the construct checks: `[*+]` and `[(?]` are sets of characters, no quantifier and no group */
-	protected const CLASS_ATOM = '~\[\^?\]?[^\]]*\]~';
-	
-	/**
-	 * What the regex gate refuses — on the pattern with every escaped pair
-	 * replaced by a plain atom, so `\(?=` (a literal) is not read as a
-	 * lookahead and `\s*` keeps its quantifier on something, and every class
-	 * one atom more (CLASS_ATOM), the POSIX class aside — each with the
-	 * words a log line and a redraft carry
-	 */
-	protected const REFUSED_CONSTRUCTS = [
-		'~\(\?[=!]~' => 'lookahead',
-		'~\(\?<[=!]~' => 'lookbehind',
-		'~\(\?>~' => 'atomic group',
-		'~\(\?[imsxUXJn^-]+[:)]~' => 'inline flag',
-		'~\(\?P[<=>]~' => 'Python-style named group',
-		'~\(\?\'~' => 'quoted named group',
-		'~\(\?\|~' => 'branch reset',
-		'~\(\?[R0-9&+-]~' => 'recursion or subroutine call',
-		'~\(\?\(~' => 'conditional',
-		'~\(\?#~' => 'comment',
-		'~\(\*~' => 'verb',
-		self::POSIX_CLASS => 'POSIX class',
-		'~[*+?}]\+~' => 'possessive quantifier',
-	];
-	
-	/**
-	 * What the regex gate refuses among the escapes — on the pattern with its
-	 * escaped BACKSLASHES removed, so `\\A` (a backslash then an A) passes.
-	 * `\g` and `\k` go whole: any spelling PCRE takes is a backreference
-	 * (`\g-1` too), and to V8 a plain letter
-	 */
-	protected const REFUSED_ESCAPES = [
-		// both engines read `\0` and the digits after it as one octal byte, the walk NUL and digits: `\w+\061+!` hides `\w+1+!`
-		'~\\\\0[0-9]~' => 'an octal escape (`\0` and a digit)',
-		'~\\\\[1-9]~' => 'backreference',
-		'~\\\\[gk]~' => 'backreference',
-		'~\\\\[AzZGKhHRXCNaeEQpPo]~' => 'PCRE-only escape',
-		'~\\\\[uU]~' => 'JavaScript-only escape',
-		'~\\\\x\{~' => 'PCRE-only \x{…} escape',
-		// PCRE reads `\x` before fewer than two hex digits as a byte, V8 as the letter x
-		'~\\\\x(?![0-9a-fA-F]{2})~' => '\x without two hex digits',
-		'~\\\\x[89a-fA-F][0-9a-fA-F]~' => 'non-ASCII byte escape',
-		'~\\\\[vV]~' => '\v or \V escape (a class in PCRE, one byte or a letter in JavaScript)',
-		'~\\\\c~' => 'control escape',
-		// PCRE refuses to compile a letter it gives no meaning to, which JavaScript reads as the letter
-		'~\\\\(?![bBdDfnrsStwWx])[A-Za-z]~' => 'an unknown letter escape (`\y`, `\i`, `\F`)',
-		// inside a class PCRE refuses `\B`, which JavaScript reads as the letter
-		'~(?<!\\\\)\[(?:\\\\[^B]|[^\\\\\]])*\\\\B~' => '`\B` inside a class',
-		// the Node twin writes `\S` as a negated class of six bytes (Kernel.pcreSpaces()), which no class can hold
-		'~(?<!\\\\)\[(?:\\\\[^S]|[^\\\\\]])*\\\\S~' => '`\S` inside a class',
-	];
-	
-	/**
-	 * Null when a rule's regex is in the dialect, else the reason, in the words
-	 * a log line and a redraft carry: the RE2-safe subset, nested quantifiers
-	 * refused, it compiles here and the overlap walk reads it whole. Worked
-	 * out once per pattern and case (REFUSALS_KEPT); inside a pull
-	 * (pulling()) each distinct pattern is charged to the pull's budget once,
-	 * at the steps its first ask took whether or not an earlier pull asked
-	 * it, so both kernels keep the same rules however long their process
-	 * lives. A pattern past the budget, and every one after it, is refused
-	 * for the rest of the pull, a verdict never kept
-	 */
-	public static function refusal(
-		string $value,
-		bool $ci = true,
-	): ?string
-	{
-		$name = ($ci ? 'i:' : ':') . $value;
-		$charge = self::$pullLeft !== null && isset(self::$charged[$name]) === false;
-		if(($charge && self::$pullLeft <= 0) || (self::$charged[$name] ?? true) === false)
-		{
-			return self::pullReason();
-		}
-		$known = self::$refusals[$name] ?? null;
-		if($known === null)
-		{
-			[self::$overlapSteps, self::$costSteps] = [0, 0];
-			$refusal = self::refusalOf($value, $ci);
-			if(count(self::$refusals) >= self::REFUSALS_KEPT)
-			{
-				self::$refusals = [];
-			}
-			// the cost walk three times: the gate's own, and the two a kernel weighs the pattern by (Kernel::weighs())
-			$known = self::$refusals[$name] = [$refusal, strlen($value) * self::STEP_BYTE + self::$overlapSteps + 3 * self::$costSteps];
-		}
-		if($charge)
-		{
-			self::$pullLeft-= $known[1];
-			self::$charged[$name] = self::$pullLeft >= 0;
-			if(self::$charged[$name] === false)
-			{
-				return self::pullReason();
-			}
-		}
-		
-		return $known[0];
-	}
-	
-	/**
-	 * Runs $gate — a ruleset's patterns asked one after another — with
-	 * PULL_STEPS_MAX steps of the gate's work for all of them (refusal()),
-	 * each distinct pattern charged once
-	 *
-	 * @template T
-	 * @param Closure(): T $gate
-	 * @return T
-	 */
-	public static function pulling(
-		Closure $gate,
-	): mixed
-	{
-		[self::$pullLeft, self::$charged] = [self::PULL_STEPS_MAX, []];
-		try
-		{
-			return $gate();
-		}
-		finally
-		{
-			// a pattern past this pull's budget is refused by this pull only
-			[self::$pullLeft, self::$charged] = [null, []];
-		}
-	}
-	
-	/** why a pattern past the pull's budget is refused */
-	protected static function pullReason(): string
-	{
-		return 'the ruleset\'s patterns take the gate past ' . self::PULL_STEPS_MAX . ' steps in one pull — this one and those after it are left out until the ruleset holds fewer or simpler patterns';
-	}
-	
-	/** refusal() of a pattern not asked before */
-	protected static function refusalOf(
-		string $value,
-		bool $ci,
-	): ?string
-	{
-		if($value === '' || strlen($value) > Ruleset::VALUE_MAX)
-		{
-			return $value === '' ? 'the pattern is empty' : 'the pattern is longer than ' . Ruleset::VALUE_MAX . ' bytes';
-		}
-		if(self::isAscii($value) === false)
-		{
-			return 'the pattern is not ASCII';
-		}
-		// every escaped pair as a plain atom: `\(` opens no group, `\*` is no quantifier
-		$bare = (string)preg_replace('~\\\\.~s', 'a', $value);
-		// and every class one more: `[*+]` holds no possessive quantifier, `[(?=]` no lookahead
-		$atoms = (string)preg_replace(self::CLASS_ATOM, 'a', $bare);
-		foreach(self::REFUSED_CONSTRUCTS as $pattern => $reason)
-		{
-			if(preg_match($pattern, $pattern === self::POSIX_CLASS ? $bare : $atoms) === 1)
-			{
-				return $reason . ' is not in the ' . Ruleset::DIALECT . ' dialect';
-			}
-		}
-		// escaped backslashes dropped: `\\A` is a backslash and an A, not `\A`
-		$escapes = strtr($value, ['\\\\' => '']);
-		foreach(self::REFUSED_ESCAPES as $pattern => $reason)
-		{
-			if(preg_match($pattern, $escapes) === 1)
-			{
-				return $reason . ' is not in the ' . Ruleset::DIALECT . ' dialect';
-			}
-		}
-		if(self::hasRepeatedName($bare))
-		{
-			return 'a group name used twice compiles in JavaScript and not in PCRE — name each group once';
-		}
-		if(self::hasLongName($bare))
-		{
-			return 'a group name longer than ' . self::GROUP_NAME_MAX . ' characters compiles in JavaScript and not in PCRE before 10.44 — shorten it';
-		}
-		if(self::hasBracketLedClass($bare))
-		{
-			return 'a class that opens with `]` (`[]a]`, `[^]a]`) is a literal `]` to PCRE and an empty or any-byte class to JavaScript — write `\]`';
-		}
-		if(self::hasShorthandRange($value))
-		{
-			return 'a class range from a shorthand (`[\w-z]`) does not compile in PCRE and is three members to JavaScript — escape the `-` (`[\w\-z]`)';
-		}
-		if(self::hasLooseCount($bare))
-		{
-			return 'a count only PCRE reads as one (`{,n}`, a blank inside the braces) is text to JavaScript — write `{0,n}`';
-		}
-		if(self::hasNestedQuantifier($bare))
-		{
-			return 'a nested quantifier is valid RE2 and catastrophic in a backtracking engine';
-		}
-		if(self::hasQuantifiedAlternation($bare))
-		{
-			return 'an alternation inside a repeated group (`(a|aa)+`) is valid RE2 and catastrophic in a backtracking engine — repeat a class instead';
-		}
-		if(self::unboundedQuantifiers($bare) > self::UNBOUNDED_MAX)
-		{
-			return 'more than ' . self::UNBOUNDED_MAX . ' unbounded quantifiers (`* + {n,}`, and a `{n,m}` with m of ' . self::LARGE_COUNT . ' or more) backtrack polynomially in a backtracking engine';
-		}
-		if(self::hasHugeCount($bare))
-		{
-			return 'a count above ' . self::COUNT_MAX . ' compiles in JavaScript and not in PCRE — bound it lower';
-		}
-		if(self::nesting($bare) > self::NESTING_MAX)
-		{
-			return 'groups nested deeper than ' . self::NESTING_MAX . ' compile in JavaScript and not in PCRE — nest fewer';
-		}
-		$shape = self::shape($value, $ci);
-		if($shape !== null)
-		{
-			return $shape;
-		}
-		// on the value itself: the parser reads each escape as its byte set; null when it cannot read the pattern
-		$overlapping = self::hasOverlappingQuantifiers($value, $ci);
-		// unread by the walk, compiled or not, one reason in both twins: a group PCRE alone knows (`(?C)`, `(?*…)`, `(?a)`), a SyntaxError or another meaning in V8
-		if($overlapping === null)
-		{
-			return 'the pattern does not compile, or holds a construct the gate cannot read: neither is in the ' . Ruleset::DIALECT . ' dialect — a group opens with `(`, `(?:` or `(?<name>`';
-		}
-		if(self::hasEmptyBranchRepeated($value, $ci))
-		{
-			return 'a branch that matches nothing inside a repeated or optional group (`(?:|x)?`) is taken by PCRE and skipped by JavaScript — drop the branch and make the group optional (`(?:x)?`)';
-		}
-		if($overlapping === self::CONFLICT_STEPS)
-		{
-			return self::stepsReason();
-		}
-		if($overlapping === self::CONFLICT_OVERLAP)
-		{
-			return 'quantifiers that can match the same character back to back (`.*.*`, `\w+\w+`, a run of `\w{1,8}` past ' . self::BOUNDED_CHOICES_MAX . ' choices) backtrack polynomially in a backtracking engine — make their sets disjoint or bound them';
-		}
-		if($overlapping === self::CONFLICT_COUNTS)
-		{
-			return 'counts that can match the same character back to back (`\w{1,8}\w{1,8}`, three `\w{1,4}`) multiply past ' . self::COUNT_CHOICES_MAX . ' choices, every one of them tried at every byte of a near-miss — fewer choices, or sets that do not overlap';
-		}
-		if(self::behindVarying($value, $ci))
-		{
-			return 'an unbounded quantifier behind or inside a group of varying count (`(?:a)?\w+`, `(?:\w+=)?`) is quadratic under PCRE\'s JIT — anchor the pattern with `^`, give the group one count, or bound the quantifier';
-		}
-		// readable by now: a cost of null is a walk past STEPS_MAX
-		$cost = self::cost($value, $ci);
-		if($cost === null)
-		{
-			return self::stepsReason();
-		}
-		if($cost > self::RUN_COST_MAX)
-		{
-			return 'one start can read more than ' . self::RUN_COST_MAX . ' bytes of work: a count beside another that can match the same character multiplies (`\w{1,8}\w{0,200}`, `\w+\w{16}`), and one over a class or before `\b`, `$` or an alternation weighs more — shorten a count, put a character between them the next one cannot match, or open the pattern with fixed text (`src=`) or `^`';
-		}
-		// what PCRE's JIT runs without its early exit is cut to its first KiB (Kernel::regexFind()): refused, so every twin reads a value whole
-		if(self::loops($value, $ci))
-		{
-			return 'a group repeated without a bound (`(?:ab)+`) or a count of two or more without a max (`a{2,}`) runs without PCRE\'s early exit, so a long value is never read whole — bound it (`(?:ab){1,15}`, `a{2,64}`)';
-		}
-		// run on an empty subject: a pattern that does not compile is no rule
-		if(self::compiles($value, $ci) === false)
-		{
-			return 'the pattern does not compile';
-		}
-		
-		return null;
-	}
-	
-	/** why a pattern whose walk ran past STEPS_MAX is refused */
-	protected static function stepsReason(): string
-	{
-		return 'the gate cannot weigh the pattern within ' . self::STEPS_MAX . ' steps: many branches that start alike (`q?r?aa|q?r?ab|…`) are compared pair by pair — split it into several rules, or give the branches a common prefix';
-	}
-	
-	/** printable ASCII and the tab: no other control byte, nothing past 0x7E */
-	public static function isAscii(
-		string $value,
-	): bool
-	{
-		return preg_match('~^[\x20-\x7e\t]*$~D', $value) === 1;
-	}
-	
-	/**
-	 * Whether PCRE compiles a rule's pattern as Kernel::match() runs it, on an
-	 * empty subject: one it refuses warns (a host's error handler may throw
-	 * that) and answers false
-	 */
-	protected static function compiles(
-		string $value,
-		bool $ci,
-	): bool
-	{
-		try
-		{
-			return @preg_match(Kernel::regexPattern($value, $ci), '') !== false;
-		}
-		catch(Throwable)
-		{
-			return false;
-		}
-	}
-	
-	/**
-	 * A quantified group whose body carries a quantifier of its own — on the
-	 * pattern with escapes removed and character classes skipped. `(a+)+`,
-	 * `(\w*)*`, `(?:x{0,5})+`, `(a?)+` are all refused: RE2 runs them in
-	 * linear time, PCRE and JavaScript may not
-	 */
-	protected static function hasNestedQuantifier(
-		string $bare,
-	): bool
-	{
-		$stack = [];
-		$n = strlen($bare);
-		for($i = 0; $i < $n; $i++)
-		{
-			$char = $bare[$i];
-			if($char === '[')
-			{
-				// a class is a literal set: skip to its close, honouring a
-				// leading `]` or `^]`
-				$j = $i + 1;
-				if($j < $n && $bare[$j] === '^')
-				{
-					$j++;
-				}
-				if($j < $n && $bare[$j] === ']')
-				{
-					$j++;
-				}
-				while($j < $n && $bare[$j] !== ']')
-				{
-					$j++;
-				}
-				$i = $j;
-				
-				continue;
-			}
-			if($char === '(')
-			{
-				$stack[] = false;
-				// the `?` of `(?:` and `(?<name>` is syntax, not a quantifier
-				if(($bare[$i + 1] ?? '') === '?')
-				{
-					$i++;
-				}
-				
-				continue;
-			}
-			if($char === ')')
-			{
-				// the group closes: quantified itself while carrying a quantifier is the nesting
-				$quantifiedInside = array_pop($stack) ?? false;
-				$next = $bare[$i + 1] ?? '';
-				if($quantifiedInside && ($next === '*' || $next === '+' || $next === '{'))
-				{
-					return true;
-				}
-				// either way the enclosing group now carries a quantifier
-				if($stack !== [] && ($quantifiedInside || $next === '*' || $next === '+' || $next === '{' || $next === '?'))
-				{
-					$stack[count($stack) - 1] = true;
-				}
-				
-				continue;
-			}
-			if(($char === '*' || $char === '+' || $char === '?' || $char === '{') && $stack !== [])
-			{
-				$stack[count($stack) - 1] = true;
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * A group holding an alternation — at its own depth or in a group inside
-	 * it — repeated by `*`, `+` or `{…}`: `(a|a)*b`, `(a|aa)+$`, `(\w|\d)*x`,
-	 * `((a|b)c)+`. Branches that can match the same text give a backtracking
-	 * engine two ways through every repetition, 2^n on a near-miss. The rule
-	 * is the simple safe one — it refuses the harmless `(?:a|b)+` too, which
-	 * is `[ab]+`. `?` stays allowed here: one optional group cannot
-	 * multiply, and a run of them is the overlap walk's (counted()). On the
-	 * pattern with escapes removed and character classes skipped — a `|`
-	 * inside `[…]` is a literal
-	 */
-	protected static function hasQuantifiedAlternation(
-		string $bare,
-	): bool
-	{
-		$stack = [];
-		$n = strlen($bare);
-		for($i = 0; $i < $n; $i++)
-		{
-			$char = $bare[$i];
-			if($char === '[')
-			{
-				$i = self::classEnd($bare, $i);
-				
-				continue;
-			}
-			if($char === '(')
-			{
-				$stack[] = false;
-				
-				continue;
-			}
-			if($char === '|' && $stack !== [])
-			{
-				$stack[count($stack) - 1] = true;
-				
-				continue;
-			}
-			if($char === ')')
-			{
-				// a group holding an alternation trips when repeated, else passes it up to the group around it
-				$alternates = array_pop($stack) ?? false;
-				$next = $bare[$i + 1] ?? '';
-				if($alternates && ($next === '*' || $next === '+' || $next === '{'))
-				{
-					return true;
-				}
-				if($alternates && $stack !== [])
-				{
-					$stack[count($stack) - 1] = true;
-				}
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * How many `*`, `+`, `{n,}` and large counts (`{n,m}` with m at least
-	 * LARGE_COUNT) the pattern carries — on the pattern with escapes removed
-	 * and character classes skipped. A lazy `*?` is one quantifier; the `?`
-	 * of `(?:` is syntax; a small count or a `{` that opens no count is not
-	 * counted
-	 */
-	protected static function unboundedQuantifiers(
-		string $bare,
-	): int
-	{
-		$count = 0;
-		$n = strlen($bare);
-		for($i = 0; $i < $n; $i++)
-		{
-			$char = $bare[$i];
-			if($char === '[')
-			{
-				$i = self::classEnd($bare, $i);
-				
-				continue;
-			}
-			if($char === '*' || $char === '+')
-			{
-				$count++;
-				
-				continue;
-			}
-			// `{n,}` or `{n,m}` with a large m; an exact `{n}` (no comma) never counts
-			if($char === '{' && preg_match('~\G\{\d+(,(\d*))?\}~', $bare, $match, 0, $i) === 1
-				&& isset($match[1]) && self::isUnboundedMax(($match[2] ?? '') === '' ? null : (int)$match[2]))
-			{
-				$count++;
-			}
-		}
-		
-		return $count;
-	}
-	
-	/**
-	 * A `{…}` of digits, commas and blanks that PCRE reads as a count and
-	 * JavaScript as the text it is: `{,5}`, `{ 2}`, `{2, 5}` — on the pattern
-	 * with escapes removed and character classes skipped. The strict `{n}`,
-	 * `{n,}` and `{n,m}` mean the same in both, braces without a digit
-	 * (`{,}`) are text in both
-	 */
-	protected static function hasLooseCount(
-		string $bare,
-	): bool
-	{
-		$n = strlen($bare);
-		for($i = 0; $i < $n; $i++)
-		{
-			if($bare[$i] === '[')
-			{
-				$i = self::classEnd($bare, $i);
-				
-				continue;
-			}
-			if($bare[$i] === '{' && preg_match('~\G\{[\d, \t]*\}~', $bare, $match, 0, $i) === 1
-				&& preg_match('~\d~', $match[0]) === 1 && preg_match('~^\{\d+(,\d*)?\}$~D', $match[0]) !== 1)
-			{
-				return true;
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * Whether two groups carry one name: PCRE refuses to compile it, and V8
-	 * takes it across alternatives (`(?<n>a)|(?<n>b)`)
-	 */
-	protected static function hasRepeatedName(
-		string $bare,
-	): bool
-	{
-		preg_match_all('~\(\?<([A-Za-z_]\w*)>~', $bare, $names);
-		
-		return count($names[1]) !== count(array_unique($names[1]));
-	}
-	
-	/** Whether a count's min or max runs past COUNT_MAX, which PCRE refuses to compile — on the pattern with escapes removed, classes skipped */
-	protected static function hasHugeCount(
-		string $bare,
-	): bool
-	{
-		$n = strlen($bare);
-		for($i = 0; $i < $n; $i++)
-		{
-			if($bare[$i] === '[')
-			{
-				$i = self::classEnd($bare, $i);
-				
-				continue;
-			}
-			if($bare[$i] === '{' && preg_match('~\G\{(\d+)(?:,(\d*))?\}~', $bare, $match, 0, $i) === 1
-				&& (self::exceeds($match[1], self::COUNT_MAX) || self::exceeds($match[2] ?? '', self::COUNT_MAX)))
-			{
-				return true;
-			}
-		}
-		
-		return false;
-	}
-	
-	/** whether a run of digits names a number past $max, read without overflow: '' is none */
-	protected static function exceeds(
-		string $digits,
-		int $max,
-	): bool
-	{
-		$digits = ltrim($digits, '0');
-		
-		return strlen($digits) > strlen((string)$max) || (strlen($digits) === strlen((string)$max) && strcmp($digits, (string)$max) > 0);
-	}
-	
-	/** how deep the pattern's groups nest — on the pattern with escapes removed, classes skipped */
-	protected static function nesting(
-		string $bare,
-	): int
-	{
-		[$depth, $deepest] = [0, 0];
-		$n = strlen($bare);
-		for($i = 0; $i < $n; $i++)
-		{
-			if($bare[$i] === '[')
-			{
-				$i = self::classEnd($bare, $i);
-				
-				continue;
-			}
-			if($bare[$i] === '(')
-			{
-				$deepest = max($deepest, ++$depth);
-			}
-			elseif($bare[$i] === ')')
-			{
-				$depth = max(0, $depth - 1);
-			}
-		}
-		
-		return $deepest;
-	}
-	
-	/**
-	 * Whether a repeated or optional group holds a branch that matches
-	 * nothing (`(?:|x)?`, `(?:^|x)*`): PCRE takes it, as one pass of the
-	 * group, while V8 skips a pass that matched nothing and tries the next
-	 * branch — the same match found, its text apart. False where the walk
-	 * cannot read the pattern (refused before this)
-	 */
-	protected static function hasEmptyBranchRepeated(
-		string $value,
-		bool $ci,
-	): bool
-	{
-		$branches = self::tree($value, $ci);
-		if($branches === null)
-		{
-			return false;
-		}
-		$open = [$branches];
-		while($open !== [])
-		{
-			foreach(array_pop($open) as $sequence)
-			{
-				foreach($sequence as $item)
-				{
-					if($item['type'] !== 'group')
-					{
-						continue;
-					}
-					if(($item['min'] !== 1 || $item['max'] !== 1) && self::nullableOf($item['branches']))
-					{
-						return true;
-					}
-					$open[] = $item['branches'];
-				}
-			}
-		}
-		
-		return false;
-	}
-	
-	/** Whether a group's name runs past GROUP_NAME_MAX: PCRE before 10.44, which PHP 8.3 and older bundle, refuses to compile it */
-	protected static function hasLongName(
-		string $bare,
-	): bool
-	{
-		return preg_match('~\(\?<[A-Za-z_]\w{' . self::GROUP_NAME_MAX . '}~', $bare) === 1;
-	}
-	
-	/**
-	 * A class whose first member (after a `^`) is a bare `]`: `[]a]` is the
-	 * class of `]` and `a` to PCRE, an empty class and the text `a]` to
-	 * JavaScript, and `[^]a]` any byte there — on the pattern with escapes
-	 * removed, so `[\]a]` passes, and with classes skipped, so the `[` of
-	 * `[[]` opens nothing
-	 */
-	protected static function hasBracketLedClass(
-		string $bare,
-	): bool
-	{
-		$n = strlen($bare);
-		for($i = 0; $i < $n; $i++)
-		{
-			if($bare[$i] !== '[')
-			{
-				continue;
-			}
-			$first = ($bare[$i + 1] ?? '') === '^' ? $i + 2 : $i + 1;
-			if(($bare[$first] ?? '') === ']')
-			{
-				return true;
-			}
-			$i = self::classEnd($bare, $i);
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * A class range with a shorthand (`\d \D \w \W \s \S`) at either end:
-	 * `[\w-z]`, `[a-\d]` — PCRE refuses to compile it, JavaScript reads the
-	 * shorthand, a `-` and the other end. On the value itself, an escape
-	 * read whole; a `-` first or last in the class is a literal
-	 */
-	protected static function hasShorthandRange(
-		string $value,
-	): bool
-	{
-		$n = strlen($value);
-		for($i = 0; $i < $n; $i++)
-		{
-			if($value[$i] === '\\')
-			{
-				$i++;
-				
-				continue;
-			}
-			if($value[$i] !== '[')
-			{
-				continue;
-			}
-			$j = $i + 1;
-			if(($value[$j] ?? '') === '^')
-			{
-				$j++;
-			}
-			// whether the member before is a shorthand; null where no member may start a range
-			$previous = null;
-			$first = true;
-			while($j < $n && ($value[$j] !== ']' || $first))
-			{
-				$first = false;
-				if($value[$j] === '-' && $previous !== null && ($value[$j + 1] ?? ']') !== ']')
-				{
-					if($previous || ($value[$j + 1] === '\\' && self::isShorthand($value[$j + 2] ?? '')))
-					{
-						return true;
-					}
-					// past the range's other end, which starts no range itself
-					$j+= $value[$j + 1] !== '\\' ? 2 : (($value[$j + 2] ?? '') === 'x' ? 5 : 3);
-					$previous = null;
-					
-					continue;
-				}
-				if($value[$j] === '\\')
-				{
-					$previous = self::isShorthand($value[$j + 1] ?? '');
-					$j+= ($value[$j + 1] ?? '') === 'x' ? 4 : 2;
-					
-					continue;
-				}
-				$previous = false;
-				$j++;
-			}
-			$i = $j;
-		}
-		
-		return false;
-	}
-	
-	/** whether the letter after a backslash names a shorthand class */
-	protected static function isShorthand(
-		string $letter,
-	): bool
-	{
-		return $letter !== '' && str_contains('dDwWsS', $letter);
-	}
-	
-	/**
-	 * The shapes the gate refuses on the parsed pattern, each with its
-	 * reason: two branches of one alternation that read the same text, an
-	 * empty group, a `{0}` count, a group that can match nothing yet is not
-	 * optional itself, a group repeated a varying number of times up to
-	 * LARGE_COUNT or more, a repeated group of more than
-	 * REPEATED_GROUP_ATOMS_MAX atoms. Null when none is there, or when the
-	 * parser cannot read the pattern (refusal() names that later)
-	 */
-	protected static function shape(
-		string $value,
-		bool $ci,
-	): ?string
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null)
-		{
-			return null;
-		}
-		
-		return self::shapeOf($tree);
-	}
-	
-	/**
-	 * Whether a branch not anchored at the subject's start holds an
-	 * unbounded quantifier behind a group of varying count (varied()); one
-	 * anchored is tried at one position only. False when the parser cannot
-	 * read the pattern
-	 */
-	protected static function behindVarying(
-		string $value,
-		bool $ci,
-	): bool
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null)
-		{
-			return false;
-		}
-		foreach($tree as $sequence)
-		{
-			$anchored = ($sequence[0]['type'] ?? '') === 'zero' && $sequence[0]['anchor'] === '^';
-			if($anchored === false && self::varied($sequence, false)[0])
-			{
-				return true;
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * Whether an unbounded quantifier (`*`, `+`, `{n,}`) follows a group
-	 * whose count varies (`?`, `{1,2}`) in a sequence, or stands inside one,
-	 * $varying saying one stood before it already: PCRE's JIT gives up its
-	 * early exit from a failed start past such a group, so the quantifier
-	 * reads to the end of its run from every start (`(?:a)?\S+=` over
-	 * 256 KiB of `a`: 15 s; `(?:[a-z]*?\t|\s)??\s` over 64 KiB 1 s). Also
-	 * whether the sequence holds such a group, for what follows it
-	 *
-	 * @param list<array> $sequence
-	 * @return array{bool, bool}
-	 */
-	protected static function varied(
-		array $sequence,
-		bool $varying,
-	): array
-	{
-		foreach($sequence as $item)
-		{
-			if($item['type'] === 'zero')
-			{
-				continue;
-			}
-			if($item['type'] === 'set')
-			{
-				if($varying && $item['reach'] === null)
-				{
-					return [true, true];
-				}
-				
-				continue;
-			}
-			$inside = false;
-			foreach($item['branches'] as $branch)
-			{
-				[$found, $holds] = self::varied($branch, $varying || $item['min'] !== $item['max']);
-				if($found)
-				{
-					return [true, true];
-				}
-				$inside = $inside || $holds;
-			}
-			$varying = $varying || $inside || $item['min'] !== $item['max'];
-		}
-		
-		return [false, $varying];
-	}
-	
-	/**
-	 * shape() over a parsed alternation, the groups inside it included
-	 *
-	 * @param list<list<array>> $branches
-	 */
-	protected static function shapeOf(
-		array $branches,
-	): ?string
-	{
-		if(self::repeats($branches))
-		{
-			return 'two branches that can read the same text (`(?:a|a)`, `(?:ab|a[bc])`) are tried at every way into them — drop the one the other covers';
-		}
-		foreach($branches as $sequence)
-		{
-			foreach($sequence as $item)
-			{
-				if($item['type'] === 'zero')
-				{
-					continue;
-				}
-				if($item['type'] === 'group' && array_filter($item['branches']) === [])
-				{
-					return 'an empty group (`()`, `(?:)`) matches nothing — drop it';
-				}
-				if($item['max'] === 0)
-				{
-					return 'a `{0}` count matches nothing — drop the item it counts';
-				}
-				if($item['type'] !== 'group')
-				{
-					continue;
-				}
-				// its skip is then plain to see: the cost model weighs every way past an optional item
-				if($item['min'] > 0 && self::matchesNothing($item['branches']))
-				{
-					return 'a group that can match nothing (`(a|)`, `(a?)`) must be optional itself — write `(a)?`';
-				}
-				if($item['reach'] !== null && $item['reach'] >= self::LARGE_COUNT && $item['min'] !== $item['reach'])
-				{
-					return 'a group repeated up to ' . self::LARGE_COUNT . ' times or more (`(?:ab){0,100}`) is tried again at every repetition by PCRE — repeat a class, or count to ' . (self::LARGE_COUNT - 1) . ' at most';
-				}
-				if(($item['max'] === null || $item['max'] > 1) && self::atomsOf($item['branches']) > self::REPEATED_GROUP_ATOMS_MAX)
-				{
-					return 'a repeated group (`(…){n}`, `(…)+`) of more than ' . self::REPEATED_GROUP_ATOMS_MAX . ' atoms reads them all again at every repetition — repeat a class, or write the atoms out';
-				}
-				$inner = self::shapeOf($item['branches']);
-				if($inner !== null)
-				{
-					return $inner;
-				}
-			}
-		}
-		
-		return null;
-	}
-	
-	/**
-	 * Whether two branches of an alternation can read the same text
-	 * (texts()): each is a way into what follows, so `(?:,|,|,)` makes every
-	 * way that reaches it three. Branches with a count or a group inside are
-	 * left to the cost model
-	 *
-	 * @param list<list<array>> $branches
-	 */
-	protected static function repeats(
-		array $branches,
-	): bool
-	{
-		$texts = array_values(array_filter(array_map(self::texts(...), $branches), static fn(?array $text): bool => $text !== null));
-		foreach($texts as $i => $text)
-		{
-			foreach(array_slice($texts, $i + 1) as $other)
-			{
-				if(self::alike($text, $other))
-				{
-					return true;
-				}
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * Whether a branch of a group matches the empty string with no anchor
-	 * in it: every item optional, `\b` or a group that does. A branch
-	 * holding `^` or `$` (`(?:^|/)`, `(?:[:/]|$)`) only matches where the
-	 * subject starts or ends, which the drafts use and the cost model weighs
-	 *
-	 * @param list<list<array>> $branches
-	 */
-	protected static function matchesNothing(
-		array $branches,
-	): bool
-	{
-		foreach($branches as $sequence)
-		{
-			$nothing = true;
-			foreach($sequence as $item)
-			{
-				// an anchor, or an item that must read a byte, keeps the branch from matching nothing anywhere
-				$holds = $item['type'] === 'zero'
-					? $item['anchor'] !== ''
-					: $item['min'] > 0 && ($item['type'] !== 'group' || self::matchesNothing($item['branches']) === false);
-				if($holds)
-				{
-					$nothing = false;
-					
-					break;
-				}
-			}
-			if($nothing)
-			{
-				return true;
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * The atoms of a group's widest branch: an item its count's own max, 1
-	 * when it has none or no count, a group inside its own widest branch, a
-	 * zero-width item none
-	 *
-	 * @param list<list<array>> $branches
-	 */
-	protected static function atomsOf(
-		array $branches,
-	): int
-	{
-		$widest = 0;
-		foreach($branches as $sequence)
-		{
-			$atoms = 0;
-			foreach($sequence as $item)
-			{
-				// a count past the saturation stops there, so the product stays an integer
-				$count = min(max(1, $item['reach'] ?? 1), self::COST_SATURATION);
-				$atoms = min($atoms + match($item['type'])
-				{
-					'zero' => 0,
-					'group' => self::atomsOf($item['branches']) * $count,
-					default => $count,
-				}, self::COST_SATURATION);
-			}
-			$widest = max($widest, $atoms);
-		}
-		
-		return $widest;
-	}
-	
-	/**
-	 * The index of the `]` closing the class opened at $i, honouring a
-	 * leading `]` or `^]` — the last index when the class never closes
-	 */
-	protected static function classEnd(
-		string $bare,
-		int $i,
-	): int
-	{
-		$n = strlen($bare);
-		$j = $i + 1;
-		if($j < $n && $bare[$j] === '^')
-		{
-			$j++;
-		}
-		if($j < $n && $bare[$j] === ']')
-		{
-			$j++;
-		}
-		while($j < $n && $bare[$j] !== ']')
-		{
-			$j++;
-		}
-		
-		return $j;
-	}
-	
-	/**
-	 * Two unbounded quantifiers (`*`, `+`, `{n,}`, or a count of LARGE_COUNT
-	 * and more) that can match the same byte back to back — adjacent
-	 * (`\w+\w+`, `.*.*`, `\d+\w*`), with only optional or zero-width parts
-	 * between them (`\s*\/?\s*`, `\w+\b\w+`), or with a required part between
-	 * them that the first can swallow too (`.*a.*`). Each is a second way to
-	 * split the same run, and an unanchored exec in V8 pays for it
-	 * cubically on a near-miss (`\w+\w+=` over a few KiB of word bytes).
-	 * Disjoint neighbours (`\d+[a-z]+`, `[a-z]+=\d+`) cost nothing extra.
-	 *
-	 * Small counts chain the same way and multiply: the choices of the
-	 * overlapping ones in a row (`\w{1,8}\w{1,8}` is 8 × 8) may not pass
-	 * BOUNDED_CHOICES_MAX, or forty `\w{1,15}` in 600 bytes would be the
-	 * same hang without a single large count; and the counts' own choices
-	 * in such a run, an alternation's branches and an unbounded item aside,
-	 * may not pass COUNT_CHOICES_MAX. One start's cost (cost()) is asked
-	 * only where these found nothing, so each keeps its own reason.
-	 *
-	 * Conservative: a set the parser cannot read exactly is every byte, a
-	 * repeated group is the union of everything inside it, `ci` folds the
-	 * letters. A pattern the parser cannot follow at all answers null, never
-	 * "no conflict": checkRegex() lets the compile check name a broken one
-	 * and refuses one that compiles. '' is no conflict, else the first one
-	 * met (CONFLICT_OVERLAP, CONFLICT_COUNTS)
-	 */
-	protected static function hasOverlappingQuantifiers(
-		string $value,
-		bool $ci,
-	): ?string
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null)
-		{
-			return null;
-		}
-		
-		// the conflicts ask nothing of what an alternation fans out (fanned()), only the cost does
-		$seen = ['conflict' => '', 'cost' => 1, 'total' => 1, 'unbounded' => self::UNBOUNDED_REACH, 'fanned' => false];
-		self::$stepsLeft = self::STEPS_MAX;
-		try
-		{
-			self::walkAlternation($tree, self::emptyChain(), $seen);
-		}
-		catch(OverflowException)
-		{
-			return self::CONFLICT_STEPS;
-		}
-		finally
-		{
-			self::$overlapSteps = self::STEPS_MAX - self::$stepsLeft;
-			self::$stepsLeft = null;
-		}
-		
-		return $seen['conflict'];
-	}
-	
-	/**
-	 * A pattern's parse once per case and pattern, kept for the walks that
-	 * follow it: null for the empty pattern or one the parser cannot follow
-	 * to its end
-	 *
-	 * @return list<list<array>>|null
-	 */
-	protected static function tree(
-		string $value,
-		bool $ci,
-	): ?array
-	{
-		$name = ($ci ? 'i:' : ':') . $value;
-		if(array_key_exists($name, self::$trees) === false)
-		{
-			if(count(self::$trees) >= self::TREES_KEPT)
-			{
-				self::$trees = [];
-			}
-			$at = 0;
-			$tree = $value === '' ? null : self::parseAlternation($value, $at, $ci);
-			self::$trees[$name] = $tree === null || $at !== strlen($value) ? null : $tree;
-		}
-		
-		return self::$trees[$name];
-	}
-	
-	/** $count steps of the walk under way, none while no walk runs: past STEPS_MAX the walk stops (OverflowException) */
-	protected static function step(
-		int $count = 1,
-	): void
-	{
-		if(self::$stepsLeft !== null)
-		{
-			self::$stepsLeft-= $count;
-			if(self::$stepsLeft < 0)
-			{
-				throw new OverflowException('the gate walk ran past ' . self::STEPS_MAX . ' steps');
-			}
-		}
-	}
-	
-	/** the items after $index in $sequence, then $after: what a count's backtrack tests (weight()), a step for every four */
-	protected static function follows(
-		array $sequence,
-		int $index,
-		array $after,
-	): array
-	{
-		$follows = [...array_slice($sequence, $index + 1), ...$after];
-		// a copy of each, a quarter of what an item weighs to the walk
-		self::step(intdiv(count($follows) + 3, 4));
-		
-		return $follows;
-	}
-	
-	/**
-	 * What a near-miss costs a byte of the subject: the most one start of a
-	 * pattern can be made to read, the runs it reads one after another added
-	 * up (`\w{0,15}-` sixty times: 961). A run is items that can match the
-	 * same byte (the overlap walk's run), and costs the product of what each
-	 * reads — a count its max, one more when it may read nothing (`?` 2,
-	 * `{0,200}` 201, `{1,8}` 8, an exact `{32}` 32), an unbounded one
-	 * $unbounded, a group run once its inside walked, a repeated group its
-	 * count times its widest branch's atoms — times the row the run's ways
-	 * read after it (row()): its single atoms, and every optional byte or
-	 * group they pass over. A count's reach is weighed (weight()): a class
-	 * reads slower than a shorthand, and each step of its backtrack tests
-	 * what follows it. Past a byte the run cannot swallow only the ways that
-	 * stood at one position go on (`\w{1,4}\w{1,4}-` leaves four); an
-	 * optional count the run cannot swallow adds its ways for the way at the
-	 * run's end, every way there comparing it (`a{0,15}b{0,15}…z{0,15}!`
-	 * 5291). An alternation pays what every branch adds (walkAlternation()),
-	 * its ways out those of the branches that can match from one start
-	 * (fanned()). A count right behind a required, exactly counted byte set
-	 * it cannot match (`\.`, `=`) takes its run times SEPARATED_WAYS, or its
-	 * own reach where that is more. Conservative: two exact counts in a row
-	 * multiply (`\w{40}\w{40}` 1600) though they only add.
-	 *
-	 * Two credits, both sound on a subject an attacker writes: a top-level
-	 * branch anchored at `^` starts once (ANCHORED_BYTES), so it costs its
-	 * one start over a KiB; a branch that must open with a literal prefix
-	 * (`src=`, `(?:href|src)=`) starts past it at most once every period()
-	 * bytes, every other start failing inside it, so it costs its start over
-	 * the period plus the prefix's atoms (rule 109: 2818 a start, 716 a
-	 * byte). The branches neither applies to are walked together and added.
-	 * Null for a pattern the parser cannot follow
-	 */
-	public static function cost(
-		string $value,
-		bool $ci = true,
-		int $unbounded = self::UNBOUNDED_REACH,
-	): ?int
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null)
-		{
-			return null;
-		}
-		// one budget of steps for every walk below: past it the pattern is weighed as one the parser cannot follow
-		self::$stepsLeft = self::STEPS_MAX;
-		try
-		{
-			// the branches no credit applies to, walked as one alternation: what those that start on one byte add adds up
-			$plain = [];
-			$total = 0;
-			foreach($tree as $sequence)
-			{
-				if(($sequence[0]['type'] ?? '') === 'zero' && $sequence[0]['anchor'] === '^')
-				{
-					$cost = self::walked([$sequence], self::ANCHORED_BYTES);
-					$total+= $cost >= self::COST_SATURATION ? self::COST_SATURATION : intdiv($cost + self::ANCHORED_BYTES - 1, self::ANCHORED_BYTES);
-					
-					continue;
-				}
-				// weighed as the budgets weigh it, an unbounded quantifier reads to the subject's end from every start past the prefix
-				[$period, $width] = $unbounded >= self::RUN_COST_MAX && self::holdsUnbounded($sequence) ? [1, 0] : self::period($sequence);
-				if($period > 1)
-				{
-					$cost = self::walked([$sequence], $unbounded);
-					$total+= $cost >= self::COST_SATURATION ? self::COST_SATURATION : min($cost, intdiv($cost + $period - 1, $period) + $width);
-					
-					continue;
-				}
-				$plain[] = $sequence;
-			}
-			
-			return min($total + ($plain === [] ? 0 : self::walked($plain, $unbounded)), self::COST_SATURATION);
-		}
-		catch(OverflowException)
-		{
-			return null;
-		}
-		finally
-		{
-			self::$costSteps+= self::STEPS_MAX - self::$stepsLeft;
-			self::$stepsLeft = null;
-		}
-	}
-	
-	/**
-	 * What one start of an alternation reads, the runs one after another
-	 * added up, an unbounded quantifier weighing $unbounded (cost())
-	 *
-	 * @param list<list<array>> $branches
-	 */
-	protected static function walked(
-		array $branches,
-		int $unbounded,
-	): int
-	{
-		$seen = ['conflict' => '', 'cost' => 1, 'total' => 1, 'unbounded' => $unbounded, 'fanned' => true];
-		self::walkAlternation($branches, self::emptyChain(), $seen);
-		
-		return $seen['total'];
-	}
-	
-	/**
-	 * How far apart two starts of a branch that pass its required literal
-	 * prefix must be, and the most atoms of it a start compares, as
-	 * [period, width]. The prefix is the branch's opening atoms, a byte set
-	 * each (`\b` reads none): one text per way an optional atom or a group of
-	 * literal branches (texts()) makes, cut at PREFIX_ATOMS_MAX atoms and
-	 * PREFIX_TEXTS_MAX texts. Two starts d bytes apart both pass only where a
-	 * text shifted by d agrees with one at every byte they share, `ci`
-	 * folding the sets: `src=` never does (4), `aa` does at 1. [1, 0] for a
-	 * branch that may open with no atom
-	 *
-	 * @param list<array> $sequence
-	 * @return array{int, int}
-	 */
-	protected static function period(
-		array $sequence,
-	): array
-	{
-		$texts = [[]];
-		foreach($sequence as $item)
-		{
-			if($item['type'] === 'zero')
-			{
-				// an anchor ends the prefix
-				if($item['anchor'] !== '')
-				{
-					break;
-				}
-				
-				continue;
-			}
-			$ways = match(true)
-			{
-				$item['type'] === 'set' && $item['max'] === 1 => $item['min'] === 0 ? [[], [$item['set']]] : [[$item['set']]],
-				$item['type'] === 'group' && $item['min'] === 1 && $item['max'] === 1 => self::branchTexts($item['branches']),
-				default => null,
-			};
-			if($ways === null || count($texts) * count($ways) > self::PREFIX_TEXTS_MAX)
-			{
-				break;
-			}
-			$longer = [];
-			foreach($texts as $text)
-			{
-				foreach($ways as $way)
-				{
-					$longer[] = array_slice([...$text, ...$way], 0, self::PREFIX_ATOMS_MAX);
-				}
-			}
-			$texts = $longer;
-		}
-		$lengths = array_map(count(...), $texts);
-		$period = min($lengths);
-		foreach($texts as $text)
-		{
-			foreach($texts as $other)
-			{
-				// the nearest $other can start behind $text with both passing; past $text's end it always can
-				for($shift = 1; $shift < $period && $shift < count($text); $shift++)
-				{
-					self::step();
-					if(self::shifted($text, $other, $shift))
-					{
-						$period = $shift;
-						
-						break;
-					}
-				}
-			}
-		}
-		
-		return $period === 0 ? [1, 0] : [$period, max($lengths)];
-	}
-	
-	/**
-	 * Every text the branches of a group of literal branches can read
-	 * (texts()); null when one branch is no such branch
-	 *
-	 * @param list<list<array>> $branches
-	 * @return list<list<string>>|null
-	 */
-	protected static function branchTexts(
-		array $branches,
-	): ?array
-	{
-		$all = [];
-		foreach($branches as $sequence)
-		{
-			$texts = self::texts($sequence);
-			if($texts === null)
-			{
-				return null;
-			}
-			$all = [...$all, ...$texts];
-		}
-		
-		return $all;
-	}
-	
-	/**
-	 * Whether $other can be read $shift bytes after $text begins: every byte
-	 * set of it that overlaps $text shares a byte with $text's there
-	 *
-	 * @param list<string> $text
-	 * @param list<string> $other
-	 */
-	protected static function shifted(
-		array $text,
-		array $other,
-		int $shift,
-	): bool
-	{
-		for($at = 0; $at + $shift < count($text) && $at < count($other); $at++)
-		{
-			if(self::intersects($text[$at + $shift], $other[$at]) === false)
-			{
-				return false;
-			}
-		}
-		
-		return true;
-	}
-	
-	/**
-	 * Whether PCRE's JIT runs a pattern without its early exit from a
-	 * failed start, so a quantifier reads to the end of its run from every
-	 * start: a group repeated without a bound (`(?:ab)+`; `(?:aaa)*y` over
-	 * 64 KiB of `a`: 1.1 s, past that its stack gives out) or a count of two
-	 * or more without a max (`[a-f0-9]{3,}!` over 64 KiB: 0.9 s). A kernel
-	 * reads such a pattern as without the JIT (Kernel::weighs()). False for a
-	 * pattern the parser cannot follow
-	 */
-	public static function loops(
-		string $value,
-		bool $ci = true,
-	): bool
-	{
-		$tree = self::tree($value, $ci);
-		
-		return $tree !== null && self::loopsIn($tree);
-	}
-	
-	/**
-	 * loops() over a parsed alternation, the groups inside it included
-	 *
-	 * @param list<list<array>> $branches
-	 */
-	protected static function loopsIn(
-		array $branches,
-	): bool
-	{
-		foreach($branches as $sequence)
-		{
-			foreach($sequence as $item)
-			{
-				$unbounded = $item['type'] !== 'zero' && $item['reach'] === null;
-				if($unbounded && ($item['type'] === 'group' || $item['min'] >= 2))
-				{
-					return true;
-				}
-				if($item['type'] === 'group' && self::loopsIn($item['branches']))
-				{
-					return true;
-				}
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * The atoms one attempt of a pattern without a quantifier reads at one
-	 * start: an escape, a class or a byte is one, a zero-width assertion
-	 * none, a group its widest branch. Null for a pattern with any quantifier
-	 * — `* + ?` or a count, `{n}` too, which multiplies what one start reads
-	 * (`\w{2000}`) — and for one the parser cannot follow. Such a pattern
-	 * runs in a line on every engine, each start costing its atoms
-	 */
-	public static function width(
-		string $value,
-		bool $ci = true,
-	): ?int
-	{
-		$tree = self::tree($value, $ci);
-		
-		return $tree === null ? null : self::widthOf($tree);
-	}
-	
-	/**
-	 * The bytes a match of a pattern can start on, where they are
-	 * FIRST_BYTES_MAX at most (a few letters and their case, a byte or
-	 * two): only there does a start read past its first atom, so a
-	 * subject's starts are counted by its occurrences of them
-	 * (Kernel::widthWeighted(), Kernel::linearWeighted()) — PCRE and V8
-	 * scan for them alike. Null where it starts on more, can start on
-	 * nothing (an empty branch), or the parser cannot follow it
-	 */
-	public static function firstBytes(
-		string $value,
-		bool $ci = true,
-	): ?string
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null)
-		{
-			return null;
-		}
-		$first = str_repeat("\0", 256);
-		foreach($tree as $sequence)
-		{
-			$first |= self::startsOf($sequence);
-		}
-		$bytes = '';
-		for($byte = 0; $byte < 256; $byte++)
-		{
-			if($first[$byte] === "\1")
-			{
-				$bytes.= chr($byte);
-				if(strlen($bytes) > self::FIRST_BYTES_MAX)
-				{
-					return null;
-				}
-			}
-		}
-		
-		return $bytes;
-	}
-	
-	/**
-	 * Byte sets every match of a pattern holds a byte of: a subject without
-	 * a byte of one of them cannot match, which a scan tells
-	 * (Kernel::regexFind()). An item a branch cannot skip holds its set (a
-	 * group its whole set and what its branches hold); several branches hold
-	 * the union of the smallest set each holds. Kept: sets of
-	 * NEEDS_BYTES_MAX ASCII bytes at most, NEEDS_MAX of them, those without
-	 * a letter or digit first (honest text lacks them more often), then the
-	 * smallest. Empty where a match may hold no byte, or the parser cannot
-	 * follow the pattern
-	 *
-	 * @return list<string>
-	 */
-	public static function needs(
-		string $value,
-		bool $ci = true,
-	): array
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null)
-		{
-			return [];
-		}
-		$kept = [];
-		foreach(self::needsOf($tree) as $set)
-		{
-			$bytes = self::bytesOf($set);
-			// past ASCII the engines need not fold case alike, and a record keeps the sets as JSON
-			if($bytes !== '' && strlen($bytes) <= self::NEEDS_BYTES_MAX && preg_match('~[\x80-\xff]~', $bytes) === 0)
-			{
-				$kept[$bytes] = [preg_match('~[A-Za-z0-9]~', $bytes), strlen($bytes), $bytes];
-			}
-		}
-		usort($kept, static fn(array $a, array $b): int => [$a[0], $a[1]] <=> [$b[0], $b[1]] ?: strcmp($a[2], $b[2]));
-		
-		return array_slice(array_column($kept, 2), 0, self::NEEDS_MAX);
-	}
-	
-	/**
-	 * needs() over a parsed alternation, as sets: a single branch's every
-	 * one, several branches' the union of each one's smallest; none once a
-	 * branch holds none
-	 *
-	 * @param list<list<array>> $branches
-	 * @return list<string>
-	 */
-	protected static function needsOf(
-		array $branches,
-	): array
-	{
-		$union = null;
-		foreach($branches as $sequence)
-		{
-			$held = [];
-			foreach($sequence as $item)
-			{
-				if($item['type'] === 'zero' || $item['nullable'])
-				{
-					continue;
-				}
-				$held[] = $item['set'];
-				if($item['type'] === 'group')
-				{
-					array_push($held, ...self::needsOf($item['branches']));
-				}
-			}
-			if(count($branches) === 1 || $held === [])
-			{
-				return $held;
-			}
-			// the smallest, the first of equals
-			usort($held, static fn(string $a, string $b): int => substr_count($a, "\1") <=> substr_count($b, "\1"));
-			$union = $union === null ? $held[0] : $union | $held[0];
-		}
-		
-		return $union === null ? [] : [$union];
-	}
-	
-	/**
-	 * Byte runs every match of a pattern holds whole, one a branch: items
-	 * that each read one ASCII byte (a letter's other case beside it, under
-	 * `ci` or in a class), each an exact count, with nothing but zero-width
-	 * assertions between them — a branch's longest, LITERAL_MAX bytes at
-	 * most, lowercase. A subject that holds none of them, ASCII case folded,
-	 * cannot match, which a search tells (Kernel::regexFind()): a page of
-	 * `<p>` under `<script[^>]*>`, which holds a byte of every set needs()
-	 * names. Empty where a branch holds no run of two bytes, past
-	 * LITERALS_MAX branches, or where the parser cannot follow the pattern
-	 *
-	 * @return list<string>
-	 */
-	public static function literals(
-		string $value,
-		bool $ci = true,
-	): array
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null || count($tree) > self::LITERALS_MAX)
-		{
-			return [];
-		}
-		$literals = [];
-		foreach($tree as $sequence)
-		{
-			$longest = '';
-			$run = '';
-			foreach($sequence as $item)
-			{
-				// a zero-width assertion reads no byte: the bytes either side of it stay adjacent
-				if($item['type'] === 'zero')
-				{
-					continue;
-				}
-				// a group or a count that varies ends the run: what follows need not stand right behind it
-				$byte = $item['type'] === 'set' && $item['min'] === $item['max'] ? self::literalOf($item['set']) : null;
-				if($byte === null)
-				{
-					$run = '';
-					
-					continue;
-				}
-				$run = substr($run . str_repeat($byte, min($item['min'], self::LITERAL_MAX)), 0, self::LITERAL_MAX);
-				if(strlen($run) > strlen($longest))
-				{
-					$longest = $run;
-				}
-			}
-			if(strlen($longest) < 2)
-			{
-				return [];
-			}
-			$literals[$longest] = $longest;
-		}
-		
-		return array_values($literals);
-	}
-	
-	/**
-	 * The one ASCII byte a set reads, lowercase: a byte alone, or a letter
-	 * in both cases. Null for any other set — past ASCII the engines need
-	 * not fold case alike
-	 */
-	protected static function literalOf(
-		string $set,
-	): ?string
-	{
-		$bytes = self::bytesOf($set);
-		$first = ord($bytes[0] ?? "\x80");
-		$capital = $first >= 65 && $first <= 90;
-		if(strlen($bytes) === 1 && $first < 128)
-		{
-			return chr($capital ? $first | 32 : $first);
-		}
-		if(strlen($bytes) === 2 && $capital && ord($bytes[1]) === ($first | 32))
-		{
-			return chr($first | 32);
-		}
-		
-		return null;
-	}
-	
-	/** the bytes a set holds, in order, cut one past NEEDS_BYTES_MAX */
-	protected static function bytesOf(
-		string $set,
-	): string
-	{
-		$bytes = '';
-		for($at = strpos($set, "\1"); $at !== false && strlen($bytes) <= self::NEEDS_BYTES_MAX; $at = strpos($set, "\1", $at + 1))
-		{
-			$bytes.= chr($at);
-		}
-		
-		return $bytes;
-	}
-	
-	/**
-	 * width() over a parsed alternation: its widest branch, null once an item is quantified; $every, the atoms of all its
-	 * branches added (tried())
-	 *
-	 * @param list<list<array>> $branches
-	 */
-	protected static function widthOf(
-		array $branches,
-		bool $every = false,
-	): ?int
-	{
-		$widest = 0;
-		foreach($branches as $sequence)
-		{
-			$width = 0;
-			foreach($sequence as $item)
-			{
-				if($item['type'] === 'zero')
-				{
-					continue;
-				}
-				if($item['min'] !== 1 || $item['max'] !== 1)
-				{
-					return null;
-				}
-				$inner = $item['type'] === 'group' ? self::widthOf($item['branches'], $every) : 1;
-				if($inner === null)
-				{
-					return null;
-				}
-				$width+= $inner;
-			}
-			$widest = $every ? $widest + $width : max($widest, $width);
-		}
-		
-		return $widest;
-	}
-	
-	/**
-	 * The atoms one start of a pattern without a quantifier may compare:
-	 * every branch of every alternation, as a start tries each in turn (95
-	 * branches `..X` compare 285 atoms where width() says 3). Null where
-	 * width() is
-	 */
-	public static function tried(
-		string $value,
-		bool $ci = true,
-	): ?int
-	{
-		$tree = self::tree($value, $ci);
-		
-		return $tree === null ? null : self::widthOf($tree, true);
-	}
-	
-	/**
-	 * The most bytes a match of a pattern reads where every branch opens
-	 * with `^`: a kernel runs it from the subject's start alone (no `m`
-	 * flag), so it reads nothing past them, and their one byte after (a
-	 * `\b` there). Null where a branch does not open with `^`, holds an
-	 * unbounded quantifier (`*`, `+`, `{n,}`) or a `$`, which reads the
-	 * subject's end, or the parser cannot follow the pattern
-	 */
-	public static function reach(
-		string $value,
-		bool $ci = true,
-	): ?int
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null)
-		{
-			return null;
-		}
-		foreach($tree as $sequence)
-		{
-			if((($sequence[0]['type'] ?? '') === 'zero' && $sequence[0]['anchor'] === '^') === false)
-			{
-				return null;
-			}
-		}
-		
-		return self::reachOf($tree);
-	}
-	
-	/**
-	 * reach() over a parsed alternation: its farthest branch, each item its count's reach over what one round reads;
-	 * null once one is unbounded or a `$`
-	 *
-	 * @param list<list<array>> $branches
-	 */
-	protected static function reachOf(
-		array $branches,
-	): ?int
-	{
-		$farthest = 0;
-		foreach($branches as $sequence)
-		{
-			$reach = 0;
-			foreach($sequence as $item)
-			{
-				if($item['type'] === 'zero')
-				{
-					if($item['anchor'] === '$')
-					{
-						return null;
-					}
-					continue;
-				}
-				$inner = $item['type'] === 'group' ? self::reachOf($item['branches']) : 1;
-				if($item['reach'] === null || $inner === null)
-				{
-					return null;
-				}
-				$reach+= $item['reach'] * $inner;
-			}
-			$farthest = max($farthest, $reach);
-		}
-		
-		return $farthest;
-	}
-	
-	/**
-	 * What flows along a sequence: `open`, every byte an unbounded
-	 * quantifier still in reach could swallow; `chain`, the bytes of the
-	 * small counts in the current overlapping run, and `choices`, the
-	 * product of their choices; `countSet` and `counts`, the same run read
-	 * for its counts' own choices alone; `costSet` and `cost`, the same run
-	 * read for what one start of it reads (cost()), `spent`, what the runs
-	 * it ended read, and `sep`, the bytes of the separator right before,
-	 * null when none is. The row the cost run reads since its ways last
-	 * changed (row()): `atoms`, its required single atoms, `first` the first
-	 * one's bytes, `like` how many of them share a byte with it, `extra` the
-	 * items every way passed over without a choice, and `base` the ways.
-	 * `ways`, the ways the cost run's choices make, and `dup`, the most of
-	 * them that can end at one position: past a byte the run cannot swallow
-	 * only those go on, each reading all that follows; `start`, the cost the
-	 * run had when it began, which it has read only once it grows past
-	 *
-	 * @return array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int}
-	 */
-	protected static function emptyChain(): array
-	{
-		return ['open' => str_repeat("\0", 256), 'chain' => str_repeat("\0", 256), 'choices' => 1, 'countSet' => str_repeat("\0", 256), 'counts' => 1,
-			'costSet' => str_repeat("\0", 256), 'cost' => 1, 'spent' => 0, 'sep' => null, 'atoms' => 0, 'first' => null, 'like' => 0, 'extra' => 0, 'base' => 1, 'ways' => 1, 'dup' => 1, 'start' => 1];
-	}
-	
-	/**
-	 * Each branch from the same entry; the exit is the union of the
-	 * branches' sets and the worst of their choices. $seen carries the
-	 * first conflict met, the highest cost of one run (`cost`) and of the
-	 * runs one after another (`total`), and what an unbounded item weighs.
-	 * A start tries every branch, so what the branches that can start on the
-	 * same byte add to the entry's cost adds up (`\w{1000}!|\w{1000}#` 1999),
-	 * and so do their ways out; branches that cannot (`\.\./|%2e%2e`) never
-	 * both go past their first byte at one position. A row (row()) goes on
-	 * past the alternation where any branch ends on one, read by the ways
-	 * out of all of them: `(?:a|b)` or `(?:a|-)` 250 times behind
-	 * `\w{0,1023}` is a row of 250. $after, the items that follow the
-	 * alternation, for what a count's backtrack tests (weight())
-	 *
-	 * @param list<list<array>> $branches
-	 * @param array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int} $state
-	 * @param array{conflict: string, cost: int, total: int, unbounded: int, fanned: bool} $seen
-	 * @param list<array> $after
-	 * @return array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int}
-	 */
-	protected static function walkAlternation(
-		array $branches,
-		array $state,
-		array &$seen,
-		array $after = [],
-	): array
-	{
-		$out = self::emptyChain();
-		[$peak, $peakTotal] = [$seen['cost'], $seen['total']];
-		$entry = self::total($state);
-		// by each byte a branch can start on: what the branches add to the entry's cost and to its total
-		$grown = array_fill(0, 256, 0);
-		$grownTotal = array_fill(0, 256, 0);
-		// per branch its first bytes, the texts it can read, its ways out, the ways a row after it is read by, the ways its
-		// runs make and the most of them it leaves at one position
-		$exits = [];
-		// what every branch's runs ended read, and whether each left its ways where its last run began
-		[$spent, $fresh] = [null, true];
-		foreach($branches as $sequence)
-		{
-			self::step(self::STEP_BRANCH);
-			// each branch's own highest cost and total, counted from the entry's
-			[$seen['cost'], $seen['total']] = [$state['cost'], $entry];
-			$exit = self::walkSequence($sequence, $state, $seen, $after);
-			$first = self::firstOf($sequence);
-			$rowed = $exit['atoms'] + $exit['extra'] > 0;
-			$spent = min($spent ?? $exit['spent'], $exit['spent']);
-			$fresh = $fresh && $exit['cost'] === $exit['start'];
-			for($byte = 0; $byte < 256; $byte++)
-			{
-				if($first[$byte] === "\1")
-				{
-					$grown[$byte]+= $seen['cost'] - $state['cost'];
-					$grownTotal[$byte]+= $seen['total'] - $entry;
-				}
-			}
-			$exits[] = [$first, $seen['fanned'] ? self::texts($sequence) : null, $exit['cost'], $rowed ? $exit['base'] : $exit['cost'], $exit['ways'], $exit['dup']];
-			$out['open'] |= $exit['open'];
-			$out['chain'] |= $exit['chain'];
-			$out['choices'] = max($out['choices'], $exit['choices']);
-			$out['countSet'] |= $exit['countSet'];
-			$out['counts'] = max($out['counts'], $exit['counts']);
-			$out['costSet'] |= $exit['costSet'];
-			// a separator holds only where every way ends on it: one branch
-			$out['sep'] = count($branches) === 1 ? $exit['sep'] : null;
-			if($rowed)
-			{
-				[$out['atoms'], $out['like'], $out['extra']] = [max($out['atoms'], $exit['atoms']), max($out['like'], $exit['like']), max($out['extra'], $exit['extra'])];
-				$out['first'] = self::union($out['first'], $exit['first']);
-			}
-		}
-		$seen['cost'] = max($peak, min($state['cost'] + max($grown), self::COST_SATURATION));
-		$seen['total'] = max($peakTotal, min($entry + max($grownTotal), self::COST_SATURATION));
-		[$out['cost'], $bases, $paths, $out['dup']] = $seen['fanned'] ? self::fanned($exits) : [1, 1, 1, 1];
-		// what the branches read stays spent, but for the ways out that go on reading, and never less than every branch ended
-		$out['start'] = $fresh ? $out['cost'] : 1;
-		$out['spent'] = min(max($spent, $entry + max($grownTotal) - ($out['cost'] > $out['start'] ? $out['cost'] : 0)), self::COST_SATURATION);
-		$out['base'] = $out['atoms'] + $out['extra'] > 0 ? $bases : 1;
-		$out['ways'] = $paths;
-		
-		return $out;
-	}
-	
-	/**
-	 * What an alternation's branches hand on, as [its ways out, the ways a
-	 * row after it is read by, the ways its runs make, the most of them at
-	 * one position]: a branch's own and those of every branch that can
-	 * match from the same start — for the ways the same text (`,|,` twice as
-	 * many), else a text the one begins the other with (`aa|aaa`). Branches
-	 * of single atoms read only their texts, so `action|asyncsrc` never
-	 * both match at one start; any other branch goes with every branch that
-	 * starts on a byte it starts on
-	 *
-	 * @param list<array{string, ?list<list<string>>, int, int, int, int}> $exits
-	 * @return array{int, int, int, int}
-	 */
-	protected static function fanned(
-		array $exits,
-	): array
-	{
-		$most = [1, 1, 1, 1];
-		foreach($exits as [$first, $texts])
-		{
-			$sums = [0, 0, 0, 0];
-			foreach($exits as [$otherFirst, $otherTexts, $cost, $base, $ways, $dup])
-			{
-				self::step();
-				if(self::intersects($first, $otherFirst) === false)
-				{
-					continue;
-				}
-				$either = $texts === null || $otherTexts === null;
-				if($either || self::alike($texts, $otherTexts, true))
-				{
-					$sums = [$sums[0] + $cost, $sums[1] + $base, $sums[2] + $ways, $sums[3]];
-				}
-				if($either || self::alike($texts, $otherTexts))
-				{
-					$sums[3]+= $dup;
-				}
-			}
-			$most = array_map(static fn(int $a, int $b): int => max($a, min($b, self::COST_SATURATION)), $most, $sums);
-		}
-		
-		return $most;
-	}
-	
-	/**
-	 * The texts a branch of single atoms can read, each a list of byte
-	 * sets: one per way its optional atoms (`?`, at most three) are taken
-	 * or skipped. Null for any other branch
-	 *
-	 * @param list<array> $sequence
-	 * @return list<list<string>>|null
-	 */
-	protected static function texts(
-		array $sequence,
-	): ?array
-	{
-		$texts = [[]];
-		foreach($sequence as $item)
-		{
-			self::step();
-			if($item['type'] === 'zero')
-			{
-				continue;
-			}
-			if($item['type'] !== 'set' || $item['max'] !== 1 || count($texts) > 4)
-			{
-				return null;
-			}
-			$taken = array_map(static fn(array $text): array => [...$text, $item['set']], $texts);
-			$texts = $item['min'] === 0 ? [...$texts, ...$taken] : $taken;
-		}
-		
-		return $texts;
-	}
-	
-	/**
-	 * Whether two branches can read the same text: a text of each as long
-	 * as the other whose sets share a byte at every place — or, with
-	 * $begins, a text of one the other's begins with
-	 *
-	 * @param list<list<string>> $a
-	 * @param list<list<string>> $b
-	 */
-	protected static function alike(
-		array $a,
-		array $b,
-		bool $begins = false,
-	): bool
-	{
-		foreach($a as $text)
-		{
-			foreach($b as $other)
-			{
-				self::step();
-				if(count($text) !== count($other) && $begins === false)
-				{
-					continue;
-				}
-				[$shorter, $longer] = count($text) <= count($other) ? [$text, $other] : [$other, $text];
-				$same = true;
-				foreach($shorter as $at => $set)
-				{
-					$same = $same && self::intersects($set, $longer[$at]);
-				}
-				if($same)
-				{
-					return true;
-				}
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * The bytes a sequence can start on: its items' up to the first that
-	 * cannot be skipped, every byte where all of them can (a group's whole
-	 * set stands for its first bytes)
-	 *
-	 * @param list<array> $sequence
-	 */
-	protected static function firstOf(
-		array $sequence,
-	): string
-	{
-		$first = str_repeat("\0", 256);
-		foreach($sequence as $item)
-		{
-			self::step();
-			if($item['type'] === 'zero')
-			{
-				continue;
-			}
-			$first |= $item['set'];
-			if($item['nullable'] === false)
-			{
-				return $first;
-			}
-		}
-		
-		return str_repeat("\1", 256);
-	}
-	
-	/**
-	 * The bytes a sequence can start on as firstBytes() names them:
-	 * firstOf()'s, but a group's where one of its branches starts. A
-	 * group's branch ($branch) that all of them can skip names only its
-	 * items' bytes: what follows the group is its own sequence's to name
-	 *
-	 * @param list<array> $sequence
-	 */
-	protected static function startsOf(
-		array $sequence,
-		bool $branch = false,
-	): string
-	{
-		$first = str_repeat("\0", 256);
-		foreach($sequence as $item)
-		{
-			self::step();
-			if($item['type'] === 'zero')
-			{
-				continue;
-			}
-			if($item['type'] === 'group')
-			{
-				foreach($item['branches'] as $each)
-				{
-					$first |= self::startsOf($each, true);
-				}
-			}
-			else
-			{
-				$first |= $item['set'];
-			}
-			if($item['nullable'] === false)
-			{
-				return $first;
-			}
-		}
-		
-		return $branch ? $first : str_repeat("\1", 256);
-	}
-	
-	/**
-	 * An unbounded item meeting `open` is the conflict, and so is a run of
-	 * overlapping small counts past BOUNDED_CHOICES_MAX, or its counts past
-	 * COUNT_CHOICES_MAX. An optional or zero-width item leaves the runs
-	 * open; a required item ends a run only when that run cannot swallow
-	 * the item's bytes. $after, the items that follow the sequence
-	 *
-	 * @param list<array> $sequence
-	 * @param array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int} $state
-	 * @param array{conflict: string, cost: int, total: int, unbounded: int, fanned: bool} $seen
-	 * @param list<array> $after
-	 * @return array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int}
-	 */
-	protected static function walkSequence(
-		array $sequence,
-		array $state,
-		array &$seen,
-		array $after = [],
-	): array
-	{
-		foreach($sequence as $index => $item)
-		{
-			if($item['type'] === 'zero')
-			{
-				continue;
-			}
-			self::step(self::STEP_ITEM);
-			
-			// a group that runs once (or not at all) is followed inside
-			if($item['type'] === 'group' && $item['max'] !== null && $item['max'] <= 1)
-			{
-				$inner = self::walkAlternation($item['branches'], $state, $seen, self::follows($sequence, $index, $after));
-				if($item['min'] === 0 || $item['nullable'])
-				{
-					$inner = self::skipped($inner, $state, $item['min'] === 0, $seen);
-				}
-				// and is a choice itself: one way per branch, one more when it may
-				// be skipped — forty `(?:x)?` before a `y` are 2^40 ways on a near-miss;
-				// to the counts' run only the skip is a choice, and the cost's ways out are the walk's above
-				$ways = count($item['branches']) + ($item['min'] === 0 ? 1 : 0);
-				if($ways > 1)
-				{
-					// the group's own work is its alternation's peak; the ways out only weigh with what follows,
-					// as `%2f|%5c` both start on `%` but never both end
-					[$peak, $total] = [$seen['cost'], $seen['total']];
-					$inner = self::counted($inner, $item['set'], $ways, $item['min'] === 0 ? 2 : 1, $item['min'] > 0 && $item['nullable'] === false, $seen);
-					[$seen['cost'], $seen['total']] = [$peak, $total];
-				}
-				$state = $inner;
-				
-				continue;
-			}
-			
-			$set = $item['set'];
-			$required = $item['min'] > 0 && $item['nullable'] === false;
-			$overlapsOpen = self::intersects($state['open'], $set);
-			
-			if($item['max'] === null)
-			{
-				if($overlapsOpen)
-				{
-					$seen['conflict'] = $seen['conflict'] === '' ? self::CONFLICT_OVERLAP : $seen['conflict'];
-				}
-				// an optional one keeps the earlier runs in reach; a required one is the only run left
-				$state['open'] = $item['min'] === 0 ? $state['open'] | $set : $set;
-			}
-			elseif($required && $overlapsOpen === false)
-			{
-				// a required byte the open run cannot swallow ends it
-				$state['open'] = str_repeat("\0", 256);
-			}
-			
-			// an unbounded one weighs LARGE_COUNT in the run, so `\w{1,15}\w{1,15}\w+`
-			// (225 × 16) is a conflict while `\w+\d{0,3}` (16 × 4) is not — the two
-			// unbounded ones meeting each other are `open`'s business — and nothing
-			// among the counts' own choices
-			$choices = $item['max'] === null ? 1 : $item['max'] - $item['min'] + 1;
-			// what one start reads through it: a count its max, a repeated group that many times its widest branch's
-			// atoms, one more when it may read nothing; an unbounded one what $seen weighs it
-			$width = $item['type'] === 'group' ? max(1, self::atomsOf($item['branches'])) : 1;
-			$reach = $item['reach'] === null
-				? $seen['unbounded']
-				: min(min($item['reach'], self::COST_SATURATION) * $width + ($item['min'] === 0 ? 1 : 0), self::COST_SATURATION);
-			// as one start pays it: its set, its laziness or what each step of its backtrack tests (weight()); a reach of two
-			// (`?`, `{1,2}`) gives back one byte at most, which the count before it pays for
-			$reach = $reach > 2 ? min(intdiv($reach * self::weight($item, self::follows($sequence, $index, $after)) + 7, 8), self::COST_SATURATION) : $reach;
-			// right behind a separator it cannot match, a count only moves where its run goes on
-			$separated = $state['sep'] !== null && self::intersects($state['sep'], $set) === false;
-			// a required single atom the cost run can swallow is compared by every way of the run (row())
-			$atom = $item['type'] === 'set' && $item['min'] === 1 && $item['reach'] === 1 && self::intersects($state['costSet'], $set);
-			[$before, $ways] = [$state['cost'], $state['ways']];
-			// with no run going on there is no row, and nothing to end
-			$open = str_contains($state['costSet'], "\1");
-			$ends = $required && $open && self::intersects($state['costSet'], $set) === false;
-			$beside = $open && $required === false && $reach > 1 && self::intersects($state['costSet'], $set) === false;
-			// the ways it makes: a count's choices, a large one's too; an unbounded one what $seen weighs it
-			$spread = $item['reach'] === null ? $seen['unbounded'] : max(1, min($item['reach'], self::COST_SATURATION) - $item['min'] + 1);
-			$state = self::counted($state, $set, $item['max'] === null ? self::LARGE_COUNT : $choices, $choices, $required, $seen, $reach, $separated, $spread);
-			if($atom)
-			{
-				$state = self::row($state, $set, $seen);
-			}
-			elseif($open && $ends === false && $state['cost'] === $before)
-			{
-				// every way of the run compares it and goes on as it was: one more item of the row
-				$state = self::row($state, null, $seen);
-			}
-			elseif($beside)
-			{
-				// an optional count beside the run adds ways where it ended, and every way there compared it:
-				// `a{0,15}b{0,15}c{0,15}…` reads each count with every way the ones before it made
-				$state['spent'] = min($state['spent'] + $ways, self::COST_SATURATION);
-				$seen['total'] = max($seen['total'], self::total($state));
-			}
-			// a required byte set counted exactly (`\.`, `=`, `-{2}`) is the next count's separator
-			$state['sep'] = $item['type'] === 'set' && $item['min'] >= 1 && $item['reach'] === $item['min'] ? $set : null;
-		}
-		
-		return $state;
-	}
-	
-	/**
-	 * What one unit of a count's reach weighs, in eighths (WEIGHTS): the
-	 * most of its own set's, its laziness's and what each step of its
-	 * backtrack tests on the byte it gave back — the items that follow it
-	 * ($after) up to the first that must read a byte, the costliest of them;
-	 * each test's weight holds behind a class's count too. Where none of
-	 * those items can start on a byte its set holds, it gives back nothing
-	 * they could take and weighs its set alone. A count behind it is entered
-	 * at every step, which a small one's few ways do not dwarf
-	 * (`\w{0,255}[a-z]{1,2}x` 5 to 7 times the unit, `\w{1,4}\w{0,255}x`
-	 * once). Behind an unbounded quantifier, whose run PCRE's JIT leaves
-	 * early, a count weighs its ways alone, as UNBOUNDED_REACH allows four
-	 * (`\w+\d{0,3}=`), and so does a byte (`.*\.phar` 1 ms a MiB)
-	 *
-	 * @param list<array> $after
-	 */
-	protected static function weight(
-		array $item,
-		array $after,
-	): int
-	{
-		$tests = self::WEIGHTS['unit'];
-		$first = str_repeat("\0", 256);
-		foreach($after as $index => $next)
-		{
-			if($next['type'] === 'zero')
-			{
-				// `\b` and `$` fail at every step of a near-miss, whatever follows them
-				$tests = max($tests, $next['anchor'] === '' ? self::WEIGHTS['boundary'] : self::WEIGHTS['end']);
-				$first = str_repeat("\1", 256);
-				
-				break;
-			}
-			// the bytes it can start on: a group's are its branches' first ones
-			$first |= $next['type'] === 'group' ? array_reduce($next['branches'], static fn(string $bytes, array $branch): string => $bytes | self::firstOf($branch), str_repeat("\0", 256)) : $next['set'];
-			$tests = max($tests, match(true)
-			{
-				// each way into an alternation
-				$next['type'] === 'group' && $next['max'] !== null && $next['max'] <= 1
-					=> self::WEIGHTS['group'] + self::WEIGHTS['way'] * (count($next['branches']) + ($next['min'] === 0 ? 1 : 0)),
-				// a small count it enters at every step; a large one, or one behind `+`, weighs its own reach
-				$next['reach'] === null || $next['reach'] > 1
-					=> $item['reach'] !== null && $next['reach'] !== null && $next['reach'] < self::LARGE_COUNT ? self::WEIGHTS['count'] : self::WEIGHTS['unit'],
-				$next['min'] === 0 && $next['kind'] === 'byte' => self::WEIGHTS['optional'],
-				// a byte the pattern ends on is only scanned for, matching it being a match
-				$next['kind'] === 'byte' => $item['reach'] !== null && self::reads(array_slice($after, $index + 1))
-					? self::shared(self::WEIGHTS['test'], self::rowLength($item['set'], array_slice($after, $index))) : self::WEIGHTS['unit'],
-				default => self::WEIGHTS['test'],
-			});
-			if($next['nullable'] === false)
-			{
-				break;
-			}
-		}
-		$own = match($item['kind'])
-		{
-			'class' => self::WEIGHTS['class'],
-			'group' => self::WEIGHTS['repeat'],
-			default => self::WEIGHTS['unit'],
-		};
-		$weight = self::intersects($item['set'], $first) ? max($own, $tests) : $own;
-		
-		return max($weight, $item['lazy'] ? self::WEIGHTS['lazy'] : 0);
-	}
-	
-	/**
-	 * The compares a row of single atoms at the head of $items costs a way of
-	 * a count over $set, as row() counts them: the atoms the count holds, at
-	 * most one more than those that share a byte with the first
-	 *
-	 * @param list<array> $items
-	 */
-	protected static function rowLength(
-		string $set,
-		array $items,
-	): int
-	{
-		[$atoms, $like, $first] = [0, 0, null];
-		foreach($items as $item)
-		{
-			if($item['type'] !== 'set' || $item['min'] !== 1 || $item['reach'] !== 1 || self::intersects($set, $item['set']) === false)
-			{
-				break;
-			}
-			$first ??= $item['set'];
-			$atoms++;
-			$like+= self::intersects($first, $item['set']) ? 1 : 0;
-		}
-		
-		return max(1, min($atoms, $like + 1));
-	}
-	
-	/** a weight shared over $compares, rounded up and never under the unit */
-	protected static function shared(
-		int $weight,
-		int $compares,
-	): int
-	{
-		return max(self::WEIGHTS['unit'], intdiv($weight + $compares - 1, $compares));
-	}
-	
-	/**
-	 * Whether items must still match something: a zero-width assertion, or
-	 * an item that must read a byte
-	 *
-	 * @param list<array> $items
-	 */
-	protected static function reads(
-		array $items,
-	): bool
-	{
-		foreach($items as $item)
-		{
-			if($item['type'] === 'zero' || $item['nullable'] === false)
-			{
-				return true;
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * Whether a sequence holds an unbounded quantifier (`*`, `+`, `{n,}`), in
-	 * a group inside it too
-	 *
-	 * @param list<array> $sequence
-	 */
-	protected static function holdsUnbounded(
-		array $sequence,
-	): bool
-	{
-		foreach($sequence as $item)
-		{
-			if($item['type'] === 'zero')
-			{
-				continue;
-			}
-			if($item['reach'] === null)
-			{
-				return true;
-			}
-			foreach($item['type'] === 'group' ? $item['branches'] : [] as $branch)
-			{
-				if(self::holdsUnbounded($branch))
-				{
-					return true;
-				}
-			}
-		}
-		
-		return false;
-	}
-	
-	/**
-	 * Whether a backtracking engine (PCRE without its JIT or without its
-	 * early exit, V8) runs a pattern in time linear in the subject: each
-	 * byte is read by a few starts at most. Every branch must hold no
-	 * unbounded quantifier (`*`, `+`, `{n,}`), open with `^` (one start),
-	 * or keep its starts apart by how it opens (leanBranch()). `\w+x` is
-	 * not lean: every start of a run of word bytes reads the run to its end
-	 * (V8: 128 KiB in 20 s). `union\s+select` and `\bon\w+\s*=` are (V8:
-	 * about 15 ms a MiB). False for a pattern the parser cannot follow
-	 */
-	public static function lean(
-		string $value,
-		bool $ci = true,
-	): bool
-	{
-		$tree = self::tree($value, $ci);
-		if($tree === null)
-		{
-			return false;
-		}
-		foreach($tree as $sequence)
-		{
-			if(self::leanBranch($sequence) === false)
-			{
-				return false;
-			}
-		}
-		
-		return true;
-	}
-	
-	/**
-	 * lean() for one branch. Its opening is the single bytes it must read
-	 * before its first quantified item or group. Two openings keep a second
-	 * start from reading what a first one's quantified items read, but at
-	 * the few bytes no item quantifies: a byte of the opening that no
-	 * quantified item or group can read (`union\s+select`: a start inside
-	 * the run of `\s` would need its `u` there), or `\b` before a word byte
-	 * where every quantified item or group reads word bytes alone or none
-	 * (`\bon\w+\s*=`: a start is a word's first byte, and none lies inside
-	 * a run of word bytes)
-	 *
-	 * @param list<array> $sequence
-	 */
-	protected static function leanBranch(
-		array $sequence,
-	): bool
-	{
-		if(self::holdsUnbounded($sequence) === false || (($sequence[0]['type'] ?? '') === 'zero' && $sequence[0]['anchor'] === '^'))
-		{
-			return true;
-		}
-		$opening = [];
-		$word = false;
-		$quantified = str_repeat("\0", 256);
-		$sets = [];
-		$opened = true;
-		foreach($sequence as $item)
-		{
-			if($item['type'] === 'zero')
-			{
-				// `\b` before the first byte the branch reads: every start is at a word's edge
-				$word = $word || ($sets === [] && ($item['word'] ?? false));
-				
-				continue;
-			}
-			$sets[] = $item['set'];
-			$single = $item['type'] === 'set' && $item['min'] === 1 && $item['max'] === 1;
-			$opened = $opened && $single;
-			if($opened)
-			{
-				$opening[] = $item['set'];
-			}
-			elseif($single === false)
-			{
-				$quantified |= $item['set'];
-			}
-		}
-		foreach($opening as $set)
-		{
-			if(self::intersects($set, $quantified) === false)
-			{
-				return true;
-			}
-		}
-		if($word === false || $sets === [])
-		{
-			return false;
-		}
-		$wordBytes = self::parseEscapeSet('w');
-		// the first byte a start reads is a word byte, so a start is a word's first byte
-		if(str_contains($sets[0] & ($wordBytes ^ str_repeat("\1", 256)), "\1"))
-		{
-			return false;
-		}
-		foreach($sequence as $item)
-		{
-			$single = $item['type'] === 'set' && $item['min'] === 1 && $item['max'] === 1;
-			if($item['type'] === 'zero' || $single)
-			{
-				continue;
-			}
-			// a quantified item reads word bytes alone or none: a word's first byte lies only where one of its runs begins
-			$inside = $item['set'] & $wordBytes;
-			if($inside !== $item['set'] && str_contains($inside, "\1"))
-			{
-				return false;
-			}
-		}
-		
-		return true;
-	}
-	
-	/** a shorthand escape's byte set (parseEscape()), `w` for `\w` */
-	protected static function parseEscapeSet(
-		string $escape,
-	): string
-	{
-		$at = 0;
-		
-		return self::parseEscape('\\' . $escape, $at);
-	}
-	
-	/**
-	 * The ways out of a group that may match nothing: the ones through it
-	 * ($inner) and, past a group marked optional, the one that skips it
-	 * ($state); a branch that matches nothing is already one of the ways
-	 * through. Each set keeps both ways' bytes. Both ways read what follows:
-	 * a row goes on, read by the ways of both, every one of which compared
-	 * the group — one more item of it. What the two have read is the larger,
-	 * and what the runs they ended read no less than either keeps
-	 *
-	 * @param array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int} $inner
-	 * @param array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int} $state
-	 * @param array{conflict: string, cost: int, total: int, unbounded: int, fanned: bool} $seen
-	 * @return array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int}
-	 */
-	protected static function skipped(
-		array $inner,
-		array $state,
-		bool $optional,
-		array &$seen,
-	): array
-	{
-		$through = $inner['atoms'] + $inner['extra'] > 0 ? $inner['base'] : $inner['cost'];
-		$skip = $state['atoms'] + $state['extra'] > 0 ? $state['base'] : $state['cost'];
-		$read = max(self::total($inner), self::total($state));
-		$spent = min($inner['spent'], $state['spent']);
-		$inner['open'] |= $state['open'];
-		$inner['chain'] |= $state['chain'];
-		$inner['choices'] = max($inner['choices'], $state['choices']);
-		$inner['countSet'] |= $state['countSet'];
-		$inner['counts'] = max($inner['counts'], $state['counts']);
-		$inner['costSet'] |= $state['costSet'];
-		// the way that skips it ends on no separator
-		$inner['sep'] = null;
-		if($optional === false)
-		{
-			$inner['cost'] = max($inner['cost'], $state['cost']);
-			$inner['spent'] = max($inner['spent'], $state['spent']);
-			[$inner['ways'], $inner['dup']] = [max($inner['ways'], $state['ways']), max($inner['dup'], $state['dup'])];
-			$inner['start'] = min($inner['cost'], max($inner['start'], $state['start']));
-			
-			return $inner;
-		}
-		[$inner['ways'], $inner['dup']] = [min($inner['ways'] + $state['ways'], self::COST_SATURATION), min($inner['dup'] + $state['dup'], self::COST_SATURATION)];
-		$inner['first'] = self::union($inner['first'], $state['first']);
-		[$inner['atoms'], $inner['like'], $inner['extra']] = [max($inner['atoms'], $state['atoms']), max($inner['like'], $state['like']), max($inner['extra'], $state['extra']) + 1];
-		[$inner['base'], $inner['spent'], $inner['start']] = [min($through + $skip, self::COST_SATURATION), $spent, 1];
-		$inner = self::read($inner, $seen);
-		$inner['spent'] = max($spent, $read - $inner['cost']);
-		$seen['total'] = max($seen['total'], self::total($inner));
-		
-		return $inner;
-	}
-	
-	/**
-	 * The cost run after one more item of its row: a required single atom
-	 * the run can swallow ($set), or an item every way of it compares and
-	 * goes on past without a choice (null). Each way reads the row from
-	 * where it ends, so 250 `\w` behind `\w{0,1023}` cost 1024 × 250, as
-	 * `\w{250}` does (JIT 68 s a MiB). A position goes past the first atom
-	 * only where its byte matches it, so the atoms count at most one more
-	 * than those that share a byte with the first (`\.php` behind `[^/]+`
-	 * counts 2, not 4); every other item counts one, an optional byte or
-	 * group the run skips included. The row starts where the run's ways last
-	 * changed, its ways then the cost (`base`)
-	 *
-	 * @param array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int} $state
-	 * @param array{conflict: string, cost: int, total: int, unbounded: int, fanned: bool} $seen
-	 * @return array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int}
-	 */
-	protected static function row(
-		array $state,
-		?string $set,
-		array &$seen,
-	): array
-	{
-		if($state['atoms'] + $state['extra'] === 0)
-		{
-			[$state['first'], $state['like'], $state['base']] = [null, 0, $state['cost']];
-		}
-		if($set === null)
-		{
-			$state['extra']++;
-		}
-		else
-		{
-			$state['first'] ??= $set;
-			$state['atoms']++;
-			$state['like']+= self::intersects($state['first'], $set) ? 1 : 0;
-		}
-		
-		return self::read($state, $seen);
-	}
-	
-	/**
-	 * The cost run as its row has it: the row's ways times its atoms, at
-	 * most one more than those like the first, and its other items
-	 *
-	 * @param array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int} $state
-	 * @param array{conflict: string, cost: int, total: int, unbounded: int, fanned: bool} $seen
-	 * @return array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int}
-	 */
-	protected static function read(
-		array $state,
-		array &$seen,
-	): array
-	{
-		$state['cost'] = min($state['base'] * (min($state['atoms'], $state['like'] + 1) + $state['extra']), self::COST_SATURATION);
-		$seen['cost'] = max($seen['cost'], $state['cost']);
-		$seen['total'] = max($seen['total'], self::total($state));
-		
-		return $state;
-	}
-	
-	/**
-	 * The runs after one more item with $choices ways through it, $counts
-	 * of them its counts' own, $reach what one start reads through it
-	 * (run()); $separated, whether it stands right behind a separator its
-	 * set cannot match, $spread the ways it makes. A required item the cost
-	 * run cannot swallow ends it, what it read then spent; a row ends with
-	 * the run or where its ways change
-	 *
-	 * @param array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int} $state
-	 * @param array{conflict: string, cost: int, total: int, unbounded: int, fanned: bool} $seen
-	 * @return array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int}
-	 */
-	protected static function counted(
-		array $state,
-		string $set,
-		int $choices,
-		int $counts,
-		bool $required,
-		array &$seen,
-		int $reach = 1,
-		bool $separated = false,
-		int $spread = 1,
-	): array
-	{
-		[$state['chain'], $state['choices']] = self::run($state['chain'], $state['choices'], $set, $choices, $required);
-		[$state['countSet'], $state['counts']] = self::run($state['countSet'], $state['counts'], $set, $counts, $required);
-		$cost = $state['cost'];
-		$open = str_contains($state['costSet'], "\1");
-		$overlaps = self::intersects($state['costSet'], $set);
-		$ends = $required && $open && $overlaps === false;
-		[$state['costSet'], $state['cost']] = self::costRun($state['costSet'], $state['cost'], $set, $reach, $required, $separated, $state['dup']);
-		// past a byte that ends the run only the ways that stood at one position go on; a count the run overlaps, or
-		// one with no run going on, stacks at most its choices of them on one position, one behind a separator none;
-		// one the run cannot reach spreads only the ways at the run's end
-		[$state['ways'], $state['dup']] = match(true)
-		{
-			$ends => [min($state['dup'] * $spread, self::COST_SATURATION), $state['dup']],
-			$spread === 1 => [$state['ways'], $state['dup']],
-			$overlaps || $open === false => [min($state['ways'] * $spread, self::COST_SATURATION), $separated ? $state['dup'] : min($state['dup'] * $spread, $state['ways'])],
-			default => [min($state['ways'] + $state['dup'] * ($spread - 1), self::COST_SATURATION), $state['dup']],
-		};
-		if($ends || $state['cost'] !== $cost)
-		{
-			$state['spent'] = $ends && $cost > 1 ? min($state['spent'] + $cost, self::COST_SATURATION) : $state['spent'];
-			[$state['atoms'], $state['extra'], $state['like'], $state['first']] = [0, 0, 0, null];
-		}
-		if($ends)
-		{
-			// the ways that go on have read nothing past the byte yet; a count that ends the run reads at once
-			$state['start'] = $reach > 1 ? 1 : $state['cost'];
-		}
-		$seen['cost'] = max($seen['cost'], $state['cost']);
-		$seen['total'] = max($seen['total'], self::total($state));
-		if($seen['conflict'] === '' && $state['choices'] > self::BOUNDED_CHOICES_MAX)
-		{
-			$seen['conflict'] = self::CONFLICT_OVERLAP;
-		}
-		if($seen['conflict'] === '' && $state['counts'] > self::COUNT_CHOICES_MAX)
-		{
-			$seen['conflict'] = self::CONFLICT_COUNTS;
-		}
-		
-		return $state;
-	}
-	
-	/**
-	 * One run — its bytes and the product of its choices — after one more
-	 * item with $choices ways through it: an item with a choice multiplies
-	 * the run it overlaps or starts one; a required item the run cannot
-	 * swallow ends it. The product stops one past BOUNDED_CHOICES_MAX, which
-	 * both runs' limits already refuse: forty `(?:x|xx|xxx)` would pass what
-	 * an integer holds
-	 *
-	 * @return array{string, int}
-	 */
-	protected static function run(
-		string $bytes,
-		int $product,
-		string $set,
-		int $choices,
-		bool $required,
-	): array
-	{
-		$overlaps = self::intersects($bytes, $set);
-		if($choices > 1)
-		{
-			if($overlaps)
-			{
-				return [$bytes | $set, min($product * $choices, self::BOUNDED_CHOICES_MAX + 1)];
-			}
-			
-			return $required ? [$set, $choices] : [$bytes | $set, max($product, $choices)];
-		}
-		
-		return $required && $overlaps === false ? [str_repeat("\0", 256), 1] : [$bytes, $product];
-	}
-	
-	/**
-	 * The cost run — its bytes and what one start reads — after one more
-	 * item reading $reach: one the run overlaps multiplies it (behind a
-	 * separator ($separated) by SEPARATED_WAYS, or the item's own where that
-	 * is more); with no run going on, every way goes on into it. A required
-	 * item the run cannot swallow ends it, the $dup ways that stood at one
-	 * position going on; an optional one adds its reach for those ways
-	 *
-	 * @return array{string, int}
-	 */
-	protected static function costRun(
-		string $bytes,
-		int $product,
-		string $set,
-		int $reach,
-		bool $required,
-		bool $separated,
-		int $dup,
-	): array
-	{
-		if($reach <= 1)
-		{
-			$ends = $required && str_contains($bytes, "\1") && self::intersects($bytes, $set) === false;
-			
-			return $ends ? [str_repeat("\0", 256), $dup] : [$bytes, $product];
-		}
-		if(self::intersects($bytes, $set) || str_contains($bytes, "\1") === false)
-		{
-			$product = $separated && self::intersects($bytes, $set) ? max($product * self::SEPARATED_WAYS, $reach) : $product * $reach;
-			
-			return [$bytes | $set, min($product, self::COST_SATURATION)];
-		}
-		
-		return $required ? [$set, min($dup * $reach, self::COST_SATURATION)] : [$bytes | $set, min($product + $dup * ($reach - 1), self::COST_SATURATION)];
-	}
-	
-	/**
-	 * What one start has read so far: the runs ended and the one going on,
-	 * once it read past what it began with — a run without a choice
-	 * nothing (the items it passes are dwarfed by the runs with one), nor
-	 * the ways a run that ended left at the end of the pattern
-	 *
-	 * @param array{open: string, chain: string, choices: int, countSet: string, counts: int, costSet: string, cost: int, spent: int, sep: ?string, atoms: int, first: ?string, like: int, extra: int, base: int, ways: int, dup: int, start: int} $state
-	 */
-	protected static function total(
-		array $state,
-	): int
-	{
-		return min($state['spent'] + ($state['cost'] > $state['start'] ? $state['cost'] : 0), self::COST_SATURATION);
-	}
-	
-	/** two rows' first atoms as one: either one where the other is none */
-	protected static function union(
-		?string $a,
-		?string $b,
-	): ?string
-	{
-		return $a === null || $b === null ? $a ?? $b : $a | $b;
-	}
-	
-	/** whether two byte sets (256 bytes of "\0" or "\1") share a byte */
-	protected static function intersects(
-		string $a,
-		string $b,
-	): bool
-	{
-		return str_contains($a & $b, "\1");
-	}
-	
-	/**
-	 * branches := sequence ('|' sequence)* — null when the pattern is not
-	 * one this parser follows
-	 *
-	 * @return list<list<array>>|null
-	 */
-	protected static function parseAlternation(
-		string $value,
-		int &$at,
-		bool $ci,
-	): ?array
-	{
-		$branches = [];
-		while(true)
-		{
-			$sequence = self::parseSequence($value, $at, $ci);
-			if($sequence === null)
-			{
-				return null;
-			}
-			$branches[] = $sequence;
-			if(($value[$at] ?? '') !== '|')
-			{
-				return $branches;
-			}
-			$at++;
-		}
-	}
-	
-	/**
-	 * Items up to a `|`, a `)` or the end: each a byte set (or a group, or a
-	 * zero-width assertion) with its quantifier's min and max (null = no max,
-	 * a large count's too), its reach, the count's own max (null = none),
-	 * whether it is lazy, and its kind: how a set was written — `byte` one
-	 * byte (`a`, `\.`, `[a]`), `short` a shorthand, `.` or every byte but one
-	 * (`[^/]`), `class` any other class — or `group`
-	 *
-	 * @return list<array>|null
-	 */
-	protected static function parseSequence(
-		string $value,
-		int &$at,
-		bool $ci,
-	): ?array
-	{
-		$items = [];
-		$n = strlen($value);
-		while($at < $n && $value[$at] !== '|' && $value[$at] !== ')')
-		{
-			$char = $value[$at];
-			if($char === '^' || $char === '$')
-			{
-				$items[] = ['type' => 'zero', 'anchor' => $char];
-				$at++;
-				
-				continue;
-			}
-			if($char === '(')
-			{
-				$at++;
-				// only `(?:` and `(?<name>` are followed; any other `(?` construct is not
-				if(($value[$at] ?? '') === '?')
-				{
-					if(($value[$at + 1] ?? '') === ':')
-					{
-						$at+= 2;
-					}
-					elseif(preg_match('~\G\?<[A-Za-z_]\w*>~', $value, $match, 0, $at) === 1)
-					{
-						$at+= strlen($match[0]);
-					}
-					else
-					{
-						return null;
-					}
-				}
-				$branches = self::parseAlternation($value, $at, $ci);
-				if($branches === null || ($value[$at] ?? '') !== ')')
-				{
-					return null;
-				}
-				$at++;
-				$item = ['type' => 'group', 'branches' => $branches, 'set' => self::unionOf($branches), 'nullable' => self::nullableOf($branches), 'kind' => 'group'];
-			}
-			else
-			{
-				$kind = match(true)
-				{
-					$char === '[' => preg_match(self::ONE_MEMBER, $value, $member, 0, $at) === 1 ? ($member[1] === '^' ? 'short' : 'byte') : 'class',
-					$char === '.' || ($char === '\\' && self::isShorthand($value[$at + 1] ?? '')) => 'short',
-					default => 'byte',
-				};
-				$set = self::parseAtom($value, $at, $ci);
-				// `\b`, `\B`: zero-width, and no quantifier is read after them; `word` tells `\b` (lean())
-				if($set === null)
-				{
-					$items[] = ['type' => 'zero', 'anchor' => '', 'word' => $value[$at - 1] === 'b'];
-					
-					continue;
-				}
-				$item = ['type' => 'set', 'set' => $set, 'nullable' => false, 'kind' => $kind];
-			}
-			
-			[$min, $max, $reach, $lazy] = self::parseQuantifier($value, $at);
-			$item['min'] = $min;
-			$item['max'] = $max;
-			$item['reach'] = $reach;
-			$item['lazy'] = $lazy;
-			$item['nullable'] = $item['nullable'] || $min === 0;
-			$items[] = $item;
-		}
-		
-		return $items;
-	}
-	
-	/**
-	 * Whether a count's max makes it unbounded for the dialect's purposes:
-	 * none at all, or LARGE_COUNT and above
-	 */
-	protected static function isUnboundedMax(
-		?int $max,
-	): bool
-	{
-		return $max === null || $max >= self::LARGE_COUNT;
-	}
-	
-	/**
-	 * `* + ? {n} {n,} {n,m}`, a lazy `?` after any of them, as [min, max,
-	 * reach, lazy]: max null for none and for a large count, reach the
-	 * count's own max (null for none); [1, 1, 1, false] when none follows (a
-	 * `{` that is no count is a literal, read as an atom)
-	 *
-	 * @return array{0: int, 1: int|null, 2: int|null, 3: bool}
-	 */
-	protected static function parseQuantifier(
-		string $value,
-		int &$at,
-	): array
-	{
-		$char = $value[$at] ?? '';
-		$quantifier = match($char)
-		{
-			'*' => [0, null, null],
-			'+' => [1, null, null],
-			'?' => [0, 1, 1],
-			default => null,
-		};
-		if($quantifier !== null)
-		{
-			$at++;
-		}
-		elseif($char === '{' && preg_match('~\G\{(\d+)(,(\d*))?\}~', $value, $match, 0, $at) === 1)
-		{
-			$at+= strlen($match[0]);
-			$min = (int)$match[1];
-			$max = ($match[3] ?? '') === '' ? null : (int)$match[3];
-			// a large count backtracks like an unbounded one: read as one
-			$quantifier = isset($match[2]) === false
-				? [$min, $min, $min]
-				: [$min, self::isUnboundedMax($max) ? null : $max, $max];
-		}
-		else
-		{
-			return [1, 1, 1, false];
-		}
-		$lazy = ($value[$at] ?? '') === '?';
-		$at+= $lazy ? 1 : 0;
-		
-		return [...$quantifier, $lazy];
-	}
-	
-	/**
-	 * One atom's byte set: a literal, `.`, an escape or a class. Null for a
-	 * zero-width escape (`\b`, `\B`)
-	 */
-	protected static function parseAtom(
-		string $value,
-		int &$at,
-		bool $ci,
-	): ?string
-	{
-		$char = $value[$at];
-		if($char === '.')
-		{
-			$at++;
-			// every byte but the newline: no `s` flag
-			$set = str_repeat("\1", 256);
-			$set[10] = "\0";
-			
-			return $set;
-		}
-		if($char === '[')
-		{
-			return self::fold(self::parseClass($value, $at), $ci);
-		}
-		if($char === '\\')
-		{
-			$escape = $value[$at + 1] ?? '';
-			if($escape === 'b' || $escape === 'B')
-			{
-				$at+= 2;
-				
-				return null;
-			}
-			
-			return self::fold(self::parseEscape($value, $at), $ci);
-		}
-		$at++;
-		
-		return self::fold(self::setOf([ord($char)]), $ci);
-	}
-	
-	/**
-	 * An escape at $at (the backslash) as its byte set; a shorthand class
-	 * is ASCII as the dialect pins it: `\s` the six bytes PCRE reads without
-	 * `u`, which the Node twin writes out before V8 compiles it
-	 * (Kernel.pcreSpaces(): V8's own `\s` holds 0xA0 too)
-	 */
-	protected static function parseEscape(
-		string $value,
-		int &$at,
-	): string
-	{
-		$escape = $value[$at + 1] ?? '';
-		$at+= 2;
-		$all = str_repeat("\1", 256);
-		
-		$digits = self::setOf(self::range(48, 57));
-		$word = self::setOf([...self::range(48, 57), ...self::range(65, 90), ...self::range(97, 122), 95]);
-		$space = self::setOf([9, 10, 11, 12, 13, 32]);
-		
-		switch($escape)
-		{
-			case 'd':
-				return $digits;
-			case 'D':
-				return $all ^ $digits;
-			case 'w':
-				return $word;
-			case 'W':
-				return $all ^ $word;
-			case 's':
-				return $space;
-			case 'S':
-				return $all ^ $space;
-			case 'n':
-				return self::setOf([10]);
-			case 'r':
-				return self::setOf([13]);
-			case 't':
-				return self::setOf([9]);
-			case 'f':
-				return self::setOf([12]);
-			case 'v':
-				return self::setOf([11]);
-			case '0':
-				return self::setOf([0]);
-			case 'x':
-				if(preg_match('~\G[0-9A-Fa-f]{2}~', $value, $match, 0, $at) === 1)
-				{
-					$at+= 2;
-					
-					return self::setOf([(int)hexdec($match[0])]);
-				}
-				
-				return $all;
-			case '':
-				return $all;
-		}
-		
-		// an escaped punctuation mark is itself; any other letter is read
-		// as every byte rather than guessed at
-		return preg_match('~[A-Za-z0-9]~', $escape) === 1 ? $all : self::setOf([ord($escape)]);
-	}
-	
-	/**
-	 * A class at $at (the `[`) as its byte set — negation, ranges, escapes
-	 * and shorthands inside. A range with an escape at either end is read
-	 * as every byte rather than guessed at, and so is a class holding an
-	 * escape read as every byte (parseEscape()), negated too; $at always
-	 * lands past the `]`
-	 */
-	protected static function parseClass(
-		string $value,
-		int &$at,
-	): string
-	{
-		$all = str_repeat("\1", 256);
-		$n = strlen($value);
-		$i = $at + 1;
-		$negated = ($value[$i] ?? '') === '^';
-		if($negated)
-		{
-			$i++;
-		}
-		$set = str_repeat("\0", 256);
-		$odd = false;
-		$first = true;
-		// a `]` first in the class is a literal, not its end
-		while($i < $n && ($value[$i] !== ']' || $first))
-		{
-			$first = false;
-			if($value[$i] === '\\')
-			{
-				$member = self::parseEscape($value, $i);
-				// an escape read as every byte is a guess (`\b` is a backspace here): negated it would be no byte
-				$odd = $odd || $member === $all;
-				$set |= $member;
-				// `\x00-\x1f`: a range from an escape
-				if(($value[$i] ?? '') === '-' && ($value[$i + 1] ?? ']') !== ']')
-				{
-					$odd = true;
-				}
-				
-				continue;
-			}
-			if(($value[$i + 1] ?? '') === '-' && ($value[$i + 2] ?? ']') !== ']')
-			{
-				$low = ord($value[$i]);
-				if($value[$i + 2] === '\\')
-				{
-					$odd = true;
-					$i+= 2;
-					
-					continue;
-				}
-				$high = ord($value[$i + 2]);
-				// a reversed range does not compile anyway; read as every byte
-				$set |= $high < $low ? $all : self::setOf(self::range($low, $high));
-				$i+= 3;
-				
-				continue;
-			}
-			$set |= self::setOf([ord($value[$i])]);
-			$i++;
-		}
-		$at = $i + 1;
-		if($odd)
-		{
-			return $all;
-		}
-		
-		return $negated ? $all ^ $set : $set;
-	}
-	
-	/** a group's bytes: everything any item in any branch could match */
-	protected static function unionOf(
-		array $branches,
-	): string
-	{
-		$set = str_repeat("\0", 256);
-		foreach($branches as $sequence)
-		{
-			foreach($sequence as $item)
-			{
-				if($item['type'] !== 'zero')
-				{
-					$set |= $item['set'];
-				}
-			}
-		}
-		
-		return $set;
-	}
-	
-	/** whether a group can match the empty string — one branch of nullable items is enough */
-	protected static function nullableOf(
-		array $branches,
-	): bool
-	{
-		foreach($branches as $sequence)
-		{
-			$nullable = true;
-			foreach($sequence as $item)
-			{
-				if($item['type'] !== 'zero' && $item['nullable'] === false)
-				{
-					$nullable = false;
-				}
-			}
-			if($nullable)
-			{
-				return true;
-			}
-		}
-		
-		return false;
-	}
-	
-	/** a set with both cases of every letter in it, when the rule folds case */
-	protected static function fold(
-		string $set,
-		bool $ci,
-	): string
-	{
-		if($ci === false)
-		{
-			return $set;
-		}
-		for($byte = 65; $byte <= 90; $byte++)
-		{
-			if($set[$byte] === "\1" || $set[$byte + 32] === "\1")
-			{
-				$set[$byte] = "\1";
-				$set[$byte + 32] = "\1";
-			}
-		}
-		
-		return $set;
-	}
-	
-	/**
-	 * @param list<int> $bytes
-	 */
-	protected static function setOf(
-		array $bytes,
-	): string
-	{
-		$set = str_repeat("\0", 256);
-		foreach($bytes as $byte)
-		{
-			$set[$byte & 0xFF] = "\1";
-		}
-		
-		return $set;
-	}
-	
-	/**
-	 * @return list<int>
-	 */
-	protected static function range(
-		int $low,
-		int $high,
-	): array
-	{
-		$bytes = [];
-		for($byte = $low; $byte <= $high; $byte++)
-		{
-			$bytes[] = $byte;
-		}
-		
-		return $bytes;
-	}
 }
 
 /**
  * Two tiers. Fast: APCu under a per-install prefix ('' = no APCu tier). Durable:
  * a JSON file the pull writes in place, a second copy beside it first
  * (write()), into a writable, non-web-served directory the adapter names
- * ('' = none): nothing a request runs renames or removes a file, which
- * empties PHP's realpath cache for every path the next page resolves. Each
- * file the store writes is this process's user's alone (0600, one link,
- * its owner: writeInPlace()), and only the lock file is ever locked
+ * ('' = none): a request renames or removes a file only to make a name
+ * not there yet (named()) or to replace one that holds no file this user
+ * may write (replaced()), once each, as both empty PHP's realpath cache
+ * for every path the next page resolves. Each
+ * file the store makes is this process's user's alone (0600, one link,
+ * its owner: writeInPlace()) unless other users of the site read it
+ * (settled()), and only the lock file is ever locked
  * (hold()): another local user can neither read the rules nor hold a
  * write off by locking a file they may open. A
  * read that misses APCu reads the file and re-primes APCu, so a cleared
@@ -7957,7 +4895,7 @@ final class Store
 	 * the second copy of the record beside the file, `<file>` this suffix:
 	 * written whole before the file is written in place (write()), and read
 	 * where the file reads as no record — a write in progress, one a crash
-	 * cut short, a link planted at the file's name (fromFile())
+	 * cut short, a directory planted at the file's name (fromFile())
 	 */
 	public const SECOND = '.second';
 	
@@ -7965,34 +4903,28 @@ final class Store
 	public const HITS_TTL = 180;
 	
 	/**
-	 * the names a `user`-keyed rate rule counts apart in one window (rate()):
-	 * past it a name new to the window is counted on its sender's address
-	 * (Kernel::rateFold()), so a visitor rotating names neither fills APCu (a
-	 * full cache with apc.ttl=0 is wiped, every count with it) nor costs the
-	 * name it aims at its count, and its own names reach the limit together
-	 * while another sender's first name stays apart
+	 * the share of APCu's memory the rate counters leave free (rate()): with
+	 * less free, a key new to its window is counted on its own only while
+	 * its network (Kernel::rateFold()) has brought no more than
+	 * RATE_NETWORK_KEYS such keys in the bucket, the rest on the network's
+	 * one fold counter, so a flood rotating addresses or names inside one
+	 * network stops taking memory before APCu runs out — a full cache with
+	 * apc.ttl=0 is wiped, every count with it. Until then every key is
+	 * counted apart. A counter takes some 232 bytes a window, 464 with two
+	 * windows alive; a sixteenth of the default 32 MB is 2 MB
 	 */
-	public const USER_KEYS_MAX = 1000;
+	public const RATE_RESERVE = 0.0625;
 	
 	/**
-	 * the addresses an `ip`-keyed rate rule counts apart in one window
-	 * (rate()), as USER_KEYS_MAX the names: a v6 address counts as its /64,
-	 * and a visitor holding a /48 has 65536 of them, each a counter of some
-	 * 200 bytes with two windows alive — past this an address new to the
-	 * window is counted on its /48, a v4 one on its /24 (Kernel::rateFold()),
-	 * so a block's rotated addresses reach the limit together. An honest
-	 * site reaches it only when more addresses than this send one rule's
-	 * requests within one window
+	 * the keys new to their window a network counts on their own in a bucket
+	 * under memory pressure (RATE_RESERVE) before the rest share its fold, one
+	 * count judged against the rule's limit as a key's: an honest /24 or NAT
+	 * address seldom brings more to one rule in one window, and a flood
+	 * inside one network takes at most this many counters a bucket, some 7 KB.
+	 * 0 counts no key new to its window under pressure at all, on its own or
+	 * on a fold: such a key passes, and a flood takes no more memory
 	 */
-	public const IP_KEYS_MAX = 5000;
-	
-	/**
-	 * the folds (Kernel::rateFold()) a rate rule counts apart in one window
-	 * past its keys: past it a key new to the window shares one counter with
-	 * every other such key, which counts and observes but never refuses
-	 * (Kernel::rated()) — a newcomer there never sent one request too many
-	 */
-	public const FOLDS_MAX = 1000;
+	public const RATE_NETWORK_KEYS = 32;
 	
 	protected bool $apcu;
 	
@@ -8245,9 +5177,11 @@ final class Store
 			{
 				// a whole float stays one (1.0, not 1): read back, the record holds what the door served, as the APCu copy does
 				$json = (string)json_encode($record, JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-				// the second copy whole first, then the file: a crash or a short write in either leaves the other whole (fromFile()); a file
-				// that refuses the write (a link planted at its name) leaves the second copy read in its place
-				$written = self::writeInPlace($this->file . self::SECOND, $json) && (self::writeInPlace($this->file, $json) || is_link($this->file));
+				// the second copy whole first, then the file: a crash or a short write in either leaves the other whole (fromFile()); the
+				// file is written whatever the copy did, so nothing planted at the copy's name holds an update off
+				$second = $this->written($this->file . self::SECOND, $json, true);
+				// taken where a reader reads it: the file, or the copy where the file reads as none (a directory planted at its name)
+				$written = $this->written($this->file, $json, true) || ($second && self::recordAt($this->file) === null);
 			}
 			catch(Throwable)
 			{
@@ -8272,7 +5206,7 @@ final class Store
 	
 	/**
 	 * $bytes over the file at $path, in place, never renamed or removed:
-	 * opened without being cut (`c`, openPrivate()), then written over from
+	 * opened without being cut (opened()), then written over from
 	 * its start, cut to their length and flushed: a file cut to nothing
 	 * before the write costs Windows milliseconds a write where this costs a
 	 * fraction of one. Never locked: the caller's lock (hold()) keeps
@@ -8283,19 +5217,18 @@ final class Store
 	 * Never through a link planted at the path, before or after the open —
 	 * a symbolic one, nor a hard one, a second name of any file of the
 	 * site's — nor into a file another local user owns (ours()). A file
-	 * others may read is made 0600 before the write. True once all of it is
-	 * written
+	 * others may read is made 0600 before the write, unless other users of
+	 * the site read it ($shared: settled()); one it makes ($made) is settled
+	 * once written. True once all of it is written
 	 */
-	protected static function writeInPlace(
+	protected function writeInPlace(
 		string $path,
 		string $bytes,
+		bool $shared = false,
+		?bool &$made = null,
 	): bool
 	{
-		if(is_link($path))
-		{
-			return false;
-		}
-		$handle = self::openPrivate($path);
+		$handle = $this->opened($path, $made);
 		if($handle === false)
 		{
 			return false;
@@ -8310,8 +5243,8 @@ final class Store
 			{
 				return false;
 			}
-			// one an earlier kernel left readable by others: theirs to read no longer
-			if(($opened['mode'] & 0077) !== 0)
+			// one an earlier kernel left readable by others: theirs to read no longer, unless the site's other users read it
+			if(($opened['mode'] & 0077) !== 0 && ($shared === false || self::alone($path)))
 			{
 				@chmod($path, 0600);
 			}
@@ -8322,27 +5255,153 @@ final class Store
 		finally
 		{
 			fclose($handle);
+			// written or not: the site's own processes write it next
+			if($made)
+			{
+				self::settled($path, $shared);
+			}
 		}
 	}
 	
 	/**
-	 * The file at $path opened to be written without being cut (`cb`), or
-	 * false; one it makes is 0600 from its first byte, so no other local
-	 * user opens it in between to lock it or read what it holds: made under
-	 * a umask of 0077 where PHP runs one thread a process. A threaded PHP
-	 * shares the umask with its other threads and keeps it: there the
-	 * caller's chmod() follows the open
+	 * $bytes as the whole of the store's file at $path: written in place
+	 * (writeInPlace()), else, where the name holds what this user may not
+	 * write so — a link, another user's file (one the site's command line
+	 * run as root made), a second name of a file, a file made read-only —
+	 * replaced (replaced()); nothing where the name holds a directory, or
+	 * nothing at all and the folder takes no file. $shared as
+	 * writeInPlace() takes it
+	 */
+	protected function written(
+		string $path,
+		string $bytes,
+		bool $shared = false,
+	): bool
+	{
+		if($this->writeInPlace($path, $bytes, $shared))
+		{
+			return true;
+		}
+		$named = @lstat($path);
+		
+		return $named !== false && ($named['mode'] & 0170000) !== 0040000 && $this->replaced($path, $bytes, $shared);
+	}
+	
+	/**
+	 * $bytes in a new file beside the record (fresh()), written and settled
+	 * as the name's own file would be (writeInPlace(), settled()), then
+	 * renamed over $path — a rename replaces a link and follows none: what
+	 * takes the place of a name the store cannot write in place (written()).
+	 * The rename, and the new file's removal where it fails, empty PHP's
+	 * realpath cache, once: the name holds this user's file afterwards
+	 */
+	protected function replaced(
+		string $path,
+		string $bytes,
+		bool $shared,
+	): bool
+	{
+		$temp = $this->fresh();
+		if($temp === null)
+		{
+			return false;
+		}
+		if($this->writeInPlace($temp, $bytes, $shared))
+		{
+			self::settled($temp, $shared);
+			if(@rename($temp, $path))
+			{
+				return true;
+			}
+		}
+		@unlink($temp);
+		
+		return false;
+	}
+	
+	/**
+	 * The store's file at $path opened to be written, never through a link:
+	 * one that is there opened with `r+`, which makes nothing; one that is
+	 * not there made first (named(), $made true) and then opened so. Never
+	 * `x` nor `c` at the name: PHP resolves a dangling link before it opens
+	 * a path, so either makes the file the link names. False for a link at
+	 * the name, or a name that opens neither way (a directory, a file this
+	 * user may not write); the caller holds what it opened to the name, as a
+	 * link swapped in after the check opens its target (writeInPlace(),
+	 * hold())
 	 *
 	 * @return resource|false
 	 */
-	protected static function openPrivate(
+	protected function opened(
 		string $path,
+		?bool &$made = null,
 	): mixed
 	{
+		$made = false;
+		if(is_link($path))
+		{
+			return false;
+		}
+		$handle = @fopen($path, 'r+b');
+		if($handle !== false)
+		{
+			return $handle;
+		}
+		$made = $this->named($path);
+		
+		// made now, or by another process meanwhile: opened as it is there
+		return is_link($path) ? false : @fopen($path, 'r+b');
+	}
+	
+	/**
+	 * A name nothing is at made this user's file, empty: a new file beside
+	 * the record (fresh()) renamed into it while nothing is there — a rename
+	 * follows no link, and takes the place of one planted after the check;
+	 * two processes making one name at once each rename theirs, the later
+	 * one's standing. The rename, or the new file's removal where it is not
+	 * renamed, empties PHP's realpath cache once, a name being made once.
+	 * True where this call made it
+	 */
+	protected function named(
+		string $path,
+	): bool
+	{
+		// a directory or another user's file at the name: no new file made, so no write empties the cache for it
+		if(file_exists($path) || is_link($path))
+		{
+			return false;
+		}
+		$temp = $this->fresh();
+		if($temp === null)
+		{
+			return false;
+		}
+		if(file_exists($path) === false && is_link($path) === false && @rename($temp, $path))
+		{
+			return true;
+		}
+		@unlink($temp);
+		
+		return false;
+	}
+	
+	/**
+	 * A new empty file beside the record under a name nobody can have
+	 * planted anything at — `<file>.<24 hex>.tmp`, as 1.0.3 named its temp
+	 * files, which the plugin's uninstall removes — 0600 from its first
+	 * byte, so no other local user opens it in between to lock it or read
+	 * what it will hold: made under a umask of 0077 where PHP runs one thread
+	 * a process (a threaded PHP shares the umask with its other threads and
+	 * keeps it: there chmod() follows the open). Its name; null where none
+	 * could be made
+	 */
+	protected function fresh(): ?string
+	{
+		$temp = $this->file . '.' . bin2hex(random_bytes(12)) . '.tmp';
 		$mask = PHP_ZTS ? null : umask(0077);
 		try
 		{
-			return @fopen($path, 'cb');
+			$handle = @fopen($temp, 'xb');
 		}
 		finally
 		{
@@ -8350,6 +5409,67 @@ final class Store
 			{
 				umask($mask);
 			}
+		}
+		if($handle === false)
+		{
+			return null;
+		}
+		fclose($handle);
+		if(PHP_ZTS)
+		{
+			@chmod($temp, 0600);
+		}
+		
+		return $temp;
+	}
+	
+	/**
+	 * Whether a file of the store's at $path is this user's alone (0600): a
+	 * user other than root writing in its own folder, or in one root owns
+	 * that every user shares (a temp dir). What root's run makes, and what
+	 * a user makes in another user's folder, the site's other users read
+	 * (settled())
+	 */
+	protected static function alone(
+		string $path,
+	): bool
+	{
+		$folder = @stat(dirname($path));
+		$owner = $folder === false ? self::uid() : (int)$folder['uid'];
+		
+		return self::uid() !== 0 && ($owner === self::uid() || $owner === 0);
+	}
+	
+	/**
+	 * A file this process made at $path (0600, its own) left where the
+	 * site's processes reach it: as it is where it is this user's alone
+	 * (alone()); else handed to the folder's owner where root's run made it
+	 * in a site user's folder (the site's command line run as root), so the
+	 * site's processes read and write it as their own; else, where other
+	 * users of the site read it ($shared: the record and its copy, never the
+	 * lock or the mark), made readable as 1.0.3 made every file, by the
+	 * umask — root's own folder, another user's folder its group may write
+	 * — so the site reads what that run pulled. Nothing on Windows, which
+	 * keeps no owner or mode
+	 */
+	protected static function settled(
+		string $path,
+		bool $shared,
+	): void
+	{
+		if(DIRECTORY_SEPARATOR !== '/' || self::alone($path))
+		{
+			return;
+		}
+		$folder = @stat(dirname($path));
+		$owner = $folder === false ? 0 : (int)$folder['uid'];
+		if(self::uid() === 0 && $owner !== 0 && @chown($path, $owner))
+		{
+			return;
+		}
+		if($shared)
+		{
+			@chmod($path, 0666 & ~umask());
 		}
 	}
 	
@@ -8413,9 +5533,11 @@ final class Store
 	/**
 	 * Whether a record written now outlives this request: APCu holds it, a
 	 * store without a file keeps it in this object, or the file can be
-	 * written — the file there and open for writing, or, for a new one, its
-	 * folder taking the lock file hold() makes there anyway. Where neither,
-	 * a pull's answer is lost with the request (Kernel::pull() asks nothing)
+	 * written — the lock file hold() makes there anyway there and this
+	 * user's or made now, the file open for writing, or, beside another
+	 * user's files, a folder this user may write, where the write replaces
+	 * them (written()). Where neither, a pull's answer is lost with the
+	 * request (Kernel::pull() asks nothing)
 	 */
 	public function keeps(): bool
 	{
@@ -8424,19 +5546,23 @@ final class Store
 			return true;
 		}
 		// opened, never written: is_writable() on Windows slows every path lookup the page makes after it
-		$there = is_file($this->file);
-		if($there === false && (is_dir(dirname($this->file)) === false || is_link($this->file . '.lock')))
+		$handle = $this->opened($this->file . '.lock', $made);
+		if($handle === false && is_file($this->file))
 		{
-			return false;
+			$handle = @fopen($this->file, 'r+b');
 		}
-		$handle = $there ? @fopen($this->file, 'r+b') : self::openPrivate($this->file . '.lock');
-		if($handle === false)
+		if($handle !== false)
 		{
-			return false;
+			fclose($handle);
+			if($made)
+			{
+				self::settled($this->file . '.lock', false);
+			}
+			
+			return true;
 		}
-		fclose($handle);
 		
-		return true;
+		return DIRECTORY_SEPARATOR === '/' && is_writable(dirname($this->file));
 	}
 	
 	/** the file's record put back into this pool's APCu, in place of a copy there the kernel refused (Kernel::storedRecord()) */
@@ -8480,7 +5606,7 @@ final class Store
 	 * would-block), or where a link is planted at the lock's name or the
 	 * lock file is another local user's (ours()): true, the write goes on
 	 * unlocked — no other user can hold a write off. The lock file is made
-	 * 0600 (openPrivate()), the only file the store locks. The operating
+	 * 0600 (opened()), the only file the store locks. The operating
 	 * system lets go of the lock of a process that died
 	 */
 	public function hold(): bool
@@ -8490,23 +5616,27 @@ final class Store
 			return true;
 		}
 		$path = $this->file . '.lock';
-		// a link planted at the name is never what the lock opens: it could name anyone's file, and removing it would empty the realpath cache
-		if(is_link($path))
-		{
-			return true;
-		}
-		$handle = self::openPrivate($path);
+		// a link planted at the name is never what the lock opens (opened()): it could name anyone's file, and removing it would empty the
+		// realpath cache
+		$handle = $this->opened($path, $made);
 		if($handle === false)
 		{
 			return true;
 		}
 		$opened = fstat($handle);
-		// a lock file another local user made (a shared /tmp), or a second name of another file: none of this user's processes' lock
-		if($opened === false || self::ours($opened) === false)
+		$named = @lstat($path);
+		// a lock file another local user made (a shared /tmp), a second name of another file, or a link swapped in after the check: none
+		// of this user's processes' lock
+		if($opened === false || $named === false || is_link($path) || $opened['ino'] !== $named['ino'] || self::ours($opened) === false)
 		{
 			fclose($handle);
 			
 			return true;
+		}
+		// one root's run made in a site user's folder is that user's (settled())
+		if($made)
+		{
+			self::settled($path, false);
 		}
 		// flock() needs no write access: a lock file another local user may read is one they can hold for good
 		if(($opened['mode'] & 0077) !== 0)
@@ -8598,8 +5728,10 @@ final class Store
 	/**
 	 * A pull that failed at $at (Kernel::RETRY holds the next off), 0 for one
 	 * that did not: in APCu, and beside the file (`<file>.failed`, written
-	 * as the record is: writeInPlace()), so a host without APCu does not
-	 * pull on every request either; an eviction costs one more attempt
+	 * as the record is: written()), so a host without APCu does not pull on
+	 * every request either — where that name holds a directory, in the lock
+	 * file's bytes, which no lock reads (markAt()); an eviction costs one
+	 * more attempt
 	 */
 	public function pullFailed(
 		int $at,
@@ -8623,16 +5755,16 @@ final class Store
 		}
 		if($this->file !== '')
 		{
-			// written in place, `0` for none: removing the file would empty the realpath cache; never locked, never through a link
-			self::writeInPlace($this->file . '.failed', (string)$at);
+			// `0` for none: removing the file would empty the realpath cache; never locked, never through a link
+			$this->written($this->markAt(), (string)$at);
 		}
 	}
 	
 	/**
 	 * When the last pull failed, 0 when it did not: this instance's word,
-	 * else APCu's, else the file's — only one this process's user wrote
-	 * (ours(), no link): a mark another local user planted would hold every
-	 * pull off
+	 * else APCu's, else the file's (markAt()) — only one this process's user
+	 * wrote (ours(), no link): a mark another local user planted would hold
+	 * every pull off
 	 */
 	public function pullFailedAt(): int
 	{
@@ -8645,7 +5777,7 @@ final class Store
 		{
 			return $at;
 		}
-		$path = $this->file === '' ? '' : $this->file . '.failed';
+		$path = $this->file === '' ? '' : $this->markAt();
 		if($path === '' || is_link($path) || is_file($path) === false)
 		{
 			return 0;
@@ -8665,6 +5797,19 @@ final class Store
 		{
 			fclose($handle);
 		}
+	}
+	
+	/**
+	 * Where the failed pull's mark is kept: `<file>.failed`, or the lock
+	 * file where a directory stands at that name, which no write replaces —
+	 * a plant there holds no pull off, nor leaves a host without APCu
+	 * asking the door on every request
+	 */
+	protected function markAt(): string
+	{
+		$failed = $this->file . '.failed';
+		
+		return is_dir($failed) && is_link($failed) === false ? $this->file . '.lock' : $failed;
 	}
 	
 	/**
@@ -8722,46 +5867,158 @@ final class Store
 	 * One more request for a rate rule's key, and the count in its window: fixed
 	 * windows, two adjacent buckets — the current bucket's count plus the
 	 * previous one's weighted by how much of it the sliding window still
-	 * covers. A key new to the window past $keysMax (USER_KEYS_MAX,
-	 * IP_KEYS_MAX) is counted on its $fold (Kernel::rateFold()), and past
-	 * FOLDS_MAX folds, or with none, on the one counter every such key
-	 * shares: $shared says so. Null without APCu: the file tier cannot count,
-	 * and the rule is skipped
+	 * covers. Every key is counted apart. Only with less than RATE_RESERVE of
+	 * APCu free does a key new to the window past its $network's
+	 * (Kernel::rateFold()) first RATE_NETWORK_KEYS in the bucket (counts())
+	 * count on the network's fold instead: one count for all of them, over
+	 * the same two buckets, shared among the keys the network had while APCu
+	 * kept its reserve free (had()) — judged against the rule's limit for
+	 * each of them, as one key's for a network that had none; with
+	 * RATE_NETWORK_KEYS 0 it is not counted at all, 0.0. Null without APCu:
+	 * the file tier cannot count, and the rule is skipped
 	 */
 	public function rate(
 		int $ruleId,
 		string $key,
 		int $window,
 		int $now,
-		int $keysMax = 0,
-		string $fold = '',
-		bool &$shared = false,
+		string $network = '',
 	): ?float
 	{
-		$shared = false;
 		if($this->apcu === false || $window < 1)
 		{
 			return null;
 		}
 		$bucket = intdiv($now, $window);
-		// the key as its sha256, a fixed-width name no other key is given: two keys never share a count
-		$head = 'rate:' . $ruleId . ':' . hash('sha256', $key) . ':';
-		// a bucket outlives the next window, which reads it as the previous one
-		$ttl = 2 * $window + 1;
-		if($keysMax > 0 && apcu_exists($this->key($head . $bucket)) === false && $this->increment($this->key('rate-keys:' . $ruleId . ':' . $bucket), $ttl) > $keysMax)
-		{
-			// `fold` is no sha256: no key's counter is ever a fold's
-			$folded = 'rate:' . $ruleId . ':fold:' . hash('sha256', $fold) . ':';
-			$shared = $fold === '' || (apcu_exists($this->key($folded . $bucket)) === false
-				&& $this->increment($this->key('rate-folds:' . $ruleId . ':' . $bucket), $ttl) > self::FOLDS_MAX);
-			$head = $shared ? 'rate:' . $ruleId . ':overflow:' : $folded;
-		}
-		$current = $this->increment($this->key($head . $bucket), $ttl);
+		// the key as the first 128 bits of its sha256, a fixed-width name no other key is given: two keys never share a
+		// count, and a counter takes 32 bytes less than under the whole hash, room for the networks' counts of counts()
+		$hash = substr(hash('sha256', $key), 0, 32);
+		$head = 'rate:' . $ruleId . ':' . $hash . ':';
+		$name = $this->key($head . $bucket);
 		$previous = apcu_fetch($this->key($head . ($bucket - 1)));
+		// a key with a count in the window is counted on; one new to it as counts() says: on its own, on its network's
+		// fold — `rate-fold:` is no `rate:` name, so no key's counter is ever a fold — or not at all
+		$own = (is_int($previous) || apcu_exists($name)) ? true : $this->counts($ruleId, $network, $bucket, ($bucket + 1) * $window - $now);
+		if($own === null)
+		{
+			return 0.0;
+		}
+		// the keys a fold's count is shared among; a key's own count is its own
+		$share = 1;
+		if($own === false)
+		{
+			$head = 'rate-fold:' . $ruleId . ':' . substr(hash('sha256', $network), 0, 32) . ':';
+			$name = $this->key($head . $bucket);
+			$previous = apcu_fetch($this->key($head . ($bucket - 1)));
+			$share = $this->had($ruleId, $network, $bucket, ($bucket + 2) * $window - $now);
+		}
+		// a bucket outlives the next window, which reads it as the previous one
+		$current = $this->increment($name, 2 * $window + 1);
+		// a key's first request of the bucket while APCu keeps its reserve free: one more key its network had, read as
+		// the bucket before by the next one
+		if($own === true && $current === 1 && $network !== '' && $this->roomy())
+		{
+			$had = $this->counted('rate-had:', $ruleId, $network, $bucket);
+			// the count starts at the network's first key in the sample (a hash opening with 0, one key in 16) or at its
+			// first key where it was counted the bucket before: a network of one key takes an entry one time in 16, and
+			// a busy one misses only the few keys before its first in the sample
+			if(str_starts_with($hash, '0') || apcu_exists($had) || apcu_exists($this->counted('rate-had:', $ruleId, $network, $bucket - 1)))
+			{
+				$this->increment($had, ($bucket + 2) * $window - $now);
+			}
+		}
 		// the share of the previous bucket the sliding window still covers
 		$covered = 1 - ($now - $bucket * $window) / $window;
 		
-		return (float)$current + (is_int($previous) ? $previous * $covered : 0.0);
+		return ((float)$current + (is_int($previous) ? $previous * $covered : 0.0)) / $share;
+	}
+	
+	/**
+	 * Whether a rate key new to its window is counted on its own (true), on
+	 * its network's fold (false) or not at all (null): on its own always while
+	 * APCu keeps RATE_RESERVE of its memory free; with less, while its network
+	 * has brought no more than RATE_NETWORK_KEYS such keys in the bucket, a
+	 * count that lives the $ttl seconds left of it; with RATE_NETWORK_KEYS 0
+	 * not at all
+	 */
+	protected function counts(
+		int $ruleId,
+		string $network,
+		int $bucket,
+		int $ttl,
+	): ?bool
+	{
+		if($this->roomy())
+		{
+			return true;
+		}
+		// none on their own: no network's count is kept either, so a new key takes no memory at all
+		if(self::RATE_NETWORK_KEYS === 0)
+		{
+			return null;
+		}
+		
+		return $this->increment($this->counted('rate-net:', $ruleId, $network, $bucket), $ttl) <= self::RATE_NETWORK_KEYS;
+	}
+	
+	/**
+	 * The keys a folded network had while APCu kept its reserve free (rate()),
+	 * counted from its first key in the sample, in this bucket or the one
+	 * before, at least 1: its fold's count is shared among them. The bucket before's count is carried into this one,
+	 * so a network folded through a long flood keeps it; nothing under
+	 * pressure adds to it, so a network that brought its keys only then has
+	 * 1. $ttl: the seconds a count lives, read as the bucket before by the
+	 * next one
+	 */
+	protected function had(
+		int $ruleId,
+		string $network,
+		int $bucket,
+		int $ttl,
+	): int
+	{
+		$name = $this->counted('rate-had:', $ruleId, $network, $bucket);
+		$had = apcu_fetch($name);
+		$before = apcu_fetch($this->counted('rate-had:', $ruleId, $network, $bucket - 1));
+		if(is_int($before) && $before > (int)$had)
+		{
+			// carried once: of two folds at once only one adds the missing count or swaps the lower one
+			if(is_int($had))
+			{
+				apcu_cas($name, $had, $before);
+			}
+			else
+			{
+				apcu_add($name, $before, $ttl);
+			}
+			$had = $before;
+		}
+		
+		return max(1, (int)$had);
+	}
+	
+	/** whether APCu keeps RATE_RESERVE of its memory free, or says nothing of it */
+	protected function roomy(): bool
+	{
+		// the limited read: the segments' size and what is free in them, without the block lists
+		$memory = apcu_sma_info(true);
+		
+		return $memory === false || $memory['avail_mem'] >= $memory['num_seg'] * $memory['seg_size'] * self::RATE_RESERVE;
+	}
+	
+	/**
+	 * The APCu name of a network's count of $kind for a rule's bucket:
+	 * `rate-net:` its keys new under pressure (counts()), `rate-had:` its keys
+	 * above the reserve (had()) — no `rate:` name, so never a key's counter
+	 */
+	protected function counted(
+		string $kind,
+		int $ruleId,
+		string $network,
+		int $bucket,
+	): string
+	{
+		return $this->key($kind . $ruleId . ':' . substr(hash('sha256', $network), 0, 32) . ':' . $bucket);
 	}
 	
 	/** one more on an APCu counter, created with its ttl where missing: the count it holds now */
@@ -8793,12 +6050,13 @@ final class Store
 	/**
 	 * A minute's counters, taken (fetched and deleted) for the fragment that
 	 * ships them: [rule id => [outcome => n]], the verdicts (observe, block)
-	 * and a vpatch's evidence (entry, match, authed, spared —
+	 * and a vpatch's evidence (entry, match, authed, spared, unread —
 	 * Kernel::tallied()); the heartbeat's `spared` is its `entry`, so a
 	 * kernel that counts `spared` says so with the count its zeros are
 	 * weighed against
 	 *
-	 * @return array<int, array{observe: int, block: int, entry: int, match: int, authed: int, spared: int}>
+	 * @return array<int, array{observe: int, block: int, entry: int, match: int, authed: int, spared: int,
+	 *     unread: int}>
 	 */
 	public function takeHits(
 		int $minute,
@@ -8816,7 +6074,8 @@ final class Store
 			// the key's tail is `<rule id>:<outcome>`
 			[$ruleId, $outcome] = explode(':', substr($key, strlen($head)), 2) + [1 => ''];
 			$id = (int)$ruleId;
-			$hits[$id] ??= ['observe' => 0, 'block' => 0, 'entry' => 0, 'match' => 0, 'authed' => 0, 'spared' => 0];
+			$hits[$id]??= ['observe' => 0, 'block' => 0, 'entry' => 0, 'match' => 0, 'authed' => 0, 'spared' => 0,
+				'unread' => 0];
 			if(isset($hits[$id][$outcome]))
 			{
 				$hits[$id][$outcome] += (int)$entry['value'];
@@ -8845,6 +6104,16 @@ final class Store
  */
 final class Kernel
 {
+	/**
+	 * The most one start of a pattern may cost (RegexGate::cost()): a near-miss pays it
+	 * at every byte. At 1024, the weights calibrated on each engine timed
+	 * alone, a MiB costs PCRE's JIT about 0.47 s (up to 0.8 s in a worker
+	 * where the compiled code lands badly) and V8 3.6 s, PCRE's
+	 * interpreter 21 ms over its 2 KiB read; the live rules reach 716 (rule
+	 * 109, its `=src=` prefix credited). 512 would refuse two of them
+	 */
+	public const RUN_COST_MAX = 1024;
+	
 	/** the pull interval — resolution latency: a resolved finding lifts its rule within this */
 	public const INTERVAL = 300;
 	
@@ -8896,7 +6165,7 @@ final class Kernel
 	 */
 	public const HEADER_KINDS = 'X-Shield-Kinds';
 	
-	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial';
+	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits';
 	
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one
@@ -8964,6 +6233,13 @@ final class Kernel
 	 */
 	public const HEADER_DROPPED = 'X-Shield-Dropped';
 	
+	/**
+	 * the ids of the stored rules whose pattern this host runs cut
+	 * (cutRules()), a comma list each pull sends while the stored ruleset
+	 * holds any, at most Ruleset::DROPPED_MAX: codesafe says so on the rule
+	 */
+	public const HEADER_CUT = 'X-Shield-Cut';
+	
 	public const PLATFORM_CORE = 'core';
 	
 	/** the rule the counting's heartbeat is an `entry` of, once per request it ran on: rule 0, the threat addresses', whose evidence nothing else counts */
@@ -8971,6 +6247,45 @@ final class Kernel
 	
 	/** the schemes whose slashes a browser reads loosely and whose authority names a host (`offsite`) */
 	public const SPECIAL_SCHEMES = ['http', 'https', 'ftp', 'ws', 'wss'];
+	
+	/**
+	 * a blocking vpatch whose condition a cap or a budget cut — a JSON body
+	 * past Facts::JSON_CAP, a form past Facts::FORM_CAP, the decode budget, a
+	 * module's bound, a regex's floor — at a handler none of its entries pins
+	 * (REFUSE_UNREAD)
+	 */
+	public const UNREAD_UNPINNED = 1;
+	
+	/** a form whose host input threw (Facts::formThrew()), at the handler a vpatch pins; anywhere beside UNREAD_UNPINNED */
+	public const UNREAD_THROWN = 2;
+	
+	/** a value PCRE gave up on: a blocking match rule, and a blocking vpatch at a handler none of its entries pins */
+	public const UNREAD_GIVE_UP = 4;
+	
+	/** a pattern the gate keeps at the floor alone (RegexGate::floorOnly()), past what the floor read: as UNREAD_GIVE_UP */
+	public const UNREAD_FLOOR = 8;
+	
+	/** a blocking match rule over a value its floor cut, or a body past Facts::RAW_CAP */
+	public const UNREAD_MATCH = 16;
+	
+	/** an upload past what Facts::FILE_BUDGET left, at a handler none of a vpatch's entries pins */
+	public const UNREAD_UPLOAD = 32;
+	
+	/** a kernel judging without its pull file (unpaired), past what its worst-case weighing reads */
+	public const UNREAD_UNPAIRED = 64;
+	
+	/**
+	 * the places, as UNREAD_* bits, where what the kernel could not read
+	 * refuses the request; anywhere else it is observed `unread` or
+	 * `unanswered` and a later blocking rule still blocks. A cut where
+	 * nothing pins the handler, a thrown input, PCRE's give-up, a match
+	 * rule's cut, an upload past the budget and a kernel without its pull
+	 * file refuse: an attacker reaches each on any host, and an honest
+	 * request refused there is reported `unread`, never as an exploit. The
+	 * floor's cut alone observes (docs/shield.md weighs each)
+	 */
+	public const REFUSE_UNREAD = self::UNREAD_UNPINNED | self::UNREAD_THROWN | self::UNREAD_GIVE_UP | self::UNREAD_MATCH
+		| self::UNREAD_UPLOAD | self::UNREAD_UNPAIRED;
 	
 	/** the bytes JavaScript's trim() takes off a byte string, as the Node twin reads an address: never `\0`, which PHP's trim() takes */
 	protected const TRIM_BYTES = " \t\n\x0B\f\r\xA0";
@@ -9036,24 +6351,53 @@ final class Kernel
 	/** @var array<string, int> when this process last said a store could keep no answer, by its file (pull()) */
 	protected static array $unkeptSaid = [];
 	
-	/** @var array<string, array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>}> what each pattern weighs (weighs()), by its `ci` and value */
+	/** why the pull side is not this kernel's (pairFault()): null before loadPull() was asked, '' once it loaded */
+	protected static ?string $pairFault = null;
+	
+	/** when this process last said the pull side was missing, for a store that keeps no mark (pull()) */
+	protected static ?int $unpairedSaid = null;
+	
+	/** @var array<string, array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool}> what each pattern weighs (weighs()), by its `ci` and value */
 	protected static array $weights = [];
 	
 	/** @var array<string, array<string, mixed>> what a stored weighing (packed()) reads as (unpacked()), by its encoding */
 	protected static array $unpacked = [];
 	
 	/**
-	 * Whose gate weighed a stored record's patterns (Ruleset::weighed()):
-	 * change it with any change to what RegexGate's width(), tried(),
-	 * reach(), cost(), loops(), lean(), firstBytes(), needs() or literals()
-	 * answer, or to what the pull stores beside a rule (packed(), `walks`),
-	 * so a record weighed by an earlier kernel is weighed again
-	 * (Tests\Shield\Dialect pins it)
+	 * Whose gate kept and weighed a stored record's patterns
+	 * (Pull::weighed()): change it with any change to what RegexGate's
+	 * refusal(), floorOnly(), width(), tried(), reach(), cost(), loops(),
+	 * lean(), firstBytes(), needs(), literals(), opening() or gap() answer, or to what the pull stores
+	 * beside a rule (packed(), `walks`), so a record an earlier kernel wrote
+	 * is held to this kernel's checks and weighed again (rulesetOf();
+	 * Tests\Shield\Dialect pins it)
 	 */
-	public const WEIGHING = 're2-2026.4';
+	public const WEIGHING = 're2-2026.8';
+	
+	/**
+	 * The build of the pull file beside this one (pullFile()): the sha256 of
+	 * that file with this stamp zeroed, which it names in its first lines and
+	 * as Pull::PAIR. Tests\Shield\KernelSync pins it; a pull file that names
+	 * another is never loaded (loadPull())
+	 */
+	public const PAIR = 'ce9c2ebc4a430a11bd7ba785e3d030e7c836f49242a2f2d1d76dfcaa2428942e';
+	
+	/** how far into the pull file its stamp is looked for (pairChecked()) */
+	protected const PAIR_HEAD = 256;
+	
+	/**
+	 * What a pattern weighs while the pull side is missing (weighs()): as the
+	 * gate weighs one it cannot read, every bound at its worst, so no read
+	 * runs past what the heaviest pattern may. `unpaired` marks it: what such
+	 * a pattern could not read refuses nothing (matched(), conditionNow()),
+	 * unless REFUSE_UNREAD names UNREAD_UNPAIRED
+	 */
+	protected const WEIGHS_UNPAIRED = ['width' => null, 'tried' => null, 'reach' => null, 'cost' => self::RUN_COST_MAX, 'linear' => self::RUN_COST_MAX,
+		'loops' => true, 'lean' => false, 'first' => null, 'needs' => [], 'literals' => [], 'floor' => false, 'opening' => null,
+		'back' => null, 'gap' => null, 'unpaired' => true];
 	
 	/** the fields of a weighing (weighs()) in the order a stored one lists them (packed()) */
-	public const WEIGHS_FIELDS = ['width', 'tried', 'reach', 'cost', 'linear', 'loops', 'lean', 'first', 'needs', 'literals'];
+	public const WEIGHS_FIELDS = ['width', 'tried', 'reach', 'cost', 'linear', 'loops', 'lean', 'first', 'needs', 'literals', 'floor', 'opening', 'back', 'gap'];
 	
 	/** the most patterns weighs() keeps: more than a ruleset holds (Ruleset::RULES_MAX, VPATCHES_MAX) */
 	protected const WEIGHTS_KEPT = 4096;
@@ -9248,12 +6592,15 @@ final class Kernel
 	 * the ruleset is past the ceiling; a listed threat address the section
 	 * blocks is refused before any rule (held, as an unanswered vpatch is,
 	 * when the host cannot tell the caller). Then every MATCH and VPATCH rule,
-	 * in the door's order, blocking first: the first that blocks (set to
-	 * block AND enforce, a vpatch's who and nonce answered) is the verdict at
-	 * once; one that would block but could not be answered is held, an
-	 * observe unless a later rule blocks; one that observes is kept, and
-	 * judgement goes on. Then every RATE rule whose predicate matches counts
-	 * the request, a held one too, so a hold never lets a flood through
+	 * in the door's order, blocking first: the first that blocks on a match
+	 * (set to block AND enforce, a vpatch's who and nonce answered) is the
+	 * verdict at once; the first that refuses what it could not read whole is
+	 * kept and judgement goes on, so a later rule's match is the verdict and
+	 * the refusal only when none matched; one that would block but could not
+	 * be answered is held, an observe unless a later rule blocks; one that
+	 * observes is kept, and judgement goes on. Then, unless a rule refused,
+	 * every RATE rule whose predicate matches counts the request, a held one
+	 * too, so a hold never lets a flood through
 	 * uncounted: the first past its limit that blocks is the verdict, a 429
 	 * that drops what observed before it — a refused request is one report;
 	 * one that only observes is kept. A held verdict is the word when nothing
@@ -9262,9 +6609,9 @@ final class Kernel
 	 * only observes last: the rules judge it first, so a blocking rule still
 	 * blocks it and a rule's match is the rule's. A value the kernel did not
 	 * read whole: a vpatch's condition holds `unread` (patched()); a match
-	 * rule, which nothing pins, refuses it `unread` where the visitor's size
-	 * left it unread (past what a request may read, a PCRE limit) and it
-	 * would block, else observes `unread`, held where it would block; a rate
+	 * rule, which nothing pins, refuses it `unread` where it would block and
+	 * REFUSE_UNREAD names every place that left it unread, else observes
+	 * `unread`, held where it would block; a rate
 	 * rule's counts nothing. The one side effect: a rate rule's predicate that
 	 * matches counts the request
 	 */
@@ -9291,6 +6638,22 @@ final class Kernel
 	): Verdict
 	{
 		return $this->decide($facts, $consent, $now, $first->rated ? $first : null);
+	}
+	
+	/**
+	 * REFUSE_UNREAD as the ruleset the request is judged under lowers it
+	 * (Facts::limits()): its section clears UNREAD_MATCH or UNREAD_UPLOAD,
+	 * never another place
+	 */
+	protected static function refusing(
+		Facts $facts,
+	): int
+	{
+		$limits = $facts->limits();
+		$cleared = ($limits['unread_match'] ? 0 : self::UNREAD_MATCH)
+			| ($limits['unread_upload'] ? 0 : self::UNREAD_UPLOAD);
+		
+		return self::REFUSE_UNREAD & ~$cleared;
 	}
 	
 	/**
@@ -9341,12 +6704,17 @@ final class Kernel
 				}
 			}
 			$facts = $this->readable($facts);
+			// what the ruleset lowers holds for every rule read from here on
+			$facts->limitWith($ruleset->limits);
 			// a vpatch that would block but could not be answered: observed unless a later rule blocks
 			$held = null;
 			// a listed address the section only observes: beside the rules' word, the verdict when no rule matched
 			$observed = null;
 			// the rules that matched in observe, in the order judged: the first is the verdict when nothing blocks or is held
 			$seen = [];
+			// the first refusal of what a rule could not read whole: judgement goes on, so a later rule's match is
+			// the verdict and names what the padding hid; it stands when no rule matched
+			$refusal = null;
 			// a listed address the section blocks is refused before any rule
 			$threat = $this->threatened($ruleset, $facts);
 			if($threat !== null)
@@ -9382,6 +6750,13 @@ final class Kernel
 				if(Ruleset::isVpatch($rule))
 				{
 					$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen, $ruleset->signIn);
+					// a refusal of what it could not read whole is kept, and judgement goes on
+					if($block?->reason === Verdict::REASON_UNREAD)
+					{
+						$refusal??= $block;
+						
+						continue;
+					}
 					if($block !== null)
 					{
 						return $this->offered($block, $facts, $now);
@@ -9391,24 +6766,29 @@ final class Kernel
 				}
 				// its own name: $unread holds the modules whose sub-requests went unread, which every vpatch after it asks
 				$gaveUp = false;
-				$padded = false;
-				$matched = $this->matched($rule, $facts, $gaveUp, $padded);
+				// what left it unread, as UNREAD_* bits
+				$cut = 0;
+				$matched = $this->matched($rule, $facts, $gaveUp, $cut);
 				if($matched === null && $gaveUp === false)
 				{
 					continue;
 				}
 				$blocks = Ruleset::blocks($rule['mode'] ?? '') && $consent->blocks();
-				// what the visitor padded past what a request may read: a blocking rule refuses it unread rather than pass a payload it never read
-				if($matched === null && $blocks && $padded)
-				{
-					return $this->offered(new Verdict(Verdict::BLOCK, $rule, '', Verdict::REASON_UNREAD), $facts, $now);
-				}
-				// a pattern the engine cannot read whole here (a cut, a body past Facts::RAW_CAP): no entry point pins a match rule, and
-				// an honest value reaches the cut, so it observes as an unpinned vpatch does, held where it would block (a later blocking
-				// rule still blocks), and says it read nothing whole
+				// a pattern the engine cannot read whole here (a cut, a body past Facts::RAW_CAP): no entry point pins
+				// a match rule, so it refuses where REFUSE_UNREAD names every place that left it unread, and says it
+				// read nothing whole; elsewhere (the floor's cut) it observes as an unpinned vpatch does, held where it
+				// would block, and a later blocking rule still blocks
 				if($matched === null)
 				{
-					$unreadVerdict = new Verdict(Verdict::OBSERVE, $rule, '', Verdict::REASON_UNREAD);
+					$refuses = $blocks && ($cut & ~self::refusing($facts)) === 0;
+					$unreadVerdict = new Verdict($refuses ? Verdict::BLOCK : Verdict::OBSERVE, $rule, '', Verdict::REASON_UNREAD);
+					// kept as a vpatch's is, and judgement goes on
+					if($refuses)
+					{
+						$refusal??= $unreadVerdict;
+						
+						continue;
+					}
 					if($blocks)
 					{
 						$held ??= $unreadVerdict;
@@ -9425,6 +6805,12 @@ final class Kernel
 					return $this->offered($verdict, $facts, $now);
 				}
 				$seen[] = $verdict;
+			}
+			// no rule matched: the first refusal of what was not read whole is the verdict, and no rate rule counts
+			// a refused request
+			if($refusal !== null)
+			{
+				return $this->offered($refusal, $facts, $now);
 			}
 			// a verdict held or not, the rate rules count the request and a blocking one refuses it: a hold never lets a flood pass
 			// uncounted, and the counts go with the verdict, so a request judged again is not counted twice
@@ -9514,9 +6900,18 @@ final class Kernel
 		$own = $hit !== null;
 		foreach($subs as $sub)
 		{
-			// a sub-request (a batch's) reaches its route's handler as a request of its own; an answered hit wins
-			$subHit = $hit !== null && $hit['resolved'] ? null : self::patched($rule, $sub);
-			if($subHit !== null && ($hit === null || $subHit['resolved']))
+			// a sub-request (a batch's) reaches its route's handler as a request of its own; an answered hit wins,
+			// and one read whole wins over one that was not, so a payload in a sub-request is named though the batch
+			// was padded past a cut
+			$settled = $hit !== null
+				&& $hit['resolved']
+				&& ($hit['unread'] ?? false) === false;
+			$subHit = $settled ? null : self::patched($rule, $sub);
+			// it replaces no hit; answered, an unanswered one; answered and read whole, an unread one
+			$readWhole = ($subHit['unread'] ?? false) === false;
+			$replaces = $subHit !== null
+				&& ($hit === null || ($subHit['resolved'] && ($hit['resolved'] === false || $readWhole)));
+			if($replaces)
 			{
 				$hit = $subHit;
 				$own = false;
@@ -9524,10 +6919,11 @@ final class Kernel
 		}
 		// sub-requests the kernel could not read may have reached the handler the rule names (Platform::reaches()): past the
 		// count the platform itself refuses (overflows()) the rule fails closed for this caller, the padded exploit refused
-		// and not only logged; a body the kernel could not read holds unanswered
+		// and not only logged; a body the kernel could not read refuses where REFUSE_UNREAD names its place
 		if($hit === null && self::reaches($rule, $facts, $unread))
 		{
-			$overflow = self::overflows($facts, $unread, $failed);
+			// past that count, or wherever REFUSE_UNREAD refuses a cut no entry pins
+			$overflow = self::overflows($facts, $unread, $failed) || (self::REFUSE_UNREAD & self::UNREAD_UNPINNED) !== 0;
 			// whom the rule is for, as the caller the rule itself is judged as
 			$who = $overflow ? self::patchedNow(['who' => $rule['who'] ?? '', 'conditions' => []], self::callerOf($rule, $facts)) : null;
 			$hit = ['matched' => '', 'resolved' => $who !== null && $who['resolved'], 'unread' => $overflow];
@@ -9543,7 +6939,7 @@ final class Kernel
 		// what the host could not answer (who, a nonce) only observes — and a blocking rule after it may still block
 		if($blocks && $hit['resolved'] === false)
 		{
-			$held ??= new Verdict(Verdict::OBSERVE, $rule, $verdict->matched, Verdict::REASON_UNANSWERED);
+			$held ??= new Verdict(Verdict::OBSERVE, $rule, $verdict->matched, ($hit['threw'] ?? false) ? Verdict::REASON_UNREAD : Verdict::REASON_UNANSWERED);
 			
 			return null;
 		}
@@ -9673,14 +7069,14 @@ final class Kernel
 	protected function sharedRecord(): array
 	{
 		$seen = $this->sharedSeen();
-		$ruleset = Ruleset::fromRecord($seen, $this->sealKey, $this->platformNames());
+		$ruleset = $this->rulesetOf($seen);
 		// another kernel version's valid record: two such pools would otherwise put their own copy back over each other's on every write
 		if($ruleset !== null || $seen === null || Ruleset::sealHolds($seen, $this->sealKey))
 		{
 			return [$seen, $seen, $ruleset];
 		}
 		$own = $this->store->read($this->sealed(...));
-		$judging = Ruleset::fromRecord($own, $this->sealKey, $this->platformNames());
+		$judging = $this->rulesetOf($own);
 		
 		return $judging === null ? [$seen, $seen, null] : [$seen, $own, $judging];
 	}
@@ -9727,7 +7123,7 @@ final class Kernel
 				for($try = 1; $try <= self::STEP_TRIES; $try++)
 				{
 					// the record every pool shares, never this pool's older copy
-					[$seen, , $fresh] = $this->sharedRecord();
+					[$seen, $onto, $fresh] = $this->sharedRecord();
 					$changed = $fresh === null ? null : $change($fresh);
 					if($changed === null || $changed === $fresh)
 					{
@@ -9736,7 +7132,7 @@ final class Kernel
 					// just before the write: a record another worker wrote since the read is kept, and the change goes onto it
 					if(($this->sharedSeen()['seal'] ?? null) === ($seen['seal'] ?? null))
 					{
-						$written = $this->store->write($changed->after($fresh->revision)->toRecord($this->sealKey), false);
+						$written = $this->store->write($this->weighedAs($changed->after($fresh->revision)->toRecord($this->sealKey), $onto), false);
 						$this->rulesetRead = false;
 						if($written === false)
 						{
@@ -10234,17 +7630,32 @@ final class Kernel
 				$ruleset = $ruleset->pastCeiling($now);
 			}
 			$facts = $this->readable($facts);
+			// what the ruleset lowers holds for every rule read from here on
+			$facts->limitWith($ruleset->limits);
 			$rules = array_filter($ruleset->rules, static fn(array $rule): bool => Ruleset::framed($rule, $facts->platforms));
 			$held = null;
 			$seen = [];
+			// the first refusal of what a vpatch could not read whole: the verdict when no later vpatch matched, as
+			// in decide()
+			$refusal = null;
 			[$subs, $unread, $failed] = self::subRequests($facts);
 			foreach(self::blockingFirst($rules) as $rule)
 			{
 				$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen, $ruleset->signIn);
+				if($block?->reason === Verdict::REASON_UNREAD)
+				{
+					$refusal??= $block;
+					
+					continue;
+				}
 				if($block !== null)
 				{
 					return $this->offered($block, $facts, $now);
 				}
+			}
+			if($refusal !== null)
+			{
+				return $this->offered($refusal, $facts, $now);
 			}
 			if($held !== null)
 			{
@@ -10371,37 +7782,50 @@ final class Kernel
 	 * A rule's predicate over the request: the fragment of the first of the
 	 * field's subjects (Facts::subjects()) it matches, or null; $unread says
 	 * whether a subject that matched nothing was not read whole — PCRE gave
-	 * up (its JIT stack, its backtrack or recursion limit), the request's
-	 * budget ran out, the subject was cut (Facts::REGEX_SUBJECT_CAP) or the
-	 * body ran past Facts::RAW_CAP: held, never "no match", so a payload
-	 * padded past what is read is observed, never passed unseen; $padded,
-	 * whether it was the subject's size that left one unread — a linear
-	 * read past the request's budget, a limit PCRE ran into (regexFind()) —
-	 * which a blocking rule refuses
+	 * up (its JIT stack, its backtrack or recursion limit), the subject was
+	 * cut where the request's budget stopped (regexFind()) or the body ran
+	 * past Facts::RAW_CAP: observed, never "no match", so a payload past
+	 * what is read is never passed unseen, and refused for its size only
+	 * where REFUSE_UNREAD names every place that cut it, the UNREAD_* bits
+	 * $cut gives.
+	 * A raw body's floor is its first Facts::BODY_CAP bytes (bodyRaw()). A
+	 * pattern weighed at its worst, the pull side missing (weighs()), finds
+	 * nothing where it could not read, unless REFUSE_UNREAD names
+	 * UNREAD_UNPAIRED
 	 */
 	protected function matched(
 		array $rule,
 		Facts $facts,
 		bool &$unread = false,
-		bool &$padded = false,
+		int &$cut = 0,
 	): ?string
 	{
 		$unread = false;
-		$padded = false;
-		$whole = $facts->wholeSubjects((string)$rule['field']);
-		foreach($facts->subjects((string)$rule['field']) as $subject)
+		$cut = 0;
+		$field = (string)$rule['field'];
+		$regex = ($rule['op'] ?? '') === Ruleset::OP_REGEX;
+		// the subjects read whole, which a regex reads within the request's own budget: no other op tells them apart
+		$whole = $regex ? $facts->wholeSubjects($field) : [];
+		$floor = $field === Ruleset::FIELD_BODY && $facts->bodyRaw() ? Facts::BODY_CAP : PHP_INT_MAX;
+		foreach($facts->subjects($field) as $subject)
 		{
-			if(($rule['op'] ?? '') === Ruleset::OP_REGEX)
+			if($regex)
 			{
 				// the request's budget lets a long subject be read whole; a spelling beyond the URI decoded whole spends its own
 				$found = self::regexFind((string)($rule['value'] ?? ''), ($rule['ci'] ?? true) === true, $subject, false, $facts, in_array($subject, $whole, true) === false,
-					$rule['weighs'] ?? null);
+					$rule['weighs'] ?? null, null, null, $floor);
 				if($found['found'] !== null)
 				{
 					return $found['found'];
 				}
-				$unread = $unread || $found['unread'];
-				$padded = $padded || $found['padded'];
+				$weighs = self::unpacked($rule['weighs'] ?? null, (string)($rule['value'] ?? ''), ($rule['ci'] ?? true) === true);
+				// weighed at its worst, the pull side missing (weighs()): what such a pattern could not read is no match, unless
+				// REFUSE_UNREAD names UNREAD_UNPAIRED
+				$reduced = $found['unread'] && isset($weighs['unpaired']) && (self::REFUSE_UNREAD & self::UNREAD_UNPAIRED) === 0;
+				// what left it unread (REFUSE_UNREAD): PCRE's give-up, a pattern kept at the floor alone, else the floor's cut; past
+				// a worst-case weighing, UNREAD_UNPAIRED beside it
+				$cut |= $found['unread'] === false || $reduced ? 0 : (($found['error'] ? self::UNREAD_GIVE_UP : ($weighs['floor'] ? self::UNREAD_FLOOR : self::UNREAD_MATCH))
+					| (isset($weighs['unpaired']) ? self::UNREAD_UNPAIRED : 0));
 				
 				continue;
 			}
@@ -10411,7 +7835,9 @@ final class Kernel
 				return $matched;
 			}
 		}
-		$unread = $unread || ($rule['field'] === Ruleset::FIELD_BODY && $facts->bodyWasCapped());
+		$cut |= $rule['field'] === Ruleset::FIELD_BODY && $facts->bodyWasCapped() ? self::UNREAD_MATCH : 0;
+		// unread exactly where a place left it so
+		$unread = $cut !== 0;
 		
 		return null;
 	}
@@ -10441,22 +7867,13 @@ final class Kernel
 			return null;
 		}
 		$window = (int)$rate['window'];
-		// a user-keyed rule counts USER_KEYS_MAX names apart in a window, an ip-keyed one IP_KEYS_MAX addresses, so rotating either never
-		// wipes the counts; past them a key is counted on its fold; the one route counter needs no bound
-		$keysMax = match($rate['key'])
-		{
-			Ruleset::RATE_KEY_USER => Store::USER_KEYS_MAX,
-			Ruleset::RATE_KEY_IP => Store::IP_KEYS_MAX,
-			default => 0,
-		};
-		$shared = false;
-		$count = $this->store->rate((int)$rule['id'], $key, $window, $now, $keysMax, $keysMax > 0 ? self::rateFold($rule, $facts) : '', $shared);
+		// every key counted apart; under memory pressure its network's fold counts a key new to the window past the network's first
+		$count = $this->store->rate((int)$rule['id'], $key, $window, $now, self::rateFold($rule, $facts));
 		if($count === null || $count <= (int)$rate['limit'])
 		{
 			return null;
 		}
-		// the counter every key past the caps shares only observes: the newcomers on it never sent one request too many
-		$blocks = $shared === false && Ruleset::blocks($rule['mode'] ?? '') && $consent->blocks();
+		$blocks = Ruleset::blocks($rule['mode'] ?? '') && $consent->blocks();
 		
 		return new Verdict($blocks ? Verdict::BLOCK : Verdict::OBSERVE, $rule, substr($matched, 0, self::MATCHED_MAX),
 			'over limit', (int)ceil($count), $window - ($now % $window));
@@ -10517,13 +7934,15 @@ final class Kernel
 	}
 	
 	/**
-	 * The counter a rate key new to its window is counted on once its rule
-	 * counts Store::USER_KEYS_MAX names or Store::IP_KEYS_MAX addresses apart
-	 * (Store::rate()), byte for byte the Node twin's: a name on its sender's
-	 * address (rateAddress()), so names rotated from one address reach the
-	 * limit together while another sender's first name stays apart; an
-	 * address on its block (foldAddress()), so the /64s rotated inside one
-	 * /48 do; '' for none, the counter every such key shares
+	 * The network a rate key belongs to, byte for byte the Node twin's: under
+	 * memory pressure a key new to its window past the network's first
+	 * Store::RATE_NETWORK_KEYS in the bucket is counted on the network's fold
+	 * (Store::rate()). A name's is its sender's address (rateAddress()), so
+	 * names rotated from one address share one count and stop taking memory
+	 * while another sender's names are counted apart; an address's is its
+	 * block (foldAddress()), so the /64s rotated inside one /48 do; '' for
+	 * the route's one counter and a request without an address or block,
+	 * which share it
 	 */
 	public static function rateFold(
 		array $rule,
@@ -10541,10 +7960,9 @@ final class Kernel
 	}
 	
 	/**
-	 * The block an ip-keyed rate rule folds an address's key (rateAddress())
-	 * on past its cap (rateFold()), byte for byte the Node twin's: a v4
-	 * address's /24, a v6 /64's /48; '' for any other key (a zone id kept
-	 * whole)
+	 * The block an ip-keyed rate rule's key (rateAddress()) belongs to
+	 * (rateFold()), byte for byte the Node twin's: a v4 address's /24, a v6
+	 * /64's /48; '' for any other key (a zone id kept whole)
 	 */
 	public static function foldAddress(
 		string $address,
@@ -10582,9 +8000,10 @@ final class Kernel
 	 * With $counted — what an earlier reading of the same request counted,
 	 * rule id => outcomes — only the vpatches naming a module's handler
 	 * (Ruleset::framed()) are tallied, for a handler the host's app matched
-	 * (routed()), each outcome not counted already, `spared` not for a rule
-	 * it matched, and the heartbeat is not counted again: one request is one
-	 * count. What was counted, by rule id; never fails the request
+	 * (routed()), each outcome not counted already, `spared` and `unread`
+	 * not for a rule it matched, and the heartbeat is not counted again: one
+	 * request is one count. What was counted, by rule id; never fails the
+	 * request
 	 *
 	 * @param ?array<int, list<string>> $counted
 	 * @return array<int, list<string>>
@@ -10618,6 +8037,8 @@ final class Kernel
 				}
 			}
 			$facts = $this->readable($facts);
+			// what the ruleset lowers holds for every rule read from here on
+			$facts->limitWith($ruleset->limits);
 			$rules = $ruleset->rules;
 			if($counted === null)
 			{
@@ -10633,6 +8054,8 @@ final class Kernel
 			{
 				// a request an earlier reading matched is no request its rule let pass
 				$counts['spared'] = $counts['spared'] && in_array('match', $counted[$id] ?? [], true) === false;
+				// nor one held only on what was not read whole: the earlier match counted it
+				$counts['unread'] = $counts['unread'] && in_array('match', $counted[$id] ?? [], true) === false;
 				foreach($counts as $outcome => $on)
 				{
 					if($on && in_array($outcome, $counted[$id] ?? [], true) === false)
@@ -10654,17 +8077,19 @@ final class Kernel
 	/**
 	 * What a request did to each vpatch, whether or not it decided the
 	 * verdict: rule id => entry (every selecting entry held, Ruleset::selects();
-	 * never for a rule with none), match (the rule held, who included,
-	 * answered or not), authed (a match by a caller signed in or one the
-	 * host cannot tell, who may be: the caller the rule was judged as,
-	 * callerOf()) and spared (no match, no hold on what was not read whole,
-	 * and the request or a sub-request met the entry point read whole and
-	 * passed with what the rule tests in it: spared()) — for the rules it
-	 * reached, matched or spared. A request counts once with its
-	 * sub-requests (a batch's); sub-requests the kernel could not read match
-	 * what they may have reached (reaches()), never as an entry
+	 * never for a rule with none), match (the rule held on what it read
+	 * whole, who included, answered or not), authed (a match by a caller
+	 * signed in or one the host cannot tell, who may be: the caller the rule
+	 * was judged as, callerOf()), spared (no match, no hold on what was not
+	 * read whole, and the request or a sub-request met the entry point read
+	 * whole and passed with what the rule tests in it: spared()) and unread
+	 * (held only on what was not read whole, matched on nothing read) — for
+	 * the rules it reached, matched, spared or held unread. A request counts
+	 * once with its sub-requests (a batch's); sub-requests the kernel could
+	 * not read hold what they may have reached unread (reaches()), never as
+	 * an entry or a match
 	 *
-	 * @return array<int, array{entry: bool, match: bool, authed: bool, spared: bool}>
+	 * @return array<int, array{entry: bool, match: bool, authed: bool, spared: bool, unread: bool}>
 	 */
 	public static function tallied(
 		array $rules,
@@ -10719,17 +8144,29 @@ final class Kernel
 				// asked once a request passed: one spared request or sub-request is the HTTP request's one count
 				$spared = $spared || ($hit === null && $whole && $tested !== [] && self::spared($rule, $tested, $request, $handled));
 			}
-			// held as judge() holds it: whose request it is says whether it was signed in
+			// held as judge() holds it, on sub-requests the kernel could not read: no match as far as anyone knows
 			if($matched === null && self::reaches($rule, $facts, $unread))
 			{
-				$matched = self::callerOf($rule, $facts);
+				$heldUnread = true;
 			}
 			// a request the rule matched or held anywhere in it is no request it let pass
 			$spared = $spared && $matched === null && $heldUnread === false;
-			if($entry || $matched !== null || $spared)
+			// held on what was not read whole and matched on nothing read: counted apart, neither a match nor spared
+			$unreadOnly = $heldUnread && $matched === null;
+			$counted = $entry
+				|| $matched !== null
+				|| $spared
+				|| $unreadOnly;
+			if($counted)
 			{
-				$tally[(int)$rule['id']] = ['entry' => $entry, 'match' => $matched !== null,
-					'authed' => $matched !== null && ($matched->authed || $matched->callerKnown === false), 'spared' => $spared];
+				$tally[(int)$rule['id']] = [
+					'entry' => $entry,
+					'match' => $matched !== null,
+					'authed' => $matched !== null
+						&& ($matched->authed || $matched->callerKnown === false),
+					'spared' => $spared,
+					'unread' => $unreadOnly,
+				];
 			}
 		}
 		
@@ -10890,20 +8327,27 @@ final class Kernel
 	): bool
 	{
 		[$prefix, $name] = explode(':', $target, 2) + [1 => ''];
+		// a name with brackets a parser may have kept whole (`a[b]` one key, reached()): a miss of the nested
+		// walk is read as values() reads it
+		$flat = str_contains($name, '[') ? null : false;
+		// a keys target's keys a parser kept whole (`a[k]` beside `a`, keys()): likewise
+		$flatKeys = $name !== '' ? null : false;
 		// a module reads its own targets first, as values() asks it first
 		$own = match(Ruleset::targetOf($target, $facts->platforms) === null ? $prefix : '')
 		{
-			'query' => self::walksTo($facts->query, self::segments($name), self::filledLeaf(...)),
+			'query' => self::walksTo($facts->query, self::segments($name), self::filledLeaf(...)) ?: $flat,
 			// the query's and the form's, then the request bag's: a value the bag shares with them is one of theirs already
 			'request' => self::walksTo($facts->query, self::segments($name), self::filledLeaf(...))
 				|| self::walksTo($facts->form(), self::segments($name), self::filledLeaf(...))
-				|| ($facts->request !== null && self::walksTo($facts->request, self::segments($name), self::filledLeaf(...))),
-			'body' => self::walksTo($facts->form(), self::segments($name), self::filledLeaf(...)),
+				|| ($facts->request !== null
+					&& self::walksTo($facts->request, self::segments($name), self::filledLeaf(...)))
+				?: $flat,
+			'body' => self::walksTo($facts->form(), self::segments($name), self::filledLeaf(...)) ?: $flat,
 			'json' => $name !== '' && is_array($json = $facts->json()) && self::walksTo($json, explode('.', $name), self::filledLeaf(...)),
-			'cookie' => self::walksTo($facts->cookies, self::segments($name), self::filledLeaf(...)),
-			'file' => self::walksTo($facts->files, self::segments($name), self::filledLeaf(...)),
-			'query-keys' => self::walksTo($facts->query, self::segments($name), self::keyed(...)),
-			'body-keys' => self::walksTo($facts->form(), self::segments($name), self::keyed(...)),
+			'cookie' => self::walksTo($facts->cookies, self::segments($name), self::filledLeaf(...)) ?: $flat,
+			'file' => self::walksTo($facts->files, self::segments($name), self::filledLeaf(...)) ?: $flat,
+			'query-keys' => self::walksTo($facts->query, self::segments($name), self::keyed(...)) ?: $flatKeys,
+			'body-keys' => self::walksTo($facts->form(), self::segments($name), self::keyed(...)) ?: $flatKeys,
 			default => null,
 		};
 		if($own === null)
@@ -11040,6 +8484,8 @@ final class Kernel
 					$unread[] = $platform;
 				}
 			}
+			// each sub-request costs the work count its fixed part, judged by every rule whatever its conditions read
+			$facts->spendWork(count($subs) * Facts::WORK_SUB);
 			
 			return [$subs, $unread, $failed];
 		});
@@ -11202,13 +8648,21 @@ final class Kernel
 			// a verdict on what was not read whole says so — `reason`, the tag codesafe's grid filters by — and names no match: the
 			// value that pinned the handler is no payload, and an honest heavy save refused there must not read as an exploit
 			$unread = $verdict->reason === Verdict::REASON_UNREAD;
-			$tags = [...($unread ? [Verdict::REASON_UNREAD] : []), ...($stale === [] ? [] : [Verdict::TAG_STALE])];
+			// what left it unread where the request ran past its work count: `work` beside it
+			$tags = [
+				...($unread ? [Verdict::REASON_UNREAD] : []),
+				...($unread && $facts->workLeft() < 0 ? [Verdict::TAG_WORK] : []),
+				...($stale === [] ? [] : [Verdict::TAG_STALE]),
+			];
+			// a verdict on what was not read whole names the body's size, which says whether it was too large to read
+			$bytes = $unread ? $facts->bodyBytes() : null;
 			// codesafe's Shield\Alarm reads the rule id off the message's `shield rule N ` start
 			($this->report)($verdict->kind(), sprintf('shield rule %d %s %s %s', (int)$rule['id'], $verdict->isBlock() ? 'refused' : 'observed',
 				$facts->method, substr($facts->path(), 0, 200)), self::extraOf($rule, $unread ? '' : self::shown($rule, $verdict->matched, $facts),
 				$verdict->reason, self::reportedCaller($rule, $facts)->authed, $facts->bodyWasCapped(),
 				// the trial's second a rule this site stepped back observes under
-				is_int($rule['stepped'] ?? null) ? $rule['stepped'] : null, $tags, $stale));
+				is_int($rule['stepped'] ?? null) ? $rule['stepped'] : null, $tags, $stale)
+				+ ($bytes === null ? [] : ['body_bytes' => $bytes]));
 		}
 		catch(Throwable $e)
 		{
@@ -11515,7 +8969,8 @@ final class Kernel
 	 * every rule lifts and the door is not hammered), failed (anything else,
 	 * a store that took the answer nowhere among it, and a store that could
 	 * keep none, which is never asked to — the cache is left alone, the next
-	 * pull waits RETRY)
+	 * pull waits RETRY), and failed without the pull side (paired()), the
+	 * door not asked and no later pull held off
 	 */
 	public function pull(
 		Consent $consent,
@@ -11543,12 +8998,37 @@ final class Kernel
 				// held elsewhere: the pull goes on, and its own write takes the stand-in's place
 				$this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => $standIn->after($revision), null);
 			}
+			// a record another kernel version wrote, held to this kernel's checks on every read (rulesetOf()): written back as this kernel
+			// keeps it, once, whatever the door answers, so no later request checks it again; what the checks left out is said, and the
+			// next pull tells the door (HEADER_DROPPED). Never without the pull side, whose checks it did not pass (paired())
+			if($refused === false && $current !== null && $current->usable && ($record['weighing'] ?? null) !== self::WEIGHING && $this->store->keeps()
+				&& self::paired())
+			{
+				$left = array_values(array_diff($current->dropped, is_array($record['dropped'] ?? null) ? $record['dropped'] : []));
+				if($left !== [])
+				{
+					$this->log('stored ruleset of another kernel version: rule ' . implode(', ', $left) . ' left out by this kernel\'s checks');
+				}
+				// no answer of the door's: a pull the host forced (Store::forcePull()) stays owed past the write, which satisfies it
+				$forced = $this->store->pullForced();
+				$this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => ($latest ?? $current)->after($revision), $current);
+				if($forced)
+				{
+					$this->store->forcePull();
+				}
+			}
+			$inInterval = $force === false && $refused === false && $current !== null && $this->store->pullForced() === false
+				&& $current->fetchedAt + $this->interval > $now;
+			// every page's case, decided before the failed pull's mark is read: a usable record is never waiting
+			if($inInterval && $current->usable)
+			{
+				return self::PULL_SKIPPED;
+			}
 			$failedAt = $this->store->pullFailedAt();
 			// no usable ruleset since a pull failed (the stand-in for a refused record, fetched now): asked again after RETRY, as with no record
 			// at all, never only after the interval
 			$waiting = $current !== null && $current->usable === false && $failedAt !== 0 && $failedAt <= $now;
-			if($force === false && $refused === false && $current !== null && $this->store->pullForced() === false && $current->fetchedAt + $this->interval > $now
-				&& $waiting === false)
+			if($inInterval && $waiting === false)
 			{
 				return self::PULL_SKIPPED;
 			}
@@ -11558,11 +9038,29 @@ final class Kernel
 			{
 				return self::PULL_SKIPPED;
 			}
+			// the pull side missing, unreadable or of another build (paired()): the door is not asked, as nothing here could check its
+			// answer, and the ruleset kept judges. Said once per RETRY, by the mark a failed pull leaves — its second negated, so no pull
+			// waits on it — else by this process: the next request after both files are in place pulls
+			if(self::paired() === false)
+			{
+				$mark = $this->store->pullFailedAt();
+				$said = $mark < 0 ? -$mark : self::$unpairedSaid;
+				if($said === null || $now < $said || $now >= $said + self::RETRY)
+				{
+					self::$unpairedSaid = $now;
+					$this->store->pullFailed(-$now);
+					$this->unpaired($record, $current);
+				}
+				
+				return self::PULL_FAILED;
+			}
 			// an answer no later request could read (no APCu, a file that cannot be written): the door is not asked for it, on any request
 			if($this->store->keeps() === false)
 			{
 				$this->store->pullFailed($now);
-				// where not even the hold-off is kept (no folder to write in), this process says it once per RETRY, not on every request
+				// where not even the hold-off is kept (no APCu, no folder to write in) nothing tells a later request it was said: this
+				// process says it once per RETRY, so a long-lived worker is quiet, and under PHP-FPM, whose statics end with each request, each
+				// request says it
 				$said = self::$unkeptSaid[$this->store->file] ?? null;
 				if($said === null || $now < $said || $now >= $said + self::RETRY)
 				{
@@ -11598,6 +9096,59 @@ final class Kernel
 		}
 	}
 	
+	/**
+	 * The ids of the rules whose pattern this host runs cut, past what a
+	 * request reads of a long value: a regex PCRE does not run in a line
+	 * here (linearHere(): one with a quantifier that is not lean and, under
+	 * the JIT, one the JIT runs as slowly as its interpreter) — a match
+	 * rule's value, or a vpatch's regex or not_regex condition's, in a group
+	 * too, weighed as the pull stored it (unpacked()). A pattern that cannot
+	 * be weighed names nothing
+	 *
+	 * @param list<array<string, mixed>> $rules
+	 * @return list<int>
+	 */
+	public static function cutRules(
+		array $rules,
+		?bool $jit = null,
+	): array
+	{
+		$cut = static function(mixed $entry) use ($jit): bool
+		{
+			try
+			{
+				return is_array($entry) && is_string($entry['value'] ?? null)
+					&& self::linearHere(self::unpacked($entry['weighs'] ?? null, $entry['value'], ($entry['ci'] ?? true) === true), $jit) === false;
+			}
+			catch(Throwable)
+			{
+				return false;
+			}
+		};
+		$ids = [];
+		foreach($rules as $rule)
+		{
+			$entries = ($rule['op'] ?? null) === Ruleset::OP_REGEX ? [$rule] : [];
+			foreach(is_array($rule['conditions'] ?? null) ? $rule['conditions'] : [] as $entry)
+			{
+				// a group's members, or the condition itself
+				foreach(is_array($entry[Ruleset::GROUP_ANY] ?? null) ? $entry[Ruleset::GROUP_ANY] : [$entry] as $condition)
+				{
+					if(in_array($condition['test'] ?? null, ['regex', 'not_regex'], true))
+					{
+						$entries[] = $condition;
+					}
+				}
+			}
+			if(array_filter($entries, $cut) !== [])
+			{
+				$ids[] = (int)$rule['id'];
+			}
+		}
+		
+		return $ids;
+	}
+	
 	protected function fetch(
 		?Ruleset $current,
 		int $now,
@@ -11612,6 +9163,12 @@ final class Kernel
 		if($current !== null && $current->dropped !== [])
 		{
 			$headers[] = self::HEADER_DROPPED . ': ' . implode(',', $current->dropped);
+		}
+		// the rules this host runs cut, so codesafe says so on each
+		$cut = $current === null ? [] : self::cutRules($current->rules);
+		if($cut !== [])
+		{
+			$headers[] = self::HEADER_CUT . ': ' . implode(',', array_slice($cut, 0, Ruleset::DROPPED_MAX));
 		}
 		// the digest as the ETag: an unchanged ruleset answers 304
 		if($current !== null && $current->digest !== '')
@@ -11658,7 +9215,7 @@ final class Kernel
 			
 			return self::PULL_FAILED;
 		}
-		$ruleset = Ruleset::fromPayload($payload, $now, self::header($response, 'X-Shield-Sha256'),
+		$ruleset = Pull::fromPayload($payload, $now, self::header($response, 'X-Shield-Sha256'),
 			self::header($response, self::HEADER_VERSION), $this->platforms);
 		// stored even when unusable, so an unknown contract is not fetched again on every tick; with the step backs, offers and vouches of
 		// the record before it that still hold: the same machine decision served again to block
@@ -11766,6 +9323,34 @@ final class Kernel
 	}
 	
 	/**
+	 * $record as written onto $onto: where $onto is another kernel
+	 * version's and the pull side is missing (paired()), under $onto's
+	 * weighing still — its rules were neither held to this kernel's checks
+	 * nor weighed by it, which the next pull with both files in place does
+	 * (rulesetOf(), pull())
+	 */
+	protected function weighedAs(
+		array $record,
+		mixed $onto,
+	): array
+	{
+		$weighing = is_array($onto) ? ($onto['weighing'] ?? null) : null;
+		if($weighing === self::WEIGHING || self::paired())
+		{
+			return $record;
+		}
+		// a record from before the field names none
+		unset($record['weighing'], $record['seal']);
+		if($weighing !== null)
+		{
+			$record['weighing'] = $weighing;
+		}
+		$record['seal'] = Ruleset::seal($record, $this->sealKey);
+		
+		return $record;
+	}
+	
+	/**
 	 * Whether a record is one this kernel reads (Ruleset::fromRecord()):
 	 * sealed under its key, of its contract, dialect and modules — what a
 	 * file must be to take the place of the copy APCu holds (Store::read()),
@@ -11776,6 +9361,23 @@ final class Kernel
 	): bool
 	{
 		return Ruleset::fromRecord($record, $this->sealKey, $this->platformNames()) !== null;
+	}
+	
+	/**
+	 * The ruleset a stored record holds as this kernel reads it
+	 * (Ruleset::fromRecord()); one another kernel version wrote — its gate
+	 * and weighing named otherwise (WEIGHING) — held to this kernel's checks
+	 * again (Ruleset::regated()), so a pattern this kernel's gate refuses
+	 * never runs from a record it did not pull; written back as this kernel
+	 * keeps it at the next tick (pull())
+	 */
+	protected function rulesetOf(
+		mixed $record,
+	): ?Ruleset
+	{
+		$ruleset = Ruleset::fromRecord($record, $this->sealKey, $this->platformNames());
+		
+		return $ruleset !== null && ($record['weighing'] ?? null) !== self::WEIGHING ? $ruleset->regated($this->platforms) : $ruleset;
 	}
 	
 	/**
@@ -11792,11 +9394,11 @@ final class Kernel
 	protected function storedRecord(): array
 	{
 		$record = $this->store->read($this->sealed(...));
-		$ruleset = Ruleset::fromRecord($record, $this->sealKey, $this->platformNames());
+		$ruleset = $this->rulesetOf($record);
 		if($ruleset === null && is_array($record))
 		{
 			$file = $this->store->fromFile($this->sealed(...));
-			$read = Ruleset::fromRecord($file, $this->sealKey, $this->platformNames());
+			$read = $this->rulesetOf($file);
 			if($read !== null)
 			{
 				$this->store->prime($file);
@@ -11853,7 +9455,7 @@ final class Kernel
 	): array
 	{
 		// within each, a vpatch that walks a wildcard (a `*` target or decode path, an empty `[]`) after those that name their
-		// values: its walk never spends what a named value is read with. The pull marked it (`walks`, Ruleset::weighed()), so no
+		// values: its walk never spends what a named value is read with. The pull marked it (`walks`, Pull::weighed()), so no
 		// request reads a rule's conditions to order it
 		$ranked = [[], [], [], []];
 		foreach($rules as $rule)
@@ -11902,11 +9504,16 @@ final class Kernel
 	 * still xmlrpc.php's: the app reads it whole, and padding must not turn
 	 * a block into an observe; `unread` says the answer rests on that. An
 	 * entry that throws is unread and pins nothing, so a module's fault costs
-	 * the rule judged, never the request. It is judged as the caller its code
-	 * runs as (callerOf()). A rule's answer is kept for the request: tally()
-	 * reads what judge() read
+	 * the rule judged, never the request; a form whose input threw on the
+	 * host holds unread whatever pins the handler (`threw`): no cut the
+	 * visitor's size made, it is observed `unread`, never refused. Where
+	 * REFUSE_UNREAD names every place that left a condition unread (the
+	 * UNREAD_* bits condition() gives as `cut`), it refuses wherever, and
+	 * UNREAD_THROWN refuses a thrown form at the pinned handler. It is
+	 * judged as the caller its code runs as (callerOf()). A rule's answer is
+	 * kept for the request: tally() reads what judge() read
 	 *
-	 * @return ?array{matched: string, resolved: bool, unread: bool}
+	 * @return ?array{matched: string, resolved: bool, unread: bool, threw: bool}
 	 */
 	public static function patched(
 		array $rule,
@@ -11936,10 +9543,7 @@ final class Kernel
 		{
 			return $compute();
 		}
-		$reads = [$rule['who'] ?? '', $rule['conditions'] ?? []];
-		[$read, $answer] = $facts->kept($kind . ':' . $id, static fn(): array => [$reads, $compute()]);
-		
-		return $read === $reads ? $answer : $compute();
+		return $facts->keptAs($kind . ':' . $id, [$rule['who'] ?? '', $rule['conditions'] ?? []], $compute);
 	}
 	
 	/**
@@ -12106,30 +9710,41 @@ final class Kernel
 	{
 		foreach((array)($rule['conditions'] ?? []) as $entry)
 		{
-			foreach(isset($entry[Ruleset::GROUP_ANY]) ? (array)$entry[Ruleset::GROUP_ANY] : [$entry] as $member)
+			if(self::readsMethod((array)$entry))
 			{
-				if((((array)$member)['target'] ?? '') === 'method')
-				{
-					return self::namesHandler($rule, $facts);
-				}
+				return self::namesHandler($rule, $facts);
 			}
 		}
 		
 		return true;
 	}
 	
+	/** whether an entry, a plain condition or a group, has a condition on the method */
+	protected static function readsMethod(
+		array $entry,
+	): bool
+	{
+		foreach(isset($entry[Ruleset::GROUP_ANY]) ? (array)$entry[Ruleset::GROUP_ANY] : [$entry] as $member)
+		{
+			if((((array)$member)['target'] ?? '') === 'method')
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
 	/**
 	 * patched(), computed
 	 *
-	 * @return ?array{matched: string, resolved: bool, unread: bool}
+	 * @return ?array{matched: string, resolved: bool, unread: bool, threw: bool}
 	 */
 	protected static function patchedNow(
 		array $rule,
 		Facts $facts,
 	): ?array
 	{
-		// whether the rule names a handler whose method the app decides, which says what its method condition reads (values())
-		$handled = self::handles($rule, $facts);
 		$resolved = self::whoAnswer((string)($rule['who'] ?? ''), $facts);
 		if($resolved === null)
 		{
@@ -12140,8 +9755,10 @@ final class Kernel
 		// whether an entry the kernel read pins the handler, and whether a condition it could not read whole waits on that
 		$pinned = false;
 		$unread = false;
-		// whether a condition went unread because the visitor sent more than the request may read: it holds without a pin
-		$padded = false;
+		// an entry the host's input threw on: unread, and no pin answers it
+		$threw = false;
+		// the UNREAD_* bits the unread entries need to refuse where nothing pins the handler (REFUSE_UNREAD)
+		$needs = 0;
 		// an upload's contents are read last, once every cheaper condition held
 		$entries = [];
 		$uploads = [];
@@ -12155,16 +9772,23 @@ final class Kernel
 			}
 			$entries[] = $entry;
 		}
+		// whether the rule names a handler whose method the app decides, which says what its method condition reads (values()):
+		// the modules are asked once an entry on the method is judged, so a request that misses an entry before it asks none
+		$handled = null;
 		foreach($uploads === [] ? $entries : [...$entries, ...$uploads] as $entry)
 		{
+			if($handled === null && self::readsMethod((array)$entry))
+			{
+				$handled = self::namesHandler($rule, $facts);
+			}
 			try
 			{
-				$hit = self::held((array)$entry, $facts, $handled);
+				$hit = self::held((array)$entry, $facts, $handled ?? true);
 			}
 			catch(Throwable)
 			{
 				// a module or a test that throws costs this entry alone: unread, and it pins nothing
-				$hit = ['matched' => '', 'resolved' => false, 'unread' => true, 'frame' => false];
+				$hit = ['matched' => '', 'resolved' => false, 'unread' => true, 'frame' => false, 'cut' => self::UNREAD_UNPINNED | self::UNREAD_THROWN];
 			}
 			if($hit === null)
 			{
@@ -12173,7 +9797,8 @@ final class Kernel
 			if($hit['unread'] ?? false)
 			{
 				$unread = true;
-				$padded = $padded || ($hit['padded'] ?? false);
+				$threw = $threw || ($hit['threw'] ?? false);
+				$needs |= $hit['cut'] ?? self::UNREAD_UNPINNED;
 			}
 			else
 			{
@@ -12192,7 +9817,12 @@ final class Kernel
 			}
 		}
 		
-		return ['matched' => $matched !== '' ? $matched : $framed, 'resolved' => $resolved && ($unread === false || $pinned || $padded), 'unread' => $unread];
+		// what was not read refuses on the handler an entry pins, a form whose input threw only where REFUSE_UNREAD says so, and
+		// anywhere where REFUSE_UNREAD names every place that left it unread
+		$pinnedRefuses = $pinned && ($threw === false || (self::REFUSE_UNREAD & self::UNREAD_THROWN) !== 0);
+		$answered = $unread === false || $pinnedRefuses || ($needs & ~self::refusing($facts)) === 0;
+		
+		return ['matched' => $matched !== '' ? $matched : $framed, 'resolved' => $resolved && $answered, 'unread' => $unread, 'threw' => $threw];
 	}
 	
 	/**
@@ -12223,7 +9853,23 @@ final class Kernel
 		return true;
 	}
 	
-	/** whether an entry reads an upload's contents — a plain condition: a group never holds one (Ruleset::entryWellFormed) */
+	/** whether a platform module names the handler a request reached and every method it runs as (its optional decidesMethods(): a dispatch) */
+	protected static function decidesMethods(
+		Facts $facts,
+	): bool
+	{
+		foreach($facts->platforms as $platform)
+		{
+			if(method_exists($platform, 'decidesMethods') && $platform->decidesMethods($facts) === true)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/** whether an entry reads an upload's contents — a plain condition: a group never holds one (Pull::entryWellFormed) */
 	protected static function readsUpload(
 		mixed $entry,
 	): bool
@@ -12287,7 +9933,7 @@ final class Kernel
 	 * condition's rule names a handler whose method the app decides
 	 * (namesHandler())
 	 *
-	 * @return ?array{matched: string, resolved: bool, unread?: true}
+	 * @return ?array{matched: string, resolved: bool, unread?: true, threw?: true, cut?: int}
 	 */
 	public static function condition(
 		array $condition,
@@ -12308,7 +9954,7 @@ final class Kernel
 	/**
 	 * condition(), computed
 	 *
-	 * @return ?array{matched: string, resolved: bool, unread?: true}
+	 * @return ?array{matched: string, resolved: bool, unread?: true, threw?: true, cut?: int}
 	 */
 	protected static function conditionNow(
 		array $condition,
@@ -12322,24 +9968,20 @@ final class Kernel
 		{
 			$condition['ci'] = true;
 		}
-		// before exists and nonce_invalid: an unread body is neither absent nor missing its nonce; past what the kernel reads
-		// of what the visitor sent it is padded (Facts::jsonPadded())
-		if(str_starts_with($target, 'json:') && $facts->jsonUnread())
+		// what the kernel did not read — a JSON body past Facts::JSON_CAP, a module's target past its bounds (WordPress's
+		// XML-RPC call), the decode steps' values past the request's budget (Facts::DECODED_BUDGET) or a step's own bound, a
+		// form's pairs past Facts::FORM_CAP — may hold what no value read did: the condition holds unanswered and says so, for
+		// patched() to answer on the handler an entry pins
+		// `cut`: the UNREAD_* bits it needs to refuse where nothing pins the handler
+		$cut = ['matched' => '', 'resolved' => false, 'unread' => true, 'cut' => self::UNREAD_UNPINNED];
+		// before exists and nonce_invalid: an unread body is neither absent nor missing its nonce
+		if((str_starts_with($target, 'json:') && $facts->jsonUnread()) || self::moduleUnread($target, $facts))
 		{
-			return ['matched' => '', 'resolved' => false, 'unread' => true, 'padded' => $facts->jsonPadded()];
+			return $cut;
 		}
-		// a module's target over what the module did not read whole (WordPress's XML-RPC call past its bounds): the same,
-		// padded, as the module's bounds are on the visitor's size
-		if(self::moduleUnread($target, $facts))
-		{
-			return ['matched' => '', 'resolved' => false, 'unread' => true, 'padded' => true];
-		}
-		// what the kernel did not read — the decode steps' values past the request's budget (Facts::DECODED_BUDGET) or a step's own
-		// bound, a form's pairs past Facts::FORM_CAP — may hold what no value read did: the condition holds unanswered and says so,
-		// padded where the visitor's size left it unread ($over), for patched() to answer
-		$cut = ['matched' => '', 'resolved' => false, 'unread' => true];
-		$over = $cut + ['padded' => true];
 		$formCut = self::readsForm($target) && $facts->formUnread();
+		// an input that threw is no cut the visitor's size made: it holds unread whatever entry pins the handler (patchedNow())
+		$formHeld = $formCut && $facts->formThrew() ? [...$cut, 'cut' => self::UNREAD_UNPINNED | self::UNREAD_THROWN, 'threw' => true] : $cut;
 		$test = (string)$condition['test'];
 		$upload = str_starts_with($target, 'file-content:') ? substr($target, strlen('file-content:')) : null;
 		if($upload !== null && $test === 'exists')
@@ -12347,27 +9989,32 @@ final class Kernel
 			// an upload is there whether or not it is read: its bytes are never needed
 			return self::uploaded($facts, $upload) ? ['matched' => '', 'resolved' => true] : null;
 		}
-		// unreadable: an upload the host could not read — the host's failure, never a cap; $fileCut: one past the upload budget
+		// unreadable: an upload the host could not read — the host's failure, never a cap; $fileCut: one past the upload budget;
+		// $over: a regex test's uploads past what its weight reads whose bytes it may hold on, read on below
+		$over = $upload !== null && $test === 'regex' ? [] : null;
 		[$values, $unreadable, $fileCut] = match(true)
 		{
-			$upload !== null => self::contents($facts, $upload, Facts::fileWeight($test, self::patternOf($condition), ($condition['ci'] ?? true) === true),
-				self::holdsOn($test, $condition)),
+			$upload !== null => self::contents($facts, $upload, Facts::fileWeight($test, self::patternOf($condition), ($condition['ci'] ?? true) === true,
+				$condition['weighs'] ?? null), self::holdsOn($test, $condition), $over),
 			// the folder's index the server runs is no reading a `not_` test turns: GET / stays the home page to `not_in ["/"]`
 			$target === 'path' => [self::pathValues($facts, str_starts_with($test, 'not_') === false), false, false],
 			default => [self::values($target, $facts, $handled), false, false],
 		};
-		// a path reading beyond the URI decoded whole reads a long value within a regex budget of its own (Facts::spendRegex())
-		$first = $target === 'path' ? $facts->cutPaths() : null;
+		// past the work count (Facts::WORK_BUDGET) this and every later condition hold unread, as a cut leaves them
+		if($facts->spendWork(self::workOf($test, $values, $upload !== null, $target, $facts)) === false)
+		{
+			return $cut;
+		}
 		if($test === 'exists')
 		{
-			return $values === [] ? ($formCut ? $over : null) : ['matched' => $values[0], 'resolved' => true];
+			return $values === [] ? ($formCut ? $formHeld : null) : ['matched' => $values[0], 'resolved' => true];
 		}
 		if($test === 'nonce_invalid')
 		{
 			// no nonce sent is an invalid one, unless the form or the upload it would be in was cut
 			if($values === [])
 			{
-				return $formCut || $fileCut ? $over : ['matched' => '', 'resolved' => true];
+				return $formCut ? $formHeld : ($fileCut ? [...$cut, 'cut' => self::UNREAD_UPLOAD] : ['matched' => '', 'resolved' => true]);
 			}
 			$resolved = true;
 			foreach($values as $value)
@@ -12385,10 +10032,8 @@ final class Kernel
 			return ['matched' => $values[0], 'resolved' => $resolved];
 		}
 		$steps = (array)($condition['decode'] ?? []);
-		// whether a value went unread because the visitor sent more than the request may read (regexFind()'s `padded`, a
-		// decode step's bound, a json: walk past the budget, an upload past Facts::FILE_BUDGET)
-		$padded = $fileCut || (str_starts_with($target, 'json:') && self::jsonPicked($facts, substr($target, strlen('json:')))[1]);
-		$short = $padded;
+		// an upload past what Facts::FILE_BUDGET left may hold what no value read did; the UNREAD_* bits of what left it unread
+		$short = $fileCut ? self::UNREAD_UPLOAD : 0;
 		if($test === 'unsafe_html')
 		{
 			// the first value the filter changes; a value it cannot judge keeps the match unanswered
@@ -12396,14 +10041,18 @@ final class Kernel
 			foreach($values as $value)
 			{
 				[$decodedValues, $partly] = $steps === [] ? [[$value], false] : self::decodedOnce($value, $steps, $facts);
-				$short = $short || $partly;
-				$padded = $padded || $partly;
+				$short |= $partly ? self::UNREAD_UNPINNED : 0;
+				// with the budget spent no value after a cut one is judged: the condition ends as its walk would
+				if($partly && $facts->remaining() === 0)
+				{
+					return [...$cut, 'cut' => $short];
+				}
 				foreach($decodedValues as $decoded)
 				{
-					// the host's filter costs the budget its weight, decoded or not; past it the rest is the visitor's padding
-					if($facts->spend(Facts::HOST_TEST_WEIGHT) === false)
+					// the host's filter costs a decoded value the budget its weight: what a step built is the request's to bound
+					if($steps !== [] && $facts->spend(Facts::HOST_TEST_WEIGHT) === false)
 					{
-						return $over;
+						return [...$cut, 'cut' => $short | self::UNREAD_UNPINNED];
 					}
 					$unsafe = $facts->htmlUnsafe($decoded);
 					if($unsafe === true)
@@ -12414,51 +10063,168 @@ final class Kernel
 				}
 			}
 			// what a step left unread, or an upload past the budget, may hold
-			if($short)
+			if($short !== 0)
 			{
-				return $padded ? $over : $cut;
+				return [...$cut, 'cut' => $short];
 			}
 			
 			// an upload the host could not read is a value the filter could not judge
-			return $pending === null && $unreadable === false ? ($formCut ? $over : null) : ['matched' => $pending ?? '', 'resolved' => false];
+			return $pending === null && $unreadable === false ? ($formCut ? $formHeld : null) : ['matched' => $pending ?? '', 'resolved' => false];
 		}
+		// asked once a condition, never once a value: a regex test's pattern, what the pull weighed it at and the engine here; the
+		// host only `offsite` reads
+		$regex = $test === 'regex' || $test === 'not_regex';
+		$pattern = $regex && is_string($condition['value'] ?? null) ? $condition['value'] : '';
+		$ci = ($condition['ci'] ?? true) === true;
+		$weighs = $regex ? self::unpacked($condition['weighs'] ?? null, $pattern, $ci) : null;
+		// weighed at its worst, the pull side missing (weighs()): what such a pattern could not read refuses nothing, the condition
+		// does not hold, unless REFUSE_UNREAD names UNREAD_UNPAIRED; then it holds unread, UNREAD_UNPAIRED beside its other bits
+		$unpaired = isset($weighs['unpaired']) ? self::UNREAD_UNPAIRED : 0;
+		$reduced = $unpaired !== 0 && (self::REFUSE_UNREAD & self::UNREAD_UNPAIRED) === 0;
+		$jit = $regex ? Facts::jit() : null;
+		// a path reading beyond the URI decoded whole reads a long value within a regex budget of its own (Facts::spendRegex()):
+		// a regex test alone reads it
+		$first = $regex && $target === 'path' ? $facts->cutPaths() : null;
+		$host = $test === 'offsite' ? $facts->host() : '';
 		foreach($values as $value)
 		{
-			[$decodedValues, $partly] = $steps === [] ? [[$value], false] : self::decodedOnce($value, $steps, $facts);
-			$short = $short || $partly;
-			$padded = $padded || $partly;
+			if($steps === [])
+			{
+				$decodedValues = [$value];
+			}
+			else
+			{
+				[$decodedValues, $partly] = self::decodedOnce($value, $steps, $facts);
+				$short |= $partly ? self::UNREAD_UNPINNED : 0;
+				// with the budget spent no value after a cut one is tested (Facts::spend()) and the rest add no bit
+				// the cut lacks: it ends as its walk would, and a later rule with these steps reads one value, not all
+				if($partly && $facts->remaining() === 0)
+				{
+					return $reduced ? null : [...$cut, 'cut' => $short | $unpaired];
+				}
+				// a literal test reads the values a step built at once: the first that passes, false for none, null to read them one by one
+				$at = $regex ? null : self::joinedRead($test, $decodedValues, $condition, $facts);
+				if($at !== null)
+				{
+					if($at !== false)
+					{
+						return ['matched' => $decodedValues[$at], 'resolved' => true];
+					}
+					continue;
+				}
+			}
 			foreach($decodedValues as $decoded)
 			{
-				// every value tested costs the budget one, decoded or not: a body of a million short values is no cheaper to
-				// test, and what lies past the budget is the visitor's padding
-				if($facts->spend() === false)
+				// a decoded value tested costs the budget one: what a step built is the request's to bound
+				if($steps !== [] && $facts->spend() === false)
 				{
-					return $over;
+					return $reduced ? null : [...$cut, 'cut' => $short | self::UNREAD_UNPINNED | $unpaired];
 				}
-				// an upload's regex runs over all of it, which its weight keeps short; any other value's past Facts::REGEX_SUBJECT_CAP may go unread without the JIT
-				$valuePadded = false;
-				$passed = $test === 'regex' || $test === 'not_regex'
-					? self::regexAnswer($test, $decoded, $condition, $upload !== null, $facts, $first !== null && in_array($value, $first, true) === false, $valuePadded)
-					: self::passes($test, $decoded, $condition, $facts->host());
-				$padded = $padded || $valuePadded;
+				if($regex)
+				{
+					// an upload's regex runs over all of it, which its weight keeps short; a value the pattern could not answer for
+					// leaves the condition unread
+					$found = self::regexFind($pattern, $ci, $decoded, $upload !== null, $facts, $first !== null && in_array($value, $first, true) === false, null, $weighs, $jit);
+					$passed = $found['unread'] ? null : ($test === 'regex' ? $found['found'] !== null : $found['found'] === null);
+					// what left it unread: PCRE's give-up, a pattern kept at the floor alone, else the floor's cut
+					$short |= $found['unread'] === false ? 0 : ($found['error'] ? self::UNREAD_GIVE_UP : ($weighs['floor'] ? self::UNREAD_FLOOR : self::UNREAD_UNPINNED));
+				}
+				else
+				{
+					$passed = self::passesOnce($test, $decoded, $condition, $host, $facts);
+				}
 				if($passed === true)
 				{
 					return ['matched' => $decoded, 'resolved' => true];
 				}
 				// a pattern PCRE gave up on (its JIT stack, its backtrack or recursion limit) answered neither yes nor no, whatever it read:
 				// `(ab)+c` does on 16 KiB of `ab` under the JIT; so did one that read only the first KiB of a value without the JIT
-				$short = $short || $passed === null;
+				$short |= $passed === null && $regex === false ? self::UNREAD_UNPINNED : 0;
 			}
 		}
-		// what a step left unread, an upload past the budget or a value past a pattern's reach may hold; padded, it holds wherever
-		// the rule runs (patchedNow())
-		if($short)
+		// an upload past what its weight reads is read as a long value is, from a pool of its own (Facts::readUpload()), once a
+		// request under one pattern, kept by its path: what that pool cannot read, or PCRE gives up on, stays cut
+		foreach($over ?? [] as [$uploaded, $bytes])
 		{
-			return $padded ? $over : $cut;
+			$found = $facts->keptShared('readUpload:' . ($ci ? 'i' : 'c') . ':' . strlen($uploaded) . ':' . $uploaded . ':' . $pattern,
+				static fn(): array => $facts->readUpload(static fn(): array => self::regexRead($pattern, $ci, $bytes, false, $facts, false, null, $weighs, $jit,
+					Facts::REGEX_SUBJECT_CAP)));
+			if($found['unread'])
+			{
+				$short |= self::UNREAD_UPLOAD;
+			}
+			elseif($found['found'] !== null)
+			{
+				return ['matched' => $bytes, 'resolved' => true];
+			}
+		}
+		// what a step left unread, an upload past the budget or a value past a pattern's reach may hold
+		if($short !== 0)
+		{
+			return $reduced ? null : [...$cut, 'cut' => $short | $unpaired];
 		}
 		
 		// an upload the host could not read may hold what no value read did
-		return $unreadable ? ['matched' => '', 'resolved' => false] : ($formCut ? $over : null);
+		return $unreadable ? ['matched' => '', 'resolved' => false] : ($formCut ? $formHeld : null);
+	}
+	
+	/**
+	 * What a condition handed its values costs the work count
+	 * (Facts::WORK_BUDGET): one, and each value one more; a test other than a
+	 * regex's or `exists` one more for every Facts::WORK_BYTES of a value it
+	 * reads. A regex's bytes are the regex budgets'. An upload's condition
+	 * costs one: its bytes are the upload budgets', and which of its files
+	 * a test's weight hands it differs between PHP and Node. The bytes of
+	 * Facts::WORK_KEPT_MIN values or more are summed once a request for a
+	 * target's values, whichever rule reads them, and charged to each; fewer
+	 * are summed where they are asked
+	 *
+	 * @param list<string> $values
+	 */
+	protected static function workOf(
+		string $test,
+		array $values,
+		bool $upload,
+		string $target,
+		Facts $facts,
+	): int
+	{
+		if($upload)
+		{
+			return 1;
+		}
+		$count = count($values);
+		$work = 1 + $count;
+		if(in_array($test, ['regex', 'not_regex', 'exists'], true))
+		{
+			return $work;
+		}
+		if($count < Facts::WORK_KEPT_MIN)
+		{
+			return $work + self::workBytes($values);
+		}
+		
+		// kept beside the very list summed: another list under the target (a `not_` path test's) is summed again
+		return $work + $facts->keptAs('work:' . $target, $values, static fn(): int => self::workBytes($values));
+	}
+	
+	/**
+	 * The work count's bytes of a list of values (workOf()): one for every
+	 * Facts::WORK_BYTES of each
+	 *
+	 * @param list<string> $values
+	 */
+	protected static function workBytes(
+		array $values,
+	): int
+	{
+		$bytes = 0;
+		foreach($values as $value)
+		{
+			$bytes+= intdiv(strlen($value) + Facts::WORK_BYTES - 1, Facts::WORK_BYTES);
+		}
+		
+		return $bytes;
 	}
 	
 	/** whether a target reads the form: `body:`, `body-keys:`, and `request:`, which reads it beside the query */
@@ -12506,7 +10272,9 @@ final class Kernel
 	 * (Facts::wholePaths()). The method's are the methods the app may run
 	 * the request as (Facts::appMethods()) and, for a rule that names no
 	 * handler whose method the app decides ($handled false:
-	 * namesHandler()), the method sent too
+	 * namesHandler()), the method sent too; GET beside a HEAD, whose GET
+	 * handler the app runs (Express, Laravel, Symfony, WordPress's REST
+	 * server, a plain script)
 	 *
 	 * @return list<string>
 	 */
@@ -12520,9 +10288,12 @@ final class Kernel
 		{
 			// the methods the app may run the request as: WordPress's REST override, where a module reads one, and the method sent where either may run
 			$methods = $facts->appMethods();
-			
 			// code outside such a handler (an init hook) runs before the override is read, with the method sent
-			return $handled ? $methods : array_values(array_unique([...$methods, strtoupper($facts->method)]));
+			$methods = $handled ? $methods : array_values(array_unique([...$methods, strtoupper($facts->method)]));
+			
+			// a HEAD request runs the GET handler where the app has no HEAD one, so a rule naming GET reaches it; at a dispatch the module
+			// names the methods the handler runs as
+			return in_array('HEAD', $methods, true) && self::decidesMethods($facts) === false ? array_values(array_unique([...$methods, 'GET'])) : $methods;
 		}
 		if($target === 'path')
 		{
@@ -12540,10 +10311,14 @@ final class Kernel
 		
 		$values = match($prefix)
 		{
-			'query' => self::pick($facts->query, $name),
-			'request' => self::requested($facts, $name),
-			'body' => self::pick($facts->form(), $name),
-			'json' => self::jsonPicked($facts, $name)[0],
+			// read once per request: every rule over a form of thousands of fields asks for the same values
+			'query', 'request', 'body' => $facts->kept('own:' . $target, static fn(): array => match($prefix)
+			{
+				'query' => self::pick($facts->query, $name),
+				'request' => self::requested($facts, $name),
+				default => self::pick($facts->form(), $name),
+			}),
+			'json' => self::jsonPicked($facts, $name),
 			'cookie' => self::pick($facts->cookies, $name),
 			'header' => isset($facts->headers[$header]) ? [(string)$facts->headers[$header]] : [],
 			'file' => self::pick($facts->files, $name),
@@ -12667,12 +10442,16 @@ final class Kernel
 	 * times the weight, Facts::FILE_TEST_MIN at least; whether the host
 	 * could not read one; and whether one was past what the budget left —
 	 * unless $holds, read over it once as a literal test costs, finds
-	 * nothing the test could hold on (scannedOut()). A failed upload, with
-	 * no temp path, never reached the app and is not there. A batch's
-	 * sub-request has none of its own: its handler reads its batch's,
-	 * through the batch's own reads
+	 * nothing the test could hold on (scanned()). Where $over is given, an
+	 * upload whose bytes that read found the test could hold on is added to
+	 * it with its path instead of cut, for the value machinery to read from
+	 * a pool of its own (Facts::readUpload()). A failed upload, with no temp
+	 * path, never reached the app and is not there. A batch's sub-request
+	 * has none of its own: its handler reads its batch's, through the
+	 * batch's own reads
 	 *
 	 * @param ?Closure(string): bool $holds
+	 * @param ?list<array{string, string}> $over
 	 * @return array{list<string>, bool, bool}
 	 */
 	public static function contents(
@@ -12680,6 +10459,7 @@ final class Kernel
 		string $name,
 		int $weight = 1,
 		?Closure $holds = null,
+		?array &$over = null,
 	): array
 	{
 		$contents = [];
@@ -12692,24 +10472,32 @@ final class Kernel
 				continue;
 			}
 			// past what the budget left for the least test: not even opened
-			if(Facts::FILE_TEST_MIN > $facts->fileRemaining())
+			if(Facts::FILE_TEST_MIN > $facts->fileRemaining($path))
 			{
 				$cut = true;
 				
 				continue;
 			}
 			// asked for no more than this test may still read: a longer upload answers its length and stays on disk
-			$content = $facts->fileContent($path, intdiv($facts->fileRemaining(), $weight));
+			$content = $facts->fileContent($path, intdiv($facts->fileRemaining($path), $weight));
 			$unread = $unread || $content === null;
 			// checked before it is spent: an upload cut leaves the budget to a smaller one after it
-			if(is_string($content) && $facts->spendFile(max(strlen($content) * $weight, Facts::FILE_TEST_MIN)))
+			if(is_string($content) && $facts->spendFile(max(strlen($content) * $weight, Facts::FILE_TEST_MIN), $path))
 			{
 				$contents[] = $content;
 			}
-			// past what its weight reads: cut, unless its bytes tell the test cannot hold on it
-			elseif($content !== null && self::scannedOut($facts, $path, $content, $holds) === false)
+			// past what its weight reads: cut, unless its bytes tell the test cannot hold on it, or they are read on ($over)
+			elseif($content !== null)
 			{
-				$cut = true;
+				$whole = self::scanned($facts, $path, $content, $holds, $over === null);
+				if($over !== null && is_string($whole))
+				{
+					$over[] = [$path, $whole];
+				}
+				elseif($whole !== false)
+				{
+					$cut = true;
+				}
 			}
 		}
 		$outer = $facts->outer();
@@ -12718,40 +10506,60 @@ final class Kernel
 			return [$contents, $unread, $cut];
 		}
 		// read once per request, however many sub-requests reach the rule
-		[$outers, $outerUnread, $outerCut] = self::contents($outer, $name, $weight, $holds);
+		[$outers, $outerUnread, $outerCut] = self::contents($outer, $name, $weight, $holds, $over);
 		
 		return [[...$contents, ...$outers], $unread || $outerUnread, $cut || $outerCut];
 	}
 	
 	/**
-	 * Whether an upload past what its test's weight reads holds nothing the
-	 * test could hold on: read whole within what the budget left and
-	 * charged as a literal test reads it, $holds false — it has no match
-	 * then. A test that cannot tell from the bytes ($holds null), or an
-	 * upload past what the budget left, stays cut
+	 * An upload past what its test's weight reads, read whole within what
+	 * the budget left and charged as a literal test reads it: false where it
+	 * holds nothing the test could hold on ($holds false) — it has no match
+	 * then; its bytes where it may; null where they were not read — a test
+	 * that cannot tell from the bytes ($holds null), an upload past what the
+	 * budget left — and it stays cut. Where its bytes are not read on
+	 * ($cutOnly), its head is read first (Facts::fileHead(), FILE_TEST_MIN
+	 * bytes, charged as the least test): one the test could hold on keeps
+	 * it cut, the rest never read
 	 *
 	 * @param ?Closure(string): bool $holds
 	 */
-	protected static function scannedOut(
+	protected static function scanned(
 		Facts $facts,
 		string $path,
 		string|int $content,
 		?Closure $holds,
-	): bool
+		bool $cutOnly = false,
+	): string|false|null
 	{
 		if($holds === null)
 		{
-			return false;
+			return null;
+		}
+		if($cutOnly && is_int($content))
+		{
+			$head = $facts->fileHead($path, Facts::FILE_TEST_MIN);
+			// a head shorter than asked is all of the upload: read whole below, as one no reader read a head of
+			if(is_string($head) && strlen($head) === Facts::FILE_TEST_MIN && $holds($head))
+			{
+				$facts->spendFile(Facts::FILE_TEST_MIN, $path);
+				
+				return null;
+			}
 		}
 		// the length a heavier test was refused: asked again for all the budget left
-		$whole = is_int($content) ? $facts->fileContent($path, $facts->fileRemaining()) : $content;
+		$whole = is_int($content) ? $facts->fileContent($path, $facts->fileRemaining($path)) : $content;
+		if(is_string($whole) === false || $facts->spendFile(max(strlen($whole), Facts::FILE_TEST_MIN), $path) === false)
+		{
+			return null;
+		}
 		
-		return is_string($whole) && $facts->spendFile(max(strlen($whole), Facts::FILE_TEST_MIN)) && $holds($whole) === false;
+		return $holds($whole) ? $whole : false;
 	}
 	
 	/**
 	 * What tells from an upload's bytes whether a test could hold on it
-	 * (scannedOut()): `has_markup` needs one of `<`, `=`, `:` or `&` (a
+	 * (scanned()): `has_markup` needs one of `<`, `=`, `:` or `&` (a
 	 * character reference decodes to the others), a regex a byte of every
 	 * set it needs (RegexGate::needs()) and one of its runs whole
 	 * (RegexGate::literals()); null where the bytes cannot tell — any other
@@ -12771,7 +10579,7 @@ final class Kernel
 		}
 		if($test === 'has_markup')
 		{
-			return static fn(string $bytes): bool => strpbrk($bytes, '<=:&') !== false;
+			return static fn(string $bytes): bool => strcspn($bytes, '<=:&') < strlen($bytes);
 		}
 		if($test !== 'regex')
 		{
@@ -12822,12 +10630,45 @@ final class Kernel
 	): array
 	{
 		$values = [];
-		foreach(self::reached($bag, $name) as $node)
-		{
-			self::leaves($node, $values);
-		}
+		// the nodes reached as one list: a scalar among them is read in the loop, never by a call of its own
+		self::leavesUpTo(self::reached($bag, $name), $values);
 		
 		return $values;
+	}
+	
+	/**
+	 * every scalar under a list of nodes, in order, as the string a test reads (leaves()), until $values holds $limit of
+	 * them: where no walk's budget is charged — a bag the request handed over, a document a decode step reads whole; a
+	 * scalar is read in its parent's loop, never by a call of its own
+	 */
+	protected static function leavesUpTo(
+		array $nodes,
+		array &$values,
+		int $limit = PHP_INT_MAX,
+	): void
+	{
+		foreach($nodes as $node)
+		{
+			if(count($values) >= $limit)
+			{
+				return;
+			}
+			if(is_array($node))
+			{
+				self::leavesUpTo($node, $values, $limit);
+				
+				continue;
+			}
+			$values[] = match(true)
+			{
+				is_string($node) => $node,
+				$node === true => '1',
+				$node === false, $node === null => '',
+				is_float($node) => self::numberText($node),
+				is_scalar($node) => (string)$node,
+				default => '',
+			};
+		}
 	}
 	
 	/**
@@ -12835,8 +10676,11 @@ final class Kernel
 	 * nested (PHP, qs); `a[b]` as its own key (the Node twin's querystring
 	 * and urlencoded with extended:false, `a[]` too); the brackets past qs's
 	 * depth kept as one key (`a[b][c][d][e][f][g]` is f's `[g]`); `a.b`
-	 * nested as qs's allowDots nests it, beside its own key — the Node
-	 * twin's, so a bag handed over by a framework reads alike in both
+	 * nested as qs's allowDots nests it, beside its own key. A name with a
+	 * wildcard or a list in the brackets a parser kept whole takes every own
+	 * key spelled so (flatKeys(): `a[b*]` takes `a[bc]`, `a[]` takes
+	 * `a[0]`) — the Node twin's, so a bag handed over by a framework reads
+	 * alike in both
 	 *
 	 * @return list<mixed>
 	 */
@@ -12852,15 +10696,26 @@ final class Kernel
 			for($at = 0; $at < count($segments); $at++)
 			{
 				$rest = array_slice($segments, $at);
-				// a wildcard past the walk is no key a parser keeps
-				if($at > 0 && array_filter($rest, static fn(string $segment): bool => $segment === '' || str_ends_with($segment, '*')) !== [])
-				{
-					continue;
-				}
+				$wild = array_filter(
+					$rest,
+					static fn(string $segment): bool => $segment === '' || str_ends_with($segment, '*'),
+				) !== [];
 				$key = $at === 0 ? $name : '[' . implode('][', $rest) . ']';
 				foreach(self::walk([$bag], array_slice($segments, 0, $at)) as $node)
 				{
-					if(is_array($node) && array_key_exists($key, $node))
+					if(is_array($node) === false)
+					{
+						continue;
+					}
+					if($wild)
+					{
+						// the brackets kept whole past the walk have no name before them
+						foreach(self::flatKeys($node, $at === 0 ? $rest : ['', ...$rest]) as [$flat])
+						{
+							$nodes[] = $node[$flat];
+						}
+					}
+					elseif(array_key_exists($key, $node))
 					{
 						$nodes[] = $node[$key];
 					}
@@ -12876,7 +10731,10 @@ final class Kernel
 	}
 	
 	/**
-	 * The keys of the arrays at a name ('' = the bag's own) — a key is input too
+	 * The keys of the arrays at a name ('' = the bag's own) — a key is input
+	 * too; beside them, for a name, the keys under it a parser kept whole in
+	 * the bag (`a[k]…` for `a`, flatKeys()): the segment right after the
+	 * name's, each once — the Node twin's
 	 *
 	 * @return list<string>
 	 */
@@ -12886,7 +10744,8 @@ final class Kernel
 	): array
 	{
 		$keys = [];
-		foreach(self::walk([$bag], self::segments($name)) as $node)
+		$segments = self::segments($name);
+		foreach(self::walk([$bag], $segments) as $node)
 		{
 			if(is_array($node))
 			{
@@ -12896,8 +10755,91 @@ final class Kernel
 				}
 			}
 		}
+		if($segments !== [])
+		{
+			$under = [];
+			foreach(self::flatKeys($bag, $segments, true) as [, $parts])
+			{
+				$under[$parts[count($segments)]] = true;
+			}
+			foreach(array_keys($under) as $key)
+			{
+				$keys[] = (string)$key;
+			}
+		}
 		
 		return $keys;
+	}
+	
+	/**
+	 * The own keys of $node a parser kept whole — `a[b]…`, or `[g]…` past
+	 * qs's depth — whose segments read as $pattern reads keys (readsKeys()),
+	 * each with its segments: as many segments as the pattern's, or with
+	 * $more at least one past them (keys()). A key with anything outside its
+	 * brackets (`a[b]c`) is another name — the Node twin's
+	 *
+	 * @param list<string> $pattern
+	 * @return list<array{string, list<string>}>
+	 */
+	protected static function flatKeys(
+		array $node,
+		array $pattern,
+		bool $more = false,
+	): array
+	{
+		$head = $pattern[0];
+		// a first look at the head alone: a bag's other keys cost one compare each
+		$lead = str_ends_with($head, '*') ? rtrim($head, '*') : $head . '[';
+		$found = [];
+		foreach($node as $key => $child)
+		{
+			$key = (string)$key;
+			if(str_starts_with($key, $lead) === false || str_contains($key, '[') === false)
+			{
+				continue;
+			}
+			$segments = self::segments($key);
+			$spelled = $segments[0] . '[' . implode('][', array_slice($segments, 1)) . ']';
+			$counted = $more ? count($segments) > count($pattern) : count($segments) === count($pattern);
+			if($spelled === $key && $counted && self::readsKeys($segments, $pattern))
+			{
+				$found[] = [$key, $segments];
+			}
+		}
+		
+		return $found;
+	}
+	
+	/**
+	 * Whether a flat key's first segments are ones $pattern reads, one by
+	 * one, as walk() reads keys: a segment ending in `*` takes those with its
+	 * prefix, an empty one (`[]`) any; the head, the name before the brackets
+	 * ('' for none), only as spelled unless it ends in `*` — the Node twin's
+	 *
+	 * @param list<string> $segments
+	 * @param list<string> $pattern
+	 */
+	protected static function readsKeys(
+		array $segments,
+		array $pattern,
+	): bool
+	{
+		foreach($pattern as $at => $wanted)
+		{
+			$prefix = rtrim($wanted, '*');
+			$reads = match(true)
+			{
+				$prefix !== $wanted => str_starts_with($segments[$at], $prefix),
+				$wanted === '' && $at > 0 => true,
+				default => $segments[$at] === $wanted,
+			};
+			if($reads === false)
+			{
+				return false;
+			}
+		}
+		
+		return true;
 	}
 	
 	/**
@@ -12910,7 +10852,6 @@ final class Kernel
 		mixed $json,
 		string $path,
 		int $limit = PHP_INT_MAX,
-		int &$left = PHP_INT_MAX,
 	): array
 	{
 		if(is_array($json) === false || $path === '')
@@ -12918,10 +10859,10 @@ final class Kernel
 			return [];
 		}
 		$values = [];
-		foreach(self::walk([$json], explode('.', $path), $left) as $node)
+		foreach(self::walk([$json], explode('.', $path)) as $node)
 		{
-			self::leaves($node, $values, $limit, $left);
-			if(count($values) >= $limit || $left < 0)
+			self::leavesUpTo([$node], $values, $limit);
+			if(count($values) >= $limit)
 			{
 				break;
 			}
@@ -12931,31 +10872,17 @@ final class Kernel
 	}
 	
 	/**
-	 * A json: target's values once a request, its walk within what the
-	 * request's walks may still visit (Facts::walkRemaining()): each key a
-	 * wildcard reads and each node under a value reached costs
-	 * Facts::WALK_BUDGET one, so a hundred wildcard spellings over a
-	 * document of a million leaves walk what one budget reads, not a million
-	 * each. [values, cut]: cut where the walk stopped at the budget, so what
-	 * lies past it went unread, the visitor's padding
+	 * A json: target's values, walked once a request whichever rules name
+	 * it: a document within Facts::JSON_CAP is walked whole
 	 *
-	 * @return array{list<string>, bool}
+	 * @return list<string>
 	 */
 	protected static function jsonPicked(
 		Facts $facts,
 		string $name,
 	): array
 	{
-		return $facts->kept('jsonPicked:' . $name, static function() use ($facts, $name): array
-		{
-			$start = $facts->walkRemaining();
-			$left = $start;
-			$values = self::pickJson($facts->json(), $name, PHP_INT_MAX, $left);
-			// what the walk visited is spent; a cut walk spent all there was, so every later walk is cut at once
-			$facts->spendWalk($left < 0 ? $start + 1 : $start - $left);
-			
-			return [$values, $left < 0];
-		});
+		return $facts->kept('jsonPicked:' . $name, static fn(): array => self::pickJson($facts->json(), $name));
 	}
 	
 	/** `a[b][c]` as [a, b, c]; '' as none */
@@ -12977,14 +10904,10 @@ final class Kernel
 		return [substr($name, 0, $at), ...$brackets[1]];
 	}
 	
-	/**
-	 * the nodes the segments reach from the given ones; a segment ending in `*`, or empty, takes every key with that
-	 * prefix. $left (pickJson()) is charged a key read there, and the walk stops where it runs out, reaching nothing
-	 */
+	/** the nodes the segments reach from the given ones; a segment ending in `*`, or empty, takes every key with that prefix */
 	protected static function walk(
 		array $nodes,
 		array $segments,
-		int &$left = PHP_INT_MAX,
 	): array
 	{
 		foreach($segments as $segment)
@@ -13002,10 +10925,6 @@ final class Kernel
 					$prefix = rtrim($segment, '*');
 					foreach($node as $key => $child)
 					{
-						if(--$left < 0)
-						{
-							return [];
-						}
 						if(str_starts_with((string)$key, $prefix))
 						{
 							$next[] = $child;
@@ -13021,49 +10940,6 @@ final class Kernel
 		}
 		
 		return $nodes;
-	}
-	
-	/**
-	 * every scalar under a node, as the string a test reads, until $values holds $limit of them: the rest is never built;
-	 * $left (pickJson()) is charged each node read under the one given, which its walk paid for, and the walk stops where
-	 * it runs out
-	 */
-	protected static function leaves(
-		mixed $node,
-		array &$values,
-		int $limit = PHP_INT_MAX,
-		int &$left = PHP_INT_MAX,
-	): void
-	{
-		if(count($values) >= $limit || $left < 0)
-		{
-			return;
-		}
-		if(is_array($node))
-		{
-			foreach($node as $child)
-			{
-				if(--$left < 0)
-				{
-					return;
-				}
-				self::leaves($child, $values, $limit, $left);
-				if(count($values) >= $limit || $left < 0)
-				{
-					return;
-				}
-			}
-			
-			return;
-		}
-		$values[] = match(true)
-		{
-			$node === true => '1',
-			$node === false, $node === null => '',
-			is_float($node) => self::numberText($node),
-			is_scalar($node) => (string)$node,
-			default => '',
-		};
 	}
 	
 	/**
@@ -13090,7 +10966,8 @@ final class Kernel
 		return $facts->keptShared($key, static function() use ($value, $steps, $facts, $meter): array
 		{
 			$limit = min(Ruleset::DECODED_MAX, $facts->remaining());
-			[$values, $cut] = self::decoded($value, $steps, $facts->platforms, $limit, $meter);
+			$jsonCap = $facts->limits()['json_cap'];
+			[$values, $cut] = self::decoded($value, $steps, $facts->platforms, $limit, $meter, $jsonCap);
 			// once a decode of this length is kept, the count looks for this one by its hash
 			$facts->keptShared(self::decodedLength($value, $steps, $facts), static fn(): bool => true);
 			
@@ -13172,6 +11049,7 @@ final class Kernel
 		array $platforms = [],
 		int $limit = Ruleset::DECODED_MAX,
 		?Closure $meter = null,
+		int $jsonCap = Facts::JSON_CAP,
 	): array
 	{
 		$values = [$value];
@@ -13189,7 +11067,7 @@ final class Kernel
 					$meter($one);
 				}
 				$room = $limit + 1 - count($next);
-				[$out, $short] = self::step($step, $one, $platform, $room);
+				[$out, $short] = self::step($step, $one, $platform, $room, $jsonCap);
 				$cut = $cut || $short || count($out) > $room;
 				foreach(array_slice($out, 0, $room) as $decoded)
 				{
@@ -13213,7 +11091,7 @@ final class Kernel
 	 * One decode step over one value: the values it yields — none when it
 	 * cannot read the value, at most $room of a JSON document's — and whether
 	 * it read only part of it (a module's step past its own bounds, a json
-	 * step over a value past Facts::JSON_CAP). A step none of the core's is
+	 * step over a value past Facts::JSON_CAP or Facts::JSON_VALUES_MAX). A step none of the core's is
 	 * the module's that decodes it; one no module given reads yields nothing
 	 *
 	 * @return array{list<string>, bool}
@@ -13223,6 +11101,7 @@ final class Kernel
 		string $value,
 		?Platform $platform = null,
 		int $room = PHP_INT_MAX,
+		int $jsonCap = Facts::JSON_CAP,
 	): array
 	{
 		if($step === 'url')
@@ -13237,10 +11116,12 @@ final class Kernel
 		}
 		if($step === 'json' || str_starts_with($step, 'json:'))
 		{
-			// not decoded past the cap, as a JSON body is not: a megabyte costs the request its decoding, not a 9 MB value
-			if(strlen($value) > Facts::JSON_CAP)
+			// not decoded past the cap or the count (Facts::jsonTooLarge()), as a JSON body is not: a value costs the request its
+			// decoding up to them, never a 9 MB value's; a text that opens with neither `{` nor `[` after JSON's whitespace is no
+			// object or array at any length, so it yields nothing read whole (a non-strict base64 step turns honest text into such bytes)
+			if(Facts::jsonTooLarge($value, $jsonCap))
 			{
-				return [[], true];
+				return [[], strspn($value, '{[', strspn($value, " \t\n\r"), 1) === 1];
 			}
 			// an object or an array read as the json: target reads a body: a scalar or invalid JSON yields nothing
 			$json = self::jsonOf($value);
@@ -13252,7 +11133,7 @@ final class Kernel
 			$values = [];
 			if($step === 'json')
 			{
-				self::leaves($json, $values, $room);
+				self::leavesUpTo($json, $values, $room);
 				
 				return [$values, false];
 			}
@@ -13319,6 +11200,93 @@ final class Kernel
 			$point > -6 && $point <= 0 => '0.' . str_repeat('0', -$point) . $mantissa,
 			default => $mantissa[0] . ($length > 1 ? '.' . substr($mantissa, 1) : '') . 'e' . ($point > 0 ? '+' : '-') . abs($point - 1),
 		};
+	}
+	
+	/**
+	 * A literal test (contains, equals, prefix, suffix) over the values a
+	 * decode step built, read at once over them joined by NUL: the index of
+	 * the first value that passes, false for none, null where they are read
+	 * one by one — fewer than two, another test, a NUL in the expected text,
+	 * for equals, prefix and suffix a NUL in a value too, values whose bytes
+	 * cost no less joined, or a budget left short of the read. It costs
+	 * Facts::spend() one for every Facts::JOINED_BYTES it reads up to the
+	 * end of the value that passed, never more than the values up to it:
+	 * read one by one they cost that
+	 */
+	protected static function joinedRead(
+		string $test,
+		array $values,
+		array $condition,
+		Facts $facts,
+	): int|false|null
+	{
+		$count = count($values);
+		$expected = $condition['value'] ?? '';
+		$text = is_string($expected) ? $expected : '';
+		if($count < 2 || in_array($test, ['contains', 'equals', 'prefix', 'suffix'], true) === false || str_contains($text, "\0"))
+		{
+			return null;
+		}
+		$joined = implode("\0", $values);
+		// a NUL inside a value would end it early for a test that reads its ends
+		if($test !== 'contains' && substr_count($joined, "\0") !== $count - 1)
+		{
+			return null;
+		}
+		$cost = 1 + intdiv(strlen($joined), Facts::JOINED_BYTES);
+		// values of a KiB or more cost no less joined, and the join copies them; past the budget left they are read until it ends
+		if($cost >= $count || $facts->remaining() < $cost)
+		{
+			return null;
+		}
+		// a test that reads a value's ends finds them marked by the NUL beside them
+		[$haystack, $needle] = match($test)
+		{
+			'contains' => [$joined, $text],
+			'equals' => ["\0" . $joined . "\0", "\0" . $text . "\0"],
+			'prefix' => ["\0" . $joined, "\0" . $text],
+			default => [$joined . "\0", $text . "\0"],
+		};
+		$at = ($condition['ci'] ?? true) === true ? stripos($haystack, $needle) : strpos($haystack, $needle);
+		if($at === false)
+		{
+			$facts->spend($cost);
+			
+			return false;
+		}
+		// the value the hit lies in, or begins after the NUL before it: the first whose end is not before the hit
+		$index = 0;
+		$end = strlen($values[0]);
+		while($end < $at)
+		{
+			$index++;
+			$end+= 1 + strlen($values[$index]);
+		}
+		$facts->spend(min($index + 1, 1 + intdiv($end, Facts::JOINED_BYTES)));
+		
+		return $index;
+	}
+	
+	/**
+	 * passes(), where a test reads the whole of a long value whatever its
+	 * condition names (`has_markup`, `offsite`): answered once per request
+	 * for a value past Facts::REGEX_SUBJECT_CAP, however many rules ask
+	 */
+	protected static function passesOnce(
+		string $test,
+		string $value,
+		array $condition,
+		string $host,
+		Facts $facts,
+	): bool
+	{
+		if(($test !== 'has_markup' && $test !== 'offsite') || strlen($value) <= Facts::REGEX_SUBJECT_CAP)
+		{
+			return self::passes($test, $value, $condition, $host);
+		}
+		$key = $test . ':' . ($test === 'offsite' ? $host : '') . ':' . strlen($value) . ':' . hash('xxh3', $value);
+		
+		return $facts->keptShared($key, static fn(): bool => self::passes($test, $value, $condition, $host));
 	}
 	
 	/** one value under one test — the literal ops fold ASCII, as a match rule's do */
@@ -13467,67 +11435,48 @@ final class Kernel
 	}
 	
 	/**
-	 * A regex or not_regex test over a value as a condition reads it
-	 * (regexFind()): true or false, null where the answer is not known,
-	 * which leaves the condition unread, $padded saying whether the visitor
-	 * sent more than the request may read; an upload's whole ($whole),
-	 * within its weight; a path reading beyond the URI decoded whole
-	 * ($extra) within a budget of its own
-	 */
-	protected static function regexAnswer(
-		string $test,
-		string $subject,
-		array $condition,
-		bool $whole,
-		Facts $facts,
-		bool $extra = false,
-		bool &$padded = false,
-	): ?bool
-	{
-		$value = $condition['value'] ?? '';
-		$found = self::regexFind(is_string($value) ? $value : '', ($condition['ci'] ?? true) === true, $subject, $whole, $facts, $extra, $condition['weighs'] ?? null);
-		if($found['unread'])
-		{
-			$padded = $found['padded'];
-			
-			return null;
-		}
-		
-		return $test === 'regex' ? $found['found'] !== null : $found['found'] === null;
-	}
-	
-	/**
 	 * A regex over a subject: `found`, the fragment it matched, null for
-	 * none; `unread`, whether that answer is not known; `padded`, whether
-	 * what left it unknown was the subject's size — the visitor's choice —
-	 * so a blocking match rule refuses it (Kernel::decide()); `error`,
-	 * whether PCRE refused the pattern or gave up on it. A pattern that runs
-	 * in a line here (linearHere(): none with a quantifier, under the JIT
-	 * one whose early exit it keeps, anywhere a lean one) reads all of a
-	 * subject, with the request's $facts within what the request may still
-	 * spend (Facts::spendLinear(), its own budget for a spelling or path
-	 * reading beyond the URI decoded whole: $extra), its bytes weighted by
-	 * the pattern's cost (linearWeighted(), widthWeighted()); past it the
-	 * value is unread, padded. Any other quantified pattern reads all of a subject up to
-	 * Facts::REGEX_SUBJECT_CAP, charged to Facts::REGEX_READ_BUDGET, and a
+	 * none; `unread`, whether that answer is not known; `error`, whether
+	 * PCRE refused the pattern or gave up on it. The floor is read whatever
+	 * any budget above it left: a pattern without a quantifier, and under the
+	 * JIT one whose early exit it keeps (RegexGate::loops()), reads the first
+	 * $floor bytes (all of a subject but a raw body's, Kernel::matched()),
+	 * under the JIT those its own pool still pays for (Facts::floorCut()); any other
+	 * quantified pattern a subject up to Facts::REGEX_SUBJECT_CAP whole, a
 	 * longer one whole within Facts::spendRegex() up to
 	 * Facts::REGEX_WHOLE_MAX_INTERPRETED weighted bytes and
-	 * Facts::REGEX_WHOLE_BYTES_INTERPRETED bytes; else only its first KiB,
-	 * where no match leaves it unread — as does a match the cut ended for
-	 * a pattern that reads the subject's end, and a value past
-	 * Facts::REGEX_READ_BUDGET. Each is padded: the subject holds every set
-	 * the pattern needs, so a match may lie in what was not read, and its
-	 * length is the visitor's choice. A limit PCRE gave up on is not.
-	 * Before any of it, a subject without a byte of a set every match holds
-	 * one of (RegexGate::needs()), or without any run every match holds one
-	 * of whole (RegexGate::literals()), has no match, which a scan of it
-	 * tells, charged to the linear budget as it reads (needsWeighted()) unless the
-	 * linear read that follows weighs its bytes more: read whole, at any
-	 * length. `whole` reads all of it, as an upload is read
-	 * within its weight; $stored, what the pull weighed the pattern at
-	 * (Ruleset::weighed(), unpacked())
+	 * Facts::REGEX_WHOLE_BYTES_INTERPRETED bytes, else its first KiB. Above
+	 * the floor, with the request's $facts, a pattern that runs in a line
+	 * here (linearHere(): none with a quantifier, under the JIT one whose
+	 * early exit it keeps, anywhere a lean one) reads all of a subject within
+	 * what the request may still spend (Facts::spendLinear(), its own budget
+	 * for a spelling or path reading beyond the URI decoded whole: $extra),
+	 * its bytes weighted by the pattern's cost (linearWeighted(),
+	 * widthWeighted()), a lean one whose words name where its starts stand
+	 * a start at a time around them where that does not fit (wordsRead()),
+	 * and any other whose every match opens with one word
+	 * (RegexGate::opening()) a start at a time (wordRead()), unless the gate
+	 * keeps it only at the floor (RegexGate::floorOnly()); where these end
+	 * short, two words with one counted class between them (RegexGate::gap())
+	 * are read whole by their places from a pool of their own (gapRead()); a
+	 * read that weighs more than a share of what is left takes these two
+	 * first (sideRead(), Facts::HEAVY_READ_SHARE). The floor's own
+	 * read comes first where it reads more than the first KiB, so a request
+	 * costs the floor and what the budgets allow, never more. Where the
+	 * floor read a cut, no match leaves the value
+	 * unread, as does a match the cut ended for a pattern that reads the
+	 * subject's end. Before any of it, a subject without a byte of a set
+	 * every match holds one of (RegexGate::needs()), or without any run every
+	 * match holds one of whole (RegexGate::literals()), has no match, which a
+	 * scan of it tells, charged to the linear budget as it reads
+	 * (needsWeighted()) unless the linear read that follows weighs its bytes
+	 * more. `whole` reads all of it, as an upload is read within its weight;
+	 * $stored, what the pull weighed the pattern at (Pull::weighed(),
+	 * unpacked()), or $weighs, that weighing unpacked, and $jit, the engine
+	 * here, where a condition asked them once for all its values
 	 *
-	 * @return array{found: ?string, unread: bool, error: bool, padded: bool}
+	 * @param ?array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool} $weighs
+	 * @return array{found: ?string, unread: bool, error: bool}
 	 */
 	protected static function regexFind(
 		string $value,
@@ -13537,91 +11486,613 @@ final class Kernel
 		?Facts $facts = null,
 		bool $extra = false,
 		mixed $stored = null,
+		?array $weighs = null,
+		?bool $jit = null,
+		int $floor = PHP_INT_MAX,
 	): array
 	{
-		$weighs = self::unpacked($stored, $value, $ci);
+		// a value of a KiB is read as asked, without a closure built for it
+		if($facts === null || strlen($subject) <= Facts::REGEX_SUBJECT_CAP)
+		{
+			return self::regexRead($value, $ci, $subject, $whole, $facts, $extra, $stored, $weighs, $jit, $floor);
+		}
+		$read = static fn(): array => self::regexRead($value, $ci, $subject, $whole, $facts, $extra, $stored, $weighs, $jit, $floor);
+		// a long value is read once a request under one pattern: a thousand copies of one value cost one read
+		$key = 'regexFind:' . ($ci ? 'i' : 'c') . ($whole ? 'w' : '') . ($extra ? 'x' : '') . ':' . $floor . ':' . hash('xxh3', $value) . ':'
+			. strlen($subject) . ':' . hash('xxh3', $subject);
+		
+		return $facts->keptShared($key, $read);
+	}
+	
+	/**
+	 * regexFind() itself, every time it is asked
+	 *
+	 * @param ?array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool} $weighs
+	 * @return array{found: ?string, unread: bool, error: bool}
+	 */
+	protected static function regexRead(
+		string $value,
+		bool $ci,
+		string $subject,
+		bool $whole,
+		?Facts $facts,
+		bool $extra,
+		mixed $stored,
+		?array $weighs,
+		?bool $jit,
+		int $floor,
+	): array
+	{
+		$weighs ??= self::unpacked($stored, $value, $ci);
+		// asked once a read: the setting picks the engine, its budget and the pattern's text
+		$jit ??= Facts::jit();
 		// a pattern whose every branch opens with `^` reads its reach and the byte after (a `\b` there) alone: the rest is
 		// neither scanned nor charged, as the engine starts it once
 		$reach = $weighs['reach'] ?? null;
-		if($reach !== null && strlen($subject) > $reach + 1)
-		{
-			$subject = substr($subject, 0, $reach + 1);
-		}
-		// asked once a read: the setting picks the engine, its budget and the pattern's text
-		$jit = Facts::jit();
-		$length = strlen($subject);
+		$length = $reach !== null ? min(strlen($subject), $reach + 1) : strlen($subject);
 		$scanned = 0;
-		$lacks = $weighs['needs'] !== [] && self::lacks($subject, $weighs['needs'], $scanned);
+		$lacks = $weighs['needs'] !== [] && self::lacks($subject, $weighs['needs'], $scanned, $length);
+		// cut only where it is read on: a value that lacks a set is never copied
+		if($lacks === false && $length < strlen($subject))
+		{
+			$subject = substr($subject, 0, $length);
+		}
 		// a run every match holds whole, searched where every set was found; a weighing without one searches nothing
 		if($lacks === false && ($weighs['literals'] ?? []) !== [])
 		{
 			$lacks = self::lacksLiterals($subject, $weighs['literals'], $scanned);
 		}
 		$linear = $lacks === false && self::linearHere($weighs, $jit);
-		// the scan is a read, charged unless a whole read charged below weighs each of its bytes more: past what the request
-		// may read the value is unread, as any read past it
-		if($whole === false && $facts !== null && $scanned > 0 && ($lacks || $linear === false)
-			&& $facts->spendLinear(self::needsWeighted($scanned, $jit), $extra, $jit) === false)
+		// the scan is a read, charged unless a whole read charged below weighs each of its bytes more; what it found missing
+		// answers whatever the budget left
+		if($whole === false && $facts !== null && $scanned > 0 && ($lacks || $linear === false))
 		{
-			return ['found' => null, 'unread' => true, 'error' => false, 'padded' => true];
+			$facts->spendLinear(self::needsWeighted($scanned, $jit), $extra, $jit);
 		}
 		if($lacks)
 		{
-			return ['found' => null, 'unread' => false, 'error' => false, 'padded' => false];
+			return ['found' => null, 'unread' => false, 'error' => false];
 		}
-		// cut BEFORE the engine sees it: the interpreter's backtracking runs within pcre.backtrack_limit at every start,
-		// and the JIT's too where it has no early exit (RegexGate::loops()); a lean pattern reads past it only within a
-		// request's budget
-		$cut = $whole === false && $length > Facts::REGEX_SUBJECT_CAP
-			&& ($facts === null ? $weighs['width'] === null && ($jit === false || $weighs['loops']) : $linear === false);
-		if($whole === false && $facts !== null)
-		{
-			if($linear)
-			{
-				// read whole within the request's budget: past it the visitor sent more than any request may have read
-				$weighted = $weighs['width'] === null ? self::linearWeighted($subject, $weighs, $value, $jit) : self::widthWeighted($subject, $weighs, $jit);
-				if($facts->spendLinear($weighted, $extra, $jit) === false)
-				{
-					return ['found' => null, 'unread' => true, 'error' => false, 'padded' => true];
-				}
-			}
-			elseif($cut)
-			{
-				$weighted = self::weighted($length, $value, $ci, $weighs);
-				$cut = $length > Facts::REGEX_WHOLE_BYTES_INTERPRETED || $weighted > Facts::REGEX_WHOLE_MAX_INTERPRETED || $facts->spendRegex($weighted, $extra) === false;
-			}
-			// a value up to the cap, or the KiB a cut reads, is charged to the request's read budget: past it the answer is not
-			// known, and the values that spent it are the visitor's, so it is padded
-			$read = min($length, Facts::REGEX_SUBJECT_CAP);
-			// never less than READ_COST_MIN a KiB: what the cost model weighs light still costs the interpreter its reads
-			if($linear === false && ($cut || $length <= Facts::REGEX_SUBJECT_CAP)
-				&& $facts->spendRead(max(self::weighted($read, $value, $ci, $weighs), intdiv($read * Facts::READ_COST_MIN + 1023, 1024))) === false)
-			{
-				return ['found' => null, 'unread' => true, 'error' => false, 'padded' => true];
-			}
-		}
+		// the floor reads these whole, to $floor: a pattern without a quantifier, and under the JIT one whose early exit it keeps
+		$runs = $weighs['width'] !== null || ($jit && $weighs['loops'] === false);
 		$pattern = self::regexPattern($value, $ci, $jit);
-		// @: a pattern PCRE refuses warns and returns false, as does one it gives up on
-		$found = @preg_match($pattern, $cut ? substr($subject, 0, Facts::REGEX_SUBJECT_CAP) : $subject, $match, PREG_OFFSET_CAPTURE);
-		if($found === false)
+		// a value cut BEFORE the engine sees it: the interpreter's backtracking runs within pcre.backtrack_limit at every
+		// start, and the JIT's too where it has no early exit (RegexGate::loops())
+		if($whole === false && $facts === null)
 		{
-			// never padded: a host's own low pcre.backtrack_limit fails an honest value too
-			return ['found' => null, 'unread' => true, 'error' => true, 'padded' => false];
+			return self::regexRun($pattern, $value, $subject, $length > Facts::REGEX_SUBJECT_CAP && $runs === false ? Facts::REGEX_SUBJECT_CAP : null);
 		}
-		// a cut that found nothing in a subject holding every set the pattern needs may hide a match past it: padded, as the
-		// subject's length is the visitor's choice
-		if($found !== 1)
+		// an upload is read whole within its weight, a value of a KiB whole: PCRE's own limit stands
+		if($whole || $length <= Facts::REGEX_SUBJECT_CAP)
 		{
-			return ['found' => null, 'unread' => $cut, 'error' => false, 'padded' => $cut];
+			return self::regexRun($pattern, $value, $subject);
 		}
-		// the cut is not the subject's end: a match that reaches it stands only for a pattern that never reads the end —
-		// `\.php$` must not match a value whose first KiB happens to end in .php
-		if($cut && $match[0][1] + strlen($match[0][0]) >= Facts::REGEX_SUBJECT_CAP && self::readsTheEnd($value))
+		// the floor's own read where it reads more than the first KiB, alone: a pattern that runs whole here reads its first
+		// $floor bytes under the host's limit where the request cannot pay for the read past it; any other all of a value up
+		// to REGEX_WHOLE_BYTES_INTERPRETED within the request's interpreted budget. A first KiB run before either would read
+		// its bytes twice
+		$weighted = $runs ? ($weighs['width'] === null ? self::linearWeighted($subject, $weighs, $value, $jit) : self::widthWeighted($subject, $weighs, $jit)) : null;
+		if($runs && $facts->spendLinear($weighted, $extra, $jit, false) === false)
 		{
-			return ['found' => null, 'unread' => true, 'error' => false, 'padded' => true];
+			// past the floor's cut, or under the JIT past what the floor's own pool still pays for (Facts::floorCut()), a
+			// lean pattern whose words name where its starts stand reads them alone, within what is left (wordsRead())
+			$bytes = min($length, $floor);
+			$read = $length > $floor || $facts->floorCut($bytes, $length, $weighted, $jit, false) < $bytes
+				? self::wordsRead($pattern, $value, $subject, $weighs, $facts, $jit)
+				: null;
+			if($read === null)
+			{
+				// the floor's own read: under the JIT the bytes its pool still pays for, so many rules over one long value
+				// read for a bounded time; no match in a cut leaves the value unread
+				$cut = $facts->floorCut($bytes, $length, $weighted, $jit);
+				$read = self::regexRun($pattern, $value, $subject, $cut < $length ? $cut : null);
+			}
+			
+			// past the floor's cut, two words with one class between them are read whole by their places (gapRead())
+			return $read['unread'] && $read['error'] === false && ($weighs['gap'] ?? null) !== null
+				? self::gapRead($pattern, $value, $subject, $weighs['gap'], $facts, $jit) ?? $read : $read;
+		}
+		$heavy = $runs ? null : self::weighted($length, $value, $ci, $weighs);
+		if($heavy !== null && $length <= Facts::REGEX_WHOLE_BYTES_INTERPRETED && $heavy <= Facts::REGEX_WHOLE_MAX_INTERPRETED && $facts->spendRegex($heavy, $extra))
+		{
+			return self::regexRun($pattern, $value, $subject);
+		}
+		// a match in the first KiB answers at the floor's cost, whatever the rest would weigh
+		$first = self::regexRun($pattern, $value, $subject, Facts::REGEX_SUBJECT_CAP);
+		if($first['found'] !== null)
+		{
+			return $first;
+		}
+		// above the floor a pattern that runs in a line here reads all of it within the request's budget, PCRE's match limit
+		// raised to that weight: the limit counts every start, so a long value the engine reads in a line passes a host's
+		// default (a million) while the weight still bounds the run. A pattern that runs whole here was paid for above
+		$sideFirst = false;
+		if($linear)
+		{
+			$weighted ??= $weighs['width'] === null ? self::linearWeighted($subject, $weighs, $value, $jit) : self::widthWeighted($subject, $weighs, $jit);
+			// a read weighing more than a share of what is left takes its cheaper ways first, from their own pools, and
+			// reads in a line only where they end short: one heavy rule leaves the rules after it their reads. An
+			// upload's read past its weight has one pool for all three, so there the read in a line comes first
+			$sideFirst = $facts->readsUpload() === false
+				&& $weighted > intdiv($facts->linearLeft($extra, $jit), Facts::HEAVY_READ_SHARE);
+			// its words' starts only while they cost less than its read in a line, where that fits
+			$cap = $weighted <= $facts->linearLeft($extra, $jit) ? $weighted : null;
+			$sided = $sideFirst
+				? self::sideRead($pattern, $value, $subject, $weighs, $facts, $jit, $first, $cap)
+				: null;
+			if($sided !== null)
+			{
+				return $sided;
+			}
+			if($facts->spendLinear($weighted, $extra, $jit))
+			{
+				return self::regexRun($pattern, $value, $subject, null, min(max($weighted, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX));
+			}
+			// a lean pattern whose words name where its starts stand reads them alone, within what is left
+			// (wordsRead()), unless a heavy read asked them above
+			$worded = $sideFirst ? null : self::wordsRead($pattern, $value, $subject, $weighs, $facts, $jit);
+			if($worded !== null)
+			{
+				return $worded;
+			}
+		}
+		// any other whose every match opens with one word reads all of it a start at a time within the same budget, as the
+		// weighing holds it: none for one kept at the floor (RegexGate::floorOnly())
+		$opening = $weighs['opening'];
+		
+		$worded = $opening === null ? null : self::wordRead($pattern, $value, $subject, $opening, $facts, $extra, $jit);
+		
+		// where the first KiB alone was read, two words with one class between them are read whole by their places
+		// (gapRead()), unless a heavy read asked them above
+		return $worded ?? (($weighs['gap'] ?? null) !== null && $first['error'] === false && $sideFirst === false
+			? self::gapRead($pattern, $value, $subject, $weighs['gap'], $facts, $jit) : null) ?? $first;
+	}
+	
+	/**
+	 * A heavy read's cheaper ways (regexRead(), Facts::HEAVY_READ_SHARE):
+	 * its words' starts (wordsRead()) while they cost less than $cap, else
+	 * its two words' places (gapRead()) where its first KiB was read without
+	 * an error, each from a pool of its own and each answering as the read
+	 * in a line would; null where it has neither or both end short
+	 *
+	 * @param array<string, mixed> $weighs the pattern's weighing (unpacked())
+	 * @param array{found: ?string, unread: bool, error: bool} $first the read of its first KiB
+	 * @param ?int $cap what its read in a line weighs where that fits, else null
+	 * @return ?array{found: ?string, unread: bool, error: bool}
+	 */
+	protected static function sideRead(
+		string $pattern,
+		string $value,
+		string $subject,
+		array $weighs,
+		Facts $facts,
+		bool $jit,
+		array $first,
+		?int $cap,
+	): ?array
+	{
+		$worded = self::wordsRead($pattern, $value, $subject, $weighs, $facts, $jit, $cap);
+		if($worded !== null)
+		{
+			return $worded;
 		}
 		
-		return ['found' => $match[0][0], 'unread' => false, 'error' => false, 'padded' => false];
+		return ($weighs['gap'] ?? null) !== null && $first['error'] === false
+			? self::gapRead($pattern, $value, $subject, $weighs['gap'], $facts, $jit) : null;
+	}
+	
+	/**
+	 * One PCRE run over a subject's first $cut bytes (all where null):
+	 * `found`, `unread` (PCRE gave up, or a cut found nothing, or a match
+	 * the cut ended for a pattern that reads the subject's end: `\.php$`
+	 * must not match a value whose first KiB ends in .php) and `error`
+	 * (PCRE refused the pattern or gave up). $limit, a match limit the run
+	 * may spend past the host's pcre.backtrack_limit, which is put back;
+	 * $offset, where the run starts: an anchored pattern's one start
+	 * (wordRead())
+	 *
+	 * @return array{found: ?string, unread: bool, error: bool}
+	 */
+	protected static function regexRun(
+		string $pattern,
+		string $value,
+		string $subject,
+		?int $cut = null,
+		?int $limit = null,
+		int $offset = 0,
+	): array
+	{
+		$cut = $cut !== null && $cut < strlen($subject) ? $cut : null;
+		$host = $limit === null ? false : ini_get('pcre.backtrack_limit');
+		// raised for this run alone, never lowered: a host that allows more keeps it
+		$raised = is_string($host) && $limit > (int)$host && ini_set('pcre.backtrack_limit', (string)$limit) !== false;
+		try
+		{
+			// @: a pattern PCRE refuses warns and returns false, as does one it gives up on
+			$found = @preg_match($pattern, $cut === null ? $subject : substr($subject, 0, $cut), $match, PREG_OFFSET_CAPTURE, $offset);
+		}
+		finally
+		{
+			if($raised)
+			{
+				ini_set('pcre.backtrack_limit', (string)$host);
+			}
+		}
+		if($found === false)
+		{
+			return ['found' => null, 'unread' => true, 'error' => true];
+		}
+		// a cut that found nothing in a subject holding every set the pattern needs may hide a match past it
+		if($found !== 1)
+		{
+			return ['found' => null, 'unread' => $cut !== null, 'error' => false];
+		}
+		if($cut !== null && $match[0][1] + strlen($match[0][0]) >= $cut && self::readsTheEnd($value))
+		{
+			return ['found' => null, 'unread' => true, 'error' => false];
+		}
+		
+		return ['found' => $match[0][0], 'unread' => false, 'error' => false];
+	}
+	
+	/**
+	 * A pattern every match of which opens with one word
+	 * (RegexGate::opening()) read whole a start at a time: each place the
+	 * word stands, ASCII case folded, is one start, run anchored there; no
+	 * other byte starts a match. A start is charged before it runs what it
+	 * costs reading as far as it can, to the free byte past `bounded` of them
+	 * or the subject's end (`under` at the power of two that reach rounds up
+	 * to, or `cost` and `slope` a byte past Kernel::RUN_COST_MAX), and
+	 * Facts::WORD_START_WEIGHT for it and for each search for a free byte,
+	 * its match limit
+	 * that weight; one the budget pays for in part runs on what is left, its
+	 * match limit that, so PCRE stops it there (a match it reaches early
+	 * still answers: `select` at the start of 4 MiB with `from` near its
+	 * end). Under the JIT, which reaches here only for a pattern it
+	 * runs as slowly as the interpreter (RegexGate::loops()), the charge is
+	 * Facts::INTERPRETED_WEIGHT_JIT times as much. The first start that matches
+	 * answers, as an unanchored run's leftmost match would. The fold and the
+	 * search are a scan, charged as one. Null where the request's linear
+	 * budget ends first or PCRE gives up: the floor's answer stands
+	 *
+	 * @param array{word: string, cost: int, slope: int, under: list<int>, free: string, bounded: int} $opening
+	 * @return ?array{found: ?string, unread: bool, error: bool}
+	 */
+	protected static function wordRead(
+		string $pattern,
+		string $value,
+		string $subject,
+		array $opening,
+		Facts $facts,
+		bool $extra,
+		bool $jit,
+	): ?array
+	{
+		$length = strlen($subject);
+		if($facts->spendLinear(self::needsWeighted($length, $jit), $extra, $jit) === false)
+		{
+			return null;
+		}
+		$scale = $jit ? Facts::INTERPRETED_WEIGHT_JIT : 1;
+		// ASCII alone folds, as the word is named and as the engine folds a pattern's ASCII letters
+		$folded = strtolower($subject);
+		$word = $opening['word'];
+		// the free bytes found so far, from the first at or past the start on, and where the search for them goes on
+		$stops = [];
+		$next = 0;
+		$scanned = 0;
+		for($at = strpos($folded, $word); $at !== false; $at = strpos($folded, $word, $at + 1))
+		{
+			while($next < count($stops) && $stops[$next] < $at)
+			{
+				$next++;
+			}
+			// the list keeps what starts to come may still need
+			if($next > 4096)
+			{
+				[$stops, $next] = [array_slice($stops, $next), 0];
+			}
+			$scanned = max($scanned, $at);
+			$searches = 0;
+			while($opening['free'] !== '' && count($stops) - $next <= $opening['bounded'] && $scanned < $length)
+			{
+				$stop = $scanned + strcspn($subject, $opening['free'], $scanned);
+				$scanned = $stop + 1;
+				$searches++;
+				if($stop < $length)
+				{
+					$stops[] = $stop;
+				}
+			}
+			$end = count($stops) - $next > $opening['bounded'] ? $stops[$next + $opening['bounded']] + 1 : $length;
+			// one start reads to that end at most: below RUN_COST_MAX it costs what a start reading the power of two that reach
+			// rounds up to does, past it `slope` a byte more; or it reads as far as what is left lets it
+			$reach = $end - $at;
+			$cost = $reach < self::RUN_COST_MAX ? $opening['under'][$reach <= 1 ? 0 : strlen(decbin($reach - 1))] ?? $opening['cost']
+				: $opening['cost'] + $opening['slope'] * ($reach - self::RUN_COST_MAX);
+			$steps = min($cost + (1 + $searches) * Facts::WORD_START_WEIGHT, intdiv($facts->linearLeft($extra, $jit), $scale));
+			if($steps < $opening['under'][0] + Facts::WORD_START_WEIGHT || $facts->spendLinear($steps * $scale, $extra, $jit) === false)
+			{
+				return null;
+			}
+			$run = self::regexRun($pattern . 'A', $value, $subject, null, min(max($steps, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX), $at);
+			if($run['error'])
+			{
+				return null;
+			}
+			if($run['found'] !== null)
+			{
+				return $run;
+			}
+		}
+		
+		return ['found' => null, 'unread' => false, 'error' => false];
+	}
+	
+	/**
+	 * A lean pattern whose every match holds one of a few words
+	 * (RegexGate::literals()) at most `back` bytes past its start
+	 * (RegexGate::literalsBack()), read whole a start at a time where its
+	 * whole run weighs more than the request may still spend, or more than a
+	 * share of it (Facts::HEAVY_READ_SHARE) where this read costs less than
+	 * the read in a line ($cap), from a pool of its own: each place a
+	 * word stands, ASCII case folded, and each byte up to `back` before it
+	 * that a match can start on (RegexGate::firstBytes()) is a start, each
+	 * once and in order, run anchored there; no other byte starts a match.
+	 * The first start that matches answers, as the unanchored run's leftmost
+	 * match would. The fold, the count of its bytes, each word's search and the
+	 * first bytes' count the whole run's weighing made are scans, each stop of
+	 * a search at a byte its word opens with Facts::WORD_HIT_BYTES more,
+	 * charged with the subject. Then the bytes as the whole run reads them
+	 * (linearWeighted()), the places and the starts are counted, each place
+	 * Facts::WORD_START_WEIGHT and each start what one of the whole run weighs
+	 * and Facts::WORD_START_WEIGHT for its call, the call and the place
+	 * Facts::INTERPRETED_WEIGHT_JIT times as much under the JIT (wordRead()), and paid for before any
+	 * start runs, as a whole run is: a count stops where it passes what the
+	 * pool may still spend, the places it went through paid for and no start
+	 * run. Every charge is the pool's (Facts::spendWords()), never the budget
+	 * a whole read spends, so each rule after reads as it would without this
+	 * read. Null for any other pattern, where the pool cannot pay or the
+	 * count passes $cap (that count paid for as one past the pool), or where
+	 * PCRE gives up: the floor's answer stands
+	 *
+	 * @param array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool, back: ?int} $weighs
+	 * @return ?array{found: ?string, unread: bool, error: bool}
+	 */
+	protected static function wordsRead(
+		string $pattern,
+		string $value,
+		string $subject,
+		array $weighs,
+		Facts $facts,
+		bool $jit,
+		?int $cap = null,
+	): ?array
+	{
+		$words = $weighs['literals'] ?? [];
+		$back = $weighs['back'] ?? null;
+		if($words === [] || $back === null || $weighs['lean'] === false || $weighs['width'] !== null)
+		{
+			return null;
+		}
+		$length = strlen($subject);
+		$first = $weighs['first'];
+		// the fold, the count of its bytes, a search a word and the count of the first bytes: scans, done whatever follows
+		$scanned = $length * (2 + count($words) + strlen((string)$first));
+		$paid = self::needsWeighted($scanned, $jit);
+		// where its read in a line fits, the way is taken only while it costs less than that read
+		$cap ??= PHP_INT_MAX;
+		if($paid > $cap || $facts->spendWords($paid, $jit) === false)
+		{
+			return null;
+		}
+		// ASCII alone folds, as the gate names the words and as the engine folds a pattern's ASCII letters
+		$folded = strtolower($subject);
+		// each search stops at every byte its word opens with: those stops are paid for too, before it runs
+		$bytes = count_chars($folded, 1);
+		foreach($words as $word)
+		{
+			$scanned+= ($bytes[ord($word[0])] ?? 0) * Facts::WORD_HIT_BYTES;
+		}
+		// the scans and their stops past what the scans paid above
+		$scans = self::needsWeighted($scanned, $jit);
+		if($scans > $cap || $facts->spendWords($scans - $paid, $jit) === false)
+		{
+			return null;
+		}
+		$scale = $jit ? Facts::INTERPRETED_WEIGHT_JIT : 1;
+		$call = Facts::WORD_START_WEIGHT * $scale;
+		// a start of the whole run (linearWeighted()), and its call
+		$start = $weighs['linear'] + ($jit ? Facts::LINEAR_BASE_JIT : Facts::LINEAR_BASE_INTERPRETED)
+			+ intdiv(strlen($value) * ($jit ? Facts::WIDTH_QUARTERS_JIT : Facts::LEAN_QUARTERS_INTERPRETED) + 3, 4) + $call;
+		// a start reads no more than the subject at its weight a byte: the match limit of each
+		$limit = min(max($length * $start, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX);
+		$places = [];
+		foreach($words as $word)
+		{
+			$places[] = strpos($folded, $word);
+		}
+		// the bytes as the whole run reads them; the starts in order, and what they and the places cost, counted no further
+		// than the pool can pay
+		$starts = [];
+		// the places the count went through, what counting them cost: paid even where no start runs
+		$counted = 0;
+		$cost = intdiv($length * ($jit ? Facts::LINEAR_SCAN_HALVES_JIT : Facts::LINEAR_SCAN_HALVES_INTERPRETED) + 1, 2);
+		// the count stops past the pool's rest, or past the cap beyond the scans
+		$left = min($facts->wordsLeft($jit), $cap - $scans);
+		$next = 0;
+		while(true)
+		{
+			// the nearest place a word stands; every word standing there moves on past it
+			$place = null;
+			foreach($places as $at)
+			{
+				$place = $at !== false && ($place === null || $at < $place) ? $at : $place;
+			}
+			if($place === null)
+			{
+				break;
+			}
+			foreach($places as $index => $at)
+			{
+				if($at === $place)
+				{
+					$places[$index] = strpos($folded, $words[$index], $place + 1);
+				}
+			}
+			$cost+= $call;
+			$counted+= $call;
+			for($at = max($next, $place - $back); $at <= $place; $at++)
+			{
+				if($first === null || strpos($first, $subject[$at]) !== false)
+				{
+					$starts[] = $at;
+					$cost+= $start;
+				}
+			}
+			$next = $place + 1;
+			if($cost > $left)
+			{
+				$facts->spendWords(min($counted, $left), $jit);
+				
+				return null;
+			}
+		}
+		if($facts->spendWords($cost, $jit) === false)
+		{
+			return null;
+		}
+		foreach($starts as $at)
+		{
+			$run = self::regexRun($pattern . 'A', $value, $subject, null, $limit, $at);
+			if($run['error'])
+			{
+				return null;
+			}
+			if($run['found'] !== null)
+			{
+				return $run;
+			}
+		}
+		
+		return ['found' => null, 'unread' => false, 'error' => false];
+	}
+	
+	/**
+	 * A pattern of two words with one counted class between them
+	 * (RegexGate::gap(): `select.+from`) read whole where the read it has
+	 * here ended short or weighs more than a share of what is left
+	 * (Facts::HEAVY_READ_SHARE), from a pool of its own (Facts::spendGap()),
+	 * so every other read, the reads by words' starts among them, reads as
+	 * it would without it: each place the first word stands, ASCII case
+	 * folded, in order, beside the second word's first place at least the
+	 * class's `min` past it and the first byte past it the class leaves out.
+	 * Where that place stands no further than that byte and within `max`, a
+	 * match may start at the first word's place, and the pattern runs
+	 * anchored there; nowhere else can one start. So the first run that
+	 * matches answers, as the unanchored run's leftmost match would, and no
+	 * such place left is no match. The fold, the count of its bytes, the
+	 * words' searches and the search for the bytes the class leaves out are
+	 * scans, each stop of a word's search at a byte it opens with
+	 * Facts::WORD_HIT_BYTES more, charged to each read in full; each place of
+	 * either word and each search for that byte Facts::GAP_PLACE_WEIGHT and
+	 * one more for every 8 bytes of the longer word, and a run the bytes it
+	 * reads to that byte or `max`, each once more for every byte of the
+	 * second word it tries there, and its call (Facts::WORD_START_WEIGHT),
+	 * both Facts::INTERPRETED_WEIGHT_JIT times as much under the JIT (wordsRead()). A walk that
+	 * passes what the pool may still spend stops, the rest of the pool paid:
+	 * null, as where PCRE gives up, and the value stays as the read before
+	 * it left it
+	 *
+	 * @param array{one: string, two: string, stops: string, min: int, max: ?int} $gap
+	 * @return ?array{found: ?string, unread: bool, error: bool}
+	 */
+	protected static function gapRead(
+		string $pattern,
+		string $value,
+		string $subject,
+		array $gap,
+		Facts $facts,
+		bool $jit,
+	): ?array
+	{
+		['one' => $one, 'two' => $two, 'stops' => $stops, 'min' => $min, 'max' => $max] = $gap;
+		$length = strlen($subject);
+		// the fold, the count of its bytes, the two words' searches and the stops' search: scans, done whatever follows
+		if($facts->spendGap(self::needsWeighted($length * 5, $jit), $jit) === false)
+		{
+			return null;
+		}
+		// ASCII alone folds, as the gate names the words and as the engine folds a pattern's ASCII letters
+		$folded = strtolower($subject);
+		// each search stops at every byte its word opens with: those stops are paid for too, before it runs
+		$bytes = count_chars($folded, 1);
+		$hits = (($bytes[ord($one[0])] ?? 0) + ($bytes[ord($two[0])] ?? 0)) * Facts::WORD_HIT_BYTES;
+		if($facts->spendGap(self::needsWeighted($hits, $jit), $jit) === false)
+		{
+			return null;
+		}
+		$scale = $jit ? Facts::INTERPRETED_WEIGHT_JIT : 1;
+		$call = Facts::WORD_START_WEIGHT * $scale;
+		// a place costs its search's call and step, and the compare of its word at it
+		$place = (Facts::GAP_PLACE_WEIGHT + intdiv(max(strlen($one), strlen($two)), 8)) * $scale;
+		$left = $facts->gapLeft($jit);
+		// what the walk counted since it last paid
+		$cost = 0;
+		$second = strpos($folded, $two);
+		$stop = -1;
+		for($at = strpos($folded, $one); $at !== false && $second !== false; $at = strpos($folded, $one, $at + 1))
+		{
+			$cost+= $place;
+			$from = $at + strlen($one);
+			// the second word's first place the class can reach from here: one before it serves no later start either
+			while($second !== false && $second < $from + $min)
+			{
+				$second = strpos($folded, $two, $second + 1);
+				$cost+= $place;
+			}
+			// the first byte past the first word the class leaves out, which holds for every start before it
+			if($stop < $from)
+			{
+				$stop = $from + strcspn($subject, $stops, $from);
+				// that search's call and step cost what a place's do
+				$cost+= $place;
+			}
+			$fits = $second !== false && $second <= $stop && ($max === null || $second <= $from + $max);
+			// one run reads the class to that byte or its max, and tries the second word at each byte on its way back
+			$steps = $fits ? (min($stop, $max === null ? $length : $from + $max) - $at + strlen($two)) * (1 + strlen($two)) + $call : 0;
+			if($cost + $steps > $left)
+			{
+				$facts->spendGap($left, $jit);
+				
+				return null;
+			}
+			if($fits === false)
+			{
+				continue;
+			}
+			if($facts->spendGap($cost + $steps, $jit) === false)
+			{
+				return null;
+			}
+			$cost = 0;
+			$left = $facts->gapLeft($jit);
+			$run = self::regexRun($pattern . 'A', $value, $subject, null, min(max($steps, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX), $at);
+			if($run['error'])
+			{
+				return null;
+			}
+			if($run['found'] !== null)
+			{
+				return $run;
+			}
+		}
+		if($facts->spendGap($cost, $jit) === false)
+		{
+			return null;
+		}
+		
+		return ['found' => null, 'unread' => false, 'error' => false];
 	}
 	
 	/**
@@ -13630,7 +12101,7 @@ final class Kernel
 	 * (RegexGate::width()), under the JIT one whose early exit it keeps
 	 * (RegexGate::loops() false), and anywhere a lean one (RegexGate::lean())
 	 *
-	 * @param array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>} $weighs
+	 * @param array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool} $weighs
 	 */
 	protected static function linearHere(
 		array $weighs,
@@ -13654,7 +12125,7 @@ final class Kernel
 	 * a byte before it a scan (needsWeighted()) — so an honest body is
 	 * weighed by the starts it holds, while one of starts weighs no less
 	 *
-	 * @param array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>} $weighs
+	 * @param array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool} $weighs
 	 */
 	public static function linearWeighted(
 		string $subject,
@@ -13695,7 +12166,7 @@ final class Kernel
 	 * the visitor chooses the subject, so `.` 299 times reads every byte 300
 	 * times, while `<\?php` over a page of HTML reads its `<`
 	 *
-	 * @param array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>} $weighs
+	 * @param array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool} $weighs
 	 */
 	public static function widthWeighted(
 		string $subject,
@@ -13724,7 +12195,8 @@ final class Kernel
 	/**
 	 * Whether a subject lacks every byte of one of the sets a pattern needs
 	 * (RegexGate::needs()), $scanned the bytes the scans read to tell: each
-	 * set's scan stops at its first byte found
+	 * set's scan stops at its first byte found; $length, the bytes of it a
+	 * pattern reads (all of it where null)
 	 *
 	 * @param list<string> $needs
 	 */
@@ -13732,13 +12204,14 @@ final class Kernel
 		string $subject,
 		array $needs,
 		int &$scanned = 0,
+		?int $length = null,
 	): bool
 	{
-		$length = strlen($subject);
+		$length ??= strlen($subject);
 		$scanned = 0;
 		foreach($needs as $set)
 		{
-			$at = strcspn($subject, $set);
+			$at = strcspn($subject, $set, 0, $length);
 			if($at === $length)
 			{
 				$scanned+= $length;
@@ -13838,9 +12311,88 @@ final class Kernel
 	}
 	
 	/**
+	 * Whether the pull side beside this file (pullFile()) is loaded and of
+	 * this build (PAIR): what a pull, the gate and a record another kernel
+	 * version wrote need. Loads it the first time it is asked (loadPull())
+	 */
+	public static function paired(): bool
+	{
+		return self::loadPull();
+	}
+	
+	/**
+	 * Why the pull side is not this kernel's — its file missing, unreadable,
+	 * of another build or failing to load — '' where it is: what a host tells
+	 * its administrator, as the kernel pulls nothing meanwhile. Loads
+	 * nothing: loadPull()'s answer once asked, else the file's first bytes'
+	 */
+	public static function pairFault(): string
+	{
+		return self::$pairFault ?? self::pairChecked();
+	}
+	
+	/**
+	 * The pull side loaded, once a process: only a file that names this
+	 * build in its first bytes (pairChecked()) is compiled — one of another
+	 * build never declares its classes here — and its classes are asked the
+	 * same after, as opcache may hold another copy than the file. Never
+	 * throws: a file that does not compile (a half-copied one) is a fault
+	 * too, kept for pairFault()
+	 */
+	public static function loadPull(): bool
+	{
+		if(self::$pairFault !== null)
+		{
+			return self::$pairFault === '';
+		}
+		$fault = self::pairChecked();
+		if($fault === '')
+		{
+			try
+			{
+				include_once self::pullFile();
+				// opcache may answer for the file with a copy it compiled before the file was replaced
+				$fault = class_exists(Pull::class, false) && class_exists(RegexGate::class, false) && Pull::PAIR === self::PAIR ? ''
+					: basename(self::pullFile()) . ' is of another build';
+			}
+			catch(Throwable $e)
+			{
+				$fault = basename(self::pullFile()) . ' does not load: ' . $e->getMessage();
+			}
+		}
+		self::$pairFault = $fault;
+		
+		return $fault === '';
+	}
+	
+	/** the pull side's file: beside this one, its name with `-pull` (Shield-pull.php, Kernel-pull.php) */
+	public static function pullFile(): string
+	{
+		return __DIR__ . '/' . basename(__FILE__, '.php') . '-pull.php';
+	}
+	
+	/** what the pull file's first bytes say of PAIR: '' where they name it, else why not */
+	protected static function pairChecked(): string
+	{
+		$file = self::pullFile();
+		if(is_file($file) === false)
+		{
+			return basename($file) . ' is missing';
+		}
+		// @: a file this process may not read warns; one another process holds locked reads as nothing (Windows)
+		$head = is_readable($file) ? @file_get_contents($file, false, null, 0, self::PAIR_HEAD) : false;
+		if($head === false || $head === '')
+		{
+			return basename($file) . ($head === '' && filesize($file) === 0 ? ' is empty' : ' cannot be read');
+		}
+		
+		return str_contains($head, self::PAIR) ? '' : basename($file) . ' is of another build';
+	}
+	
+	/**
 	 * What a pattern weighs, asked once per pattern: `width`, its atoms where
 	 * it holds no quantifier (RegexGate::width()); `cost`, what one start of
-	 * it costs with an unbounded quantifier as RegexGate::RUN_COST_MAX, as a
+	 * it costs with an unbounded quantifier as Kernel::RUN_COST_MAX, as a
 	 * byte budget weighs it (RegexGate::cost()); `linear`, the same with an
 	 * unbounded quantifier read once, what a byte of it costs an engine that
 	 * runs it in a line (linearWeighted()); `loops`, whether PCRE's JIT
@@ -13849,10 +12401,23 @@ final class Kernel
 	 * (RegexGate::lean()); `first`, the few bytes a match can start on
 	 * (RegexGate::firstBytes()); `needs`, the byte sets every match holds a
 	 * byte of (RegexGate::needs()); `literals`, the byte runs every match
-	 * holds one of whole (RegexGate::literals()). A pattern the gate cannot read costs
-	 * RUN_COST_MAX and is not lean; the cache is dropped past WEIGHTS_KEPT
+	 * holds one of whole (RegexGate::literals()); `floor`, whether the gate
+	 * keeps it only at the floor (RegexGate::floorOnly()), which reads it by
+	 * its width, cost and loops alone: no reach, needs, literals or opening,
+	 * never lean; `opening`, the word every match opens with and what reading
+	 * it a start at a time costs (RegexGate::opening()), which the judge
+	 * reads from here alone; `back`, how far into a match the word of
+	 * `literals` it holds starts at most (RegexGate::literalsBack()); `gap`,
+	 * two words with one counted class between them (RegexGate::gap()),
+	 * kept for a pattern the gate keeps at the floor where its class is
+	 * every byte or every byte but the newline, as V8 reads both alike
+	 * there: such a pattern judges as the 1.0.3 kernel did unless the read
+	 * by its words' places (gapRead()) reads it whole within its pool. A
+	 * pattern the gate cannot read costs RUN_COST_MAX and is not lean; the
+	 * cache is dropped past WEIGHTS_KEPT. Without the pull side (paired())
+	 * any pattern weighs WEIGHS_UNPAIRED
 	 *
-	 * @return array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>}
+	 * @return array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool}
 	 */
 	public static function weighs(
 		string $value,
@@ -13862,22 +12427,36 @@ final class Kernel
 		$name = ($ci ? 'i:' : ':') . $value;
 		if(isset(self::$weights[$name]) === false)
 		{
+			// the gate is the pull side's: without it every pattern weighs at its worst, never kept
+			if(self::paired() === false)
+			{
+				return self::WEIGHS_UNPAIRED;
+			}
 			if(count(self::$weights) >= self::WEIGHTS_KEPT)
 			{
 				self::$weights = [];
 			}
-			self::$weights[$name] = [
+			$weighs = [
 				'width' => RegexGate::width($value, $ci),
 				'tried' => RegexGate::tried($value, $ci),
 				'reach' => RegexGate::reach($value, $ci),
-				'cost' => RegexGate::cost($value, $ci, RegexGate::RUN_COST_MAX) ?? RegexGate::RUN_COST_MAX,
-				'linear' => RegexGate::cost($value, $ci, 1) ?? RegexGate::RUN_COST_MAX,
+				'cost' => RegexGate::cost($value, $ci, self::RUN_COST_MAX) ?? self::RUN_COST_MAX,
+				'linear' => RegexGate::cost($value, $ci, 1) ?? self::RUN_COST_MAX,
 				'loops' => RegexGate::loops($value, $ci),
 				'lean' => RegexGate::lean($value, $ci),
 				'first' => RegexGate::firstBytes($value, $ci),
 				'needs' => RegexGate::needs($value, $ci),
 				'literals' => RegexGate::literals($value, $ci),
+				'floor' => false,
+				'opening' => RegexGate::opening($value, $ci),
+				'back' => RegexGate::literalsBack($value, $ci),
+				'gap' => RegexGate::gap($value, $ci),
 			];
+			// the walks' finer answers prove nothing of a pattern the gate refused: it reads as the floor reads, each byte at its cost
+			self::$weights[$name] = RegexGate::floorOnly($value, $ci)
+				? array_replace($weighs, ['reach' => null, 'linear' => $weighs['cost'], 'lean' => false, 'first' => null, 'needs' => [], 'literals' => [], 'floor' => true,
+					'opening' => null, 'back' => null, 'gap' => in_array($weighs['gap']['stops'] ?? null, ['', "\n"], true) ? $weighs['gap'] : null])
+				: $weighs;
 		}
 		
 		return self::$weights[$name];
@@ -13887,13 +12466,73 @@ final class Kernel
 	 * A weighing (weighs()) as a stored record keeps it: its fields listed
 	 * in WEIGHS_FIELDS' order and encoded, one string a request reads past
 	 * at the cost of its bytes alone, decoded only for a pattern it runs
-	 * (unpacked())
+	 * (unpacked()). JSON holds UTF-8 alone and a pattern's bytes need not be
+	 * it: its byte strings are written as hex, the opening's and the gap's
+	 * byte sets as their runs of consecutive bytes (byteRanges())
 	 */
 	public static function packed(
 		array $weighs,
 	): string
 	{
-		return (string)json_encode(array_map(static fn(string $field): mixed => $weighs[$field] ?? null, self::WEIGHS_FIELDS), JSON_UNESCAPED_SLASHES);
+		$fields = [];
+		foreach(self::WEIGHS_FIELDS as $field)
+		{
+			$value = $weighs[$field] ?? null;
+			$fields[] = match($field)
+			{
+				'first' => $value === null ? null : bin2hex($value),
+				'needs', 'literals' => array_map(bin2hex(...), $value),
+				'opening' => $value === null ? null : array_replace($value, ['word' => bin2hex($value['word']), 'free' => self::byteRanges($value['free'])]),
+				'gap' => $value === null ? null : array_replace($value, ['one' => bin2hex($value['one']), 'two' => bin2hex($value['two']), 'stops' => self::byteRanges($value['stops'])]),
+				default => $value,
+			};
+		}
+		
+		return (string)json_encode($fields, JSON_UNESCAPED_SLASHES);
+	}
+	
+	/**
+	 * A byte set as its runs of consecutive bytes, each its first and last
+	 * byte in hex (packed()): four characters a run, 512 at most, for a set
+	 * of every other byte
+	 */
+	protected static function byteRanges(
+		string $set,
+	): string
+	{
+		// the set's bytes in order, each once
+		$bytes = count_chars($set, 3);
+		$length = strlen($bytes);
+		$ranges = '';
+		for($at = 0; $at < $length; $at++)
+		{
+			$from = $at;
+			// a run goes on while the next byte is one past its last
+			while($at + 1 < $length && ord($bytes[$at + 1]) === ord($bytes[$at]) + 1)
+			{
+				$at++;
+			}
+			$ranges.= bin2hex($bytes[$from] . $bytes[$at]);
+		}
+		
+		return $ranges;
+	}
+	
+	/** the byte set its runs hold (byteRanges()), its bytes in order */
+	protected static function rangedSet(
+		string $ranges,
+	): string
+	{
+		// every byte, in order: a run is a slice of it
+		$every = count_chars('', 4);
+		$set = '';
+		for($at = 0; $at + 4 <= strlen($ranges); $at+= 4)
+		{
+			$from = (int)hexdec(substr($ranges, $at, 2));
+			$set.= substr($every, $from, (int)hexdec(substr($ranges, $at + 2, 2)) - $from + 1);
+		}
+		
+		return $set;
 	}
 	
 	/**
@@ -13901,7 +12540,7 @@ final class Kernel
 	 * decoded once a process per encoding; anything else stored, or nothing,
 	 * is weighed here (weighs())
 	 *
-	 * @return array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>}
+	 * @return array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool, opening: ?array{word: string, cost: int, slope: int, under: list<int>, free: string, bounded: int}}
 	 */
 	public static function unpacked(
 		mixed $stored,
@@ -13924,7 +12563,16 @@ final class Kernel
 			{
 				self::$unpacked = [];
 			}
-			self::$unpacked[$stored] = array_combine(self::WEIGHS_FIELDS, $fields);
+			$weighs = array_combine(self::WEIGHS_FIELDS, $fields);
+			// the bytes packed() wrote as hex, the opening's byte set as its runs
+			$weighs['first'] = $weighs['first'] === null ? null : (string)hex2bin($weighs['first']);
+			$weighs['needs'] = array_map(static fn(string $set): string => (string)hex2bin($set), $weighs['needs']);
+			$weighs['literals'] = array_map(static fn(string $run): string => (string)hex2bin($run), $weighs['literals']);
+			$opening = $weighs['opening'];
+			$weighs['opening'] = $opening === null ? null : array_replace($opening, ['word' => (string)hex2bin($opening['word']), 'free' => self::rangedSet($opening['free'])]);
+			$gap = $weighs['gap'];
+			$weighs['gap'] = $gap === null ? null : array_replace($gap, ['one' => (string)hex2bin($gap['one']), 'two' => (string)hex2bin($gap['two']), 'stops' => self::rangedSet($gap['stops'])]);
+			self::$unpacked[$stored] = $weighs;
 		}
 		
 		return self::$unpacked[$stored];
@@ -13932,7 +12580,7 @@ final class Kernel
 	
 	/**
 	 * Bytes a pattern reads weighted by what one start of it costs, over
-	 * RegexGate::RUN_COST_MAX and rounded up: one with `+` weighs them at
+	 * Kernel::RUN_COST_MAX and rounded up: one with `+` weighs them at
 	 * least once (`\w+x` 1, `\w{1,4}\w+x` 4), one of counts alone by its cost
 	 * (`\w{1,4}\w{1,4}x` 1/64). A start in a value shorter than
 	 * RUN_COST_MAX reads no further than its end, so there an unbounded
@@ -13942,7 +12590,7 @@ final class Kernel
 	 * would charge, as the cost grows at least that fast with the reach;
 	 * $weighs, what the pull weighed the pattern at
 	 *
-	 * @param ?array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>} $weighs
+	 * @param ?array{width: ?int, tried: ?int, reach: ?int, cost: int, linear: int, loops: bool, lean: bool, first: ?string, needs: list<string>, literals: list<string>, floor: bool} $weighs
 	 */
 	public static function weighted(
 		int $bytes,
@@ -13952,10 +12600,10 @@ final class Kernel
 	): int
 	{
 		$weighs ??= self::weighs($value, $ci);
-		$cost = $bytes >= RegexGate::RUN_COST_MAX ? $weighs['cost']
-			: $weighs['linear'] + intdiv(max($weighs['cost'] - $weighs['linear'], 0) * $bytes + RegexGate::RUN_COST_MAX - 1, RegexGate::RUN_COST_MAX);
+		$cost = $bytes >= self::RUN_COST_MAX ? $weighs['cost']
+			: $weighs['linear'] + intdiv(max($weighs['cost'] - $weighs['linear'], 0) * $bytes + self::RUN_COST_MAX - 1, self::RUN_COST_MAX);
 		
-		return intdiv($bytes * $cost + RegexGate::RUN_COST_MAX - 1, RegexGate::RUN_COST_MAX);
+		return intdiv($bytes * $cost + self::RUN_COST_MAX - 1, self::RUN_COST_MAX);
 	}
 	
 	/**
@@ -14208,6 +12856,33 @@ final class Kernel
 		}
 	}
 	
+	/**
+	 * The line a pull held for the pair says (pull()): what is missing and
+	 * how the kept ruleset judges until both files are in place — in the
+	 * host's log, else in PHP's, as nothing else tells the site's owner
+	 */
+	protected function unpaired(
+		mixed $record,
+		?Ruleset $current,
+	): void
+	{
+		$judged = match(true)
+		{
+			$current === null || $current->usable === false => 'no rules judge',
+			($record['weighing'] ?? null) !== self::WEIGHING => 'the kept rules, another kernel version\'s, judge in a reduced way',
+			default => 'the kept rules judge, none renewed',
+		};
+		$line = 'pull not asked: ' . self::pairFault() . '; ' . $judged . ' until ' . basename(__FILE__) . ' and ' . basename(self::pullFile())
+			. ' are both in place';
+		if($this->log === null)
+		{
+			error_log('[shield] ' . $line);
+			
+			return;
+		}
+		$this->log($line);
+	}
+	
 	protected function log(
 		string $line,
 	): void
@@ -14225,3 +12900,13 @@ final class Kernel
 		}
 	}
 }
+
+// the pull side's classes come from the file beside this one (Kernel::loadPull()): asked ahead of any other autoloader,
+// which knows no such file
+spl_autoload_register(static function(string $class): void
+{
+	if($class === Pull::class || $class === RegexGate::class)
+	{
+		Kernel::loadPull();
+	}
+}, true, true);

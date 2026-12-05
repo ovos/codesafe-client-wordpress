@@ -3206,9 +3206,18 @@ class ShieldRoute extends Test
 		int $match = 0,
 		int $authed = 0,
 		int $spared = 0,
+		int $unread = 0,
 	): array
 	{
-		return ['observe' => $observe, 'block' => $block, 'entry' => $entry, 'match' => $match, 'authed' => $authed, 'spared' => $spared];
+		return [
+			'observe' => $observe,
+			'block' => $block,
+			'entry' => $entry,
+			'match' => $match,
+			'authed' => $authed,
+			'spared' => $spared,
+			'unread' => $unread,
+		];
 	}
 	
 	/** rule 0's counts for one request the counting ran on: its entry, and its spared, which the store copies off the entry to say the kernel counts spared requests (Store::takeHits()) */

@@ -3084,7 +3084,7 @@ class ShieldStore extends Test
 		{
 			$shield = $this->dir . DIRECTORY_SEPARATOR . $site . DIRECTORY_SEPARATOR . 'Shield';
 			mkdir($shield, 0700, true);
-			foreach(['Prepend.php', 'Kernel.php', 'Wordpress.php'] as $file)
+			foreach(['Prepend.php', 'Kernel.php', 'Kernel-pull.php', 'Wordpress.php'] as $file)
 			{
 				copy(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . $file, $shield . DIRECTORY_SEPARATOR . $file);
 			}

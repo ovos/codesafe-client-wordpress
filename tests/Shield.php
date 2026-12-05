@@ -746,7 +746,9 @@ class Shield extends Test
 	 * Prepend.php and Adapter.php new while a kernel file is missing or half
 	 * written. Loaded by path with no autoloader, in either order, they never
 	 * die: the layer is not ready, judges nothing and trusts no proxy header
-	 * it cannot check; with both files whole it refuses the exploit.
+	 * it cannot check; with both files whole it refuses the exploit, the
+	 * kernel's pull side (Kernel-pull.php) whole, missing or half written
+	 * alike: a request judges off the kept record without loading it.
 	 * Falsify: require either file without its is_file() guard, drop either
 	 * catch, judge without ready(), or check a proxy range without the
 	 * kernel — the process dies on a fatal.
@@ -764,14 +766,17 @@ class Shield extends Test
 		(new Store($rules, ''))->write(Ruleset::fromPayload(['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => $this->moduleRules()],
 			time(), platforms: Prepend::platforms())->toRecord(Kernel::sealKey(self::KEY)));
 		$module = (string)file_get_contents(self::MODULE);
+		$pull = (string)file_get_contents(self::PULL);
 		// what the upgrade has copied of each kernel file: true whole, false nothing yet, a string the part written so far
 		$states = [
-			['Kernel.php' => true, 'Wordpress.php' => true],
-			['Kernel.php' => true, 'Wordpress.php' => false],
-			['Kernel.php' => false, 'Wordpress.php' => true],
-			['Kernel.php' => true, 'Wordpress.php' => substr($module, 0, (int)strpos($module, "'wordpress';"))],
+			['Kernel.php' => true, 'Wordpress.php' => true, 'Kernel-pull.php' => true],
+			['Kernel.php' => true, 'Wordpress.php' => false, 'Kernel-pull.php' => true],
+			['Kernel.php' => false, 'Wordpress.php' => true, 'Kernel-pull.php' => true],
+			['Kernel.php' => true, 'Wordpress.php' => substr($module, 0, (int)strpos($module, "'wordpress';")), 'Kernel-pull.php' => true],
+			['Kernel.php' => true, 'Wordpress.php' => true, 'Kernel-pull.php' => false],
+			['Kernel.php' => true, 'Wordpress.php' => true, 'Kernel-pull.php' => substr($pull, 0, (int)(strlen($pull) / 2))],
 		];
-		$files = ['Prepend.php', 'Adapter.php', 'Kernel.php', 'Wordpress.php'];
+		$files = ['Prepend.php', 'Adapter.php', 'Kernel.php', 'Wordpress.php', 'Kernel-pull.php'];
 		$seen = [];
 		try
 		{
@@ -832,7 +837,8 @@ class Shield extends Test
 		}
 		
 		return $seen === ['ready 31 203.0.113.9', 'ready 31 203.0.113.9', 'not ready 0 203.0.113.9', 'not ready 0 203.0.113.9',
-			'not ready 0 10.0.0.1', 'not ready 0 10.0.0.1', 'not ready 0 203.0.113.9', 'not ready 0 203.0.113.9'];
+			'not ready 0 10.0.0.1', 'not ready 0 10.0.0.1', 'not ready 0 203.0.113.9', 'not ready 0 203.0.113.9',
+			'ready 31 203.0.113.9', 'ready 31 203.0.113.9', 'ready 31 203.0.113.9', 'ready 31 203.0.113.9'];
 	}
 	
 	/**
@@ -1590,6 +1596,35 @@ class Shield extends Test
 			&& $older === ['se:0' => 7, 'se:6' => 5, 'sm:6' => 1]
 			&& $newer === ['se:6' => 5, 'sp:6' => 3]
 			&& Adapter::hitFields([]) === [];
+	}
+	
+	/**
+	 * RULE: a rule's requests held only on what the kernel could not read
+	 * whole leave as `su:<id>` (HIT_FIELDS) and ride as the shield_unread
+	 * section, in no other; a row without `unread` (a kernel that does not
+	 * count it) sends no such field and its fragment no such section.
+	 * Falsify: drop `su:` from HIT_FIELDS or its branch from the rollup — the
+	 * count never reaches codesafe.
+	 */
+	public function theUnreadCountLeavesAsItsOwnSection(): bool
+	{
+		$row = ['observe' => 1, 'block' => 0, 'entry' => 1, 'match' => 0, 'authed' => 0, 'spared' => 0];
+		$fields = Adapter::hitFields([7 => $row + ['unread' => 2]]);
+		$older = Adapter::hitFields([7 => $row]);
+		$minute = 29833333;
+		// a fragment as the flush assembles it, the hook handing these fields
+		$shipped = static fn(array $hits): array => Rollup::assemble($minute,
+			Rollup::withExtra(['requests' => 3], static fn(): array => $hits, $minute));
+		$assembled = $shipped($fields);
+		$plain = $shipped($older);
+		
+		return $fields === ['so:7' => 1, 'se:7' => 1, 'su:7' => 2]
+			&& $older === ['so:7' => 1, 'se:7' => 1]
+			&& ($assembled['shield_unread'] ?? null) === [7 => 2]
+			&& ($assembled['shield_entry'] ?? null) === [7 => 1]
+			&& isset($assembled['shield_match']) === false
+			&& isset($plain['shield_unread']) === false
+			&& ($plain['shield_entry'] ?? null) === [7 => 1];
 	}
 	
 	/**

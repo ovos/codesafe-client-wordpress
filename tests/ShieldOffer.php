@@ -208,7 +208,7 @@ class ShieldOffer extends Test
 				. '.*?<p>Refused for <bdi>o&#039;brien</bdi> \(<bdi>Pat O&#039;Brien</bdi>, Editor\) · .*?GET /b/~s', $notice) === 1
 			&& substr_count($notice, 'From your browser') === 1 && str_contains($notice, '<code>') === false
 			&& str_contains($notice, 'rule 81 · CVE-2026-0001 · &lt;b&gt;F-1&lt;/b&gt;') && str_contains($notice, '<b>') === false
-			&& substr_count($notice, 'codesafe&#039;s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on this site for everyone, visitors who are not signed in included, and the rule only reports it.') === 2
+			&& substr_count($notice, 'codesafe&#039;s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on this site for everyone, visitors who are not signed in included, and the rule only reports it for 30 days, or until codesafe sets it again.') === 2
 			&& preg_match_all('~class="button button-primary">Dismiss</button></form><form [^>]*>.*?class="button button-secondary">Stop blocking this here</button>~s', $notice) === 2
 			&& preg_match('~<p>' . preg_quote($elsewhere, '~') . '</p><div><form [^>]*>(?:(?!</form>).)*class="button button-secondary">Dismiss</button></form></div></div>~s', $notice) === 1
 			&& substr_count($notice, 'there is no undo here') === 1 && str_contains($notice, 'name="_wp_http_referer"') === false
@@ -725,21 +725,21 @@ class ShieldOffer extends Test
 	 * RULE: a button's post goes back to the page it was on, marked
 	 * (Adapter::ANSWERED), and keeps its outcome for the user who pressed it,
 	 * for the marked page alone, which says it once in plain words: stopped
-	 * for everyone here, visitors who are not signed in included, until
-	 * codesafe sets the rule again; dismissed; the offer gone; nothing
-	 * changed; or nothing changed until a person presses the button, or until
-	 * the press comes from a page of this site in the signed-in session —
-	 * both naming codesafe as the other way. An admin page without the mark
-	 * asks for no outcome, and the one that waits stays for the marked page.
-	 * Never from the query: a link naming an outcome says nothing, nor does a
-	 * stored word the plugin does not know, nor another user's outcome; a
-	 * request that is no button's form keeps no outcome and carries no mark,
-	 * so it never hides the one before. With no page to go back to, the
-	 * dashboard. Falsify: read the outcome from the query — a link tells an
-	 * administrator a block stopped that did not; or keep every outcome — a
-	 * link opened after the press hides that the block stopped; read it on
-	 * every admin page — each one asks the database for it, and the page
-	 * the press went back to says nothing.
+	 * for everyone here, visitors who are not signed in included, for 30
+	 * days or until codesafe sets the rule again; dismissed; the offer gone;
+	 * nothing changed; or nothing changed until a person presses the button,
+	 * or until the press comes from a page of this site in the signed-in
+	 * session — both naming codesafe as the other way. An admin page without
+	 * the mark asks for no outcome, and the one that waits stays for the
+	 * marked page. Never from the query: a link naming an outcome says
+	 * nothing, nor does a stored word the plugin does not know, nor another
+	 * user's outcome; a request that is no button's form keeps no outcome
+	 * and carries no mark, so it never hides the one before. With no page to
+	 * go back to, the dashboard. Falsify: read the outcome from the query — a
+	 * link tells an administrator a block stopped that did not; or keep every
+	 * outcome — a link opened after the press hides that the block stopped;
+	 * read it on every admin page — each one asks the database for it, and
+	 * the page the press went back to says nothing.
 	 */
 	public function theOutcomeIsToldOnceToTheUserWhoPressedNeverFromTheQuery(): bool
 	{
@@ -770,7 +770,7 @@ class ShieldOffer extends Test
 			&& $said(1, 'Nothing was changed') === false && str_contains((string)($results[1] ?? ''), '>Stop blocking this here</button>')
 			&& $said(2, 'Nothing was changed: your browser did not say a person pressed the button. To stop that block, press its button yourself, or stop it in codesafe. The Shield keeps blocking it.')
 			&& ($results[3] ?? null) === ['redirect', $marked] && ($results[4] ?? null) === ['redirect', 'https://site.example/wp-admin/'] && ($results[5] ?? null) === ''
-			&& $said(6, 'The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns when codesafe sets the rule again.')
+			&& $said(6, 'The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns after 30 days, or sooner when codesafe sets the rule again.')
 			&& ($results[7] ?? null) === '' && ($results[8] ?? null) === ''
 			&& $said(10, 'That refusal is no longer offered') && ($results[11] ?? null) === ''
 			&& $said(13, 'Nothing was changed: only an administrator who may switch plugins off here can answer a refusal')
@@ -1453,7 +1453,7 @@ class ShieldOffer extends Test
 			['op' => 'decide', 'rule' => 81, 'at' => self::AT + 5],
 			['op' => 'notice', 'fresh' => true] + $admin,
 		], [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]]);
-		$again = '<div class="notice notice-warning"><p>Rule 81, which an administrator stopped here, blocks again: the record that kept the step back was replaced (lost, or pulled whole from codesafe) and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.</p></div>';
+		$again = '<div class="notice notice-warning"><p>Rule 81, which an administrator stopped here, blocks again: the stop ended (a stop lasts 30 days) or the record that kept it was replaced, and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.</p></div>';
 		$named = array_map(static fn(mixed $view): bool => str_contains((string)$view, $again), array_slice($notices, 1));
 		
 		return ($notices[0] ?? null) === 'stepped' && $named === [false, false, true, false, false, false, false]

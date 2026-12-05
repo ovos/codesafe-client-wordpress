@@ -140,6 +140,15 @@ final class Wordpress implements Platform
 	/** the tests by which a `path` condition names the URL it holds on (namesHandler()) */
 	public const NAMING_TESTS = ['equals', 'in', 'prefix', 'suffix', 'contains', 'regex'];
 	
+	/** the targets a batch's sub-request never carries itself: its handler reads the batch's own (batchReaches()) */
+	public const BATCH_OWN_TARGETS = ['cookie', 'file', 'file-content', 'xmlrpc'];
+	
+	/** the tests by which a `path` condition holds on listed paths alone, or on what starts with one (pathMeets()) */
+	public const BATCH_PATH_TESTS = ['equals', 'in', 'prefix'];
+	
+	/** what a path naming a script file ends in (pathMeets()) */
+	public const SCRIPT_SUFFIX = '.php';
+	
 	/** WordPress's batch route: each request it lists reaches its own route's handler */
 	public const BATCH_ROUTE = '/batch/v1';
 	
@@ -160,8 +169,10 @@ final class Wordpress implements Platform
 	 * more requests than rest_get_max_batch_size, 25 unless a site raises it,
 	 * so one past this runs nothing honest, and a vpatch its unread requests
 	 * may reach fails closed (overflows()). The count is WordPress's limit,
-	 * not the bytes: a batch within it whose body runs past JSON_CAP holds
-	 * unanswered, since an editor saving 25 large posts sends one
+	 * not the bytes: a batch within it whose body runs past JSON_CAP or
+	 * JSON_VALUES_MAX does not overflow, since an editor saving 25 posts past
+	 * 160 KiB each sends one; it is refused where Kernel::REFUSE_UNREAD names
+	 * UNREAD_UNPINNED
 	 */
 	public const BATCH_MAX = 1000;
 	
@@ -172,6 +183,9 @@ final class Wordpress implements Platform
 	 * as one past Ruleset::DECODED_MAX does (Kernel::patched())
 	 */
 	public const OCCURRENCES_MAX = 16384;
+	
+	/** the attribute text of shortcodes or blocks one decode step reads in a value at most, as OCCURRENCES_MAX bounds their count */
+	public const ATTRIBUTES_MAX = 1048576;
 	
 	/** a shortcode tag as add_shortcode() takes one, in printable ASCII: never `<>&/[]=` or a space */
 	public const SHORTCODE_TAG = '~^[^<>&/\[\]\x00-\x20=\x7f-\xff]{1,100}$~D';
@@ -371,6 +385,19 @@ final class Wordpress implements Platform
 	}
 	
 	/**
+	 * Whether WordPress names the handler the request reached and every
+	 * method it runs as (Platform's optional decidesMethods()): at a dispatch
+	 * (OPTION_ROUTE) the methods the host named (appMethods()) are all, so a
+	 * HEAD on a handler with its own HEAD method stays a HEAD
+	 */
+	public function decidesMethods(
+		Facts $facts,
+	): bool
+	{
+		return self::matched($facts) !== null;
+	}
+	
+	/**
 	 * Whether a rule names a REST handler by the URL that reaches it
 	 * (Platform's optional namesHandler()): a `rest` condition, a `path`
 	 * under the site's REST prefix or a rest_route parameter, plain or in a
@@ -546,15 +573,16 @@ final class Wordpress implements Platform
 		string $kernel = Facts::class,
 	): ?string
 	{
-		$script = $facts->scriptPath();
-		$named = preg_match('~\.php$~i', $script) === 1 && preg_match('~(^|/)index\.php$~i', $script) !== 1;
-		if($facts->outer() !== null || self::routes($facts) === [] || (method_exists($kernel, 'appMethods') === false && $named))
+		$override = $facts->query['_method'] ?? ($facts->headers['x-http-method-override'] ?? null);
+		// none sent overrides nothing: the routes, read off every spelling of the URI, are read for a request that sends one alone
+		if(is_string($override) === false || $override === '' || $facts->outer() !== null || self::routes($facts) === [])
 		{
 			return null;
 		}
-		$override = $facts->query['_method'] ?? ($facts->headers['x-http-method-override'] ?? null);
+		$script = $facts->scriptPath();
+		$named = preg_match('~\.php$~i', $script) === 1 && preg_match('~(^|/)index\.php$~i', $script) !== 1;
 		
-		return is_string($override) && $override !== '' ? strtoupper($override) : null;
+		return method_exists($kernel, 'appMethods') === false && $named ? null : strtoupper($override);
 	}
 	
 	/** the route WordPress's REST server matched, where the host handed it (OPTION_ROUTE); null off a dispatch */
@@ -852,7 +880,7 @@ final class Wordpress implements Platform
 			return [];
 		}
 		$subs = [];
-		foreach(array_slice(array_values($list), 0, self::BATCH_MAX) as $request)
+		foreach(array_slice(array_values($list), 0, $facts->limits()['batch_max']) as $request)
 		{
 			$sub = is_array($request) && is_string($request['path'] ?? null) ? self::subRequest($facts, is_string($request['method'] ?? null) ? $request['method'] : 'POST',
 				$request['path'], $request['body'] ?? null, is_array($request['headers'] ?? null) ? $request['headers'] : []) : null;
@@ -1052,8 +1080,9 @@ final class Wordpress implements Platform
 	
 	/**
 	 * Whether a request is a batch whose sub-requests the kernel did not
-	 * read in full: the JSON body that comes first past JSON_CAP
-	 * (Facts::jsonUnread()), or a list past BATCH_MAX (batchOverflows())
+	 * read in full: the JSON body that comes first past JSON_CAP or
+	 * JSON_VALUES_MAX (Facts::jsonUnread()), or a list past BATCH_MAX
+	 * (batchOverflows())
 	 */
 	public static function batchUnread(
 		Facts $facts,
@@ -1071,8 +1100,9 @@ final class Wordpress implements Platform
 	/**
 	 * Whether a batch lists more requests than BATCH_MAX, which WordPress
 	 * itself refuses to run: a vpatch the unread ones may reach fails closed
-	 * at no honest cost, where a body past JSON_CAP, whose count WordPress
-	 * would accept, only holds unanswered
+	 * at no honest cost, where a body past JSON_CAP or JSON_VALUES_MAX,
+	 * whose count WordPress would accept, is refused only where
+	 * Kernel::REFUSE_UNREAD names UNREAD_UNPINNED
 	 */
 	public static function batchOverflows(
 		Facts $facts,
@@ -1080,16 +1110,16 @@ final class Wordpress implements Platform
 	{
 		$list = self::isBatch($facts) ? self::batchList($facts) : null;
 		
-		return is_array($list) && count($list) > self::BATCH_MAX;
+		return is_array($list) && count($list) > $facts->limits()['batch_max'];
 	}
 	
 	/**
-	 * Whether a batch the kernel could not read may have reached a vpatch: a
-	 * sub-request runs a REST route's handler, which a vpatch names with a
-	 * `rest` condition (in a group too), and runs it as this request's
-	 * caller, so `who` must take this caller in. Nothing else rules a vpatch
-	 * out: the handler reads this request's cookies and uploads, and the
-	 * sub-request's method, path, query, body and headers are the sender's
+	 * Whether a batch the kernel could not read may have reached a vpatch:
+	 * a sub-request runs as this request's caller, so `who` must take this
+	 * caller in, and the kernel judges every vpatch on every sub-request it
+	 * reads, so the rule reaches unless one of its entries is met by no
+	 * sub-request (subMeets()). A rule with a `rest` condition (in a group
+	 * too) names a REST handler and always reaches
 	 */
 	public static function batchReaches(
 		array $rule,
@@ -1097,17 +1127,125 @@ final class Wordpress implements Platform
 	): bool
 	{
 		$routed = false;
+		$open = true;
 		foreach((array)($rule['conditions'] ?? []) as $entry)
 		{
 			$entry = (array)$entry;
+			$met = false;
 			foreach(isset($entry[Ruleset::GROUP_ANY]) ? (array)$entry[Ruleset::GROUP_ANY] : [$entry] as $member)
 			{
-				$routed = $routed || (((array)$member)['target'] ?? '') === 'rest';
+				$member = (array)$member;
+				$routed = $routed || ($member['target'] ?? '') === 'rest';
+				// asked until one member is met: the rest of the group reads nothing
+				$met = $met || self::subMeets($member, $facts);
 			}
+			$open = $open && $met;
+		}
+		if($routed === false && $open === false)
+		{
+			return false;
 		}
 		
 		// who alone, as Kernel::patched() judges it for this caller
-		return $routed && Kernel::patched(['who' => $rule['who'] ?? '', 'conditions' => []], $facts) !== null;
+		return Kernel::patched(['who' => $rule['who'] ?? '', 'conditions' => []], $facts) !== null;
+	}
+	
+	/**
+	 * Whether some sub-request of this batch can meet a condition
+	 * (batchReaches()). Its method, route, query, body, JSON and headers are
+	 * the sender's, so any condition on them can be met. A `path` is met
+	 * only under the REST prefix (pathMeets()). The cookies, the uploads and
+	 * an XML-RPC call are never a sub-request's own: such a condition is
+	 * judged on an empty sub-request (batchProbe()), which reads of them
+	 * what every sub-request reads
+	 */
+	protected static function subMeets(
+		array $member,
+		Facts $facts,
+	): bool
+	{
+		$target = (string)($member['target'] ?? '');
+		if($target === 'path')
+		{
+			return self::pathMeets($member, $facts);
+		}
+		foreach(self::BATCH_OWN_TARGETS as $own)
+		{
+			if($target === $own || str_starts_with($target, $own . ':'))
+			{
+				return Kernel::condition($member, self::batchProbe($facts)) !== null;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * Whether a `path` condition can hold on a sub-request (subMeets()),
+	 * whose path is its route under the REST prefix: WordPress matches an
+	 * item's path against its routes as sent, dot segments unresolved, so no
+	 * item runs a script. `equals` and `in` need a value that is the prefix
+	 * or lies below it; `prefix` one the prefix path starts with, or one
+	 * below it; a `suffix` naming a `.php` file names that script, whose
+	 * code no route's handler is. Any other test, and any with decode steps,
+	 * a route can meet: it may end in or contain anything
+	 */
+	protected static function pathMeets(
+		array $member,
+		Facts $facts,
+	): bool
+	{
+		$test = (string)($member['test'] ?? '');
+		$given = $member['value'] ?? '';
+		if(($member['decode'] ?? []) !== [])
+		{
+			return true;
+		}
+		if($test === 'suffix')
+		{
+			return is_string($given) === false || str_ends_with(strtolower($given), self::SCRIPT_SUFFIX) === false;
+		}
+		if(in_array($test, self::BATCH_PATH_TESTS, true) === false)
+		{
+			return true;
+		}
+		// folded as the condition is read: a caseless host reads every path so (Kernel::condition())
+		$ci = ($member['ci'] ?? true) === true || $facts->caseless;
+		$root = '/' . self::restPrefix($facts);
+		$root = $ci ? strtolower($root) : $root;
+		// `in` reads the texts of its list; `equals` and `prefix` one text, anything else as ''
+		$values = $test === 'in' ? array_filter((array)$given, is_string(...)) : [is_string($given) ? $given : ''];
+		foreach($values as $value)
+		{
+			$value = $ci ? strtolower($value) : $value;
+			$under = $value === $root
+				|| str_starts_with($value, $root . '/')
+				|| ($test === 'prefix' && str_starts_with($root . '/', $value));
+			if($under)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * An empty sub-request of this batch (subMeets()): what a condition on
+	 * the cookies, the uploads or an XML-RPC call reads on any sub-request,
+	 * whatever the item holds. Built once per request
+	 */
+	protected static function batchProbe(
+		Facts $facts,
+	): Facts
+	{
+		$uri = '/' . self::restPrefix($facts) . '/';
+		// no route and no methods of a dispatch: a sub-request has its own
+		$options = [self::OPTION_ROUTE => null, self::OPTION_METHODS => null];
+		
+		$build = static fn(): Facts => $facts->derived('POST', $uri, [], [], null, [], null, $options);
+		
+		return $facts->kept('batchProbe', $build);
 	}
 	
 	/**
@@ -1203,7 +1341,7 @@ final class Wordpress implements Platform
 	 * nested do_shortcode() sees only its content and may run one the whole
 	 * value shows escaped. An attribute text that spans a tag WordPress
 	 * rewrites first is not read in full; so is the rest past OCCURRENCES_MAX
-	 * occurrences or JSON_CAP bytes of attribute text — the second value says so
+	 * occurrences or ATTRIBUTES_MAX bytes of attribute text — the second value says so
 	 *
 	 * @return array{list<array<int|string, string>>, bool}
 	 */
@@ -1214,7 +1352,7 @@ final class Wordpress implements Platform
 	{
 		$found = [];
 		$cut = false;
-		$budget = Facts::JSON_CAP;
+		$budget = self::ATTRIBUTES_MAX;
 		$open = '[' . $tag;
 		[$shown, $rewritten] = self::shortcodeView($value);
 		foreach(str_contains($value, '<') ? [[$shown, $rewritten], [$value, []]] : [[$shown, $rewritten]] as [$view, $spans])
@@ -1379,7 +1517,7 @@ final class Wordpress implements Platform
 	 * another), a bare `wp:x` being `core/x`, the attributes `{` up to the
 	 * first `}` that whitespace, an optional `/` and `-->` follow, decoded
 	 * as json_decode() does; invalid JSON is none. At most OCCURRENCES_MAX
-	 * of them and JSON_CAP bytes of attributes; past either the rest is not
+	 * of them and ATTRIBUTES_MAX bytes of attributes; past either the rest is not
 	 * read, and the second value says so
 	 *
 	 * @return array{list<array>, bool}
@@ -1390,7 +1528,7 @@ final class Wordpress implements Platform
 	): array
 	{
 		$found = [];
-		$budget = Facts::JSON_CAP;
+		$budget = self::ATTRIBUTES_MAX;
 		$count = 0;
 		$length = strlen($value);
 		// the closing braces, found once: a brace that whitespace, an optional `/` and `-->` follow
@@ -1514,7 +1652,7 @@ final class Wordpress implements Platform
 			}
 			$raw = $facts->raw();
 			// a call the kernel cannot see may be any call
-			if($raw === null || strlen($raw) > Facts::RAW_CAP)
+			if($raw === null || strlen($raw) > $facts->limits()['raw_cap'])
 			{
 				return false;
 			}

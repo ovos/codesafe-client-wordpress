@@ -454,6 +454,7 @@ namespace Tests\Files
 	use function array_map;
 	use function array_replace;
 	use function array_values;
+	use function copy;
 	use function count;
 	use function define;
 	use function defined;
@@ -548,6 +549,8 @@ namespace Tests\Files
 		// an older copy: the methods named renamed, wherever the file names them
 		$older = $given['dir'] . DIRECTORY_SEPARATOR . 'older-kernel.php';
 		file_put_contents($older, (string)preg_replace('~\b(' . implode('|', $given['kernel_without']) . ')\(~', '$1Gone(', (string)file_get_contents($kernelFile)));
+		// its pull side beside it, by the name the copy loads it by (Kernel::pullFile())
+		copy(substr($kernelFile, 0, -4) . '-pull.php', substr($older, 0, -4) . '-pull.php');
 		$kernelFile = $older;
 	}
 	require $kernelFile;

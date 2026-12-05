@@ -844,6 +844,11 @@ class Rollup
 			{
 				$payload['shield_spared'][substr($field, 3)] = $count;
 			}
+			// the requests it held only on what the kernel could not read whole, never among its matches
+			elseif(substr($field, 0, 3) === 'su:')
+			{
+				$payload['shield_unread'][substr($field, 3)] = $count;
+			}
 		}
 		
 		// the console requires the __total headline whenever the map is

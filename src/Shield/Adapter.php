@@ -417,8 +417,8 @@ final class Adapter
 	 * an administrator stopped here (confirmOffer()) beside the record: rule
 	 * id => the decision's second it was stopped under. The status line
 	 * reads it to say when such a block refuses again under that very
-	 * decision, its step back gone with a record that was replaced
-	 * (storeLine())
+	 * decision, its step back gone: ended Ruleset::STEP_LIFE after it was
+	 * written, or with a record that was replaced (storeLine())
 	 */
 	public const STEPPED = 'ovos_codesafe_shield_stepped';
 	
@@ -481,7 +481,15 @@ final class Adapter
 	 * outcome it does not name is not sent, and one the kernel does not count
 	 * sends nothing
 	 */
-	public const HIT_FIELDS = ['so:' => 'observe', 'sb:' => 'block', 'se:' => 'entry', 'sm:' => 'match', 'sa:' => 'authed', 'sp:' => 'spared'];
+	public const HIT_FIELDS = [
+		'so:' => 'observe',
+		'sb:' => 'block',
+		'se:' => 'entry',
+		'sm:' => 'match',
+		'sa:' => 'authed',
+		'sp:' => 'spared',
+		'su:' => 'unread',
+	];
 	
 	/** what checking an application password needs of WordPress — all of it loaded by plugins_loaded */
 	protected const APPLICATION_PASSWORD_FUNCTIONS = ['wp_is_application_passwords_available',
@@ -2420,8 +2428,9 @@ final class Adapter
 	 * notice a refusal offers (offersNotice()), which a rule that refuses
 	 * admin-post.php keeps them from confirming; how many were stopped here,
 	 * which only observe, and a block stopped here that refuses again
-	 * because the record that kept its step back was replaced (STEPPED); a
-	 * record file that does not read while the copy in memory does
+	 * because its step back ended (Ruleset::STEP_LIFE) or the record that
+	 * kept it was replaced (STEPPED); a record file that does not read
+	 * while the copy in memory does
 	 * (fileUnusable()). Without a usable ruleset, why, and when codesafe is
 	 * asked again: every minute after a pull that failed, nothing blocked
 	 * meanwhile
@@ -2524,11 +2533,11 @@ final class Adapter
 		{
 			$line .= ' ' . sprintf($network
 				/* translators: %d: number of rules an administrator stopped blocking on the sites of the network */
-				? _n('%d stopped by an administrator who confirmed it: it only reports on the sites of this network until codesafe sets it again.',
-					'%d stopped by administrators who confirmed them: they only report on the sites of this network until codesafe sets them again.', $stepped, 'ovos-codesafe')
+				? _n('%d stopped by an administrator who confirmed it: it only reports on the sites of this network for 30 days from the stop, or until codesafe sets it again.',
+					'%d stopped by administrators who confirmed them: they only report on the sites of this network for 30 days from each stop, or until codesafe sets them again.', $stepped, 'ovos-codesafe')
 				/* translators: %d: number of rules an administrator stopped blocking on this site */
-				: _n('%d stopped here by an administrator who confirmed it: it only reports on this site until codesafe sets it again.',
-					'%d stopped here by administrators who confirmed them: they only report on this site until codesafe sets them again.', $stepped, 'ovos-codesafe'),
+				: _n('%d stopped here by an administrator who confirmed it: it only reports on this site for 30 days from the stop, or until codesafe sets it again.',
+					'%d stopped here by administrators who confirmed them: they only report on this site for 30 days from each stop, or until codesafe sets them again.', $stepped, 'ovos-codesafe'),
 				$stepped);
 		}
 		$again = self::againSentence(self::blocksAgain($rules));
@@ -2550,8 +2559,9 @@ final class Adapter
 	
 	/**
 	 * The blocks stopped here that refuse again under the decision they were
-	 * stopped under — the record that kept their step back was replaced, lost
-	 * or pulled whole, while codesafe still serves the block — of $rules as a
+	 * stopped under — their step back ended Ruleset::STEP_LIFE after it was
+	 * written, or the record that kept it was replaced, lost or pulled whole,
+	 * while codesafe still serves the block — of $rules as a
 	 * request is judged by them now (Ruleset::current()): a block with no step
 	 * back of its own whose trial's second is the one kept beside the record
 	 * (STEPPED). The option is read only where such a block is served
@@ -2606,11 +2616,11 @@ final class Adapter
 		
 		return sprintf($network
 			/* translators: %s: the numbers of the rules, such as "106, 107" */
-			? _n('Rule %s, which a network administrator stopped, blocks again: the record that kept the step back was replaced (lost, or pulled whole from codesafe) and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.',
-				'Rules %s, which network administrators stopped, block again: the record that kept the step backs was replaced (lost, or pulled whole from codesafe) and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.', count($again), 'ovos-codesafe')
+			? _n('Rule %s, which a network administrator stopped, blocks again: the stop ended (a stop lasts 30 days) or the record that kept it was replaced, and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.',
+				'Rules %s, which network administrators stopped, block again: the stops ended (a stop lasts 30 days) or the record that kept them was replaced, and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.', count($again), 'ovos-codesafe')
 			/* translators: %s: the numbers of the rules, such as "106, 107" */
-			: _n('Rule %s, which an administrator stopped here, blocks again: the record that kept the step back was replaced (lost, or pulled whole from codesafe) and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.',
-				'Rules %s, which administrators stopped here, block again: the record that kept the step backs was replaced (lost, or pulled whole from codesafe) and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.', count($again), 'ovos-codesafe'),
+			: _n('Rule %s, which an administrator stopped here, blocks again: the stop ended (a stop lasts 30 days) or the record that kept it was replaced, and codesafe still serves that block. Stop it again from its next refusal, or in codesafe.',
+				'Rules %s, which administrators stopped here, block again: the stops ended (a stop lasts 30 days) or the record that kept them was replaced, and codesafe still serves those blocks. Stop each again from its next refusal, or in codesafe.', count($again), 'ovos-codesafe'),
 			implode(', ', $again));
 	}
 	
@@ -3476,7 +3486,7 @@ final class Adapter
 		}
 		catch(Throwable)
 		{
-			// the status line then cannot tell this block's step back was lost
+			// the status line then cannot tell this block's step back ended or was lost
 		}
 	}
 	
@@ -3720,8 +3730,8 @@ final class Adapter
 		[$class, $message] = match($outcome)
 		{
 			'stepped' => ['notice-success', $network
-				? __('The Shield no longer blocks that request on any site of this network, for anyone, visitors who are not signed in included. codesafe is told, and the block returns when codesafe sets the rule again.', 'ovos-codesafe')
-				: __('The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns when codesafe sets the rule again.', 'ovos-codesafe')],
+				? __('The Shield no longer blocks that request on any site of this network, for anyone, visitors who are not signed in included. codesafe is told, and the block returns after 30 days, or sooner when codesafe sets the rule again.', 'ovos-codesafe')
+				: __('The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns after 30 days, or sooner when codesafe sets the rule again.', 'ovos-codesafe')],
 			'dismissed' => ['notice-info', __('Dismissed. The Shield keeps blocking that request.', 'ovos-codesafe')],
 			'gone' => ['notice-warning', __('That refusal is no longer offered: it was answered already, it expired after an hour, or codesafe decided on its rule again. The Shield keeps blocking it.', 'ovos-codesafe')],
 			'refused' => ['notice-error', __('Nothing was changed: only an administrator who may switch plugins off here can answer a refusal, signed in, with its button on a page of this site. The Shield keeps blocking it.', 'ovos-codesafe')],
@@ -3807,7 +3817,7 @@ final class Adapter
 				'<a href="' . esc_url(admin_url('options-general.php?page=' . Settings::PAGE)) . '">' . esc_html__('Settings → ovos codesafe', 'ovos-codesafe') . '</a>') . '</p>';
 		}
 		
-		return $html . (in_array(true, array_column($listed, 2), true) ? '<p class="description">' . esc_html__('codesafe is told who stopped a block, and the block returns when codesafe sets the rule again; there is no undo here.', 'ovos-codesafe') . '</p>' : '');
+		return $html . (in_array(true, array_column($listed, 2), true) ? '<p class="description">' . esc_html__('codesafe is told who stopped a block, and the block returns after 30 days, or sooner when codesafe sets the rule again; there is no undo here.', 'ovos-codesafe') . '</p>' : '');
 	}
 	
 	/**
@@ -3884,8 +3894,8 @@ final class Adapter
 		}
 		
 		return $html . '<p>' . esc_html($network
-				? __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on every site of this network for everyone, visitors who are not signed in included, and the rule only reports it. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe')
-				: __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on this site for everyone, visitors who are not signed in included, and the rule only reports it. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe'))
+				? __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on every site of this network for everyone, visitors who are not signed in included, and the rule only reports it for 30 days, or until codesafe sets it again. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe')
+				: __('codesafe\'s Shield refused this request. Stop blocking it only if it was work someone here meant to do: the request then goes through on this site for everyone, visitors who are not signed in included, and the rule only reports it for 30 days, or until codesafe sets it again. If no one here meant to send it, dismiss it: a link, an image or a script on a page can make a browser send a request its user never chose.', 'ovos-codesafe'))
 			. '</p>'
 			. '<div>' . self::offerForm($offer, self::ACTION_DISMISS, __('Dismiss', 'ovos-codesafe'), 'button-primary')
 			. self::offerForm($offer, self::ACTION_STEP_BACK, $network ? __('Stop blocking this on every site', 'ovos-codesafe') : __('Stop blocking this here', 'ovos-codesafe'), 'button-secondary')

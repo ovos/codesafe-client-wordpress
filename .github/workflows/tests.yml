@@ -84,3 +84,7 @@ jobs:
             echo "::error::the release zip carries repository files"
             exit 1
           fi
+          # the kernel and its pull side ship together: a kernel without the file beside it pulls nothing
+          for file in src/Shield/Kernel.php src/Shield/Kernel-pull.php; do
+            unzip -Z1 ovos-codesafe.zip | grep -qx "ovos-codesafe/${file}" || { echo "::error::the release zip lacks ${file}"; exit 1; }
+          done
