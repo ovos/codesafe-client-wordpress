@@ -21,13 +21,21 @@ use function bin2hex;
 use function count;
 use function dirname;
 use function explode;
+use function fclose;
 use function file_put_contents;
+use function getenv;
 use function in_array;
+use function is_array;
 use function is_dir;
+use function is_resource;
+use function json_decode;
+use function json_encode;
 use function mkdir;
 use function preg_match;
 use function preg_match_all;
 use function preg_replace_callback;
+use function proc_close;
+use function proc_open;
 use function random_bytes;
 use function range;
 use function realpath;
@@ -39,6 +47,7 @@ use function str_pad;
 use function str_repeat;
 use function str_replace;
 use function str_starts_with;
+use function stream_get_contents;
 use function strcmp;
 use function stripcslashes;
 use function stripslashes;
@@ -50,6 +59,8 @@ use function usort;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
+use const PHP_BINARY;
+use const PHP_OS_FAMILY;
 use const STR_PAD_LEFT;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
@@ -102,6 +113,42 @@ class Database extends Test
 	}
 	
 	/**
+	 * RULE: a hook WordPress core schedules itself is no cron_orphan when
+	 * the request the scan runs in has not hooked its listener — core hooks
+	 * the update checks outside ajax and on the main site alone — while a
+	 * plugin's leftover beside them still is, and a listener hooked to a core
+	 * hook is still judged by what it is. Falsify: drop the core list — the
+	 * four update hooks are reported as leftovers.
+	 */
+	public function aHookCoreSchedulesIsNoOrphan(): bool
+	{
+		$GLOBALS['wp']['cron'] = [1_792_500_000 => [
+			'wp_version_check' => ['a' => ['schedule' => 'twicedaily']],
+			'wp_update_plugins' => ['b' => ['schedule' => 'twicedaily']],
+			'wp_update_themes' => ['c' => ['schedule' => 'twicedaily']],
+			'wp_delete_temp_updater_backups' => ['d' => ['schedule' => 'weekly']],
+			'gone_plugin_cleanup' => ['e' => ['schedule' => 'hourly']],
+			'wp_scheduled_delete' => ['f' => ['schedule' => 'daily']],
+		]];
+		add_action('wp_scheduled_delete', 'system');
+		$GLOBALS['wp_filter']['wp_scheduled_delete'] = (object)['callbacks' => [10 => ['id' => ['function' => 'system', 'accepted_args' => 1]]]];
+		
+		$database = new class extends PluginDatabase
+		{
+			public function cronFindings(): array
+			{
+				$stats = ['cron_hooks' => 0];
+				
+				return $this->cron($stats);
+			}
+		};
+		$found = array_map(static fn(array $finding): string => $finding['path'] . ' ' . $finding['detector'] . ' ' . $finding['tier'],
+			$database->cronFindings());
+		
+		return $found === ['options/cron/gone_plugin_cleanup cron_orphan info', 'options/cron/wp_scheduled_delete cron_listener_builtin urgent'];
+	}
+	
+	/**
 	 * RULE: on a network a plugin activated network-wide is read from the
 	 * network's options, where activate_plugin() writes it, so one whose path
 	 * leaves the plugins directory is an active_plugin_missing finding like a
@@ -127,6 +174,48 @@ class Database extends Test
 		return count($findings) === 1
 			&& $findings[0]['detector'] === 'active_plugin_missing'
 			&& $findings[0]['path'] === 'options/active_plugins/../uploads/loader.php';
+	}
+	
+	/**
+	 * RULE: an uninstall callable registered for a plugin that is not
+	 * installed is uninstall_orphan INFO — WordPress includes the plugin's
+	 * file before it runs the callable, and a plugin that is not there cannot
+	 * be deleted — and one for an installed plugin is no finding. Run in a
+	 * process of its own, where WP_PLUGIN_DIR can be defined. Falsify: HIGH
+	 * again — a leftover that never runs reads as code waiting to.
+	 */
+	public function anUninstallCallableWithoutItsPluginIsListed(): bool
+	{
+		$base = str_replace('\\', '/', (string)realpath(sys_get_temp_dir())) . '/ovos-uninstall-' . uniqid();
+		mkdir($base . '/plugins/kept', 0700, true);
+		file_put_contents($base . '/plugins/kept/kept.php', "<?php\n");
+		$environment = ['OVOS_DATABASE_STAGE' => (string)json_encode(['plugins' => $base . '/plugins', 'options' => ['uninstall_plugins' => [
+			'gone/gone.php' => 'gone_uninstall',
+			'kept/kept.php' => 'kept_uninstall',
+		]]])];
+		// Windows' own libraries need it in any process
+		if(getenv('SYSTEMROOT') !== false)
+		{
+			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
+		}
+		$stage = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'database-stage.file.php';
+		$process = proc_open([PHP_BINARY, $stage], [0 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+			$pipes, $base, $environment);
+		$output = '';
+		if(is_resource($process))
+		{
+			$output = (string)stream_get_contents($pipes[1]) . (string)stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			proc_close($process);
+		}
+		$this->remove($base);
+		$findings = json_decode($output, true);
+		
+		return is_array($findings) && count($findings) === 1
+			&& $findings[0]['detector'] === 'uninstall_orphan'
+			&& $findings[0]['tier'] === Scan::TIER_INFO
+			&& $findings[0]['path'] === 'options/uninstall_plugins/gone/gone.php';
 	}
 	
 	/** a temp tree gone, files first */

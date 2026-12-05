@@ -572,6 +572,14 @@ class Entries
 						'in ' . substr($path, 0, $slash) . '/ (' . implode(' or ', $owners) . (count($owners) > 1 ? ', none installed)' : ', not installed)'));
 				}
 				
+				// a drop-in whose owner is installed is no stranger: the scan reads its code, as WordPress loads it on every request
+				$owner = $slash === false ? $this->scan()->dropinOwner($path, $roots) : null;
+				
+				if($owner !== null)
+				{
+					return $this->finding('executed_unverified', Scan::TIER_INFO, $area, $path, $record, 'a drop-in owned by ' . $owner . ', requested directly', true);
+				}
+				
 				// a plugin's data file under a PHP name (W3 Total Cache's config): the scan lists it as inert too
 				if($this->ranInert($file, $record))
 				{
@@ -701,7 +709,9 @@ class Entries
 	}
 	
 	/**
-	 * A file under wp-admin/ or wp-includes/ against the core list
+	 * A file under wp-admin/ or wp-includes/ against the core list; one the
+	 * locale's list names with another md5 against the en_US list too, within
+	 * the same fetch budget
 	 *
 	 * @return array{finding: ?array, learn: bool, wait: bool}
 	 */
@@ -727,7 +737,22 @@ class Entries
 			return $this->finding('executed_unverified', Scan::TIER_INFO, $area, $path, $record, 'the wordpress.org core list is unavailable');
 		}
 		
-		return $this->verify($list, $relative, $file, 'core', $area, $path, $record);
+		$verdict = $this->verify($list, $relative, $file, 'core', $area, $path, $record);
+		
+		// a site updated from the English package holds its files whatever its locale: a file the locale's list names otherwise is held against en_US's
+		if($verdict['finding'] === null || $locale === 'en_US' || isset($list[$relative]) === false)
+		{
+			return $verdict;
+		}
+		
+		$english = $this->list(fn(): ?array => $this->sums()->core($version, 'en_US'), $this->sums()->coreCached($version, 'en_US'), $waiting);
+		
+		if($waiting)
+		{
+			return self::verdict(null, false, true);
+		}
+		
+		return $english !== null && Checksums::matches($english, $relative, $this->ranMd5($file, $record)) ? self::verdict(null, true) : $verdict;
 	}
 	
 	/**
