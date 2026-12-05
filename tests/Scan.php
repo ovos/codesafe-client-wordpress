@@ -9,10 +9,13 @@ use Ovos\Codesafe\Database;
 use Ovos\Codesafe\Scan as PluginScan;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Test;
+use Ovos\Test\Exception\SkipException;
 use Ovos\Test\Internal;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionMethod;
 use RuntimeException;
+use Throwable;
 
 use function array_column;
 use function array_count_values;
@@ -27,19 +30,26 @@ use function count;
 use function dirname;
 use function end;
 use function explode;
+use function fclose;
 use function file_get_contents;
 use function file_put_contents;
+use function filesize;
 use function hash;
 use function implode;
 use function in_array;
 use function is_array;
 use function is_dir;
+use function is_file;
+use function is_resource;
+use function json_decode;
 use function ksort;
 use function ltrim;
 use function md5;
 use function mkdir;
 use function pack;
 use function preg_match;
+use function proc_close;
+use function proc_open;
 use function range;
 use function realpath;
 use function rmdir;
@@ -51,6 +61,7 @@ use function str_pad;
 use function str_repeat;
 use function str_replace;
 use function str_starts_with;
+use function stream_get_contents;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
@@ -59,10 +70,12 @@ use function touch;
 use function uniqid;
 use function unlink;
 use function usleep;
+use function var_export;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
 use const FILE_APPEND;
+use const PHP_BINARY;
 use const SORT_STRING;
 use const STR_PAD_LEFT;
 use const T_CLASS;
@@ -386,6 +399,127 @@ class Scan extends Test
 			&& $this->verdict($tampered, 'private/store/x.php.0123456789abcdef.tmp.php') === 'content_php high'
 			&& $this->verdict($tampered, 'private/store/' . $part) === 'store_modified high'
 			&& $this->verdict($tampered, 'private/store/' . Prepend::QUEUE_PART . '1.php') === 'content_php high';
+	}
+	
+	/**
+	 * RULE: the stub 1.0.2 and 1.0.3 wrote, byte for byte, is the plugin's
+	 * own too — beside the data under both its names, and in the legacy
+	 * directory naming the data's path: PHP holds the stub open in every
+	 * request that could replace it until that request ends, so a site runs
+	 * it for a while after the update. That text with a byte added, naming
+	 * another Prepend.php or naming the data the other way is URGENT, as
+	 * any other text with the marker. Falsify: accept any file with the
+	 * marker — the added byte passes; leave the earlier text out — the stub
+	 * is URGENT on every pass until it is replaced.
+	 */
+	public function aStubAnEarlierReleaseWroteIsThePluginsOwn(): bool
+	{
+		$content = $this->roots['content'];
+		$store = $content . '/ovos-codesafe';
+		$own = ['store' => $store, 'stub' => $store, 'legacy' => $content . '/ovos-console'];
+		mkdir($own['store'], 0700, true);
+		mkdir($own['legacy'], 0700, true);
+		$earlier = new ReflectionMethod(PluginScan::class, 'stubTextV1');
+		$beside = (string)$earlier->invoke(null, Prepend::source(), '__DIR__');
+		$elsewhere = (string)$earlier->invoke(null, Prepend::source(), var_export($store, true));
+		$this->write($store . '/' . Prepend::STUB, $beside);
+		$this->write($store . '/' . Prepend::STUB_OLD, $beside);
+		$this->write($own['legacy'] . '/prepend.php', $elsewhere);
+		$kept = $this->walk($own);
+		
+		$this->write($store . '/' . Prepend::STUB, $beside . "\nsystem(\$_GET['c']);\n");
+		$another = (string)$earlier->invoke(null, '/elsewhere/Prepend.php', '__DIR__');
+		$this->write($store . '/' . Prepend::STUB_OLD, $another);
+		$this->write($own['legacy'] . '/prepend.php', $beside);
+		$tampered = $this->walk($own);
+		
+		$paths = ['ovos-codesafe/codesafe-shield.php', 'ovos-codesafe/prepend.php', 'ovos-console/prepend.php'];
+		$verdicts = fn(array $state): array => array_map(
+			fn(string $path): string => $this->verdict($state, $path),
+			$paths,
+		);
+		$urgent = 'store_modified urgent';
+		
+		return str_contains($beside, Prepend::STUB_MARKER . ' v1 ') && $verdicts($kept) === ['', '', '']
+			&& $kept['areas']['content']['verified'] === 3
+			&& $verdicts($tampered) === [$urgent, $urgent, $urgent];
+	}
+	
+	/**
+	 * RULE: the earlier stub the scan accepts is the text 1.0.2 and 1.0.3
+	 * write: their own Prepend::stubText(), read from the git tags and run
+	 * in a process of its own, beside the data and naming it, for a source
+	 * path with a quote in it. Skipped where git cannot read the tags.
+	 * Falsify: change one byte of Scan::stubTextV1() — the texts differ.
+	 */
+	public function theEarlierStubIsTheTextTheReleasesWrite(): bool
+	{
+		$earlier = new ReflectionMethod(PluginScan::class, 'stubTextV1');
+		$source = "/srv/o'site/wp-content/plugins/ovos-codesafe/src/Shield/Prepend.php";
+		$stores = ['__DIR__', var_export($this->root . '/wp-content/ovos-codesafe', true)];
+		// each store expression as the release's stubText() is given it
+		$calls = array_map(static fn(string $store): string => '\Ovos\Codesafe\Shield\Prepend::stubText('
+			. var_export($source, true) . ', ' . var_export($store, true) . ')', $stores);
+		$compared = 0;
+		foreach(['v1.0.2', 'v1.0.3'] as $tag)
+		{
+			$released = $this->released($tag, 'src/Shield/Prepend.php');
+			$script = $this->root . '/' . $tag . '-texts.php';
+			$echo = 'echo json_encode([' . implode(', ', $calls) . ']);';
+			$this->write($script, "<?php\nrequire " . var_export($released, true) . ";\n" . $echo . "\n");
+			$process = proc_open([PHP_BINARY, '-n', $script], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+			$texts = null;
+			if(is_resource($process))
+			{
+				$texts = json_decode((string)stream_get_contents($pipes[1]), true);
+				stream_get_contents($pipes[2]);
+				fclose($pipes[1]);
+				fclose($pipes[2]);
+				proc_close($process);
+			}
+			foreach($stores as $index => $store)
+			{
+				if(($texts[$index] ?? null) !== $earlier->invoke(null, $source, $store))
+				{
+					return false;
+				}
+				$compared++;
+			}
+		}
+		
+		return $compared === 4;
+	}
+	
+	/** a file of a release tag, written into the temp tree; skips the test where git cannot read it */
+	protected function released(
+		string $tag,
+		string $file,
+	): string
+	{
+		$path = $this->root . '/' . str_replace('.', '-', $tag) . '-' . basename($file);
+		try
+		{
+			$command = ['git', '-C', dirname(__DIR__), 'show', $tag . ':' . $file];
+			$process = proc_open($command, [1 => ['file', $path, 'w'], 2 => ['pipe', 'w']], $pipes);
+		}
+		catch(Throwable)
+		{
+			// no git on this box: PHP throws where it cannot start the command
+			throw new SkipException('No git to read ' . $tag . ':' . $file . ' with.');
+		}
+		$status = 1;
+		if(is_resource($process))
+		{
+			stream_get_contents($pipes[2]);
+			fclose($pipes[2]);
+			$status = proc_close($process);
+		}
+		if($status !== 0 || is_file($path) === false || filesize($path) === 0)
+		{
+			throw new SkipException('No ' . $tag . ':' . $file . ' in this checkout.');
+		}
+		
+		return $path;
 	}
 	
 	/**

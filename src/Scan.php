@@ -2035,7 +2035,10 @@ class Scan
 			// beside the data the stub runs against __DIR__; elsewhere it names the data's directory
 			$expression = $parent === $this->normalize($store) ? '__DIR__' : var_export($store, true);
 			
-			if($content === Prepend::stubText(Prepend::source(), $expression))
+			// or the stub 1.0.2 and 1.0.3 wrote, where PHP held it open when this version wrote its own
+			$source = Prepend::source();
+			if($content === Prepend::stubText($source, $expression)
+				|| $content === self::stubTextV1($source, $expression))
 			{
 				$state['areas']['content']['verified']++;
 				
@@ -2099,6 +2102,36 @@ class Scan
 		// a Prepend.php older than this file, met while an update copies the files, writes no such file
 		return in_array($name, self::storeDataNames(), true)
 			|| (defined(Prepend::class . '::QUEUE_PART_PATTERN') && preg_match((string)constant(Prepend::class . '::QUEUE_PART_PATTERN'), $name) === 1);
+	}
+	
+	/**
+	 * The stub 1.0.2 and 1.0.3 wrote (STUB_VERSION 1), byte for byte as their
+	 * Prepend::stubText() wrote it. It runs this plugin's Prepend.php all the
+	 * same; where PHP prepends it, it stays until the end of a request that
+	 * could replace it (PrependFiles::replacedAtEnd())
+	 *
+	 * @param string $store the PHP expression run() is given: `__DIR__`, or an exported path
+	 */
+	protected static function stubTextV1(
+		string $source,
+		string $store,
+	): string
+	{
+		return "<?php\n"
+			. "// " . Prepend::STUB_MARKER . " v1 — the Shield before WordPress (auto_prepend_file). Written by the\n"
+			. "// ovos codesafe plugin; safe to delete: PHP's prepend then points at nothing and the\n"
+			. "// plugin writes it again on its next request. Judges the request against the cached\n"
+			. "// ruleset only if the plugin's Prepend.php is still where it was; fails open otherwise.\n"
+			. "\$ovosCodesafePrepend = '" . str_replace("'", "\\'", $source) . "';\n"
+			. "if(is_file(\$ovosCodesafePrepend))\n"
+			. "{\n"
+			. "\t@include_once \$ovosCodesafePrepend;\n"
+			. "\tif(class_exists('Ovos\\\\Codesafe\\\\Shield\\\\Prepend', false))\n"
+			. "\t{\n"
+			. "\t\t\\Ovos\\Codesafe\\Shield\\Prepend::run(" . $store . ");\n"
+			. "\t}\n"
+			. "}\n"
+			. "unset(\$ovosCodesafePrepend);\n";
 	}
 	
 	/**

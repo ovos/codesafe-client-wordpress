@@ -22,6 +22,7 @@ use function ftruncate;
 use function function_exists;
 use function fwrite;
 use function in_array;
+use function ini_get;
 use function is_array;
 use function is_file;
 use function is_string;
@@ -31,6 +32,8 @@ use function microtime;
 use function opcache_invalidate;
 use function preg_match;
 use function random_bytes;
+use function realpath;
+use function register_shutdown_function;
 use function rtrim;
 use function str_contains;
 use function str_ends_with;
@@ -39,6 +42,7 @@ use function strlen;
 use function strtolower;
 use function substr;
 use function time;
+use function trim;
 use function unlink;
 
 use const DIRECTORY_SEPARATOR;
@@ -65,6 +69,9 @@ if(Prepend::PARTS === 'a8c570306edf')
 	 */
 	class PrependFiles extends Prepend
 	{
+		/** @var array<string, array{string, string, ?Closure}> replacedAtEnd()'s path, text and gate, by file */
+		protected static array $atEnd = [];
+		
 		/**
 		 * writeConsent()'s work under the lock, the consent it wrote; null where
 		 * it wrote none. The file is read again. Where it reads as before the
@@ -563,8 +570,11 @@ if(Prepend::PARTS === 'a8c570306edf')
 		 * rename once the temp is written, and answers whether it ran: a write
 		 * that must be allowed first asks only where it can be made at all. The
 		 * temp goes also where $gate answers false or throws. Once renamed, the
-		 * opcode cache's copy is dropped (invalidated()). Never throws, unless
-		 * $gate does
+		 * opcode cache's copy is dropped (invalidated()). A file PHP prepends to
+		 * this request (prependedHere()) is held open until the request's scripts
+		 * end, and Windows renames nothing over an open file: a failed rename is
+		 * not tried again before then, but once more at the request's end
+		 * (replacedAtEnd()). Never throws, unless $gate does
 		 *
 		 * @param ?Closure(Closure(): bool): bool $gate
 		 */
@@ -581,7 +591,7 @@ if(Prepend::PARTS === 'a8c570306edf')
 				
 				return false;
 			}
-			$move = static function() use ($temp, $path): bool
+			$move = static function() use ($temp, $path, $text, $gate): bool
 			{
 				for($try = 1; $try <= self::RENAME_TRIES; $try++)
 				{
@@ -590,6 +600,13 @@ if(Prepend::PARTS === 'a8c570306edf')
 						self::invalidated($path);
 						
 						return true;
+					}
+					// held open by this request's own PHP until its scripts end: no pause helps before then
+					if(self::prependedHere($path))
+					{
+						self::replacedAtEnd($path, $text, $gate);
+						
+						break;
 					}
 					if(self::pause($try * 1000) === false)
 					{
@@ -612,6 +629,83 @@ if(Prepend::PARTS === 'a8c570306edf')
 			{
 				// a temp the gate kept from its place, or threw over, goes
 				self::unlinked($temp);
+			}
+		}
+		
+		/**
+		 * Whether $path is the file PHP prepends to this request
+		 * (auto_prepend_file), by its spelling or its real path. Never throws
+		 */
+		protected static function prependedHere(
+			string $path,
+		): bool
+		{
+			try
+			{
+				$ini = trim((string)ini_get('auto_prepend_file'));
+				if($ini === '')
+				{
+					return false;
+				}
+				if(self::spelled($ini) === self::spelled($path))
+				{
+					return true;
+				}
+				// a link or a junction on the way: each resolved
+				$real = @realpath($ini);
+				
+				return $real !== false && self::spelled($real) === self::spelled((string)@realpath($path));
+			}
+			catch(Throwable)
+			{
+				return false;
+			}
+		}
+		
+		/**
+		 * $text over $path by replaceFile() once more when the request ends: PHP
+		 * closes the file it prepends before it runs the shutdown functions. One
+		 * shutdown function per file, which writes the text asked for last, and
+		 * only where the file does not hold it by then; a try that fails there
+		 * asks for none again. Never throws
+		 *
+		 * @param ?Closure(Closure(): bool): bool $gate
+		 */
+		protected static function replacedAtEnd(
+			string $path,
+			string $text,
+			?Closure $gate,
+		): void
+		{
+			$key = self::spelled($path);
+			$asked = isset(self::$atEnd[$key]);
+			self::$atEnd[$key] = [$path, $text, $gate];
+			if($asked)
+			{
+				return;
+			}
+			try
+			{
+				register_shutdown_function(static function() use ($key): void
+				{
+					[$path, $text, $gate] = self::$atEnd[$key];
+					try
+					{
+						// another request may have written it meanwhile
+						if((string)@file_get_contents($path) !== $text)
+						{
+							self::replaceFile($path, $text, $gate);
+						}
+					}
+					catch(Throwable)
+					{
+						// the next request that writes it tries again
+					}
+				});
+			}
+			catch(Throwable)
+			{
+				// no shutdown function here: the next request that writes it tries again
 			}
 		}
 		

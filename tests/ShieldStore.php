@@ -42,6 +42,7 @@ use function array_values;
 use function base64_encode;
 use function basename;
 use function bin2hex;
+use function chmod;
 use function clearstatcache;
 use function copy;
 use function count;
@@ -78,7 +79,9 @@ use function preg_match_all;
 use function preg_quote;
 use function preg_replace;
 use function proc_close;
+use function proc_get_status;
 use function proc_open;
+use function proc_terminate;
 use function property_exists;
 use function random_bytes;
 use function range;
@@ -3149,6 +3152,130 @@ class ShieldStore extends Test
 			&& (string)file_get_contents($stub) === BasePrepend::stubText($source, '__DIR__')
 			&& (string)file_get_contents($mu) === BasePrepend::muPluginText($source, var_export($this->dir, true))
 			&& str_contains((string)file_get_contents($stub), $guard) && str_contains((string)file_get_contents($mu), $guard);
+	}
+	
+	/**
+	 * RULE: a rename over the file PHP prepends to this request is not tried
+	 * again while the request runs — PHP holds that file open until its
+	 * scripts end, and Windows renames nothing over an open file — but once
+	 * more when the request ends, after PHP has let it go. The file is known
+	 * by its spelling or its real path. A file the request does not prepend,
+	 * or any file where PHP prepends none, keeps its tries (another request
+	 * may hold it for a moment); a try that fails at the end asks for none
+	 * again; the uninstall's inert stub goes the same way, by no code of its
+	 * own. Each case in a CLI process that prepends the stub, its renames
+	 * failed by the directory's rights or, on Windows, by the open file
+	 * itself (tests/files/held-stub.file.php). Falsify: drop the prepend
+	 * check — the tries take their pauses (15 ms at least) and the stub stays
+	 * old; read every file as prepended — the other file is written at the
+	 * end; drop the try at the end — the stub stays old; ask for another one
+	 * from there — the process never ends; know the file by its spelling
+	 * alone — the stub PHP names through `sub/..` keeps its tries.
+	 */
+	public function a47AStubThisRequestPrependsIsReplacedAtItsEnd(): bool
+	{
+		$stub = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::STUB;
+		$other = $this->dir . DIRECTORY_SEPARATOR . 'other.php';
+		$old = "<?php\n// " . BasePrepend::STUB_MARKER . " v1 an older text\n";
+		$new = BasePrepend::stubText(BasePrepend::source(), '__DIR__');
+		mkdir($this->dir . DIRECTORY_SEPARATOR . 'sub');
+		if(PHP_OS_FAMILY !== 'Windows')
+		{
+			// a superuser passes by a directory's rights: no rename fails here
+			$probe = $this->dir . DIRECTORY_SEPARATOR . 'probe';
+			chmod($this->dir, 0555);
+			$bound = @file_put_contents($probe, '') === false;
+			chmod($this->dir, 0755);
+			@unlink($probe);
+			if($bound === false)
+			{
+				throw new SkipException('Directory rights do not bind this user: no rename can be made to fail.');
+			}
+		}
+		// the stub as a configuration may spell it: through a directory and back
+		$through = implode(DIRECTORY_SEPARATOR, [$this->dir, 'sub', '..', BasePrepend::STUB]);
+		$cases = [
+			'held' => ['held', $stub, $stub],
+			'real' => ['held', $through, $stub],
+			'other' => ['other', $stub, $other],
+			'unset' => ['other', '', $other],
+			'stuck' => ['stuck', $stub, $stub],
+			'inert' => ['inert', $stub, $stub],
+		];
+		$runs = [];
+		foreach($cases as $label => [$mode, $ini, $path])
+		{
+			file_put_contents($stub, $old);
+			file_put_contents($other, $old);
+			$runs[$label] = $this->heldStub($mode, $ini, $path, $new);
+		}
+		$replacedAtEnd = static fn(array $run): bool => $run['ended'] && $run['answer'] === false
+			&& ($run['ms'] ?? 99) < 15 && $run['now'] === $old && $run['after'] === $new && $run['left'] === [];
+		$triedOn = static fn(array $run): bool => $run['ended'] && $run['answer'] === false && ($run['ms'] ?? 0) >= 15
+			&& $run['after'] === $old && $run['left'] === [];
+		// PHP's own hold fails the uninstall's rename on Windows; elsewhere its directory stays open: made at once
+		$inertNow = PHP_OS_FAMILY === 'Windows' ? $old : Lifecycle::INERT_STUB;
+		
+		return $replacedAtEnd($runs['held'])
+			&& $replacedAtEnd($runs['real'])
+			&& $triedOn($runs['other'])
+			&& $triedOn($runs['unset'])
+			&& $runs['stuck']['ended'] && $runs['stuck']['answer'] === false && $runs['stuck']['after'] === $old
+			&& $runs['stuck']['left'] === []
+			&& $runs['inert']['ended'] && ($runs['inert']['ms'] ?? 99) < 15 && $runs['inert']['now'] === $inertNow
+			&& $runs['inert']['after'] === Lifecycle::INERT_STUB && $runs['inert']['left'] === [];
+	}
+	
+	/**
+	 * tests/files/held-stub.file.php in a CLI process whose PHP prepends
+	 * $ini: what it printed, decoded, with `after` (the file once the process
+	 * ended), `left` (the temps left beside it) and `ended` (false where it
+	 * ran past 30 s and was stopped)
+	 *
+	 * @return array<string, mixed>
+	 */
+	protected function heldStub(
+		string $mode,
+		string $ini,
+		string $path,
+		string $text,
+	): array
+	{
+		$order = $this->dir . DIRECTORY_SEPARATOR . 'held-order.json';
+		file_put_contents($order, (string)json_encode(['mode' => $mode, 'path' => $path, 'text' => $text]));
+		$script = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'held-stub.file.php';
+		$command = [PHP_BINARY, '-n', '-d', 'auto_prepend_file=' . $ini, $script, $order];
+		$null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+		// into a file, not a pipe: Windows reads a pipe only by waiting for the process to end
+		$output = $this->dir . DIRECTORY_SEPARATOR . 'held-output.txt';
+		$streams = [0 => ['file', $null, 'r'], 1 => ['file', $output, 'w'], 2 => ['file', $null, 'w']];
+		$process = proc_open($command, $streams, $pipes);
+		if(is_resource($process) === false)
+		{
+			return ['ended' => false];
+		}
+		$ended = false;
+		$deadline = hrtime(true) + 30_000_000_000;
+		while(hrtime(true) < $deadline)
+		{
+			if(proc_get_status($process)['running'] === false)
+			{
+				$ended = true;
+				
+				break;
+			}
+			usleep(20_000);
+		}
+		if($ended === false)
+		{
+			proc_terminate($process);
+		}
+		proc_close($process);
+		$printed = json_decode((string)file_get_contents($output), true);
+		$temps = glob(dirname($path) . DIRECTORY_SEPARATOR . '*.tmp*') ?: [];
+		
+		return (is_array($printed) ? $printed : ['answer' => null, 'ms' => null, 'now' => null])
+			+ ['after' => (string)@file_get_contents($path), 'left' => $temps, 'ended' => $ended];
 	}
 	
 	/**

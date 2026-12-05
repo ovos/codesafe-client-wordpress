@@ -2644,9 +2644,9 @@ class ShieldRoute extends Test
 	 * update's download filter, which must fail rather than let WordPress
 	 * fetch the package unverified, the missing-class notice, which must
 	 * show where the Guard's own file is the one gone, and the early stage's
-	 * own (Prepend), which runs before the plugin and keeps each step in a
-	 * try of its own. Falsify: hand one callback bare — a class an update
-	 * took away ends that request in a fatal error.
+	 * own (Prepend, and its part PrependFiles), which runs before the plugin
+	 * and keeps each step in a try of its own. Falsify: hand one callback
+	 * bare — a class an update took away ends that request in a fatal error.
 	 */
 	public function everyCallbackThePluginHandsWordPressIsGuarded(): bool
 	{
@@ -2655,7 +2655,7 @@ class ShieldRoute extends Test
 		$calls = 0;
 		foreach([...glob($src . '*.php'), ...glob($src . 'Shield' . DIRECTORY_SEPARATOR . '*.php')] as $file)
 		{
-			if(in_array(basename($file), ['Prepend.php', 'Kernel.php'], true))
+			if(in_array(basename($file), ['Prepend.php', 'PrependFiles.php', 'Kernel.php'], true))
 			{
 				continue;
 			}
