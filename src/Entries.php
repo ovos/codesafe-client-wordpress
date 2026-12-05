@@ -572,14 +572,6 @@ class Entries
 						'in ' . substr($path, 0, $slash) . '/ (' . implode(' or ', $owners) . (count($owners) > 1 ? ', none installed)' : ', not installed)'));
 				}
 				
-				// a drop-in whose owner is installed is no stranger: the scan reads its code, as WordPress loads it on every request
-				$owner = $slash === false ? $this->scan()->dropinOwner($path, $roots) : null;
-				
-				if($owner !== null)
-				{
-					return $this->finding('executed_unverified', Scan::TIER_INFO, $area, $path, $record, 'a drop-in owned by ' . $owner . ', requested directly', true);
-				}
-				
 				// a plugin's data file under a PHP name (W3 Total Cache's config): the scan lists it as inert too
 				if($this->ranInert($file, $record))
 				{

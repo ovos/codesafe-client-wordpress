@@ -3551,22 +3551,6 @@ class Scan
 	}
 	
 	/**
-	 * The installed owner of a wp-content drop-in by its name
-	 * (CONTENT_OWNERS), as installedOwner() names it; null when the name is
-	 * no drop-in or none of its owners is installed. The executed-file watch
-	 * asks it for a drop-in requested directly
-	 *
-	 * @param array<string, string> $roots the area roots the caller judges against (roots())
-	 */
-	public function dropinOwner(
-		string $name,
-		array $roots,
-	): ?string
-	{
-		return isset(self::CONTENT_OWNERS[$name]) ? $this->installedOwner(self::CONTENT_OWNERS[$name], $roots) : null;
-	}
-	
-	/**
 	 * The first installed owner of a plugin-written path — plugin slugs, or
 	 * `theme:<dir>` — as a label, or null; against the pass's roots unless
 	 * the caller hands its own
