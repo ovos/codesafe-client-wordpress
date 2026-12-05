@@ -908,7 +908,7 @@ class Settings
 		$status = Shield\Adapter::prependStatus();
 		$line = match($status['state'])
 		{
-			'active' => __('FULL — the Shield judges anonymous requests before WordPress runs, so files WordPress never loads are judged too: direct hits on plugin files, an update\'s staged copy. A request carrying a login cookie is judged at plugins_loaded as before.', 'ovos-codesafe'),
+			'active' => __('FULL — the Shield judges anonymous requests before WordPress runs, so files WordPress never loads are judged too: direct hits on plugin files, an update\'s staged copy. A request carrying a login cookie is refused there too by a rule that holds whoever asks; a rule that asks who calls judges it at plugins_loaded.', 'ovos-codesafe'),
 			'other' => sprintf(
 				/* translators: %s: the file PHP's auto_prepend_file names */
 				__('BASIC — PHP already prepends %s (a host\'s or another plugin\'s file); this plugin never chains onto it. Leave it, or point the directive at the stub below instead for FULL.', 'ovos-codesafe'), $status['ini']),

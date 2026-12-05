@@ -767,9 +767,9 @@ class Database
 	
 	/**
 	 * The uninstall registry: a callable WordPress runs when a plugin is
-	 * deleted, for a plugin that is not there. Listed, no more: WordPress
-	 * includes the plugin's file before it runs the callable, and a plugin
-	 * that is not installed cannot be deleted
+	 * deleted, for a plugin that is not there. Listed, no more: no screen
+	 * offers to delete a plugin that is not installed, so only an
+	 * administrator's own request naming the file could run the callable
 	 *
 	 * @return list<array<string, mixed>>
 	 */
