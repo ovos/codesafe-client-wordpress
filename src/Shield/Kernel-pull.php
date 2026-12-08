@@ -1,6 +1,6 @@
 <?php
 declare(strict_types=1);
-// pair ce9c2ebc4a430a11bd7ba785e3d030e7c836f49242a2f2d1d76dfcaa2428942e: the kernel file beside this one loads this file only where its Kernel::PAIR names the same
+// pair 5c8fcc92f40b24f3569c654b3e902a56eae7d83019b9164c9a4030f61d8ba8e4: the kernel file beside this one loads this file only where its Kernel::PAIR names the same
 
 /**
  * ovos/codesafe Shield kernel, its pull side: what only a pull runs (the
@@ -442,7 +442,9 @@ final class RegexGate
 	{
 		$refusal = self::refusal($value, $ci);
 		
-		return $refusal !== null && $refusal !== self::pullReason() && (self::$refusals[($ci ? 'i:' : ':') . $value][2] ?? false);
+		return $refusal !== null
+			&& $refusal !== self::pullReason()
+			&& (self::$refusals[($ci ? 'i:' : ':') . $value][2] ?? false);
 	}
 	
 	/**
@@ -506,7 +508,8 @@ final class RegexGate
 		$escapes = strtr($value, ['\\\\' => '']);
 		foreach(self::REFUSED_ESCAPES as $pattern => $reason)
 		{
-			if(($floor === false || in_array($pattern, self::FLOOR_ESCAPES, true) === false) && preg_match($pattern, $escapes) === 1)
+			if(($floor === false || in_array($pattern, self::FLOOR_ESCAPES, true) === false)
+				&& preg_match($pattern, $escapes) === 1)
 			{
 				return $reason . ' is not in the ' . Ruleset::DIALECT . ' dialect';
 			}
@@ -698,7 +701,8 @@ final class RegexGate
 					return true;
 				}
 				// either way the enclosing group now carries a quantifier
-				if($stack !== [] && ($quantifiedInside || $next === '*' || $next === '+' || $next === '{' || $next === '?'))
+				if($stack !== []
+					&& ($quantifiedInside || $next === '*' || $next === '+' || $next === '{' || $next === '?'))
 				{
 					$stack[count($stack) - 1] = true;
 				}
@@ -885,7 +889,8 @@ final class RegexGate
 	{
 		$digits = ltrim($digits, '0');
 		
-		return strlen($digits) > strlen((string)$max) || (strlen($digits) === strlen((string)$max) && strcmp($digits, (string)$max) > 0);
+		return strlen($digits) > strlen((string)$max)
+			|| (strlen($digits) === strlen((string)$max) && strcmp($digits, (string)$max) > 0);
 	}
 	
 	/** how deep the pattern's groups nest — on the pattern with escapes removed, classes skipped */
@@ -1204,7 +1209,8 @@ final class RegexGate
 				{
 					return 'a group repeated up to ' . self::LARGE_COUNT . ' times or more (`(?:ab){0,100}`) is tried again at every repetition by PCRE — repeat a class, or count to ' . (self::LARGE_COUNT - 1) . ' at most';
 				}
-				if(($item['max'] === null || $item['max'] > 1) && self::atomsOf($item['branches']) > self::REPEATED_GROUP_ATOMS_MAX)
+				if(($item['max'] === null || $item['max'] > 1)
+					&& self::atomsOf($item['branches']) > self::REPEATED_GROUP_ATOMS_MAX)
 				{
 					return 'a repeated group (`(…){n}`, `(…)+`) of more than ' . self::REPEATED_GROUP_ATOMS_MAX . ' atoms reads them all again at every repetition — repeat a class, or write the atoms out';
 				}
@@ -1231,7 +1237,10 @@ final class RegexGate
 		array $branches,
 	): bool
 	{
-		$texts = array_values(array_filter(array_map(self::texts(...), $branches), static fn(?array $text): bool => $text !== null));
+		$texts = array_values(array_filter(
+			array_map(self::texts(...), $branches),
+			static fn(?array $text): bool => $text !== null,
+		));
 		foreach($texts as $i => $text)
 		{
 			foreach(array_slice($texts, $i + 1) as $other)
@@ -1588,8 +1597,11 @@ final class RegexGate
 			}
 			$ways = match(true)
 			{
-				$item['type'] === 'set' && $item['max'] === 1 => $item['min'] === 0 ? [[], [$item['set']]] : [[$item['set']]],
-				$item['type'] === 'group' && $item['min'] === 1 && $item['max'] === 1 => self::branchTexts($item['branches']),
+				$item['type'] === 'set'
+					&& $item['max'] === 1 => $item['min'] === 0 ? [[], [$item['set']]] : [[$item['set']]],
+				$item['type'] === 'group'
+					&& $item['min'] === 1
+					&& $item['max'] === 1 => self::branchTexts($item['branches']),
 				default => null,
 			};
 			if($ways === null || count($texts) * count($ways) > self::PREFIX_TEXTS_MAX)
@@ -1765,7 +1777,7 @@ final class RegexGate
 		$first = str_repeat("\0", 256);
 		foreach($tree as $sequence)
 		{
-			$first |= self::startsOf($sequence);
+			$first|= self::startsOf($sequence);
 		}
 		$bytes = '';
 		for($byte = 0; $byte < 256; $byte++)
@@ -1992,7 +2004,10 @@ final class RegexGate
 				$candidates[] = self::keptWords(array_map(static fn(string $word): array => [$word, $before], $run));
 			}
 		}
-		$candidates = array_values(array_filter($candidates, static fn(?array $candidate): bool => $candidate !== null));
+		$candidates = array_values(array_filter(
+			$candidates,
+			static fn(?array $candidate): bool => $candidate !== null,
+		));
 		if($candidates === [])
 		{
 			return null;
@@ -2207,7 +2222,11 @@ final class RegexGate
 		$twice = self::cost($value, $ci, 2 * self::RUN_COST_MAX);
 		$fourfold = self::cost($value, $ci, 4 * self::RUN_COST_MAX);
 		// a cost that grows faster than a line past RUN_COST_MAX has no slope to charge a start by
-		if($once === null || $twice === null || $fourfold === null || $fourfold >= self::COST_SATURATION || $fourfold - $twice > 2 * ($twice - $once))
+		if($once === null
+			|| $twice === null
+			|| $fourfold === null
+			|| $fourfold >= self::COST_SATURATION
+			|| $fourfold - $twice > 2 * ($twice - $once))
 		{
 			return null;
 		}
@@ -2347,7 +2366,7 @@ final class RegexGate
 			// a group's set is every byte any item in it reads
 			if($item['type'] !== 'zero' && self::holdsUnbounded([$item]))
 			{
-				$read |= $item['set'];
+				$read|= $item['set'];
 			}
 		}
 		$none = str_repeat("\0", 256);
@@ -2640,12 +2659,12 @@ final class RegexGate
 				}
 			}
 			$exits[] = [$first, $seen['fanned'] ? self::texts($sequence) : null, $exit['cost'], $rowed ? $exit['base'] : $exit['cost'], $exit['ways'], $exit['dup']];
-			$out['open'] |= $exit['open'];
-			$out['chain'] |= $exit['chain'];
+			$out['open']|= $exit['open'];
+			$out['chain']|= $exit['chain'];
 			$out['choices'] = max($out['choices'], $exit['choices']);
-			$out['countSet'] |= $exit['countSet'];
+			$out['countSet']|= $exit['countSet'];
 			$out['counts'] = max($out['counts'], $exit['counts']);
-			$out['costSet'] |= $exit['costSet'];
+			$out['costSet']|= $exit['costSet'];
 			// a separator holds only where every way ends on it: one branch
 			$out['sep'] = count($branches) === 1 ? $exit['sep'] : null;
 			if($rowed)
@@ -2659,7 +2678,10 @@ final class RegexGate
 		[$out['cost'], $bases, $paths, $out['dup']] = $seen['fanned'] ? self::fanned($exits) : [1, 1, 1, 1];
 		// what the branches read stays spent, but for the ways out that go on reading, and never less than every branch ended
 		$out['start'] = $fresh ? $out['cost'] : 1;
-		$out['spent'] = min(max($spent, $entry + max($grownTotal) - ($out['cost'] > $out['start'] ? $out['cost'] : 0)), self::COST_SATURATION);
+		$out['spent'] = min(
+			max($spent, $entry + max($grownTotal) - ($out['cost'] > $out['start'] ? $out['cost'] : 0)),
+			self::COST_SATURATION,
+		);
 		$out['base'] = $out['atoms'] + $out['extra'] > 0 ? $bases : 1;
 		$out['ways'] = $paths;
 		
@@ -2799,7 +2821,7 @@ final class RegexGate
 			{
 				continue;
 			}
-			$first |= $item['set'];
+			$first|= $item['set'];
 			if($item['nullable'] === false)
 			{
 				return $first;
@@ -2834,12 +2856,12 @@ final class RegexGate
 			{
 				foreach($item['branches'] as $each)
 				{
-					$first |= self::startsOf($each, true);
+					$first|= self::startsOf($each, true);
 				}
 			}
 			else
 			{
-				$first |= $item['set'];
+				$first|= $item['set'];
 			}
 			if($item['nullable'] === false)
 			{
@@ -2881,7 +2903,12 @@ final class RegexGate
 			// a group that runs once (or not at all) is followed inside
 			if($item['type'] === 'group' && $item['max'] !== null && $item['max'] <= 1)
 			{
-				$inner = self::walkAlternation($item['branches'], $state, $seen, self::follows($sequence, $index, $after));
+				$inner = self::walkAlternation(
+					$item['branches'],
+					$state,
+					$seen,
+					self::follows($sequence, $index, $after),
+				);
 				if($item['min'] === 0 || $item['nullable'])
 				{
 					$inner = self::skipped($inner, $state, $item['min'] === 0, $seen);
@@ -2895,7 +2922,14 @@ final class RegexGate
 					// the group's own work is its alternation's peak; the ways out only weigh with what follows,
 					// as `%2f|%5c` both start on `%` but never both end
 					[$peak, $total] = [$seen['cost'], $seen['total']];
-					$inner = self::counted($inner, $item['set'], $ways, $item['min'] === 0 ? 2 : 1, $item['min'] > 0 && $item['nullable'] === false, $seen);
+					$inner = self::counted(
+						$inner,
+						$item['set'],
+						$ways,
+						$item['min'] === 0 ? 2 : 1,
+						$item['min'] > 0 && $item['nullable'] === false,
+						$seen,
+					);
 					[$seen['cost'], $seen['total']] = [$peak, $total];
 				}
 				$state = $inner;
@@ -2939,7 +2973,10 @@ final class RegexGate
 			// right behind a separator it cannot match, a count only moves where its run goes on
 			$separated = $state['sep'] !== null && self::intersects($state['sep'], $set) === false;
 			// a required single atom the cost run can swallow is compared by every way of the run (row())
-			$atom = $item['type'] === 'set' && $item['min'] === 1 && $item['reach'] === 1 && self::intersects($state['costSet'], $set);
+			$atom = $item['type'] === 'set'
+				&& $item['min'] === 1
+				&& $item['reach'] === 1
+				&& self::intersects($state['costSet'], $set);
 			[$before, $ways] = [$state['cost'], $state['ways']];
 			// with no run going on there is no row, and nothing to end
 			$open = str_contains($state['costSet'], "\1");
@@ -2947,7 +2984,17 @@ final class RegexGate
 			$beside = $open && $required === false && $reach > 1 && self::intersects($state['costSet'], $set) === false;
 			// the ways it makes: a count's choices, a large one's too; an unbounded one what $seen weighs it
 			$spread = $item['reach'] === null ? $seen['unbounded'] : max(1, min($item['reach'], self::COST_SATURATION) - $item['min'] + 1);
-			$state = self::counted($state, $set, $item['max'] === null ? self::LARGE_COUNT : $choices, $choices, $required, $seen, $reach, $separated, $spread);
+			$state = self::counted(
+				$state,
+				$set,
+				$item['max'] === null ? self::LARGE_COUNT : $choices,
+				$choices,
+				$required,
+				$seen,
+				$reach,
+				$separated,
+				$spread,
+			);
 			if($atom)
 			{
 				$state = self::row($state, $set, $seen);
@@ -3005,7 +3052,7 @@ final class RegexGate
 				break;
 			}
 			// the bytes it can start on: a group's are its branches' first ones
-			$first |= $next['type'] === 'group' ? array_reduce($next['branches'], static fn(string $bytes, array $branch): string => $bytes | self::firstOf($branch), str_repeat("\0", 256)) : $next['set'];
+			$first|= $next['type'] === 'group' ? array_reduce($next['branches'], static fn(string $bytes, array $branch): string => $bytes | self::firstOf($branch), str_repeat("\0", 256)) : $next['set'];
 			$tests = max($tests, match(true)
 			{
 				// each way into an alternation
@@ -3051,11 +3098,14 @@ final class RegexGate
 		[$atoms, $like, $first] = [0, 0, null];
 		foreach($items as $item)
 		{
-			if($item['type'] !== 'set' || $item['min'] !== 1 || $item['reach'] !== 1 || self::intersects($set, $item['set']) === false)
+			if($item['type'] !== 'set'
+				|| $item['min'] !== 1
+				|| $item['reach'] !== 1
+				|| self::intersects($set, $item['set']) === false)
 			{
 				break;
 			}
-			$first ??= $item['set'];
+			$first??= $item['set'];
 			$atoms++;
 			$like+= self::intersects($first, $item['set']) ? 1 : 0;
 		}
@@ -3225,7 +3275,8 @@ final class RegexGate
 		array $sequence,
 	): bool
 	{
-		if(self::holdsUnbounded($sequence) === false || (($sequence[0]['type'] ?? '') === 'zero' && $sequence[0]['anchor'] === '^'))
+		if(self::holdsUnbounded($sequence) === false
+			|| (($sequence[0]['type'] ?? '') === 'zero' && $sequence[0]['anchor'] === '^'))
 		{
 			return true;
 		}
@@ -3258,7 +3309,7 @@ final class RegexGate
 			}
 			elseif($single === false && $short === false)
 			{
-				$quantified |= $item['set'];
+				$quantified|= $item['set'];
 			}
 		}
 		foreach($opening as $set)
@@ -3331,12 +3382,12 @@ final class RegexGate
 		$skip = $state['atoms'] + $state['extra'] > 0 ? $state['base'] : $state['cost'];
 		$read = max(self::total($inner), self::total($state));
 		$spent = min($inner['spent'], $state['spent']);
-		$inner['open'] |= $state['open'];
-		$inner['chain'] |= $state['chain'];
+		$inner['open']|= $state['open'];
+		$inner['chain']|= $state['chain'];
 		$inner['choices'] = max($inner['choices'], $state['choices']);
-		$inner['countSet'] |= $state['countSet'];
+		$inner['countSet']|= $state['countSet'];
 		$inner['counts'] = max($inner['counts'], $state['counts']);
-		$inner['costSet'] |= $state['costSet'];
+		$inner['costSet']|= $state['costSet'];
 		// the way that skips it ends on no separator
 		$inner['sep'] = null;
 		if($optional === false)
@@ -3391,7 +3442,7 @@ final class RegexGate
 		}
 		else
 		{
-			$state['first'] ??= $set;
+			$state['first']??= $set;
 			$state['atoms']++;
 			$state['like']+= self::intersects($state['first'], $set) ? 1 : 0;
 		}
@@ -3412,7 +3463,10 @@ final class RegexGate
 		array &$seen,
 	): array
 	{
-		$state['cost'] = min($state['base'] * (min($state['atoms'], $state['like'] + 1) + $state['extra']), self::COST_SATURATION);
+		$state['cost'] = min(
+			$state['base'] * (min($state['atoms'], $state['like'] + 1) + $state['extra']),
+			self::COST_SATURATION,
+		);
 		$seen['cost'] = max($seen['cost'], $state['cost']);
 		$seen['total'] = max($seen['total'], self::total($state));
 		
@@ -3444,12 +3498,26 @@ final class RegexGate
 	): array
 	{
 		[$state['chain'], $state['choices']] = self::run($state['chain'], $state['choices'], $set, $choices, $required);
-		[$state['countSet'], $state['counts']] = self::run($state['countSet'], $state['counts'], $set, $counts, $required);
+		[$state['countSet'], $state['counts']] = self::run(
+			$state['countSet'],
+			$state['counts'],
+			$set,
+			$counts,
+			$required,
+		);
 		$cost = $state['cost'];
 		$open = str_contains($state['costSet'], "\1");
 		$overlaps = self::intersects($state['costSet'], $set);
 		$ends = $required && $open && $overlaps === false;
-		[$state['costSet'], $state['cost']] = self::costRun($state['costSet'], $state['cost'], $set, $reach, $required, $separated, $state['dup']);
+		[$state['costSet'], $state['cost']] = self::costRun(
+			$state['costSet'],
+			$state['cost'],
+			$set,
+			$reach,
+			$required,
+			$separated,
+			$state['dup'],
+		);
 		// past a byte that ends the run only the ways that stood at one position go on; a count the run overlaps, or
 		// one with no run going on, stacks at most its choices of them on one position, one behind a separator none;
 		// one the run cannot reach spreads only the ways at the run's end
@@ -3892,7 +3960,7 @@ final class RegexGate
 				$member = self::parseEscape($value, $i);
 				// an escape read as every byte is a guess (`\b` is a backspace here): negated it would be no byte
 				$odd = $odd || $member === $all;
-				$set |= $member;
+				$set|= $member;
 				// `\x00-\x1f`: a range from an escape
 				if(($value[$i] ?? '') === '-' && ($value[$i + 1] ?? ']') !== ']')
 				{
@@ -3913,12 +3981,12 @@ final class RegexGate
 				}
 				$high = ord($value[$i + 2]);
 				// a reversed range does not compile anyway; read as every byte
-				$set |= $high < $low ? $all : self::setOf(self::range($low, $high));
+				$set|= $high < $low ? $all : self::setOf(self::range($low, $high));
 				$i+= 3;
 				
 				continue;
 			}
-			$set |= self::setOf([ord($value[$i])]);
+			$set|= self::setOf([ord($value[$i])]);
 			$i++;
 		}
 		$at = $i + 1;
@@ -3942,7 +4010,7 @@ final class RegexGate
 			{
 				if($item['type'] !== 'zero')
 				{
-					$set |= $item['set'];
+					$set|= $item['set'];
 				}
 			}
 		}
@@ -4039,7 +4107,7 @@ final class RegexGate
 final class Pull
 {
 	/** this file's build: the kernel file beside it names the same (Kernel::PAIR), or holds its pulls */
-	public const PAIR = 'ce9c2ebc4a430a11bd7ba785e3d030e7c836f49242a2f2d1d76dfcaa2428942e';
+	public const PAIR = '5c8fcc92f40b24f3569c654b3e902a56eae7d83019b9164c9a4030f61d8ba8e4';
 	
 	/**
 	 * The door's payload, checked: contract and dialect this kernel knows,
@@ -4080,7 +4148,9 @@ final class Pull
 				{
 					// a match rule that would refuse every visitor is no door's to serve
 					$left = self::wellFormed($rule, $platforms) === false
-						|| (Ruleset::isVpatch($rule) === false && Ruleset::isRate($rule) === false && self::reachesEverything($rule));
+						|| (Ruleset::isVpatch($rule) === false
+							&& Ruleset::isRate($rule) === false
+							&& self::reachesEverything($rule));
 					$slot = $left === false && Ruleset::isVpatch($rule) ? 'vpatch' : 'match';
 					if($left || $kept[$slot] >= ($slot === 'vpatch' ? Ruleset::VPATCHES_MAX : Ruleset::RULES_MAX))
 					{
@@ -4115,7 +4185,10 @@ final class Pull
 			// an entry that is no module names nothing, as it keeps no rule (targetOf())
 			array_values(array_map(static fn(Platform $platform): string => $platform->name(),
 				array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform))), $dropped,
-			$usable ? Ruleset::signIn($payload['sign_in'] ?? null) : null, [], Ruleset::skewOf($payload['generated_at'] ?? null, $fetchedAt), Ruleset::soonestOf($rules),
+			$usable ? Ruleset::signIn($payload['sign_in'] ?? null) : null, [], Ruleset::skewOf(
+				$payload['generated_at'] ?? null,
+				$fetchedAt,
+			), Ruleset::soonestOf($rules),
 			limits: Ruleset::limitsOf($payload['limits'] ?? null));
 	}
 	
@@ -4143,7 +4216,10 @@ final class Pull
 		{
 			if(isset($entry[Ruleset::GROUP_ANY]))
 			{
-				$rule['conditions'][$at][Ruleset::GROUP_ANY] = array_map(self::conditionWeighed(...), $entry[Ruleset::GROUP_ANY]);
+				$rule['conditions'][$at][Ruleset::GROUP_ANY] = array_map(
+					self::conditionWeighed(...),
+					$entry[Ruleset::GROUP_ANY],
+				);
 				
 				continue;
 			}
@@ -4179,7 +4255,12 @@ final class Pull
 		mixed $section,
 	): ?array
 	{
-		if(is_array($section) === false || in_array($section['mode'] ?? null, [Ruleset::MODE_OBSERVE, Ruleset::MODE_BLOCK, Ruleset::MODE_PROVEN], true) === false
+		if(is_array($section) === false
+			|| in_array(
+				$section['mode'] ?? null,
+				[Ruleset::MODE_OBSERVE, Ruleset::MODE_BLOCK, Ruleset::MODE_PROVEN],
+				true,
+			) === false
 			|| is_array($section['addresses'] ?? null) === false)
 		{
 			return null;
@@ -4189,7 +4270,10 @@ final class Pull
 		{
 			foreach(is_array($section[$kind] ?? null) ? $section[$kind] : [] as $path)
 			{
-				if(is_string($path) && str_starts_with($path, '/') && strlen($path) <= Ruleset::PASS_MAX && count($kept) < Ruleset::PASSES_MAX)
+				if(is_string($path)
+					&& str_starts_with($path, '/')
+					&& strlen($path) <= Ruleset::PASS_MAX
+					&& count($kept) < Ruleset::PASSES_MAX)
 				{
 					$kept[] = $path;
 				}
@@ -4230,13 +4314,16 @@ final class Pull
 			&& is_int($rule['id'] ?? null)
 			&& in_array($rule['field'] ?? null, Ruleset::FIELDS, true)
 			&& in_array($rule['op'] ?? null, Ruleset::OPS, true)
-			&& is_string($rule['value'] ?? null) && trim($rule['value']) !== '' && strlen($rule['value']) <= Ruleset::VALUE_MAX
+			&& is_string($rule['value'] ?? null)
+			&& trim($rule['value']) !== ''
+			&& strlen($rule['value']) <= Ruleset::VALUE_MAX
 			&& (isset($rule['ci']) === false || is_bool($rule['ci']))
 			&& is_string($rule['mode'] ?? null)
 			&& (isset($rule['kind']) === false || in_array($rule['kind'], Ruleset::KINDS, true))
 			&& (Ruleset::isRate($rule) === false || self::rateWellFormed($rule['rate'] ?? null))
 			// a pattern the dialect's gate refuses never reaches the engine, whoever served it, but one it keeps at the floor
-			&& ($rule['op'] !== Ruleset::OP_REGEX || RegexGate::refusal($rule['value'], ($rule['ci'] ?? true) === true) === null
+			&& ($rule['op'] !== Ruleset::OP_REGEX
+				|| RegexGate::refusal($rule['value'], ($rule['ci'] ?? true) === true) === null
 				|| RegexGate::floorOnly($rule['value'], ($rule['ci'] ?? true) === true));
 	}
 	
@@ -4359,7 +4446,9 @@ final class Pull
 			return false;
 		}
 		$decode = $condition['decode'] ?? [];
-		if(is_array($decode) === false || array_is_list($decode) === false || count($decode) > Ruleset::DECODE_STEPS_MAX)
+		if(is_array($decode) === false
+			|| array_is_list($decode) === false
+			|| count($decode) > Ruleset::DECODE_STEPS_MAX)
 		{
 			return false;
 		}
@@ -4378,7 +4467,10 @@ final class Pull
 		}
 		if(in_array($test, Ruleset::LIST_TESTS, true))
 		{
-			if(is_array($value) === false || array_is_list($value) === false || $value === [] || count($value) > Ruleset::LIST_MAX)
+			if(is_array($value) === false
+				|| array_is_list($value) === false
+				|| $value === []
+				|| count($value) > Ruleset::LIST_MAX)
 			{
 				return false;
 			}
@@ -4407,7 +4499,8 @@ final class Pull
 		}
 		
 		// a pattern the dialect's gate refuses never reaches the engine, whoever served it, but one it keeps at the floor
-		return ($test !== 'regex' && $test !== 'not_regex') || RegexGate::refusal($value, ($condition['ci'] ?? true) === true) === null
+		return ($test !== 'regex' && $test !== 'not_regex')
+			|| RegexGate::refusal($value, ($condition['ci'] ?? true) === true) === null
 			|| RegexGate::floorOnly($value, ($condition['ci'] ?? true) === true);
 	}
 	
@@ -4423,7 +4516,10 @@ final class Pull
 	): bool
 	{
 		return in_array($step, Ruleset::DECODES, true)
-			|| (is_string($step) && str_starts_with($step, 'json:') && $step !== 'json:' && self::targetWellFormed($step))
+			|| (is_string($step)
+				&& str_starts_with($step, 'json:')
+				&& $step !== 'json:'
+				&& self::targetWellFormed($step))
 			|| Ruleset::decoderOf($step, $platforms) !== null;
 	}
 	

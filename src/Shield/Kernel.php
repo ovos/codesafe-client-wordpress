@@ -1139,7 +1139,10 @@ final class Facts
 		public readonly bool $caseless = false,
 	)
 	{
-		$this->platforms = array_values(array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform));
+		$this->platforms = array_values(array_filter(
+			$platforms,
+			static fn(mixed $platform): bool => $platform instanceof Platform,
+		));
 		$this->standing = self::standingOf($standing);
 		$this->who = $who !== null && $who !== '' && strlen($who) <= self::WHO_MAX ? $who : null;
 	}
@@ -1184,11 +1187,37 @@ final class Facts
 		return $this->kept('stood', function(): self
 		{
 			$standing = (array)$this->standing;
-			$copy = new self($this->method, $this->uri, $this->ua, $this->ip, $standing['authed'], fn(): array => [$this->body(), $this->bodyWasCapped()], $this->user,
-				$this->query, $this->form, $this->cookies, $this->headers, $this->files, $this->jsonThrough(...), $standing['can'], $standing['nonce'], true,
-				fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
-				$this->platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, session: $standing['session'], who: $this->who, caseless: $this->caseless);
+			$copy = new self(
+				$this->method,
+				$this->uri,
+				$this->ua,
+				$this->ip,
+				$standing['authed'],
+				fn(): array => [$this->body(), $this->bodyWasCapped()],
+				$this->user,
+				$this->query,
+				$this->form,
+				$this->cookies,
+				$this->headers,
+				$this->files,
+				$this->jsonThrough(...),
+				$standing['can'],
+				$standing['nonce'],
+				true,
+				fn(string $value): ?bool => $this->htmlUnsafe($value),
+				$this->uploads,
+				fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
+				$this->platforms,
+				$this->options,
+				$this->request,
+				$this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(),
+				$this->serverScript,
+				$this->sentUri,
+				session: $standing['session'],
+				who: $this->who,
+				caseless: $this->caseless,
+			);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
 			$copy->root = $this->root ?? $this;
@@ -1232,9 +1261,32 @@ final class Facts
 		array $options = [],
 	): self
 	{
-		$sub = new self($method, $uri, $this->ua, $this->ip, $this->authed, null, $this->user, $query, $form, [], $headers, [], static fn(): mixed => $json,
-			$this->can, $this->nonce, $this->callerKnown, $this->kses, platforms: $this->platforms, options: $options + $this->options, sentUri: $sentUri,
-			standing: $this->standing, session: $this->session, who: $this->who, caseless: $this->caseless);
+		$sub = new self(
+			$method,
+			$uri,
+			$this->ua,
+			$this->ip,
+			$this->authed,
+			null,
+			$this->user,
+			$query,
+			$form,
+			[],
+			$headers,
+			[],
+			static fn(): mixed => $json,
+			$this->can,
+			$this->nonce,
+			$this->callerKnown,
+			$this->kses,
+			platforms: $this->platforms,
+			options: $options + $this->options,
+			sentUri: $sentUri,
+			standing: $this->standing,
+			session: $this->session,
+			who: $this->who,
+			caseless: $this->caseless,
+		);
 		$sub->outer = $this;
 		// a batch's thousand sub-requests spend their request's one budget
 		$sub->root = $this->root ?? $this;
@@ -1259,16 +1311,48 @@ final class Facts
 		array $platforms,
 	): self
 	{
-		$names = implode(',', array_map(static fn(mixed $platform): string => $platform instanceof Platform ? $platform->name() : '', $platforms));
+		$names = implode(
+			',',
+			array_map(
+				static fn(mixed $platform): string => $platform instanceof Platform ? $platform->name() : '',
+				$platforms,
+			),
+		);
 		
 		return $this->kept('with:' . $names, function() use ($platforms): self
 		{
-			$copy = new self($this->method, $this->uri, $this->ua, $this->ip, $this->authed, fn(): array => [$this->body(), $this->bodyWasCapped()], $this->user,
-				$this->query, $this->form, $this->cookies, $this->headers, $this->files, $this->jsonFor === null ? $this->jsonThrough(...) : ($this->jsonFor)($platforms),
-				fn(string $capability): ?bool => $this->can($capability), fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
-				$this->callerKnown, fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
-				$platforms, $this->options, $this->request, $this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing, $this->session, $this->who, $this->caseless);
+			$copy = new self(
+				$this->method,
+				$this->uri,
+				$this->ua,
+				$this->ip,
+				$this->authed,
+				fn(): array => [$this->body(), $this->bodyWasCapped()],
+				$this->user,
+				$this->query,
+				$this->form,
+				$this->cookies,
+				$this->headers,
+				$this->files,
+				$this->jsonFor === null ? $this->jsonThrough(...) : ($this->jsonFor)($platforms),
+				fn(string $capability): ?bool => $this->can($capability),
+				fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
+				$this->callerKnown,
+				fn(string $value): ?bool => $this->htmlUnsafe($value),
+				$this->uploads,
+				fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
+				$platforms,
+				$this->options,
+				$this->request,
+				$this->formReader === null ? null : fn(): array => [$this->form(), $this->formUnread()],
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(),
+				$this->serverScript,
+				$this->sentUri,
+				$this->standing,
+				$this->session,
+				$this->who,
+				$this->caseless,
+			);
 			$copy->outer = $this->outer;
 			$copy->jsonFor = $this->jsonFor;
 			$copy->root = $this->root ?? $this;
@@ -1293,21 +1377,49 @@ final class Facts
 		return $this->kept('without:' . implode("\0", $names), function() use ($names): self
 		{
 			// PHP reads a numeric name as an int key: compared as the text it came as
-			$drop = static fn(array $bag): array => array_filter($bag, static fn(int|string $name): bool => in_array((string)$name, $names, true) === false,
-				ARRAY_FILTER_USE_KEY);
-			$copy = new self($this->method, $this->uri, $this->ua, $this->ip, $this->authed, fn(): array => [$this->body(), $this->bodyWasCapped()], $this->user,
-				$drop($this->query), $drop($this->form), $this->cookies, $this->headers, $this->files, function() use ($drop): mixed
+			$drop = static fn(array $bag): array => array_filter(
+				$bag,
+				static fn(int|string $name): bool => in_array((string)$name, $names, true) === false,
+				ARRAY_FILTER_USE_KEY,
+			);
+			$copy = new self(
+				$this->method,
+				$this->uri,
+				$this->ua,
+				$this->ip,
+				$this->authed,
+				fn(): array => [$this->body(), $this->bodyWasCapped()],
+				$this->user,
+				$drop($this->query),
+				$drop($this->form),
+				$this->cookies,
+				$this->headers,
+				$this->files,
+				function() use ($drop): mixed
 				{
 					// past the cap it is unread here too (jsonThrough()); a list has no names
 					$json = $this->jsonThrough();
 					
 					return is_array($json) && array_is_list($json) === false ? $drop($json) : $json;
 				},
-				fn(string $capability): ?bool => $this->can($capability), fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
-				$this->callerKnown, fn(string $value): ?bool => $this->htmlUnsafe($value), $this->uploads, fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
-				$this->platforms, $this->options, $this->request === null ? null : $drop($this->request),
+				fn(string $capability): ?bool => $this->can($capability),
+				fn(string $action, string $value): ?bool => $this->nonceValid($action, $value),
+				$this->callerKnown,
+				fn(string $value): ?bool => $this->htmlUnsafe($value),
+				$this->uploads,
+				fn(string $path, int $max): string|int|null => $this->fileContent($path, $max),
+				$this->platforms,
+				$this->options,
+				$this->request === null ? null : $drop($this->request),
 				$this->formReader === null ? null : fn(): array => [$drop($this->form()), $this->formUnread()],
-				$this->rawReader === null ? null : fn(): ?string => $this->raw(), $this->serverScript, $this->sentUri, $this->standing, $this->session, $this->who, $this->caseless);
+				$this->rawReader === null ? null : fn(): ?string => $this->raw(),
+				$this->serverScript,
+				$this->sentUri,
+				$this->standing,
+				$this->session,
+				$this->who,
+				$this->caseless,
+			);
 			$copy->outer = $this->outer;
 			$copy->root = $this->root ?? $this;
 			
@@ -1702,7 +1814,7 @@ final class Facts
 		static $known = [];
 		$setting = (string)ini_get('pcre.jit');
 		
-		return $known[$setting] ??= PCRE_JIT_SUPPORT && filter_var($setting, FILTER_VALIDATE_BOOLEAN);
+		return $known[$setting]??= PCRE_JIT_SUPPORT && filter_var($setting, FILTER_VALIDATE_BOOLEAN);
 	}
 	
 	/**
@@ -1946,7 +2058,11 @@ final class Facts
 			$who,
 			$caseless,
 		);
-		$facts->jsonFor = static fn(array $platforms): ?Closure => self::jsonReader($contentType, $input, platforms: $platforms);
+		$facts->jsonFor = static fn(array $platforms): ?Closure => self::jsonReader(
+			$contentType,
+			$input,
+			platforms: $platforms,
+		);
 		
 		return $facts;
 	}
@@ -1972,7 +2088,10 @@ final class Facts
 	{
 		$name = $server['SCRIPT_NAME'] ?? null;
 		$file = $server['SCRIPT_FILENAME'] ?? null;
-		if(is_string($name) === false || is_string($file) === false || str_starts_with($name, '/') === false || preg_match('~\.php$~i', $name) !== 1)
+		if(is_string($name) === false
+			|| is_string($file) === false
+			|| str_starts_with($name, '/') === false
+			|| preg_match('~\.php$~i', $name) !== 1)
 		{
 			return self::shortNamedScript($server);
 		}
@@ -2048,14 +2167,19 @@ final class Facts
 		$at = strpos($read, '?');
 		$script = self::scriptOf(self::normalPath($at === false ? $read : substr($read, 0, $at)));
 		// realpath() throws on a NUL byte, which `%00` decodes to
-		if(preg_match(self::SHORT_NAME, $script) !== 1 || preg_match('~\.php$~i', $script) !== 1 || str_contains($script, "\0"))
+		if(preg_match(self::SHORT_NAME, $script) !== 1
+			|| preg_match('~\.php$~i', $script) !== 1
+			|| str_contains($script, "\0"))
 		{
 			return '';
 		}
 		$base = realpath($root);
 		$real = realpath($root . strtr($script, '/', '\\'));
 		// a file under the root alone: a link the resolution followed out of it is no file the host serves for this path
-		if($base === false || $real === false || is_file($real) === false || stripos($real, rtrim($base, '\\') . '\\') !== 0)
+		if($base === false
+			|| $real === false
+			|| is_file($real) === false
+			|| stripos($real, rtrim($base, '\\') . '\\') !== 0)
 		{
 			return '';
 		}
@@ -2276,7 +2400,9 @@ final class Facts
 			$raw = $input();
 			$large = is_string($raw) && self::jsonTooLarge($raw, min($cap, $limit));
 			// the app may still decode what the kernel will not: unread, never "no JSON"; the type is weighed for such a body alone
-			if($large && (in_array($raw[strspn($raw, " \t\n\r")] ?? '', ['{', '['], true) || self::jsonType($contentType, $platforms)))
+			if($large
+				&& (in_array($raw[strspn($raw, " \t\n\r")] ?? '', ['{', '['], true)
+					|| self::jsonType($contentType, $platforms)))
 			{
 				throw new LengthException('a JSON body past the cap');
 			}
@@ -2486,11 +2612,11 @@ final class Facts
 			$key = $prefix === '' ? (string)$name : $prefix . '[' . $name . ']';
 			if(is_array($value))
 			{
-				$lines .= self::flatten($value, $key);
+				$lines.= self::flatten($value, $key);
 				
 				continue;
 			}
-			$lines .= $key . '=' . (is_string($value) ? $value : (string)json_encode($value)) . "\n";
+			$lines.= $key . '=' . (is_string($value) ? $value : (string)json_encode($value)) . "\n";
 		}
 		
 		return $lines;
@@ -2523,7 +2649,11 @@ final class Facts
 		$raw = self::originForm($raw);
 		$at = strpos($raw, '?');
 		// escaped once more, an encoded `?` or `#` decodes back to `%3F` or `%23`
-		$path = self::decodeOnce(str_ireplace(['%3F', '%23'], ['%253F', '%2523'], $at === false ? $raw : substr($raw, 0, $at)));
+		$path = self::decodeOnce(str_ireplace(
+			['%3F', '%23'],
+			['%253F', '%2523'],
+			$at === false ? $raw : substr($raw, 0, $at),
+		));
 		
 		return $at === false ? $path : $path . '?' . self::decodeOnce(substr($raw, $at + 1));
 	}
@@ -2931,7 +3061,9 @@ final class Facts
 			$first = $this->pathResolvedFirst();
 			
 			// the first `?` of the URI as read is the raw one: decodeUri() keeps an encoded one as `%3F`
-			return array_values(array_unique([$this->path(), self::normalPath(explode('?', $this->uri, 2)[0]), ...($first === '' ? [] : [$first])]));
+			return array_values(array_unique(
+				[$this->path(), self::normalPath(explode('?', $this->uri, 2)[0]), ...($first === '' ? [] : [$first])],
+			));
 		});
 	}
 	
@@ -2958,8 +3090,11 @@ final class Facts
 			// the path ends at the raw `?`; Apache refuses a raw `#`
 			$path = substr($raw, 0, strcspn($raw, '?#'));
 			// letters, digits, `-`, `.`, `_` and `~`: Apache decodes these alone before it resolves the dot segments
-			$path = (string)preg_replace_callback('~%(?:2[DEde]|3[0-9]|4[1-9A-Fa-f]|5[0-9Aa]|5[Ff]|6[1-9A-Fa-f]|7[0-9Aa]|7[Ee])~',
-				static fn(array $match): string => rawurldecode($match[0]), $path);
+			$path = (string)preg_replace_callback(
+				'~%(?:2[DEde]|3[0-9]|4[1-9A-Fa-f]|5[0-9Aa]|5[Ff]|6[1-9A-Fa-f]|7[0-9Aa]|7[Ee])~',
+				static fn(array $match): string => rawurldecode($match[0]),
+				$path,
+			);
 			
 			// escaped once more, an encoded `?` or `#` decodes back to `%3F` or `%23`, as decodeUri() keeps it
 			return self::decodeOnce(str_ireplace(['%3F', '%23'], ['%253F', '%2523'], self::normalPath($path)));
@@ -3006,7 +3141,12 @@ final class Facts
 	 */
 	public function wholePaths(): array
 	{
-		return $this->kept('wholePaths', fn(): array => array_values(array_unique([...$this->cutPaths(), self::normalPath($this->wholeReadings()[1])])));
+		return $this->kept(
+			'wholePaths',
+			fn(): array => array_values(array_unique(
+				[...$this->cutPaths(), self::normalPath($this->wholeReadings()[1])],
+			)),
+		);
 	}
 	
 	/**
@@ -3342,7 +3482,16 @@ final class Verdict
 		bool $rated,
 	): self
 	{
-		return new self($this->outcome, $this->rule, $this->matched, $this->reason, $this->count, $this->retryAfter, $also, $rated);
+		return new self(
+			$this->outcome,
+			$this->rule,
+			$this->matched,
+			$this->reason,
+			$this->count,
+			$this->retryAfter,
+			$also,
+			$rated,
+		);
 	}
 	
 	public function isPass(): bool
@@ -3735,7 +3884,9 @@ final class Ruleset
 		}
 		// the writing kernel's own contract, dialect and modules, so a record it derived under other rules never comes back as this kernel's
 		$pulledWith = $record['platforms'] ?? null;
-		if(($record['contract'] ?? null) !== self::CONTRACT || ($record['dialect'] ?? null) !== self::DIALECT || is_array($pulledWith) === false)
+		if(($record['contract'] ?? null) !== self::CONTRACT
+			|| ($record['dialect'] ?? null) !== self::DIALECT
+			|| is_array($pulledWith) === false)
 		{
 			return null;
 		}
@@ -3894,8 +4045,12 @@ final class Ruleset
 		string $key,
 	): bool
 	{
-		return $key !== '' && is_array($record) && is_array($record['rules'] ?? null) && is_int($record['fetched_at'] ?? null)
-			&& is_string($record['seal'] ?? null) && hash_equals(self::seal($record, $key), $record['seal']);
+		return $key !== ''
+			&& is_array($record)
+			&& is_array($record['rules'] ?? null)
+			&& is_int($record['fetched_at'] ?? null)
+			&& is_string($record['seal'] ?? null)
+			&& hash_equals(self::seal($record, $key), $record['seal']);
 	}
 	
 	/**
@@ -3908,10 +4063,25 @@ final class Ruleset
 		string $version = '',
 	): self
 	{
-		return new self($this->rules, $this->digest, $fetchedAt, $this->usable, $this->project,
-			self::isVersion($version) ? $version : $this->version, $this->threats, $this->platforms, $this->dropped, $this->signIn, $this->stepped,
-			$this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched,
-			$this->limits);
+		return new self(
+			$this->rules,
+			$this->digest,
+			$fetchedAt,
+			$this->usable,
+			$this->project,
+			self::isVersion($version) ? $version : $this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$this->soonest,
+			$this->offers,
+			$this->revision,
+			$this->vouched,
+			$this->limits,
+		);
 	}
 	
 	/**
@@ -3936,14 +4106,34 @@ final class Ruleset
 		{
 			return $this;
 		}
-		$checked = Pull::fromPayload(['contract' => self::CONTRACT, 'dialect' => self::DIALECT, 'rules' => $this->rules], $this->fetchedAt, $this->digest, '',
-			$platforms);
+		$checked = Pull::fromPayload(
+			['contract' => self::CONTRACT, 'dialect' => self::DIALECT, 'rules' => $this->rules],
+			$this->fetchedAt,
+			$this->digest,
+			'',
+			$platforms,
+		);
 		
 		// no digest, so the next pull is answered whole (an unusable record has no rules to check)
-		return new self($checked->rules, '', $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			array_slice(array_values(array_unique([...$this->dropped, ...$checked->dropped])), 0, self::DROPPED_MAX), $this->signIn, $this->stepped,
-			$this->skew, $checked->soonest, $this->offers, $this->revision, $this->vouched,
-			$this->limits);
+		return new self(
+			$checked->rules,
+			'',
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			array_slice(array_values(array_unique([...$this->dropped, ...$checked->dropped])), 0, self::DROPPED_MAX),
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$checked->soonest,
+			$this->offers,
+			$this->revision,
+			$this->vouched,
+			$this->limits,
+		);
 	}
 	
 	/**
@@ -3991,9 +4181,25 @@ final class Ruleset
 			$trial = isset($steps[$rule['id']]) ? (self::trialOf($rule)['at'] ?? null) : null;
 			$rules[] = $trial !== null && $steps[$rule['id']] === $trial ? array_replace($rule, ['mode' => self::MODE_OBSERVE, 'stepped' => $trial]) : $rule;
 		}
-		$ruleset = new self($rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched,
-			$this->limits);
+		$ruleset = new self(
+			$rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$this->soonest,
+			$this->offers,
+			$this->revision,
+			$this->vouched,
+			$this->limits,
+		);
 		$this->judged = ['from' => $from, 'until' => $until, 'ruleset' => $ruleset];
 		
 		return $ruleset;
@@ -4017,13 +4223,21 @@ final class Ruleset
 		foreach($rules as $rule)
 		{
 			$at = self::trialOf($rule)['at'] ?? null;
-			if($at === null || isset($held[$rule['id']]) === false || (self::trialOf($held[$rule['id']])['at'] ?? null) !== $at
-				|| array_filter($stepped, static fn(array $entry): bool => $entry['rule'] === $rule['id'] && $entry['at'] === $at) !== [])
+			if($at === null
+				|| isset($held[$rule['id']]) === false
+				|| (self::trialOf($held[$rule['id']])['at'] ?? null) !== $at
+				|| array_filter(
+					$stepped,
+					static fn(array $entry): bool => $entry['rule'] === $rule['id'] && $entry['at'] === $at,
+				) !== [])
 			{
 				continue;
 			}
 			// a new decision of the machine replaces the entry for the one before it
-			$others = array_values(array_filter($stepped, static fn(array $entry): bool => $entry['rule'] !== $rule['id']));
+			$others = array_values(array_filter(
+				$stepped,
+				static fn(array $entry): bool => $entry['rule'] !== $rule['id'],
+			));
 			if(count($others) < self::STEPPED_MAX)
 			{
 				$stepped = [...$others, ['rule' => $rule['id'], 'at' => $at, 'since' => $now]];
@@ -4034,9 +4248,25 @@ final class Ruleset
 			return $this;
 		}
 		
-		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched,
-			$this->limits);
+		return new self(
+			$this->rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$stepped,
+			$this->skew,
+			$this->soonest,
+			$this->offers,
+			$this->revision,
+			$this->vouched,
+			$this->limits,
+		);
 	}
 	
 	/**
@@ -4056,17 +4286,52 @@ final class Ruleset
 	{
 		$rules = array_column($this->rules, null, 'id');
 		// a step back ends STEP_LIFE from its `since`: one confirmation does not switch a block off for good
-		$held = array_values(array_filter($before?->stepped ?? [], static fn(array $entry): bool => isset($rules[$entry['rule']])
-			&& self::blocks($rules[$entry['rule']]['mode'] ?? '')
-			&& (self::trialOf($rules[$entry['rule']])['at'] ?? null) === $entry['at']
-			&& abs($now - $entry['since']) < self::STEP_LIFE));
+		$held = array_values(array_filter(
+			$before?->stepped ?? [],
+			static fn(array $entry): bool => isset($rules[$entry['rule']])
+				&& self::blocks($rules[$entry['rule']]['mode'] ?? '')
+				&& (self::trialOf($rules[$entry['rule']])['at'] ?? null) === $entry['at']
+				&& abs($now - $entry['since']) < self::STEP_LIFE,
+		));
 		// the offers read against the step backs carried: an offer of a rule stepped back holds nothing
-		$carried = new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $before?->offers ?? [], $this->revision, $this->vouched);
+		$carried = new self(
+			$this->rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$held,
+			$this->skew,
+			$this->soonest,
+			$before?->offers ?? [],
+			$this->revision,
+			$this->vouched,
+		);
 		
-		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $held, $this->skew, $this->soonest, $carried->offersHeld($now), $this->revision, $before?->vouchedHeld($now) ?? [],
-			$this->limits);
+		return new self(
+			$this->rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$held,
+			$this->skew,
+			$this->soonest,
+			$carried->offersHeld($now),
+			$this->revision,
+			$before?->vouchedHeld($now) ?? [],
+			$this->limits,
+		);
 	}
 	
 	/**
@@ -4088,10 +4353,25 @@ final class Ruleset
 		int $revision,
 	): self
 	{
-		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers,
-			min(self::REVISION_MAX, max($this->revision, $revision) + 1), $this->vouched,
-			$this->limits);
+		return new self(
+			$this->rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$this->soonest,
+			$this->offers,
+			min(self::REVISION_MAX, max($this->revision, $revision) + 1),
+			$this->vouched,
+			$this->limits,
+		);
 	}
 	
 	/** the rule of this id the ruleset holds as served; null for none */
@@ -4133,9 +4413,15 @@ final class Ruleset
 		$trial = self::trialOf($rule);
 		$expiry = self::expiryOf($rule['expires_at'] ?? null);
 		
-		return $rule !== null && self::blocks($rule['mode'] ?? '') && ($trial['at'] ?? null) === $offer['at'] && isset($trial['can'])
+		return $rule !== null
+			&& self::blocks($rule['mode'] ?? '')
+			&& ($trial['at'] ?? null) === $offer['at']
+			&& isset($trial['can'])
 			&& ($expiry === null || $now - $this->skew < $expiry)
-			&& array_filter($this->stepped, static fn(array $entry): bool => $entry['rule'] === $offer['rule'] && $entry['at'] === $offer['at']) === [];
+			&& array_filter(
+				$this->stepped,
+				static fn(array $entry): bool => $entry['rule'] === $offer['rule'] && $entry['at'] === $offer['at'],
+			) === [];
 	}
 	
 	/**
@@ -4178,7 +4464,8 @@ final class Ruleset
 		foreach($held as $one)
 		{
 			// a repeat refreshes nothing, and a person does not trip rules faster than one a gap
-			if($one['who'] === $offer['who'] && ($one['rule'] === $offer['rule'] || $now - $one['ts'] < self::OFFER_GAP))
+			if($one['who'] === $offer['who']
+				&& ($one['rule'] === $offer['rule'] || $now - $one['ts'] < self::OFFER_GAP))
 			{
 				return $this;
 			}
@@ -4204,9 +4491,25 @@ final class Ruleset
 			}
 		}
 		
-		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, [...array_values($held), $offer], $this->revision, $this->vouched,
-			$this->limits);
+		return new self(
+			$this->rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$this->soonest,
+			[...array_values($held), $offer],
+			$this->revision,
+			$this->vouched,
+			$this->limits,
+		);
 	}
 	
 	/**
@@ -4224,9 +4527,25 @@ final class Ruleset
 			return $this;
 		}
 		
-		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $offers, $this->revision, $this->vouched,
-			$this->limits);
+		return new self(
+			$this->rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$this->soonest,
+			$offers,
+			$this->revision,
+			$this->vouched,
+			$this->limits,
+		);
 	}
 	
 	/** whether browser session $who, its sha256 as an offer keeps it, is vouched for at $now (vouchedHeld()) */
@@ -4257,7 +4576,10 @@ final class Ruleset
 	): array
 	{
 		// a vouch ahead of the clock is none: the clock was set back, or it was never this kernel's
-		return array_values(array_filter($this->vouched, static fn(array $entry): bool => $entry['ts'] <= $now && $now - $entry['ts'] < self::VOUCH_LIFE));
+		return array_values(array_filter(
+			$this->vouched,
+			static fn(array $entry): bool => $entry['ts'] <= $now && $now - $entry['ts'] < self::VOUCH_LIFE,
+		));
 	}
 	
 	/**
@@ -4283,10 +4605,25 @@ final class Ruleset
 		}
 		$others = array_values(array_filter($held, static fn(array $entry): bool => $entry['who'] !== $who));
 		
-		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision,
+		return new self(
+			$this->rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$this->soonest,
+			$this->offers,
+			$this->revision,
 			array_slice([...$others, ['who' => $who, 'ts' => $now]], -self::VOUCHED_MAX),
-			$this->limits);
+			$this->limits,
+		);
 	}
 	
 	/**
@@ -4305,9 +4642,25 @@ final class Ruleset
 			return $this;
 		}
 		
-		return new self($this->rules, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, $this->threats, $this->platforms,
-			$this->dropped, $this->signIn, $this->stepped, $this->skew, $this->soonest, $offers, $this->revision, $vouched,
-			$this->limits);
+		return new self(
+			$this->rules,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			$this->threats,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$this->soonest,
+			$offers,
+			$this->revision,
+			$vouched,
+			$this->limits,
+		);
 	}
 	
 	/**
@@ -4382,7 +4735,10 @@ final class Ruleset
 		{
 			foreach(is_array($section[$kind] ?? null) ? $section[$kind] : [] as $path)
 			{
-				if(is_string($path) && str_starts_with($path, '/') && strlen($path) <= self::PASS_MAX && count($kept) < self::PASSES_MAX)
+				if(is_string($path)
+					&& str_starts_with($path, '/')
+					&& strlen($path) <= self::PASS_MAX
+					&& count($kept) < self::PASSES_MAX)
 				{
 					$kept[] = $path;
 				}
@@ -4392,7 +4748,10 @@ final class Ruleset
 		$fields = [];
 		foreach(is_array($section['fields'] ?? null) ? $section['fields'] : [] as $name)
 		{
-			if(is_string($name) && $name !== '' && strlen($name) <= self::FIELD_MAX && count($fields) < self::FIELDS_MAX)
+			if(is_string($name)
+				&& $name !== ''
+				&& strlen($name) <= self::FIELD_MAX
+				&& count($fields) < self::FIELDS_MAX)
 			{
 				$fields[] = $name;
 			}
@@ -4414,7 +4773,10 @@ final class Ruleset
 		$kept = [];
 		foreach(is_array($list) ? $list : [] as $entry)
 		{
-			if(is_array($entry) && is_int($entry['rule'] ?? null) && is_int($entry['at'] ?? null) && is_int($entry['since'] ?? null)
+			if(is_array($entry)
+				&& is_int($entry['rule'] ?? null)
+				&& is_int($entry['at'] ?? null)
+				&& is_int($entry['since'] ?? null)
 				&& count($kept) < self::STEPPED_MAX)
 			{
 				$kept[] = ['rule' => $entry['rule'], 'at' => $entry['at'], 'since' => $entry['since']];
@@ -4441,12 +4803,23 @@ final class Ruleset
 		foreach(is_array($list) ? $list : [] as $offer)
 		{
 			// an escaped byte takes three
-			if(is_array($offer) && is_int($offer['rule'] ?? null) && is_int($offer['at'] ?? null) && is_int($offer['ts'] ?? null)
-				&& is_string($offer['who'] ?? null) && preg_match('~^[0-9a-f]{64}$~D', $offer['who']) === 1
-				&& is_string($offer['method'] ?? null) && strlen($offer['method']) <= 3 * self::OFFER_METHOD_MAX
-				&& is_string($offer['path'] ?? null) && strlen($offer['path']) <= 3 * self::OFFER_PATH_MAX && is_bool($offer['query'] ?? null)
-				&& is_bool($offer['body'] ?? null) && self::namesWellFormed($offer['matched'] ?? null) && array_key_exists('from', $offer)
-				&& ($offer['from'] === null || (is_string($offer['from']) && strlen($offer['from']) <= 3 * self::OFFER_PATH_MAX)) && count($kept) < self::OFFERS_MAX)
+			if(is_array($offer)
+				&& is_int($offer['rule'] ?? null)
+				&& is_int($offer['at'] ?? null)
+				&& is_int($offer['ts'] ?? null)
+				&& is_string($offer['who'] ?? null)
+				&& preg_match('~^[0-9a-f]{64}$~D', $offer['who']) === 1
+				&& is_string($offer['method'] ?? null)
+				&& strlen($offer['method']) <= 3 * self::OFFER_METHOD_MAX
+				&& is_string($offer['path'] ?? null)
+				&& strlen($offer['path']) <= 3 * self::OFFER_PATH_MAX
+				&& is_bool($offer['query'] ?? null)
+				&& is_bool($offer['body'] ?? null)
+				&& self::namesWellFormed($offer['matched'] ?? null)
+				&& array_key_exists('from', $offer)
+				&& ($offer['from'] === null
+					|| (is_string($offer['from']) && strlen($offer['from']) <= 3 * self::OFFER_PATH_MAX))
+				&& count($kept) < self::OFFERS_MAX)
 			{
 				$kept[] = ['rule' => $offer['rule'], 'at' => $offer['at'], 'who' => $offer['who'], 'method' => $offer['method'], 'path' => $offer['path'],
 					'query' => $offer['query'], 'body' => $offer['body'], 'matched' => $offer['matched'], 'from' => $offer['from'], 'ts' => $offer['ts']];
@@ -4491,7 +4864,10 @@ final class Ruleset
 		$kept = [];
 		foreach(is_array($list) ? $list : [] as $entry)
 		{
-			if(is_array($entry) && is_string($entry['who'] ?? null) && preg_match('~^[0-9a-f]{64}$~D', $entry['who']) === 1 && is_int($entry['ts'] ?? null)
+			if(is_array($entry)
+				&& is_string($entry['who'] ?? null)
+				&& preg_match('~^[0-9a-f]{64}$~D', $entry['who']) === 1
+				&& is_int($entry['ts'] ?? null)
 				&& count($kept) < self::VOUCHED_MAX)
 			{
 				$kept[] = ['who' => $entry['who'], 'ts' => $entry['ts']];
@@ -4516,7 +4892,8 @@ final class Ruleset
 		mixed $expires,
 	): ?int
 	{
-		if(is_string($expires) === false || preg_match('~^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$~D', $expires, $at) !== 1)
+		if(is_string($expires) === false
+			|| preg_match('~^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$~D', $expires, $at) !== 1)
 		{
 			return null;
 		}
@@ -4580,7 +4957,11 @@ final class Ruleset
 	): int
 	{
 		if(is_string($generated) === false
-			|| preg_match('~^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$~D', $generated, $at) !== 1)
+			|| preg_match(
+				'~^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|([+-])(\d{2}):(\d{2}))$~D',
+				$generated,
+				$at,
+			) !== 1)
 		{
 			return 0;
 		}
@@ -4628,9 +5009,25 @@ final class Ruleset
 		$held = array_values(array_filter($this->rules, fn(array $rule): bool => self::blocks($rule['mode'] ?? '')
 			&& self::holdsAt($rule['expires_at'] ?? null, $now - $this->skew)));
 		
-		return new self($held, $this->digest, $this->fetchedAt, $this->usable, $this->project, $this->version, null, $this->platforms, $this->dropped,
-			$this->signIn, $this->stepped, $this->skew, $this->soonest, $this->offers, $this->revision, $this->vouched,
-			$this->limits);
+		return new self(
+			$held,
+			$this->digest,
+			$this->fetchedAt,
+			$this->usable,
+			$this->project,
+			$this->version,
+			null,
+			$this->platforms,
+			$this->dropped,
+			$this->signIn,
+			$this->stepped,
+			$this->skew,
+			$this->soonest,
+			$this->offers,
+			$this->revision,
+			$this->vouched,
+			$this->limits,
+		);
 	}
 	
 	/** whether a rule's expires_at lies ahead of $now: null never expires; anything but the door's UTC `Y-m-d H:i:s` from 1970 has */
@@ -4726,8 +5123,9 @@ final class Ruleset
 		}
 		$target = (string)($entry['target'] ?? '');
 		
-		return self::frameOf($target, $platforms) !== null || (in_array($entry['test'] ?? null, self::ENTRY_TESTS, true) && ($entry['decode'] ?? []) === []
-			&& str_starts_with($target, 'file-content:') === false);
+		return self::frameOf($target, $platforms) !== null
+			|| (in_array($entry['test'] ?? null, self::ENTRY_TESTS, true) && ($entry['decode'] ?? []) === []
+				&& str_starts_with($target, 'file-content:') === false);
 	}
 	
 	/**
@@ -4755,7 +5153,9 @@ final class Ruleset
 		}
 		foreach($platforms as $platform)
 		{
-			if($platform instanceof Platform && method_exists($platform, 'prefixes') && in_array(substr($target, 0, $at), (array)$platform->prefixes(), true))
+			if($platform instanceof Platform
+				&& method_exists($platform, 'prefixes')
+				&& in_array(substr($target, 0, $at), (array)$platform->prefixes(), true))
 			{
 				return $platform;
 			}
@@ -5018,7 +5418,10 @@ final class Store
 		{
 			return $file;
 		}
-		if(is_array($own) && ($file === null || Ruleset::revisionOf($own) > Ruleset::revisionOf($file) || ($holds !== null && $holds($file) === false && $holds($own))))
+		if(is_array($own)
+			&& ($file === null
+				|| Ruleset::revisionOf($own) > Ruleset::revisionOf($file)
+				|| ($holds !== null && $holds($file) === false && $holds($own))))
 		{
 			return $own;
 		}
@@ -5176,12 +5579,16 @@ final class Store
 			try
 			{
 				// a whole float stays one (1.0, not 1): read back, the record holds what the door served, as the APCu copy does
-				$json = (string)json_encode($record, JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+				$json = (string)json_encode(
+					$record,
+					JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+				);
 				// the second copy whole first, then the file: a crash or a short write in either leaves the other whole (fromFile()); the
 				// file is written whatever the copy did, so nothing planted at the copy's name holds an update off
 				$second = $this->written($this->file . self::SECOND, $json, true);
 				// taken where a reader reads it: the file, or the copy where the file reads as none (a directory planted at its name)
-				$written = $this->written($this->file, $json, true) || ($second && self::recordAt($this->file) === null);
+				$written = $this->written($this->file, $json, true)
+					|| ($second && self::recordAt($this->file) === null);
 			}
 			catch(Throwable)
 			{
@@ -5238,7 +5645,11 @@ final class Store
 			$opened = fstat($handle);
 			$named = @lstat($path);
 			// the name swapped for a link or another file since the open, a file with a second name, or one another local user made (a shared /tmp)
-			if($opened === false || $named === false || is_link($path) || $opened['ino'] !== $named['ino'] || $opened['dev'] !== $named['dev']
+			if($opened === false
+				|| $named === false
+				|| is_link($path)
+				|| $opened['ino'] !== $named['ino']
+				|| $opened['dev'] !== $named['dev']
 				|| self::ours($opened) === false)
 			{
 				return false;
@@ -5250,7 +5661,9 @@ final class Store
 			}
 			
 			// @: a write Windows refuses (a lock a reader holds there) warns and returns false
-			return @fwrite($handle, $bytes) === strlen($bytes) && @ftruncate($handle, strlen($bytes)) && fflush($handle);
+			return @fwrite($handle, $bytes) === strlen($bytes)
+				&& @ftruncate($handle, strlen($bytes))
+				&& fflush($handle);
 		}
 		finally
 		{
@@ -5627,7 +6040,11 @@ final class Store
 		$named = @lstat($path);
 		// a lock file another local user made (a shared /tmp), a second name of another file, or a link swapped in after the check: none
 		// of this user's processes' lock
-		if($opened === false || $named === false || is_link($path) || $opened['ino'] !== $named['ino'] || self::ours($opened) === false)
+		if($opened === false
+			|| $named === false
+			|| is_link($path)
+			|| $opened['ino'] !== $named['ino']
+			|| self::ours($opened) === false)
 		{
 			fclose($handle);
 			
@@ -5922,7 +6339,9 @@ final class Store
 			// the count starts at the network's first key in the sample (a hash opening with 0, one key in 16) or at its
 			// first key where it was counted the bucket before: a network of one key takes an entry one time in 16, and
 			// a busy one misses only the few keys before its first in the sample
-			if(str_starts_with($hash, '0') || apcu_exists($had) || apcu_exists($this->counted('rate-had:', $ruleId, $network, $bucket - 1)))
+			if(str_starts_with($hash, '0')
+				|| apcu_exists($had)
+				|| apcu_exists($this->counted('rate-had:', $ruleId, $network, $bucket - 1)))
 			{
 				$this->increment($had, ($bucket + 2) * $window - $now);
 			}
@@ -5958,7 +6377,10 @@ final class Store
 			return null;
 		}
 		
-		return $this->increment($this->counted('rate-net:', $ruleId, $network, $bucket), $ttl) <= self::RATE_NETWORK_KEYS;
+		return $this->increment(
+			$this->counted('rate-net:', $ruleId, $network, $bucket),
+			$ttl,
+		) <= self::RATE_NETWORK_KEYS;
 	}
 	
 	/**
@@ -6003,7 +6425,8 @@ final class Store
 		// the limited read: the segments' size and what is free in them, without the block lists
 		$memory = apcu_sma_info(true);
 		
-		return $memory === false || $memory['avail_mem'] >= $memory['num_seg'] * $memory['seg_size'] * self::RATE_RESERVE;
+		return $memory === false
+			|| $memory['avail_mem'] >= $memory['num_seg'] * $memory['seg_size'] * self::RATE_RESERVE;
 	}
 	
 	/**
@@ -6078,7 +6501,7 @@ final class Store
 				'unread' => 0];
 			if(isset($hits[$id][$outcome]))
 			{
-				$hits[$id][$outcome] += (int)$entry['value'];
+				$hits[$id][$outcome]+= (int)$entry['value'];
 			}
 			apcu_delete($key);
 		}
@@ -6380,7 +6803,7 @@ final class Kernel
 	 * as Pull::PAIR. Tests\Shield\KernelSync pins it; a pull file that names
 	 * another is never loaded (loadPull())
 	 */
-	public const PAIR = 'ce9c2ebc4a430a11bd7ba785e3d030e7c836f49242a2f2d1d76dfcaa2428942e';
+	public const PAIR = '5c8fcc92f40b24f3569c654b3e902a56eae7d83019b9164c9a4030f61d8ba8e4';
 	
 	/** how far into the pull file its stamp is looked for (pairChecked()) */
 	protected const PAIR_HEAD = 256;
@@ -6445,7 +6868,10 @@ final class Kernel
 				$this->log('platforms: ' . (is_string($platform) ? '"' . substr($platform, 0, 64) . '"' : get_debug_type($platform)) . ' is no platform module, ignored');
 			}
 		}
-		$this->platforms = array_values(array_filter($platforms, static fn(mixed $platform): bool => $platform instanceof Platform));
+		$this->platforms = array_values(array_filter(
+			$platforms,
+			static fn(mixed $platform): bool => $platform instanceof Platform,
+		));
 	}
 	
 	public function store(): Store
@@ -6550,7 +6976,10 @@ final class Kernel
 	): Facts
 	{
 		$given = array_map(static fn(Platform $platform): string => $platform->name(), $facts->platforms);
-		$missing = array_values(array_filter($this->platforms, static fn(Platform $platform): bool => in_array($platform->name(), $given, true) === false));
+		$missing = array_values(array_filter(
+			$this->platforms,
+			static fn(Platform $platform): bool => in_array($platform->name(), $given, true) === false,
+		));
 		if($missing === [])
 		{
 			return $facts;
@@ -6690,7 +7119,7 @@ final class Kernel
 			{
 				return Verdict::pass($ruleset->isRefused() ? 'refused store' : 'unknown contract');
 			}
-			$now ??= time();
+			$now??= time();
 			// a rule past its expiry is not judged, and one this site stepped back only observes
 			$ruleset = $ruleset->current($now);
 			// past the ceiling the blocking rules hold, each until its expiry, and every request asks for a pull until one renews them
@@ -6749,7 +7178,17 @@ final class Kernel
 				}
 				if(Ruleset::isVpatch($rule))
 				{
-					$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen, $ruleset->signIn);
+					$block = self::vpatchJudged(
+						$rule,
+						$facts,
+						$consent,
+						$subs,
+						$unread,
+						$failed,
+						$held,
+						$seen,
+						$ruleset->signIn,
+					);
 					// a refusal of what it could not read whole is kept, and judgement goes on
 					if($block?->reason === Verdict::REASON_UNREAD)
 					{
@@ -6781,7 +7220,12 @@ final class Kernel
 				if($matched === null)
 				{
 					$refuses = $blocks && ($cut & ~self::refusing($facts)) === 0;
-					$unreadVerdict = new Verdict($refuses ? Verdict::BLOCK : Verdict::OBSERVE, $rule, '', Verdict::REASON_UNREAD);
+					$unreadVerdict = new Verdict(
+						$refuses ? Verdict::BLOCK : Verdict::OBSERVE,
+						$rule,
+						'',
+						Verdict::REASON_UNREAD,
+					);
 					// kept as a vpatch's is, and judgement goes on
 					if($refuses)
 					{
@@ -6791,7 +7235,7 @@ final class Kernel
 					}
 					if($blocks)
 					{
-						$held ??= $unreadVerdict;
+						$held??= $unreadVerdict;
 						
 						continue;
 					}
@@ -6799,7 +7243,11 @@ final class Kernel
 					
 					continue;
 				}
-				$verdict = new Verdict($blocks ? Verdict::BLOCK : Verdict::OBSERVE, $rule, substr($matched, 0, self::MATCHED_MAX));
+				$verdict = new Verdict(
+					$blocks ? Verdict::BLOCK : Verdict::OBSERVE,
+					$rule,
+					substr($matched, 0, self::MATCHED_MAX),
+				);
 				if($verdict->isBlock())
 				{
 					return $this->offered($verdict, $facts, $now);
@@ -6831,7 +7279,7 @@ final class Kernel
 			}
 			else
 			{
-				$now ??= time();
+				$now??= time();
 				foreach($rates as $rule)
 				{
 					$verdict = $this->rated($rule, $facts, $consent, $now);
@@ -6923,7 +7371,8 @@ final class Kernel
 		if($hit === null && self::reaches($rule, $facts, $unread))
 		{
 			// past that count, or wherever REFUSE_UNREAD refuses a cut no entry pins
-			$overflow = self::overflows($facts, $unread, $failed) || (self::REFUSE_UNREAD & self::UNREAD_UNPINNED) !== 0;
+			$overflow = self::overflows($facts, $unread, $failed)
+				|| (self::REFUSE_UNREAD & self::UNREAD_UNPINNED) !== 0;
 			// whom the rule is for, as the caller the rule itself is judged as
 			$who = $overflow ? self::patchedNow(['who' => $rule['who'] ?? '', 'conditions' => []], self::callerOf($rule, $facts)) : null;
 			$hit = ['matched' => '', 'resolved' => $who !== null && $who['resolved'], 'unread' => $overflow];
@@ -6939,7 +7388,12 @@ final class Kernel
 		// what the host could not answer (who, a nonce) only observes — and a blocking rule after it may still block
 		if($blocks && $hit['resolved'] === false)
 		{
-			$held ??= new Verdict(Verdict::OBSERVE, $rule, $verdict->matched, ($hit['threw'] ?? false) ? Verdict::REASON_UNREAD : Verdict::REASON_UNANSWERED);
+			$held??= new Verdict(
+				Verdict::OBSERVE,
+				$rule,
+				$verdict->matched,
+				($hit['threw'] ?? false) ? Verdict::REASON_UNREAD : Verdict::REASON_UNANSWERED,
+			);
 			
 			return null;
 		}
@@ -6979,8 +7433,12 @@ final class Kernel
 		{
 			return '';
 		}
-		if($own && $signIn !== null && $signIn['fields'] !== [] && in_array(strtoupper($facts->method), self::SIGN_IN_METHODS, true)
-			&& self::signsIn($signIn, $facts) && self::patched($rule, $facts->without($signIn['fields'])) === null)
+		if($own
+			&& $signIn !== null
+			&& $signIn['fields'] !== []
+			&& in_array(strtoupper($facts->method), self::SIGN_IN_METHODS, true)
+			&& self::signsIn($signIn, $facts)
+			&& self::patched($rule, $facts->without($signIn['fields'])) === null)
 		{
 			return Verdict::REASON_SIGN_IN;
 		}
@@ -7022,9 +7480,13 @@ final class Kernel
 			$sent = $facts->sent();
 			$key = $sent->who === null ? null : self::whoKey($sent->who);
 			$stored = $this->ruleset();
-			if(isset($trial['can']) === false || $key === null || ($sent->headers['sec-fetch-site'] ?? null) !== self::OFFER_SITE
+			if(isset($trial['can']) === false
+				|| $key === null
+				|| ($sent->headers['sec-fetch-site'] ?? null) !== self::OFFER_SITE
 				|| in_array($sent->headers['sec-fetch-mode'] ?? null, self::OFFER_MODES, true) === false
-				|| in_array($sent->headers['sec-fetch-dest'] ?? null, self::OFFER_DESTS, true) === false || $stored === null || $stored->vouches($key, $now) === false)
+				|| in_array($sent->headers['sec-fetch-dest'] ?? null, self::OFFER_DESTS, true) === false
+				|| $stored === null
+				|| $stored->vouches($key, $now) === false)
 			{
 				return $verdict;
 			}
@@ -7132,7 +7594,10 @@ final class Kernel
 					// just before the write: a record another worker wrote since the read is kept, and the change goes onto it
 					if(($this->sharedSeen()['seal'] ?? null) === ($seen['seal'] ?? null))
 					{
-						$written = $this->store->write($this->weighedAs($changed->after($fresh->revision)->toRecord($this->sealKey), $onto), false);
+						$written = $this->store->write(
+							$this->weighedAs($changed->after($fresh->revision)->toRecord($this->sealKey), $onto),
+							false,
+						);
 						$this->rulesetRead = false;
 						if($written === false)
 						{
@@ -7193,7 +7658,7 @@ final class Kernel
 			{
 				return false;
 			}
-			$now ??= time();
+			$now??= time();
 			$stored = $this->ruleset();
 			// vouched for within the hour already: no lock, no file
 			if($stored !== null && $stored->withVouch($key, $now) === $stored)
@@ -7250,7 +7715,8 @@ final class Kernel
 		{
 			$key = self::sessionKeyOf($key);
 			
-			return $key !== null && $this->rewrite(static fn(Ruleset $fresh): Ruleset => $fresh->withoutVouch($key), 'unvouch');
+			return $key !== null
+				&& $this->rewrite(static fn(Ruleset $fresh): Ruleset => $fresh->withoutVouch($key), 'unvouch');
 		}
 		catch(Throwable $e)
 		{
@@ -7319,7 +7785,7 @@ final class Kernel
 			{
 				return [];
 			}
-			$now ??= time();
+			$now??= time();
 			$listed = [];
 			foreach($ruleset->offersHeld($now) as $offer)
 			{
@@ -7376,35 +7842,45 @@ final class Kernel
 			// the offer's own key as the host hands it back, or the caller's own session's
 			$key = $key === null ? ($caller->who === null ? null : self::whoKey($caller->who)) : self::sessionKeyOf($key);
 			$can = Ruleset::trialOf($this->ruleset()?->ruleOf($rule))['can'] ?? null;
-			if($key === null || is_string($can) === false || $caller->callerKnown === false || $caller->authed === false || $caller->session !== true
+			if($key === null
+				|| is_string($can) === false
+				|| $caller->callerKnown === false
+				|| $caller->authed === false
+				|| $caller->session !== true
 				|| $caller->can($can) !== true)
 			{
 				return false;
 			}
-			$now ??= time();
+			$now??= time();
 			$taken = null;
-			$written = $this->rewrite(static function(Ruleset $fresh) use ($rule, $at, $key, $can, $now, &$taken): Ruleset
-			{
-				$held = $fresh->ruleOf($rule);
-				// the capability asked of the caller is the one the record serves under that decision
-				if((Ruleset::trialOf($held)['can'] ?? null) !== $can)
+			$written = $this->rewrite(
+				static function(Ruleset $fresh) use ($rule, $at, $key, $can, $now, &$taken): Ruleset
 				{
-					return $fresh;
-				}
-				$steps = $fresh->withSteps([$held], $now);
-				foreach($fresh->offersHeld($now) as $offer)
-				{
-					// a record holding STEPPED_MAX step backs takes no other
-					if($offer['rule'] === $rule && $offer['at'] === $at && $offer['who'] === $key && $steps !== $fresh)
+					$held = $fresh->ruleOf($rule);
+					// the capability asked of the caller is the one the record serves under that decision
+					if((Ruleset::trialOf($held)['can'] ?? null) !== $can)
 					{
-						$taken = [(array)$held, $offer];
-						
-						return $steps->withoutOffers(static fn(array $one): bool => $one['rule'] === $rule);
+						return $fresh;
 					}
-				}
-				
-				return $fresh;
-			}, 'step back');
+					$steps = $fresh->withSteps([$held], $now);
+					foreach($fresh->offersHeld($now) as $offer)
+					{
+						// a record holding STEPPED_MAX step backs takes no other
+						if($offer['rule'] === $rule
+							&& $offer['at'] === $at
+							&& $offer['who'] === $key
+							&& $steps !== $fresh)
+						{
+							$taken = [(array)$held, $offer];
+							
+							return $steps->withoutOffers(static fn(array $one): bool => $one['rule'] === $rule);
+						}
+					}
+					
+					return $fresh;
+				},
+				'step back',
+			);
 			if($written === false || $taken === null)
 			{
 				return false;
@@ -7437,8 +7913,14 @@ final class Kernel
 		{
 			$key = $key === null ? self::whoKey($who ?? '') : self::sessionKeyOf($key);
 			
-			return $key !== null && $this->rewrite(static fn(Ruleset $fresh): Ruleset => $fresh->withoutOffers(static fn(array $offer): bool => $offer['rule'] === $rule
-				&& $offer['who'] === $key), 'dismissal');
+			return $key !== null
+				&& $this->rewrite(
+					static fn(Ruleset $fresh): Ruleset => $fresh->withoutOffers(
+						static fn(array $offer): bool => $offer['rule'] === $rule
+							&& $offer['who'] === $key,
+					),
+					'dismissal',
+				);
 		}
 		catch(Throwable $e)
 		{
@@ -7504,7 +7986,10 @@ final class Kernel
 			}
 		}
 		
-		return array_map(static fn(string $name): string => self::offerText($name, Ruleset::OFFER_NAME_MAX), array_slice($names, 0, Ruleset::OFFER_FIELDS));
+		return array_map(
+			static fn(string $name): string => self::offerText($name, Ruleset::OFFER_NAME_MAX),
+			array_slice($names, 0, Ruleset::OFFER_FIELDS),
+		);
 	}
 	
 	/**
@@ -7523,7 +8008,10 @@ final class Kernel
 	{
 		$host = $sent->headers['host'] ?? null;
 		$referer = $sent->headers['referer'] ?? null;
-		if(is_string($host) === false || $host === '' || is_string($referer) === false || preg_match('~^https?://([^/?#]*)([^?#]*)~i', $referer, $parts) !== 1
+		if(is_string($host) === false
+			|| $host === ''
+			|| is_string($referer) === false
+			|| preg_match('~^https?://([^/?#]*)([^?#]*)~i', $referer, $parts) !== 1
 			|| strtolower($parts[1]) !== strtolower($host))
 		{
 			return null;
@@ -7544,7 +8032,11 @@ final class Kernel
 		int $max,
 	): string
 	{
-		return (string)preg_replace_callback('~[^\x20-\x7E]|&~', static fn(array $byte): string => sprintf('%%%02X', ord($byte[0])), substr($text, 0, $max));
+		return (string)preg_replace_callback(
+			'~[^\x20-\x7E]|&~',
+			static fn(array $byte): string => sprintf('%%%02X', ord($byte[0])),
+			substr($text, 0, $max),
+		);
 	}
 	
 	/**
@@ -7574,10 +8066,13 @@ final class Kernel
 		{
 			$stale = $this->staleness($now);
 			// codesafe's Shield\Alarm reads the rule id off the message's `shield rule N ` start
-			($this->report)(Verdict::KIND_OBSERVE, sprintf('shield rule %d stepped back %s %s', (int)$rule['id'], $offer['method'], $offer['path']),
+			($this->report)(
+				Verdict::KIND_OBSERVE,
+				sprintf('shield rule %d stepped back %s %s', (int)$rule['id'], $offer['method'], $offer['path']),
 				self::extraOf($rule, '', Verdict::REASON_STEPPED, $caller->authed, false, $offer['at'],
 					[...($stale === [] ? [] : [Verdict::TAG_STALE]), Verdict::TAG_STEPPED], $stale)
-				+ ['stepped_method' => $offer['method'], 'stepped_uri' => $offer['path']]);
+				+ ['stepped_method' => $offer['method'], 'stepped_uri' => $offer['path']],
+			);
 		}
 		catch(Throwable $e)
 		{
@@ -7621,7 +8116,7 @@ final class Kernel
 			{
 				return Verdict::pass($ruleset->isRefused() ? 'refused store' : 'unknown contract');
 			}
-			$now ??= time();
+			$now??= time();
 			// a rule past its expiry is not judged, and one this site stepped back only observes
 			$ruleset = $ruleset->current($now);
 			// past the ceiling the blocking rules hold, each until its expiry
@@ -7632,7 +8127,10 @@ final class Kernel
 			$facts = $this->readable($facts);
 			// what the ruleset lowers holds for every rule read from here on
 			$facts->limitWith($ruleset->limits);
-			$rules = array_filter($ruleset->rules, static fn(array $rule): bool => Ruleset::framed($rule, $facts->platforms));
+			$rules = array_filter(
+				$ruleset->rules,
+				static fn(array $rule): bool => Ruleset::framed($rule, $facts->platforms),
+			);
 			$held = null;
 			$seen = [];
 			// the first refusal of what a vpatch could not read whole: the verdict when no later vpatch matched, as
@@ -7641,7 +8139,17 @@ final class Kernel
 			[$subs, $unread, $failed] = self::subRequests($facts);
 			foreach(self::blockingFirst($rules) as $rule)
 			{
-				$block = self::vpatchJudged($rule, $facts, $consent, $subs, $unread, $failed, $held, $seen, $ruleset->signIn);
+				$block = self::vpatchJudged(
+					$rule,
+					$facts,
+					$consent,
+					$subs,
+					$unread,
+					$failed,
+					$held,
+					$seen,
+					$ruleset->signIn,
+				);
 				if($block?->reason === Verdict::REASON_UNREAD)
 				{
 					$refusal??= $block;
@@ -7689,7 +8197,9 @@ final class Kernel
 		$threats = $ruleset->threats;
 		// a caller the host cannot tell, with none it stands as, is not known to be signed in
 		$caller = $facts->known();
-		if($threats === null || ($caller->authed && $caller->callerKnown) || isset($threats['addresses'][Ruleset::canonical($facts->ip)]) === false)
+		if($threats === null
+			|| ($caller->authed && $caller->callerKnown)
+			|| isset($threats['addresses'][Ruleset::canonical($facts->ip)]) === false)
 		{
 			return null;
 		}
@@ -7733,7 +8243,9 @@ final class Kernel
 		{
 			$pass = (string)$pass;
 			// a sign-in script the site lacks runs index.php; a pass naming no script is a route, which the front controller runs
-			$passed = $passed || (str_ends_with($path, $pass) && ($ran === '' || preg_match('~\.php$~i', $pass) !== 1 || str_ends_with($ran, $pass)));
+			$passed = $passed
+				|| (str_ends_with($path, $pass)
+					&& ($ran === '' || preg_match('~\.php$~i', $pass) !== 1 || str_ends_with($ran, $pass)));
 		}
 		// a project's own sign-in route, the whole path: an app's router runs another action for /a/b/login or /login/x, and
 		// routes the path as sent, decoded once with its dot segments and slash runs as they came
@@ -7812,19 +8324,35 @@ final class Kernel
 			if($regex)
 			{
 				// the request's budget lets a long subject be read whole; a spelling beyond the URI decoded whole spends its own
-				$found = self::regexFind((string)($rule['value'] ?? ''), ($rule['ci'] ?? true) === true, $subject, false, $facts, in_array($subject, $whole, true) === false,
-					$rule['weighs'] ?? null, null, null, $floor);
+				$found = self::regexFind(
+					(string)($rule['value'] ?? ''),
+					($rule['ci'] ?? true) === true,
+					$subject,
+					false,
+					$facts,
+					in_array($subject, $whole, true) === false,
+					$rule['weighs'] ?? null,
+					null,
+					null,
+					$floor,
+				);
 				if($found['found'] !== null)
 				{
 					return $found['found'];
 				}
-				$weighs = self::unpacked($rule['weighs'] ?? null, (string)($rule['value'] ?? ''), ($rule['ci'] ?? true) === true);
+				$weighs = self::unpacked(
+					$rule['weighs'] ?? null,
+					(string)($rule['value'] ?? ''),
+					($rule['ci'] ?? true) === true,
+				);
 				// weighed at its worst, the pull side missing (weighs()): what such a pattern could not read is no match, unless
 				// REFUSE_UNREAD names UNREAD_UNPAIRED
-				$reduced = $found['unread'] && isset($weighs['unpaired']) && (self::REFUSE_UNREAD & self::UNREAD_UNPAIRED) === 0;
+				$reduced = $found['unread']
+					&& isset($weighs['unpaired'])
+					&& (self::REFUSE_UNREAD & self::UNREAD_UNPAIRED) === 0;
 				// what left it unread (REFUSE_UNREAD): PCRE's give-up, a pattern kept at the floor alone, else the floor's cut; past
 				// a worst-case weighing, UNREAD_UNPAIRED beside it
-				$cut |= $found['unread'] === false || $reduced ? 0 : (($found['error'] ? self::UNREAD_GIVE_UP : ($weighs['floor'] ? self::UNREAD_FLOOR : self::UNREAD_MATCH))
+				$cut|= $found['unread'] === false || $reduced ? 0 : (($found['error'] ? self::UNREAD_GIVE_UP : ($weighs['floor'] ? self::UNREAD_FLOOR : self::UNREAD_MATCH))
 					| (isset($weighs['unpaired']) ? self::UNREAD_UNPAIRED : 0));
 				
 				continue;
@@ -7835,7 +8363,7 @@ final class Kernel
 				return $matched;
 			}
 		}
-		$cut |= $rule['field'] === Ruleset::FIELD_BODY && $facts->bodyWasCapped() ? self::UNREAD_MATCH : 0;
+		$cut|= $rule['field'] === Ruleset::FIELD_BODY && $facts->bodyWasCapped() ? self::UNREAD_MATCH : 0;
 		// unread exactly where a place left it so
 		$unread = $cut !== 0;
 		
@@ -8018,7 +8546,7 @@ final class Kernel
 		$done = [];
 		try
 		{
-			$now ??= time();
+			$now??= time();
 			$ruleset = $consent->kill || $consent->detect === false || $this->store->hasApcu() === false ? null : $this->ruleset();
 			if($ruleset === null || $ruleset->usable === false)
 			{
@@ -8048,7 +8576,10 @@ final class Kernel
 			}
 			else
 			{
-				$rules = array_values(array_filter($rules, static fn(array $rule): bool => Ruleset::framed($rule, $facts->platforms)));
+				$rules = array_values(array_filter(
+					$rules,
+					static fn(array $rule): bool => Ruleset::framed($rule, $facts->platforms),
+				));
 			}
 			foreach(self::tallied($rules, $facts) as $id => $counts)
 			{
@@ -8106,7 +8637,10 @@ final class Kernel
 				continue;
 			}
 			$conditions = (array)($rule['conditions'] ?? []);
-			$selecting = array_filter($conditions, static fn(mixed $entry): bool => Ruleset::selects((array)$entry, $facts->platforms));
+			$selecting = array_filter(
+				$conditions,
+				static fn(mixed $entry): bool => Ruleset::selects((array)$entry, $facts->platforms),
+			);
 			// what the rule tests beyond its entry point: a rule without any is never spared
 			$tested = array_values(array_diff_key($conditions, $selecting));
 			// a method condition reads as patched() reads it for this rule
@@ -8140,9 +8674,10 @@ final class Kernel
 				}
 				$entry = $entry || $selecting !== [];
 				// the caller the rule was judged as says whether it was signed in
-				$matched ??= $hit === null ? null : self::callerOf($rule, $request);
+				$matched??= $hit === null ? null : self::callerOf($rule, $request);
 				// asked once a request passed: one spared request or sub-request is the HTTP request's one count
-				$spared = $spared || ($hit === null && $whole && $tested !== [] && self::spared($rule, $tested, $request, $handled));
+				$spared = $spared
+					|| ($hit === null && $whole && $tested !== [] && self::spared($rule, $tested, $request, $handled));
 			}
 			// held as judge() holds it, on sub-requests the kernel could not read: no match as far as anyone knows
 			if($matched === null && self::reaches($rule, $facts, $unread))
@@ -8259,7 +8794,8 @@ final class Kernel
 			foreach((array)$entry[Ruleset::GROUP_ANY] as $member)
 			{
 				// a member that selects names where a request goes, not what it carries
-				if(Ruleset::selects((array)$member, $facts->platforms) === false && self::given((array)$member, $facts, $handled))
+				if(Ruleset::selects((array)$member, $facts->platforms) === false
+					&& self::given((array)$member, $facts, $handled))
 				{
 					return true;
 				}
@@ -8274,7 +8810,9 @@ final class Kernel
 		}
 		try
 		{
-			if((str_starts_with($target, 'json:') && $facts->jsonUnread()) || (self::readsForm($target) && $facts->formUnread()) || self::moduleUnread($target, $facts))
+			if((str_starts_with($target, 'json:') && $facts->jsonUnread())
+				|| (self::readsForm($target) && $facts->formUnread())
+				|| self::moduleUnread($target, $facts))
 			{
 				return false;
 			}
@@ -8282,11 +8820,17 @@ final class Kernel
 			if($steps === [])
 			{
 				// answered once per request and target, as the Node twin does: several rules may test one field
-				return $facts->kept('filled:' . ($handled ? 1 : 0) . "\0" . $target, static fn(): bool => self::filled($target, $facts, $handled));
+				return $facts->kept(
+					'filled:' . ($handled ? 1 : 0) . "\0" . $target,
+					static fn(): bool => self::filled($target, $facts, $handled),
+				);
 			}
 			$given = false;
 			// read once per request for the count, as the Node twin does: several rules may test one field
-			foreach($facts->kept('given:' . ($handled ? 1 : 0) . "\0" . $target, static fn(): array => self::values($target, $facts, $handled)) as $value)
+			foreach($facts->kept(
+				'given:' . ($handled ? 1 : 0) . "\0" . $target,
+				static fn(): array => self::values($target, $facts, $handled),
+			) as $value)
 			{
 				[$decoded, $cut] = self::decodedCounted($value, $steps, $facts);
 				// a value a step read only part of may hold what the rest would have been judged by
@@ -8343,7 +8887,9 @@ final class Kernel
 					&& self::walksTo($facts->request, self::segments($name), self::filledLeaf(...)))
 				?: $flat,
 			'body' => self::walksTo($facts->form(), self::segments($name), self::filledLeaf(...)) ?: $flat,
-			'json' => $name !== '' && is_array($json = $facts->json()) && self::walksTo($json, explode('.', $name), self::filledLeaf(...)),
+			'json' => $name !== ''
+				&& is_array($json = $facts->json())
+				&& self::walksTo($json, explode('.', $name), self::filledLeaf(...)),
 			'cookie' => self::walksTo($facts->cookies, self::segments($name), self::filledLeaf(...)) ?: $flat,
 			'file' => self::walksTo($facts->files, self::segments($name), self::filledLeaf(...)) ?: $flat,
 			'query-keys' => self::walksTo($facts->query, self::segments($name), self::keyed(...)) ?: $flatKeys,
@@ -8657,12 +9203,16 @@ final class Kernel
 			// a verdict on what was not read whole names the body's size, which says whether it was too large to read
 			$bytes = $unread ? $facts->bodyBytes() : null;
 			// codesafe's Shield\Alarm reads the rule id off the message's `shield rule N ` start
-			($this->report)($verdict->kind(), sprintf('shield rule %d %s %s %s', (int)$rule['id'], $verdict->isBlock() ? 'refused' : 'observed',
-				$facts->method, substr($facts->path(), 0, 200)), self::extraOf($rule, $unread ? '' : self::shown($rule, $verdict->matched, $facts),
+			($this->report)(
+				$verdict->kind(),
+				sprintf('shield rule %d %s %s %s', (int)$rule['id'], $verdict->isBlock() ? 'refused' : 'observed',
+					$facts->method, substr($facts->path(), 0, 200)),
+				self::extraOf($rule, $unread ? '' : self::shown($rule, $verdict->matched, $facts),
 				$verdict->reason, self::reportedCaller($rule, $facts)->authed, $facts->bodyWasCapped(),
 				// the trial's second a rule this site stepped back observes under
 				is_int($rule['stepped'] ?? null) ? $rule['stepped'] : null, $tags, $stale)
-				+ ($bytes === null ? [] : ['body_bytes' => $bytes]));
+				+ ($bytes === null ? [] : ['body_bytes' => $bytes]),
+			);
 		}
 		catch(Throwable $e)
 		{
@@ -8737,7 +9287,10 @@ final class Kernel
 		$window = (int)$rate['window'];
 		$key = self::rateKey($rule, $facts);
 		// claimed until the window ends: the next window's first request past the limit reports again
-		if($this->store->once('rate:' . (int)$rule['id'] . ':' . hash('sha256', $key), max(1, $verdict->retryAfter)) === false)
+		if($this->store->once(
+			'rate:' . (int)$rule['id'] . ':' . hash('sha256', $key),
+			max(1, $verdict->retryAfter),
+		) === false)
 		{
 			return;
 		}
@@ -8982,7 +9535,7 @@ final class Kernel
 		{
 			return self::PULL_OFF;
 		}
-		$now ??= time();
+		$now??= time();
 		try
 		{
 			[$record, $current] = $this->storedRecord();
@@ -9001,23 +9554,36 @@ final class Kernel
 			// a record another kernel version wrote, held to this kernel's checks on every read (rulesetOf()): written back as this kernel
 			// keeps it, once, whatever the door answers, so no later request checks it again; what the checks left out is said, and the
 			// next pull tells the door (HEADER_DROPPED). Never without the pull side, whose checks it did not pass (paired())
-			if($refused === false && $current !== null && $current->usable && ($record['weighing'] ?? null) !== self::WEIGHING && $this->store->keeps()
+			if($refused === false
+				&& $current !== null
+				&& $current->usable
+				&& ($record['weighing'] ?? null) !== self::WEIGHING
+				&& $this->store->keeps()
 				&& self::paired())
 			{
-				$left = array_values(array_diff($current->dropped, is_array($record['dropped'] ?? null) ? $record['dropped'] : []));
+				$left = array_values(array_diff(
+					$current->dropped,
+					is_array($record['dropped'] ?? null) ? $record['dropped'] : [],
+				));
 				if($left !== [])
 				{
 					$this->log('stored ruleset of another kernel version: rule ' . implode(', ', $left) . ' left out by this kernel\'s checks');
 				}
 				// no answer of the door's: a pull the host forced (Store::forcePull()) stays owed past the write, which satisfies it
 				$forced = $this->store->pullForced();
-				$this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => ($latest ?? $current)->after($revision), $current);
+				$this->stored(
+					static fn(?Ruleset $latest, int $revision): Ruleset => ($latest ?? $current)->after($revision),
+					$current,
+				);
 				if($forced)
 				{
 					$this->store->forcePull();
 				}
 			}
-			$inInterval = $force === false && $refused === false && $current !== null && $this->store->pullForced() === false
+			$inInterval = $force === false
+				&& $refused === false
+				&& $current !== null
+				&& $this->store->pullForced() === false
 				&& $current->fetchedAt + $this->interval > $now;
 			// every page's case, decided before the failed pull's mark is read: a usable record is never waiting
 			if($inInterval && $current->usable)
@@ -9117,8 +9683,12 @@ final class Kernel
 		{
 			try
 			{
-				return is_array($entry) && is_string($entry['value'] ?? null)
-					&& self::linearHere(self::unpacked($entry['weighs'] ?? null, $entry['value'], ($entry['ci'] ?? true) === true), $jit) === false;
+				return is_array($entry)
+					&& is_string($entry['value'] ?? null)
+					&& self::linearHere(
+						self::unpacked($entry['weighs'] ?? null, $entry['value'], ($entry['ci'] ?? true) === true),
+						$jit,
+					) === false;
 			}
 			catch(Throwable)
 			{
@@ -9175,7 +9745,11 @@ final class Kernel
 		{
 			$headers[] = 'If-None-Match: "' . $current->digest . '"';
 		}
-		$response = ($this->http ?? Closure::fromCallable([$this, 'transport']))($this->url . self::DOOR, $headers, $this->timeoutMs);
+		$response = ($this->http ?? Closure::fromCallable([$this, 'transport']))(
+			$this->url . self::DOOR,
+			$headers,
+			$this->timeoutMs,
+		);
 		$status = (int)($response['status'] ?? 0);
 		// never the stand-in for a refused record: no If-None-Match went out for it, so a 304 is no answer to this pull
 		if($status === 304 && $current !== null && $current->isRefused() === false)
@@ -9183,7 +9757,12 @@ final class Kernel
 			// only a record that read back sealed is renewed, and it is sealed again
 			$renewed = $current->withFetchedAt($now, self::header($response, self::HEADER_VERSION));
 			
-			return $this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => $renewed->carrying($latest, $now)->after($revision), $current)
+			return $this->stored(
+				static fn(?Ruleset $latest, int $revision): Ruleset => $renewed->carrying($latest, $now)->after(
+					$revision,
+				),
+				$current,
+			)
 				?? self::PULL_UNCHANGED;
 		}
 		// codesafe refusing this key (rotated, its project switched off or deleted) over the connection the site trusts, not a
@@ -9193,7 +9772,10 @@ final class Kernel
 			$this->log('pull answered 401: the door refuses this key, every rule lifted until it answers');
 			$refused = Ruleset::refused($now, $this->platformNames());
 			
-			return $this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => $refused->after($revision), $current) ?? self::PULL_REFUSED;
+			return $this->stored(
+				static fn(?Ruleset $latest, int $revision): Ruleset => $refused->after($revision),
+				$current,
+			) ?? self::PULL_REFUSED;
 		}
 		if($status !== 200)
 		{
@@ -9219,7 +9801,10 @@ final class Kernel
 			self::header($response, self::HEADER_VERSION), $this->platforms);
 		// stored even when unusable, so an unknown contract is not fetched again on every tick; with the step backs, offers and vouches of
 		// the record before it that still hold: the same machine decision served again to block
-		$unstored = $this->stored(static fn(?Ruleset $latest, int $revision): Ruleset => $ruleset->carrying($latest, $now)->after($revision), $current);
+		$unstored = $this->stored(
+			static fn(?Ruleset $latest, int $revision): Ruleset => $ruleset->carrying($latest, $now)->after($revision),
+			$current,
+		);
 		if($unstored !== null)
 		{
 			return $unstored;
@@ -9268,7 +9853,9 @@ final class Kernel
 		try
 		{
 			[, $shared, $latest] = $this->sharedRecord();
-			$written = $this->store->write($build($latest ?? $current, Ruleset::revisionOf($shared ?? []))->toRecord($this->sealKey));
+			$written = $this->store->write($build($latest ?? $current, Ruleset::revisionOf($shared ?? []))->toRecord(
+				$this->sealKey,
+			));
 			// the next ruleset() call reads the new record
 			$this->rulesetRead = false;
 			if($this->store->fileRefused() === false)
@@ -9311,7 +9898,9 @@ final class Kernel
 		try
 		{
 			[, $shared, $latest] = $this->sharedRecord();
-			$this->store->keep($build($latest ?? $current, Ruleset::revisionOf($shared ?? []))->toRecord($this->sealKey));
+			$this->store->keep($build($latest ?? $current, Ruleset::revisionOf($shared ?? []))->toRecord(
+				$this->sealKey,
+			));
 			// the write is still owed: the next pull past RETRY runs, however fresh the kept record
 			$this->store->forcePull(true);
 			$this->rulesetRead = false;
@@ -9520,7 +10109,12 @@ final class Kernel
 		Facts $facts,
 	): ?array
 	{
-		return self::keptFor('patched', $rule, $facts, static fn(): ?array => self::patchedNow($rule, self::callerOf($rule, $facts)));
+		return self::keptFor(
+			'patched',
+			$rule,
+			$facts,
+			static fn(): ?array => self::patchedNow($rule, self::callerOf($rule, $facts)),
+		);
 	}
 	
 	/**
@@ -9684,7 +10278,8 @@ final class Kernel
 		{
 			try
 			{
-				if(method_exists($platform, 'namesHandler') === false || $platform->namesHandler($rule, $facts) === true)
+				if(method_exists($platform, 'namesHandler') === false
+					|| $platform->namesHandler($rule, $facts) === true)
 				{
 					return true;
 				}
@@ -9798,14 +10393,16 @@ final class Kernel
 			{
 				$unread = true;
 				$threw = $threw || ($hit['threw'] ?? false);
-				$needs |= $hit['cut'] ?? self::UNREAD_UNPINNED;
+				$needs|= $hit['cut'] ?? self::UNREAD_UNPINNED;
 			}
 			else
 			{
 				$resolved = $resolved && $hit['resolved'];
 			}
 			// a module's frame it could not read still names the handler family (an XML-RPC call is xmlrpc.php's whatever it holds)
-			$pinned = $pinned || (($hit['resolved'] || (($hit['unread'] ?? false) && $hit['frame'])) && self::pins((array)$entry, $facts->platforms));
+			$pinned = $pinned
+				|| (($hit['resolved'] || (($hit['unread'] ?? false) && $hit['frame']))
+					&& self::pins((array)$entry, $facts->platforms));
 			// a method, path or route value only stands in when no parameter's value matched
 			if($hit['frame'])
 			{
@@ -9948,7 +10545,10 @@ final class Kernel
 		$names = implode(',', array_map(static fn(Platform $platform): string => $platform->name(), $facts->platforms));
 		
 		// read and paid for once: three vpatches asking it at one handler spend the upload budget once
-		return $facts->keptShared('upload:' . hash('xxh3', $names . "\0" . serialize($condition)), static fn(): ?array => self::conditionNow($condition, $facts));
+		return $facts->keptShared(
+			'upload:' . hash('xxh3', $names . "\0" . serialize($condition)),
+			static fn(): ?array => self::conditionNow($condition, $facts),
+		);
 	}
 	
 	/**
@@ -9994,8 +10594,14 @@ final class Kernel
 		$over = $upload !== null && $test === 'regex' ? [] : null;
 		[$values, $unreadable, $fileCut] = match(true)
 		{
-			$upload !== null => self::contents($facts, $upload, Facts::fileWeight($test, self::patternOf($condition), ($condition['ci'] ?? true) === true,
-				$condition['weighs'] ?? null), self::holdsOn($test, $condition), $over),
+			$upload !== null => self::contents(
+				$facts,
+				$upload,
+				Facts::fileWeight($test, self::patternOf($condition), ($condition['ci'] ?? true) === true,
+					$condition['weighs'] ?? null),
+				self::holdsOn($test, $condition),
+				$over,
+			),
 			// the folder's index the server runs is no reading a `not_` test turns: GET / stays the home page to `not_in ["/"]`
 			$target === 'path' => [self::pathValues($facts, str_starts_with($test, 'not_') === false), false, false],
 			default => [self::values($target, $facts, $handled), false, false],
@@ -10041,7 +10647,7 @@ final class Kernel
 			foreach($values as $value)
 			{
 				[$decodedValues, $partly] = $steps === [] ? [[$value], false] : self::decodedOnce($value, $steps, $facts);
-				$short |= $partly ? self::UNREAD_UNPINNED : 0;
+				$short|= $partly ? self::UNREAD_UNPINNED : 0;
 				// with the budget spent no value after a cut one is judged: the condition ends as its walk would
 				if($partly && $facts->remaining() === 0)
 				{
@@ -10059,7 +10665,7 @@ final class Kernel
 					{
 						return ['matched' => $decoded, 'resolved' => true];
 					}
-					$pending ??= $unsafe === null ? $decoded : null;
+					$pending??= $unsafe === null ? $decoded : null;
 				}
 			}
 			// what a step left unread, or an upload past the budget, may hold
@@ -10095,7 +10701,7 @@ final class Kernel
 			else
 			{
 				[$decodedValues, $partly] = self::decodedOnce($value, $steps, $facts);
-				$short |= $partly ? self::UNREAD_UNPINNED : 0;
+				$short|= $partly ? self::UNREAD_UNPINNED : 0;
 				// with the budget spent no value after a cut one is tested (Facts::spend()) and the rest add no bit
 				// the cut lacks: it ends as its walk would, and a later rule with these steps reads one value, not all
 				if($partly && $facts->remaining() === 0)
@@ -10124,10 +10730,20 @@ final class Kernel
 				{
 					// an upload's regex runs over all of it, which its weight keeps short; a value the pattern could not answer for
 					// leaves the condition unread
-					$found = self::regexFind($pattern, $ci, $decoded, $upload !== null, $facts, $first !== null && in_array($value, $first, true) === false, null, $weighs, $jit);
+					$found = self::regexFind(
+						$pattern,
+						$ci,
+						$decoded,
+						$upload !== null,
+						$facts,
+						$first !== null && in_array($value, $first, true) === false,
+						null,
+						$weighs,
+						$jit,
+					);
 					$passed = $found['unread'] ? null : ($test === 'regex' ? $found['found'] !== null : $found['found'] === null);
 					// what left it unread: PCRE's give-up, a pattern kept at the floor alone, else the floor's cut
-					$short |= $found['unread'] === false ? 0 : ($found['error'] ? self::UNREAD_GIVE_UP : ($weighs['floor'] ? self::UNREAD_FLOOR : self::UNREAD_UNPINNED));
+					$short|= $found['unread'] === false ? 0 : ($found['error'] ? self::UNREAD_GIVE_UP : ($weighs['floor'] ? self::UNREAD_FLOOR : self::UNREAD_UNPINNED));
 				}
 				else
 				{
@@ -10139,19 +10755,33 @@ final class Kernel
 				}
 				// a pattern PCRE gave up on (its JIT stack, its backtrack or recursion limit) answered neither yes nor no, whatever it read:
 				// `(ab)+c` does on 16 KiB of `ab` under the JIT; so did one that read only the first KiB of a value without the JIT
-				$short |= $passed === null && $regex === false ? self::UNREAD_UNPINNED : 0;
+				$short|= $passed === null && $regex === false ? self::UNREAD_UNPINNED : 0;
 			}
 		}
 		// an upload past what its weight reads is read as a long value is, from a pool of its own (Facts::readUpload()), once a
 		// request under one pattern, kept by its path: what that pool cannot read, or PCRE gives up on, stays cut
 		foreach($over ?? [] as [$uploaded, $bytes])
 		{
-			$found = $facts->keptShared('readUpload:' . ($ci ? 'i' : 'c') . ':' . strlen($uploaded) . ':' . $uploaded . ':' . $pattern,
-				static fn(): array => $facts->readUpload(static fn(): array => self::regexRead($pattern, $ci, $bytes, false, $facts, false, null, $weighs, $jit,
-					Facts::REGEX_SUBJECT_CAP)));
+			$found = $facts->keptShared(
+				'readUpload:' . ($ci ? 'i' : 'c') . ':' . strlen($uploaded) . ':' . $uploaded . ':' . $pattern,
+				static fn(): array => $facts->readUpload(
+					static fn(): array => self::regexRead(
+						$pattern,
+						$ci,
+						$bytes,
+						false,
+						$facts,
+						false,
+						null,
+						$weighs,
+						$jit,
+						Facts::REGEX_SUBJECT_CAP,
+					),
+				),
+			);
 			if($found['unread'])
 			{
-				$short |= self::UNREAD_UPLOAD;
+				$short|= self::UNREAD_UPLOAD;
 			}
 			elseif($found['found'] !== null)
 			{
@@ -10232,7 +10862,9 @@ final class Kernel
 		string $target,
 	): bool
 	{
-		return str_starts_with($target, 'body:') || str_starts_with($target, 'body-keys:') || str_starts_with($target, 'request:');
+		return str_starts_with($target, 'body:')
+			|| str_starts_with($target, 'body-keys:')
+			|| str_starts_with($target, 'request:');
 	}
 	
 	/**
@@ -10303,7 +10935,10 @@ final class Kernel
 		if($platform !== null)
 		{
 			// read once per request: WordPress's routes are read off every spelling of the URI, for each rule that names one
-			return $facts->kept('values:' . $platform->name() . "\0" . $target, static fn(): array => $platform->values($target, $facts));
+			return $facts->kept(
+				'values:' . $platform->name() . "\0" . $target,
+				static fn(): array => $platform->values($target, $facts),
+			);
 		}
 		[$prefix, $name] = explode(':', $target, 2) + [1 => ''];
 		// Facts::$headers is keyed by lowercase name
@@ -10374,7 +11009,9 @@ final class Kernel
 			$long = $server && preg_grep(Facts::SHORT_NAME, $facts->paths()) !== [] ? $facts->serverScript() : '';
 			
 			// a payload in the path is read in the spelling PHP hands the app too
-			return array_values(array_unique([...$paths, ...($ran === '' ? [] : [$ran]), ...($long === '' ? [] : [$long]), ...$facts->wholePaths()]));
+			return array_values(array_unique(
+				[...$paths, ...($ran === '' ? [] : [$ran]), ...($long === '' ? [] : [$long]), ...$facts->wholePaths()],
+			));
 		});
 	}
 	
@@ -10403,7 +11040,10 @@ final class Kernel
 		$name = substr($ran, 0, -strlen('.php'));
 		foreach($ran === '' ? [] : $facts->paths() as $path)
 		{
-			if($path === $folder || (str_ends_with($path, $folder) && str_starts_with($path, $folder) === false) || $path === $name || str_starts_with($path, $name . '/'))
+			if($path === $folder
+				|| (str_ends_with($path, $folder) && str_starts_with($path, $folder) === false)
+				|| $path === $name
+				|| str_starts_with($path, $name . '/'))
 			{
 				return $ran;
 			}
@@ -10594,7 +11234,8 @@ final class Kernel
 			$scanned = 0;
 			
 			return ($weighs['needs'] === [] || self::lacks($bytes, $weighs['needs'], $scanned) === false)
-				&& (($weighs['literals'] ?? []) === [] || self::lacksLiterals($bytes, $weighs['literals'], $scanned) === false);
+				&& (($weighs['literals'] ?? []) === []
+					|| self::lacksLiterals($bytes, $weighs['literals'], $scanned) === false);
 		};
 	}
 	
@@ -10992,7 +11633,8 @@ final class Kernel
 		Facts $facts,
 	): array
 	{
-		if(strlen($value) + Facts::SPARED_STEP_COST > $facts->sparedRemaining() && $facts->hasShared(self::decodedLength($value, $steps, $facts)) === false)
+		if(strlen($value) + Facts::SPARED_STEP_COST > $facts->sparedRemaining()
+			&& $facts->hasShared(self::decodedLength($value, $steps, $facts)) === false)
 		{
 			return [[], true];
 		}
@@ -11223,7 +11865,9 @@ final class Kernel
 		$count = count($values);
 		$expected = $condition['value'] ?? '';
 		$text = is_string($expected) ? $expected : '';
-		if($count < 2 || in_array($test, ['contains', 'equals', 'prefix', 'suffix'], true) === false || str_contains($text, "\0"))
+		if($count < 2
+			|| in_array($test, ['contains', 'equals', 'prefix', 'suffix'], true) === false
+			|| str_contains($text, "\0"))
 		{
 			return null;
 		}
@@ -11312,7 +11956,10 @@ final class Kernel
 			'regex' => self::match(['op' => Ruleset::OP_REGEX, 'value' => $text, 'ci' => $ci], $value) !== null,
 			'not_prefix' => self::match(['op' => Ruleset::OP_PREFIX, 'value' => $text, 'ci' => $ci], $value) === null,
 			'not_suffix' => self::endsWith($value, $text, $ci) === false,
-			'not_contains' => self::match(['op' => Ruleset::OP_CONTAINS, 'value' => $text, 'ci' => $ci], $value) === null,
+			'not_contains' => self::match(
+				['op' => Ruleset::OP_CONTAINS, 'value' => $text, 'ci' => $ci],
+				$value,
+			) === null,
 			// only a pattern that ran and did not match: one the engine refuses holds on nothing
 			'not_regex' => self::regexes($text, $value, $ci) === false,
 			'numeric' => preg_match('~^[+-]?[0-9]+$~D', $value) === 1,
@@ -11350,7 +11997,8 @@ final class Kernel
 	{
 		foreach([$value, self::referencesDecoded($value)] as $text)
 		{
-			if(preg_match('~<[a-zA-Z!/?]~', $text) === 1 || preg_match('~[\x09-\x0d\x20"\'`/]on[a-zA-Z]+[\x09-\x0d\x20]*=~i', $text) === 1)
+			if(preg_match('~<[a-zA-Z!/?]~', $text) === 1
+				|| preg_match('~[\x09-\x0d\x20"\'`/]on[a-zA-Z]+[\x09-\x0d\x20]*=~i', $text) === 1)
 			{
 				return true;
 			}
@@ -11369,15 +12017,22 @@ final class Kernel
 		string $value,
 	): string
 	{
-		$value = (string)preg_replace_callback('~&#(?:[xX]0*([0-9a-fA-F]{1,6})|0*([0-9]{1,7}));?~', static function(array $reference): string
-		{
-			$code = ($reference[1] ?? '') !== '' ? (int)hexdec($reference[1]) : (int)$reference[2];
-			
-			return $code < 128 ? chr($code) : $reference[0];
-		}, $value);
+		$value = (string)preg_replace_callback(
+			'~&#(?:[xX]0*([0-9a-fA-F]{1,6})|0*([0-9]{1,7}));?~',
+			static function(array $reference): string
+			{
+				$code = ($reference[1] ?? '') !== '' ? (int)hexdec($reference[1]) : (int)$reference[2];
+				
+				return $code < 128 ? chr($code) : $reference[0];
+			},
+			$value,
+		);
 		
-		return str_ireplace(['&lt;', '&gt;', '&quot;', '&apos;', '&colon;', '&lpar;', '&rpar;', '&tab;', '&newline;', '&amp;'],
-			['<', '>', '"', "'", ':', '(', ')', "\t", "\n", '&'], $value);
+		return str_ireplace(
+			['&lt;', '&gt;', '&quot;', '&apos;', '&colon;', '&lpar;', '&rpar;', '&tab;', '&newline;', '&amp;'],
+			['<', '>', '"', "'", ':', '(', ')', "\t", "\n", '&'],
+			$value,
+		);
 	}
 	
 	/** a value ending in a text, ASCII case folded or not */
@@ -11407,14 +12062,14 @@ final class Kernel
 	{
 		// built for every regex read: kept by pattern, the cache dropped past WEIGHTS_KEPT
 		static $built = [];
-		$jit ??= Facts::jit();
+		$jit??= Facts::jit();
 		$name = ($jit ? 'j' : '') . ($ci ? 'i:' : ':') . $value;
 		if(isset($built[$name]) === false && count($built) >= self::WEIGHTS_KEPT)
 		{
 			$built = [];
 		}
 		
-		return $built[$name] ??= '~' . ($jit ? '' : '(*NO_JIT)') . (string)preg_replace('#(?<!\\\\)((?:\\\\\\\\)*)~#', '$1\\~', $value) . '~D'
+		return $built[$name]??= '~' . ($jit ? '' : '(*NO_JIT)') . (string)preg_replace('#(?<!\\\\)((?:\\\\\\\\)*)~#', '$1\\~', $value) . '~D'
 			. ($ci ? 'i' : '');
 	}
 	
@@ -11496,7 +12151,18 @@ final class Kernel
 		{
 			return self::regexRead($value, $ci, $subject, $whole, $facts, $extra, $stored, $weighs, $jit, $floor);
 		}
-		$read = static fn(): array => self::regexRead($value, $ci, $subject, $whole, $facts, $extra, $stored, $weighs, $jit, $floor);
+		$read = static fn(): array => self::regexRead(
+			$value,
+			$ci,
+			$subject,
+			$whole,
+			$facts,
+			$extra,
+			$stored,
+			$weighs,
+			$jit,
+			$floor,
+		);
 		// a long value is read once a request under one pattern: a thousand copies of one value cost one read
 		$key = 'regexFind:' . ($ci ? 'i' : 'c') . ($whole ? 'w' : '') . ($extra ? 'x' : '') . ':' . $floor . ':' . hash('xxh3', $value) . ':'
 			. strlen($subject) . ':' . hash('xxh3', $subject);
@@ -11523,9 +12189,9 @@ final class Kernel
 		int $floor,
 	): array
 	{
-		$weighs ??= self::unpacked($stored, $value, $ci);
+		$weighs??= self::unpacked($stored, $value, $ci);
 		// asked once a read: the setting picks the engine, its budget and the pattern's text
-		$jit ??= Facts::jit();
+		$jit??= Facts::jit();
 		// a pattern whose every branch opens with `^` reads its reach and the byte after (a `\b` there) alone: the rest is
 		// neither scanned nor charged, as the engine starts it once
 		$reach = $weighs['reach'] ?? null;
@@ -11560,7 +12226,12 @@ final class Kernel
 		// start, and the JIT's too where it has no early exit (RegexGate::loops())
 		if($whole === false && $facts === null)
 		{
-			return self::regexRun($pattern, $value, $subject, $length > Facts::REGEX_SUBJECT_CAP && $runs === false ? Facts::REGEX_SUBJECT_CAP : null);
+			return self::regexRun(
+				$pattern,
+				$value,
+				$subject,
+				$length > Facts::REGEX_SUBJECT_CAP && $runs === false ? Facts::REGEX_SUBJECT_CAP : null,
+			);
 		}
 		// an upload is read whole within its weight, a value of a KiB whole: PCRE's own limit stands
 		if($whole || $length <= Facts::REGEX_SUBJECT_CAP)
@@ -11593,7 +12264,10 @@ final class Kernel
 				? self::gapRead($pattern, $value, $subject, $weighs['gap'], $facts, $jit) ?? $read : $read;
 		}
 		$heavy = $runs ? null : self::weighted($length, $value, $ci, $weighs);
-		if($heavy !== null && $length <= Facts::REGEX_WHOLE_BYTES_INTERPRETED && $heavy <= Facts::REGEX_WHOLE_MAX_INTERPRETED && $facts->spendRegex($heavy, $extra))
+		if($heavy !== null
+			&& $length <= Facts::REGEX_WHOLE_BYTES_INTERPRETED
+			&& $heavy <= Facts::REGEX_WHOLE_MAX_INTERPRETED
+			&& $facts->spendRegex($heavy, $extra))
 		{
 			return self::regexRun($pattern, $value, $subject);
 		}
@@ -11609,7 +12283,7 @@ final class Kernel
 		$sideFirst = false;
 		if($linear)
 		{
-			$weighted ??= $weighs['width'] === null ? self::linearWeighted($subject, $weighs, $value, $jit) : self::widthWeighted($subject, $weighs, $jit);
+			$weighted??= $weighs['width'] === null ? self::linearWeighted($subject, $weighs, $value, $jit) : self::widthWeighted($subject, $weighs, $jit);
 			// a read weighing more than a share of what is left takes its cheaper ways first, from their own pools, and
 			// reads in a line only where they end short: one heavy rule leaves the rules after it their reads. An
 			// upload's read past its weight has one pool for all three, so there the read in a line comes first
@@ -11626,7 +12300,13 @@ final class Kernel
 			}
 			if($facts->spendLinear($weighted, $extra, $jit))
 			{
-				return self::regexRun($pattern, $value, $subject, null, min(max($weighted, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX));
+				return self::regexRun(
+					$pattern,
+					$value,
+					$subject,
+					null,
+					min(max($weighted, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX),
+				);
 			}
 			// a lean pattern whose words name where its starts stand reads them alone, within what is left
 			// (wordsRead()), unless a heavy read asked them above
@@ -11709,7 +12389,13 @@ final class Kernel
 		try
 		{
 			// @: a pattern PCRE refuses warns and returns false, as does one it gives up on
-			$found = @preg_match($pattern, $cut === null ? $subject : substr($subject, 0, $cut), $match, PREG_OFFSET_CAPTURE, $offset);
+			$found = @preg_match(
+				$pattern,
+				$cut === null ? $subject : substr($subject, 0, $cut),
+				$match,
+				PREG_OFFSET_CAPTURE,
+				$offset,
+			);
 		}
 		finally
 		{
@@ -11810,12 +12496,23 @@ final class Kernel
 			$reach = $end - $at;
 			$cost = $reach < self::RUN_COST_MAX ? $opening['under'][$reach <= 1 ? 0 : strlen(decbin($reach - 1))] ?? $opening['cost']
 				: $opening['cost'] + $opening['slope'] * ($reach - self::RUN_COST_MAX);
-			$steps = min($cost + (1 + $searches) * Facts::WORD_START_WEIGHT, intdiv($facts->linearLeft($extra, $jit), $scale));
-			if($steps < $opening['under'][0] + Facts::WORD_START_WEIGHT || $facts->spendLinear($steps * $scale, $extra, $jit) === false)
+			$steps = min(
+				$cost + (1 + $searches) * Facts::WORD_START_WEIGHT,
+				intdiv($facts->linearLeft($extra, $jit), $scale),
+			);
+			if($steps < $opening['under'][0] + Facts::WORD_START_WEIGHT
+				|| $facts->spendLinear($steps * $scale, $extra, $jit) === false)
 			{
 				return null;
 			}
-			$run = self::regexRun($pattern . 'A', $value, $subject, null, min(max($steps, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX), $at);
+			$run = self::regexRun(
+				$pattern . 'A',
+				$value,
+				$subject,
+				null,
+				min(max($steps, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX),
+				$at,
+			);
 			if($run['error'])
 			{
 				return null;
@@ -11881,7 +12578,7 @@ final class Kernel
 		$scanned = $length * (2 + count($words) + strlen((string)$first));
 		$paid = self::needsWeighted($scanned, $jit);
 		// where its read in a line fits, the way is taken only while it costs less than that read
-		$cap ??= PHP_INT_MAX;
+		$cap??= PHP_INT_MAX;
 		if($paid > $cap || $facts->spendWords($paid, $jit) === false)
 		{
 			return null;
@@ -11904,7 +12601,10 @@ final class Kernel
 		$call = Facts::WORD_START_WEIGHT * $scale;
 		// a start of the whole run (linearWeighted()), and its call
 		$start = $weighs['linear'] + ($jit ? Facts::LINEAR_BASE_JIT : Facts::LINEAR_BASE_INTERPRETED)
-			+ intdiv(strlen($value) * ($jit ? Facts::WIDTH_QUARTERS_JIT : Facts::LEAN_QUARTERS_INTERPRETED) + 3, 4) + $call;
+			+ intdiv(
+				strlen($value) * ($jit ? Facts::WIDTH_QUARTERS_JIT : Facts::LEAN_QUARTERS_INTERPRETED) + 3,
+				4,
+			) + $call;
 		// a start reads no more than the subject at its weight a byte: the match limit of each
 		$limit = min(max($length * $start, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX);
 		$places = [];
@@ -12077,7 +12777,14 @@ final class Kernel
 			}
 			$cost = 0;
 			$left = $facts->gapLeft($jit);
-			$run = self::regexRun($pattern . 'A', $value, $subject, null, min(max($steps, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX), $at);
+			$run = self::regexRun(
+				$pattern . 'A',
+				$value,
+				$subject,
+				null,
+				min(max($steps, Facts::MATCH_LIMIT_MIN), Facts::MATCH_LIMIT_MAX),
+				$at,
+			);
 			if($run['error'])
 			{
 				return null;
@@ -12135,7 +12842,7 @@ final class Kernel
 	): int
 	{
 		$bytes = strlen($subject);
-		$jit ??= Facts::jit();
+		$jit??= Facts::jit();
 		$start = $weighs['linear'] + ($jit ? Facts::LINEAR_BASE_JIT : Facts::LINEAR_BASE_INTERPRETED);
 		if($weighs['lean'] === false || $weighs['first'] === null)
 		{
@@ -12152,7 +12859,13 @@ final class Kernel
 		$halves = $jit ? Facts::LINEAR_SCAN_HALVES_JIT : Facts::LINEAR_SCAN_HALVES_INTERPRETED;
 		$quarters = $jit ? Facts::WIDTH_QUARTERS_JIT : Facts::LEAN_QUARTERS_INTERPRETED;
 		
-		return self::needsWeighted($before, $jit) + intdiv(($bytes - $before) * $halves + 1, 2) + $starts * ($start + intdiv(strlen($value) * $quarters + 3, 4));
+		return self::needsWeighted($before, $jit) + intdiv(
+			($bytes - $before) * $halves + 1,
+			2,
+		) + $starts * ($start + intdiv(
+			strlen($value) * $quarters + 3,
+			4,
+		));
 	}
 	
 	/**
@@ -12184,7 +12897,7 @@ final class Kernel
 				$starts+= substr_count($subject, $byte);
 			}
 		}
-		$jit ??= Facts::jit();
+		$jit??= Facts::jit();
 		$scan = $jit ? $bytes : intdiv($bytes + Facts::WIDTH_SCAN_INTERPRETED - 1, Facts::WIDTH_SCAN_INTERPRETED);
 		$quarters = $jit ? Facts::WIDTH_QUARTERS_JIT : Facts::WIDTH_QUARTERS_INTERPRETED;
 		
@@ -12207,7 +12920,7 @@ final class Kernel
 		?int $length = null,
 	): bool
 	{
-		$length ??= strlen($subject);
+		$length??= strlen($subject);
 		$scanned = 0;
 		foreach($needs as $set)
 		{
@@ -12567,7 +13280,10 @@ final class Kernel
 			// the bytes packed() wrote as hex, the opening's byte set as its runs
 			$weighs['first'] = $weighs['first'] === null ? null : (string)hex2bin($weighs['first']);
 			$weighs['needs'] = array_map(static fn(string $set): string => (string)hex2bin($set), $weighs['needs']);
-			$weighs['literals'] = array_map(static fn(string $run): string => (string)hex2bin($run), $weighs['literals']);
+			$weighs['literals'] = array_map(
+				static fn(string $run): string => (string)hex2bin($run),
+				$weighs['literals'],
+			);
 			$opening = $weighs['opening'];
 			$weighs['opening'] = $opening === null ? null : array_replace($opening, ['word' => (string)hex2bin($opening['word']), 'free' => self::rangedSet($opening['free'])]);
 			$gap = $weighs['gap'];
@@ -12599,7 +13315,7 @@ final class Kernel
 		?array $weighs = null,
 	): int
 	{
-		$weighs ??= self::weighs($value, $ci);
+		$weighs??= self::weighs($value, $ci);
 		$cost = $bytes >= self::RUN_COST_MAX ? $weighs['cost']
 			: $weighs['linear'] + intdiv(max($weighs['cost'] - $weighs['linear'], 0) * $bytes + self::RUN_COST_MAX - 1, self::RUN_COST_MAX);
 		
@@ -12740,7 +13456,7 @@ final class Kernel
 			$bits = (int)$given;
 		}
 		// byte by byte under the mask; the last byte the prefix reaches is masked in part
-		for($i = 0, $n = strlen($packed); $i < $n && $bits > 0; $i++, $bits -= 8)
+		for($i = 0, $n = strlen($packed); $i < $n && $bits > 0; $i++, $bits-= 8)
 		{
 			$mask = $bits >= 8 ? 0xFF : (0xFF << (8 - $bits)) & 0xFF;
 			if((ord($packed[$i]) & $mask) !== (ord($prefix[$i]) & $mask))

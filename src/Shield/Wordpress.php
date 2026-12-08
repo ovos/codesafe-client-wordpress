@@ -419,7 +419,8 @@ final class Wordpress implements Platform
 			{
 				$target = (string)(((array)$member)['target'] ?? '');
 				$test = (string)(((array)$member)['test'] ?? '');
-				if($target === 'rest' || (in_array($target, self::ROUTE_TARGETS, true) && str_starts_with($test, 'not_') === false))
+				if($target === 'rest'
+					|| (in_array($target, self::ROUTE_TARGETS, true) && str_starts_with($test, 'not_') === false))
 				{
 					return true;
 				}
@@ -490,8 +491,14 @@ final class Wordpress implements Platform
 				continue;
 			}
 			$members = array_map(static fn(mixed $member): array => (array)$member, (array)$entry[Ruleset::GROUP_ANY]);
-			$naming = array_values(array_filter($members, static fn(array $member): bool => self::signsInFirst($member, $prefix)));
-			$other = array_values(array_filter($members, static fn(array $member): bool => self::signsInFirst($member, $prefix) === false));
+			$naming = array_values(array_filter(
+				$members,
+				static fn(array $member): bool => self::signsInFirst($member, $prefix),
+			));
+			$other = array_values(array_filter(
+				$members,
+				static fn(array $member): bool => self::signsInFirst($member, $prefix) === false,
+			));
 			// the naming members first: a group none of them holds in costs no read of the others
 			if($naming !== [] && $holds($naming) && $holds($other) === false)
 			{
@@ -531,7 +538,9 @@ final class Wordpress implements Platform
 		}
 		foreach((array)($condition['value'] ?? []) as $value)
 		{
-			$value = strtolower(is_string($value) ? ($test === 'regex' ? rtrim(str_replace('\\', '', $value), '$') : $value) : '');
+			$value = strtolower(
+				is_string($value) ? ($test === 'regex' ? rtrim(str_replace('\\', '', $value), '$') : $value) : '',
+			);
 			// a path under the prefix, or the prefix itself (the index route)
 			if(str_contains($value, $prefix . '/') || str_ends_with($value, $prefix))
 			{
@@ -575,7 +584,10 @@ final class Wordpress implements Platform
 	{
 		$override = $facts->query['_method'] ?? ($facts->headers['x-http-method-override'] ?? null);
 		// none sent overrides nothing: the routes, read off every spelling of the URI, are read for a request that sends one alone
-		if(is_string($override) === false || $override === '' || $facts->outer() !== null || self::routes($facts) === [])
+		if(is_string($override) === false
+			|| $override === ''
+			|| $facts->outer() !== null
+			|| self::routes($facts) === [])
 		{
 			return null;
 		}
@@ -628,7 +640,11 @@ final class Wordpress implements Platform
 		// WordPress tests strpos() for truth: a `;` as the first byte cuts nothing
 		$value = strtolower(strpos($contentType, ';') ? explode(';', $contentType, 2)[0] : $contentType);
 		
-		return str_contains($value, '/') && preg_match('/(^|\s|,)application\/([\w!#\$&-\^\.\+]+\+)?json(\+oembed)?($|\s|;|,)/i', trim($value)) === 1;
+		return str_contains($value, '/')
+			&& preg_match(
+				'/(^|\s|,)application\/([\w!#\$&-\^\.\+]+\+)?json(\+oembed)?($|\s|;|,)/i',
+				trim($value),
+			) === 1;
 	}
 	
 	/**
@@ -697,14 +713,25 @@ final class Wordpress implements Platform
 		{
 			// WordPress keeps a header by its name with `-` and `_` as one, a later such name in an earlier one's place, and reads
 			// its values joined with `,` (WP_REST_Request::get_header()): each a scalar as PHP writes it, anything else empty
-			$values = array_map(static fn(mixed $one): string => is_scalar($one) ? (string)$one : '', is_array($value) ? array_values($value) : [$value]);
+			$values = array_map(
+				static fn(mixed $one): string => is_scalar($one) ? (string)$one : '',
+				is_array($value) ? array_values($value) : [$value],
+			);
 			$names[str_replace('_', '-', strtolower((string)$name))] = implode(',', $values);
 		}
 		
 		// the item's path as the batch sent it is the URI a payload rule reads decoded whole; at a dispatch the item is routed on that
 		// path, not on the batch's route; a kernel older than derived()'s last arguments ignores them
-		return $facts->derived(strtoupper($method), self::uriOf('/' . self::restPrefix($facts) . $route . ($raw === null ? '' : '?' . $raw)), $query,
-			is_array($body) ? $body : [], $body, $names, '/' . self::restPrefix($facts) . $path, [self::OPTION_ROUTE => null, self::OPTION_METHODS => null]);
+		return $facts->derived(
+			strtoupper($method),
+			self::uriOf('/' . self::restPrefix($facts) . $route . ($raw === null ? '' : '?' . $raw)),
+			$query,
+			is_array($body) ? $body : [],
+			$body,
+			$names,
+			'/' . self::restPrefix($facts) . $path,
+			[self::OPTION_ROUTE => null, self::OPTION_METHODS => null],
+		);
 	}
 	
 	/**
@@ -963,7 +990,8 @@ final class Wordpress implements Platform
 	{
 		foreach(self::scripts($facts) as $script)
 		{
-			if((preg_match('~\.php$~i', $script) === 1 && preg_match('~(^|/)index\.php$~i', $script) !== 1) || preg_match('~/wp-(?:content|admin|includes)/~i', $script . '/') === 1)
+			if((preg_match('~\.php$~i', $script) === 1 && preg_match('~(^|/)index\.php$~i', $script) !== 1)
+				|| preg_match('~/wp-(?:content|admin|includes)/~i', $script . '/') === 1)
 			{
 				return true;
 			}
@@ -1007,7 +1035,9 @@ final class Wordpress implements Platform
 	{
 		$first = method_exists($facts, 'pathResolvedFirst') ? $facts->pathResolvedFirst() : '';
 		
-		return array_values(array_unique([$facts->path(), Facts::normalPath(explode('?', $facts->uri, 2)[0]), ...($first === '' ? [] : [$first])]));
+		return array_values(array_unique(
+			[$facts->path(), Facts::normalPath(explode('?', $facts->uri, 2)[0]), ...($first === '' ? [] : [$first])],
+		));
 	}
 	
 	/** a path's script as the kernel's scriptPath() cuts it: up to its first `.php` segment that a path follows, else the path */
@@ -1023,7 +1053,11 @@ final class Wordpress implements Platform
 		Facts $facts,
 	): bool
 	{
-		return $facts->appMethod() === 'POST' && array_filter(self::routes($facts), static fn(string $route): bool => strcasecmp($route, self::BATCH_ROUTE) === 0) !== [];
+		return $facts->appMethod() === 'POST'
+			&& array_filter(
+				self::routes($facts),
+				static fn(string $route): bool => strcasecmp($route, self::BATCH_ROUTE) === 0,
+			) !== [];
 	}
 	
 	/**
@@ -1372,7 +1406,7 @@ final class Wordpress implements Platform
 				{
 					break;
 				}
-				$budget -= $close - $after;
+				$budget-= $close - $after;
 				if(count($found) === self::OCCURRENCES_MAX || $budget < 0)
 				{
 					return [$found, true];
@@ -1422,9 +1456,9 @@ final class Wordpress implements Platform
 				default => self::through($value, '>', $open + 1),
 			};
 			$element = substr($value, $open, $close - $open);
-			$view .= substr($value, $at, $open - $at);
+			$view.= substr($value, $at, $open - $at);
 			$start = strlen($view);
-			$view .= strtr($element, ['[' => '&#91;', ']' => '&#93;']);
+			$view.= strtr($element, ['[' => '&#91;', ']' => '&#93;']);
 			if($escaped === false && str_contains($element, '[') && str_contains($element, ']'))
 			{
 				$rewritten[] = [$start, strlen($view)];
@@ -1467,7 +1501,8 @@ final class Wordpress implements Platform
 	{
 		$atts = [];
 		$text = preg_replace('/[\x{00a0}\x{200b}]+/u', ' ', $text);
-		if(is_string($text) === false || preg_match_all(self::SHORTCODE_ATTRIBUTES, $text, $matches, PREG_SET_ORDER) < 1)
+		if(is_string($text) === false
+			|| preg_match_all(self::SHORTCODE_ATTRIBUTES, $text, $matches, PREG_SET_ORDER) < 1)
 		{
 			return $atts;
 		}
@@ -1552,15 +1587,15 @@ final class Wordpress implements Platform
 			{
 				continue;
 			}
-			$i += $space + 3;
+			$i+= $space + 3;
 			$word = self::blockWord($value, $i);
 			$read = 'core/' . substr($value, $i, $word);
-			$i += $word;
+			$i+= $word;
 			if($word > 0 && $i < $length && $value[$i] === '/')
 			{
 				$second = self::blockWord($value, $i + 1);
 				$read = substr($value, $i - $word, $word) . '/' . substr($value, $i + 1, $second);
-				$i += 1 + $second;
+				$i+= 1 + $second;
 				$word = $second;
 			}
 			$space = strspn($value, self::SPACE_BYTES, $i);
@@ -1568,7 +1603,7 @@ final class Wordpress implements Platform
 			{
 				continue;
 			}
-			$i += $space;
+			$i+= $space;
 			$attrs = null;
 			if($i < $length && $value[$i] === '{')
 			{
@@ -1583,7 +1618,7 @@ final class Wordpress implements Platform
 				}
 				$attrs = substr($value, $i, $braces[$brace] - $i + 1);
 				$i = $braces[$brace] + 1;
-				$i += strspn($value, self::SPACE_BYTES, $i);
+				$i+= strspn($value, self::SPACE_BYTES, $i);
 			}
 			if($i < $length && $value[$i] === '/')
 			{
@@ -1593,7 +1628,7 @@ final class Wordpress implements Platform
 			{
 				continue;
 			}
-			$budget -= strlen((string)$attrs);
+			$budget-= strlen((string)$attrs);
 			if(++$count > self::OCCURRENCES_MAX || $budget < 0)
 			{
 				return [$found, true];
@@ -1645,8 +1680,12 @@ final class Wordpress implements Platform
 	{
 		return $facts->kept('xmlrpc', static function() use ($facts): array|false|null
 		{
-			if($facts->outer() !== null || strtoupper($facts->method) !== 'POST'
-				|| array_filter(self::scripts($facts), static fn(string $script): bool => str_ends_with(strtolower($script), self::XMLRPC_SCRIPT)) === [])
+			if($facts->outer() !== null
+				|| strtoupper($facts->method) !== 'POST'
+				|| array_filter(
+					self::scripts($facts),
+					static fn(string $script): bool => str_ends_with(strtolower($script), self::XMLRPC_SCRIPT),
+				) === [])
 			{
 				return null;
 			}
@@ -1731,7 +1770,7 @@ final class Wordpress implements Platform
 		{
 			if($event === 'text')
 			{
-				$state['contents'] .= $data;
+				$state['contents'].= $data;
 			}
 			elseif($event === 'open')
 			{
@@ -1930,7 +1969,9 @@ final class Wordpress implements Platform
 			{
 				$end = strpos($xml, '?>', $at + 2);
 				// a declaration anywhere but the start is an error to libxml2
-				if($end === false || preg_match('/\G<\?(' . $name . ')(?:[ \t\r\n]|\?>)/', $xml, $target, 0, $at) !== 1 || strtolower($target[1]) === 'xml')
+				if($end === false
+					|| preg_match('/\G<\?(' . $name . ')(?:[ \t\r\n]|\?>)/', $xml, $target, 0, $at) !== 1
+					|| strtolower($target[1]) === 'xml')
 				{
 					return false;
 				}
@@ -1940,7 +1981,9 @@ final class Wordpress implements Platform
 			}
 			if(substr_compare($xml, '</', $at, 2) === 0)
 			{
-				if(preg_match('/\G<\/(' . $name . ')[ \t\r\n]*>/', $xml, $tag, 0, $at) !== 1 || $open === [] || array_pop($open) !== $tag[1])
+				if(preg_match('/\G<\/(' . $name . ')[ \t\r\n]*>/', $xml, $tag, 0, $at) !== 1
+					|| $open === []
+					|| array_pop($open) !== $tag[1])
 				{
 					return false;
 				}
@@ -1989,12 +2032,18 @@ final class Wordpress implements Platform
 		string $name,
 	): bool
 	{
-		preg_match_all('/(' . $name . ')[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|\'([^\']*)\')/', $attributes, $pairs, PREG_SET_ORDER);
+		preg_match_all(
+			'/(' . $name . ')[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|\'([^\']*)\')/',
+			$attributes,
+			$pairs,
+			PREG_SET_ORDER,
+		);
 		$names = [];
 		foreach($pairs as $pair)
 		{
 			$value = ($pair[2] ?? '') . ($pair[3] ?? '');
-			if(isset($names[$pair[1]]) || preg_match('/&(?!(?:lt|gt|amp|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);)/', $value) === 1)
+			if(isset($names[$pair[1]])
+				|| preg_match('/&(?!(?:lt|gt|amp|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);)/', $value) === 1)
 			{
 				return false;
 			}
@@ -2027,7 +2076,11 @@ final class Wordpress implements Platform
 		{
 			return null;
 		}
-		$decoded = html_entity_decode((string)preg_replace('/&(?:amp|#0*38|#x0*26);/', "\x01", $text), ENT_QUOTES | ENT_XML1, 'UTF-8');
+		$decoded = html_entity_decode(
+			(string)preg_replace('/&(?:amp|#0*38|#x0*26);/', "\x01", $text),
+			ENT_QUOTES | ENT_XML1,
+			'UTF-8',
+		);
 		
 		return str_contains($decoded, '&') ? null : str_replace("\x01", '&', $decoded);
 	}
