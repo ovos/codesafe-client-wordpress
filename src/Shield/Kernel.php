@@ -3966,6 +3966,19 @@ final class Ruleset
 	}
 	
 	/**
+	 * An address as its bytes (4 or 16), false for anything else. A NUL byte
+	 * is asked for first: PHP 8.5 and later throw a ValueError on one, which
+	 * @ does not stop, and a throw would pass the request unjudged
+	 */
+	public static function pack(
+		string $address,
+	): string|false
+	{
+		// @: inet_pton() warns on anything that is not an address
+		return str_contains($address, "\0") ? false : @inet_pton($address);
+	}
+	
+	/**
 	 * An address in the one form every side compares: the `::ffff:` form
 	 * unwrapped to its v4 address, then inet_ntop(inet_pton()) — RFC 5952 for
 	 * v6, as the Node twin writes it; '' when it is none
@@ -3979,8 +3992,7 @@ final class Ruleset
 		{
 			$address = $mapped[1];
 		}
-		// @: inet_pton() warns on anything that is not an address
-		$packed = @inet_pton($address);
+		$packed = self::pack($address);
 		
 		return $packed === false ? '' : (string)inet_ntop($packed);
 	}
@@ -8559,8 +8571,8 @@ final class Kernel
 		{
 			return '';
 		}
-		// a zone id is kept whole, as Node keeps it; @: inet_pton() warns on anything it cannot read
-		$packed = str_contains($ip, '%') ? false : @inet_pton($ip);
+		// a zone id is kept whole, as Node keeps it
+		$packed = str_contains($ip, '%') ? false : Ruleset::pack($ip);
 		if($packed === false || strlen($packed) !== 16)
 		{
 			return $ip;
@@ -13548,8 +13560,8 @@ final class Kernel
 	{
 		$cidr = trim($cidr);
 		$slash = strpos($cidr, '/');
-		$prefix = @inet_pton($slash === false ? $cidr : substr($cidr, 0, $slash));
-		$packed = @inet_pton(trim($address));
+		$prefix = Ruleset::pack($slash === false ? $cidr : substr($cidr, 0, $slash));
+		$packed = Ruleset::pack(trim($address));
 		// different lengths: a v4 address never sits in a v6 prefix, nor the reverse
 		if($prefix === false || $packed === false || strlen($packed) !== strlen($prefix))
 		{
