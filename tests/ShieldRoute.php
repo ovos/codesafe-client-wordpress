@@ -2643,10 +2643,14 @@ class ShieldRoute extends Test
 	 * stage's fields synced at init, a deactivation's end) — but the
 	 * update's download filter, which must fail rather than let WordPress
 	 * fetch the package unverified, the missing-class notice, which must
-	 * show where the Guard's own file is the one gone, and the early stage's
-	 * own (Prepend, and its part PrependFiles), which runs before the plugin
-	 * and keeps each step in a try of its own. Falsify: hand one callback
-	 * bare — a class an update took away ends that request in a fatal error.
+	 * show where the Guard's own file is the one gone, the early stage's own
+	 * (Prepend), which runs before the plugin and keeps each step in a try
+	 * of its own, and the one shutdown function of its files part
+	 * (PrependFiles::replacedAtEnd()), whose work stands in a try of its own:
+	 * that callback is left out, not its file. A callback over several lines
+	 * is named by its first. Falsify: hand one callback bare, in
+	 * PrependFiles too — a class an update took away ends that request in a
+	 * fatal error.
 	 */
 	public function everyCallbackThePluginHandsWordPressIsGuarded(): bool
 	{
@@ -2655,7 +2659,7 @@ class ShieldRoute extends Test
 		$calls = 0;
 		foreach([...glob($src . '*.php'), ...glob($src . 'Shield' . DIRECTORY_SEPARATOR . '*.php')] as $file)
 		{
-			if(in_array(basename($file), ['Prepend.php', 'PrependFiles.php', 'Kernel.php'], true))
+			if(in_array(basename($file), ['Prepend.php', 'Kernel.php'], true))
 			{
 				continue;
 			}
@@ -2690,14 +2694,15 @@ class ShieldRoute extends Test
 				$calls++;
 				if(str_contains($text, 'self::behindGuard(') === false)
 				{
-					$bare[] = basename($file) . ' ' . $text;
+					$bare[] = basename($file) . ' ' . explode("\n", $text, 2)[0];
 				}
 			}
 		}
 		
 		return $calls > 60 && $bare === ["Plugin.php ('admin_notices', [self::class, 'lostNotice'])",
 			"Plugin.php ('network_admin_notices', [self::class, 'lostNotice'])",
-			"Updater.php ('upgrader_pre_download', [\$this, 'download'], 10, 4)"];
+			"Updater.php ('upgrader_pre_download', [\$this, 'download'], 10, 4)",
+			"PrependFiles.php (static function() use (\$key): void"];
 	}
 	
 	/** the kind of the token before $at that is no white space or comment: T_FUNCTION before a name declared; 0 for a character */

@@ -219,6 +219,45 @@ class Shield extends Test
 			&& self::sameFile($this->consolePath() . '/client-php/Shield/Wordpress.php', self::MODULE);
 	}
 	
+	/**
+	 * RULE: the test application installs the library and the module system
+	 * from the branches the console installs them from, when a console
+	 * checkout is at hand: the library copy the kernel is compared with
+	 * (kernelIsPhpLibrarysCopyByteForByte()) is the one of the branch the
+	 * kernel is released on. Falsify: leave the test application on another
+	 * branch — its library holds another release's kernel, and the
+	 * comparison fails where the tests run without a console beside them.
+	 */
+	public function theTestApplicationInstallsTheBranchesTheConsoleDoes(): bool
+	{
+		$console = $this->consolePath() . '/project/composer.json';
+		if(is_file($console) === false)
+		{
+			throw new SkipException('no console checkout at ' . $console);
+		}
+		$wanted = self::branches($console);
+		
+		return is_string($wanted[0])
+			&& is_string($wanted[1])
+			&& self::branches(BASE_DIR . 'composer.json') === $wanted;
+	}
+	
+	/**
+	 * what a composer.json requires ovos/php-library and
+	 * ovos/php-module-system as, null for one it does not require
+	 *
+	 * @return array{0: mixed, 1: mixed}
+	 */
+	protected static function branches(
+		string $file,
+	): array
+	{
+		$decoded = json_decode((string)file_get_contents($file), true);
+		$require = is_array($decoded) ? (array)($decoded['require'] ?? []) : [];
+		
+		return [$require['ovos/php-library'] ?? null, $require['ovos/php-module-system'] ?? null];
+	}
+	
 	/** whether both files are there and hold the same bytes */
 	protected static function sameFile(
 		string $one,
