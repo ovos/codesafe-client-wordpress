@@ -78,7 +78,9 @@ declare(strict_types=1);
  * wp_rest nonce WordPress made for the request's user and session, sent in
  * X-WP-Nonce as a page of the site sends it; `define` the
  * constants the request has (XMLRPC_REQUEST); `slashed` the superglobals as
- * WordPress slashes them after plugins_loaded (wp_magic_quotes()). Under
+ * WordPress slashes them after plugins_loaded (wp_magic_quotes()); `store`
+ * what the last pull's write noted of the store's ruleset file
+ * (Adapter::STORE_NOTED's state). Under
  * tests/files/, so the runner never takes it for a test.
  */
 
@@ -719,6 +721,12 @@ namespace Tests\Files
 			$adapter = new Adapter($config, $sender, $build($store));
 		}
 		$GLOBALS['wp'] = array_replace($GLOBALS['wp'], $step['wp'] ?? []);
+		if(isset($step['store']))
+		{
+			$kept = Adapter::storeDir();
+			$noted = ['state' => $step['store'], 'dir' => $kept, 'file' => Prepend::rules($kept)];
+			$GLOBALS['wp']['options'][Adapter::STORE_NOTED] = $noted;
+		}
 		// the shim answers a transient it does not hold with the last one set: none here, each is read by its name
 		$GLOBALS['wp']['transient'] = null;
 		if(array_key_exists('auth_cookie', $step))

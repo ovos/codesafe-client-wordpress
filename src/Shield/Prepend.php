@@ -96,6 +96,7 @@ use function rest_get_url_prefix;
 use function rtrim;
 use function sort;
 use function sprintf;
+use function stat;
 use function str_contains;
 use function str_ends_with;
 use function str_ireplace;
@@ -570,6 +571,16 @@ class Prepend
 		'wp-trackback.php', 'xmlrpc.php'];
 	
 	/**
+	 * The site's kill switch by its two names, the first one defined read
+	 * (Config::constantName() restated: this layer references no other
+	 * plugin class. Tests\Prepend holds both equal)
+	 */
+	public const KILL_CONSTANTS = ['CODESAFE_SHIELD_KILL', 'OVOS_CONSOLE_SHIELD_KILL'];
+	
+	/** the front controller's name: the one file outside the site root that may run WordPress (loadsWordPress()) */
+	public const FRONT = 'index.php';
+	
+	/**
 	 * wp-admin files that load WordPress without its plugins — the adapter
 	 * never runs there: the two asset loaders, and the installer, the
 	 * upgrader and the config setup, which define WP_INSTALLING (as does
@@ -677,7 +688,7 @@ class Prepend
 		}
 		// unmarked, the must-use stage judges again: a count twice, never a refusal lost
 		self::attempt(static fn(): bool => define(self::RAN, true));
-		$consent = self::attempt(static fn(): ?array => self::consent($dir));
+		$consent = self::attempt(static fn(): ?array => self::consentHere($dir));
 		if($consent === null)
 		{
 			return;
@@ -807,7 +818,7 @@ class Prepend
 			
 			return;
 		}
-		$consent = self::consent($dir);
+		$consent = self::consentHere($dir);
 		// the switches read again before the database: one may have changed after the prepend read them
 		if($consent === null || $consent['kill'] || $consent['detect'] === false)
 		{
@@ -956,7 +967,11 @@ class Prepend
 		{
 			return null;
 		}
-		$loads = $wordpress ?? self::loadsWordPress($server, (string)($consent['root'] ?? ''));
+		$loads = $wordpress ?? self::loadsWordPress(
+			$server,
+			(string)($consent['root'] ?? ''),
+			$consent['front'] ?? null,
+		);
 		// a consent init has not fed yet knows no prefix: a request with Basic credentials is then the adapter's on any path
 		$restKnown = self::restPrefixKnown($consent['rest_prefix'] ?? null) !== '';
 		$restPrefix = self::restPrefixOf($consent['rest_prefix'] ?? null);
@@ -1285,7 +1300,45 @@ class Prepend
 			'rest_prefix' => self::restPrefixKnown($decoded['rest_prefix'] ?? null),
 			'seal' => self::sealOf($decoded['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($decoded['login_cookie'] ?? null),
-		] + self::networkMuOf($decoded['network_mu'] ?? null);
+		] + self::networkMuOf($decoded['network_mu'] ?? null) + self::frontOf($decoded['front'] ?? null);
+	}
+	
+	/**
+	 * The consent as a stage of this request judges by it: the file's
+	 * (consent()), with `kill` set where the site's kill switch is defined
+	 * and true. The switch is a constant of WordPress's configuration and
+	 * reaches the file only when the plugin writes it; a file the plugin
+	 * cannot rewrite keeps the old word, so every stage that runs once the
+	 * configuration is loaded reads the constant itself. The stage before
+	 * WordPress runs before it and knows the file alone. Never throws
+	 *
+	 * @return ?array<string, mixed>
+	 */
+	protected static function consentHere(
+		string $dir,
+	): ?array
+	{
+		$consent = self::consent($dir);
+		if($consent !== null && self::attempt(self::killed(...)) === true)
+		{
+			$consent['kill'] = true;
+		}
+		
+		return $consent;
+	}
+	
+	/** whether the site's kill switch is defined and true, as the plugin's configuration reads it (KILL_CONSTANTS) */
+	protected static function killed(): bool
+	{
+		foreach(self::KILL_CONSTANTS as $name)
+		{
+			if(defined($name))
+			{
+				return (bool)constant($name);
+			}
+		}
+		
+		return false;
 	}
 	
 	/**
@@ -1304,6 +1357,29 @@ class Prepend
 	}
 	
 	/**
+	 * The consent's `front` as it is kept: the front controller of a site
+	 * whose index.php lies outside WordPress's own directory (/index.php
+	 * beside /wp/), as a request through it told the plugin
+	 * (Adapter::frontSeen()) — its resolved path with forward slashes, its
+	 * size and the time it was last changed. Anything else leaves the field
+	 * out, so every other site's file keeps the fields it always had
+	 *
+	 * @return array{front?: array{file: string, size: int, mtime: int}}
+	 */
+	public static function frontOf(
+		mixed $front,
+	): array
+	{
+		$file = is_array($front) ? $front['file'] ?? null : null;
+		$kept = is_string($file)
+			&& str_ends_with($file, '/' . self::FRONT)
+			&& is_int($front['size'] ?? null)
+			&& is_int($front['mtime'] ?? null);
+		
+		return $kept ? ['front' => ['file' => $file, 'size' => $front['size'], 'mtime' => $front['mtime']]] : [];
+	}
+	
+	/**
 	 * The plugin's half: the consent written when it differs from what is
 	 * there (one small read per request, one write per change). The ruleset's
 	 * name is drawn once and kept: the one there, else the one given, else
@@ -1312,7 +1388,8 @@ class Prepend
 	 * pull), else a new one. The REST prefix, the login cookies' names and
 	 * the uploads directories are kept unless given: the writer before
 	 * plugins_loaded cannot know them (writeRestPrefix(), writeLoginCookie(),
-	 * writeUploads()). The seal key is the given one, '' when none: a writer
+	 * writeUploads()). So is the front controller outside WordPress's own
+	 * directory, which only a request through it tells. The seal key is the given one, '' when none: a writer
 	 * without the API key leaves the layer no ruleset to read. The network's
 	 * must-use directory too, written only where one is given: a single
 	 * site's file keeps the fields it always had. A rewrite leaves the store
@@ -1461,7 +1538,8 @@ class Prepend
 			'rest_prefix' => self::restPrefixKnown($consent['rest_prefix'] ?? $current['rest_prefix'] ?? null),
 			'seal' => self::sealOf($consent['seal'] ?? null),
 			'login_cookie' => self::loginCookiesOf($consent['login_cookie'] ?? $current['login_cookie'] ?? null),
-		] + self::networkMuOf($consent['network_mu'] ?? null);
+		] + self::networkMuOf($consent['network_mu'] ?? null)
+			+ self::frontOf($consent['front'] ?? $current['front'] ?? null);
 	}
 	
 	/**
@@ -3871,7 +3949,7 @@ class Prepend
 		{
 			return;
 		}
-		$consent = self::attempt(static fn(): ?array => self::consent($dir));
+		$consent = self::attempt(static fn(): ?array => self::consentHere($dir));
 		if($consent === null || $consent['kill'] || $consent['detect'] === false)
 		{
 			return;
@@ -4028,15 +4106,20 @@ class Prepend
 	 * Whether the file this request runs is one WordPress runs through — a
 	 * root entry of LOADS_WORDPRESS, or a file directly in wp-admin/,
 	 * wp-admin/network/ or wp-admin/user/ but the two that load no plugin —
-	 * measured against the site root the consent carries. False when the root
-	 * is unknown or the file is outside it: then nothing proves the adapter
-	 * will judge, and this layer does
+	 * measured against the site root the consent carries — or, outside that
+	 * root, the front controller the consent names ($front, frontOf()): an
+	 * index.php in a directory above the root, the same file by size and
+	 * time as when a request ran WordPress through it. False when the root
+	 * is unknown or the file is any other outside it: then nothing proves
+	 * the adapter will judge, and this layer does
 	 *
 	 * @param array<string, mixed> $server
+	 * @param mixed $front the consent's `front`, or null for none
 	 */
 	public static function loadsWordPress(
 		array $server,
 		string $root,
+		mixed $front = null,
 	): bool
 	{
 		$script = $server['SCRIPT_FILENAME'] ?? '';
@@ -4049,7 +4132,7 @@ class Prepend
 		$root = rtrim(str_replace('\\', '/', $root), '/') . '/';
 		if(str_starts_with($file, $root) === false)
 		{
-			return false;
+			return self::isFront($file, $root, $front);
 		}
 		$relative = substr($file, strlen($root));
 		if(in_array($relative, self::LOADS_WORDPRESS, true))
@@ -4059,6 +4142,37 @@ class Prepend
 		
 		return preg_match('~^wp-admin/(?:(?:network|user)/)?([a-z0-9_-]+\.php)$~', $relative, $match) === 1
 			&& in_array($match[1], self::ADMIN_WITHOUT_PLUGINS, true) === false;
+	}
+	
+	/**
+	 * Whether $file, outside the site root, is the front controller the
+	 * consent names: that path, in a directory above $root (a front told for
+	 * a root the site has since left proves nothing of this one), and still
+	 * the file a request ran WordPress through — one put in its place since
+	 * may load no WordPress, and is judged here until a request through it
+	 * tells the plugin again
+	 *
+	 * @param string $file the resolved script, with forward slashes
+	 * @param string $root the site root, with forward slashes and a trailing one
+	 */
+	protected static function isFront(
+		string $file,
+		string $root,
+		mixed $front,
+	): bool
+	{
+		$told = self::frontOf($front)['front'] ?? null;
+		if($told === null || $file !== $told['file'])
+		{
+			return false;
+		}
+		if(str_starts_with($root, substr($file, 0, -strlen(self::FRONT))) === false)
+		{
+			return false;
+		}
+		$now = @stat($file);
+		
+		return $now !== false && $now['size'] === $told['size'] && $now['mtime'] === $told['mtime'];
 	}
 	
 	/**

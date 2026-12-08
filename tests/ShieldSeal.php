@@ -19,6 +19,7 @@ use function count;
 use function file_get_contents;
 use function file_put_contents;
 use function function_exists;
+use function implode;
 use function is_dir;
 use function is_file;
 use function json_encode;
@@ -269,6 +270,87 @@ class ShieldSeal extends Test
 			&& str_contains($rotated, 'cannot read the rules') && str_contains($rotated, $this->dir)
 			&& str_contains($lagging, 'WARNING') && str_contains($lagging, 'cannot read the rules') === false
 			&& str_contains($lagging, $this->dir);
+	}
+	
+	/**
+	 * RULE: where the Shield is switched off on the site and the consent
+	 * file still says it is on — the plugin could not rewrite it — the
+	 * settings page's Shield line says which layer before the plugins still
+	 * judges, and names the file: the stub PHP prepends, which knows the
+	 * file alone, under every switch; the must-use file under every switch
+	 * but the kill constant, which it reads itself. Nothing where no such
+	 * layer runs, or the file says off. Falsify: say "nothing is matched"
+	 * and no more — the owner who switched the Shield off reads that it is
+	 * off while a layer keeps refusing visitors.
+	 */
+	public function aLayerThatStillJudgesWhileTheShieldIsOffIsSaid(): bool
+	{
+		$mu = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-mu-' . uniqid();
+		mkdir($mu, 0700, true);
+		$file = $mu . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN;
+		$consent = $this->dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
+		$on = Adapter::consentOf(new Config());
+		$status = fn(): string => (new Adapter(new Config(), new Sender(new Config())))->status($this->dir, $mu);
+		// the settings as the page saved them, with $with changed
+		$settings = static function(array $with): void
+		{
+			$GLOBALS['wp']['options'][Config::OPTION] = $with + $GLOBALS['wp']['options'][Config::OPTION];
+		};
+		try
+		{
+			Prepend::writeConsent($this->dir, $on);
+			$stub = [
+				Adapter::stillJudged($this->dir, '', 'active', true),
+				Adapter::stillJudged($this->dir, '', 'legacy', false),
+			];
+			$none = [
+				Adapter::stillJudged($this->dir, '', 'inactive', true),
+				Adapter::stillJudged($this->dir, $mu, 'inactive', false),
+				Adapter::stillJudged('', $mu, 'active', false),
+			];
+			Prepend::ensureMuPlugin($this->dir, $mu);
+			// the must-use file reads the kill constant itself
+			$none[] = Adapter::stillJudged($this->dir, $mu, 'inactive', true);
+			$layers = Adapter::stillJudged($this->dir, $mu, 'inactive', false);
+			$said = [];
+			foreach([['shield_kill' => true], ['shield_detect' => false], ['api_key' => '']] as $with)
+			{
+				$kept = $GLOBALS['wp']['options'][Config::OPTION];
+				$settings($with);
+				$said[] = $status();
+				$GLOBALS['wp']['options'][Config::OPTION] = $kept;
+			}
+			// the file says off: by the kill switch, then by detection
+			$settings(['shield_detect' => false]);
+			$quiet = [];
+			foreach([['kill' => true] + $on, ['detect' => false] + $on] as $written)
+			{
+				Prepend::writeConsent($this->dir, $written);
+				$quiet[] = Adapter::stillJudged($this->dir, $mu, 'active', false);
+				$quiet[] = $status();
+			}
+		}
+		finally
+		{
+			if(is_file($file))
+			{
+				unlink($file);
+			}
+			rmdir($mu);
+		}
+		$warned = static fn(string $line, string $who): bool => str_contains($line, 'WARNING')
+			&& str_contains($line, $who)
+			&& str_contains($line, $consent);
+			
+		return $on['detect'] === true && $on['kill'] === false
+			&& $warned($stub[0], 'it still judges') && $warned($stub[1], 'it still judges')
+			&& $none === ['', '', '', '']
+			&& $warned($layers, 'they still judge')
+			&& str_contains($said[0], 'CODESAFE_SHIELD_KILL is set') && str_contains($said[0], 'WARNING') === false
+			&& str_contains($said[1], 'CODESAFE_SHIELD_DETECT') && $warned($said[1], 'they still judge')
+			&& str_contains($said[2], 'URL and API key') && $warned($said[2], 'they still judge')
+			&& str_contains(implode('', $quiet), 'WARNING') === false
+			&& str_contains($quiet[1], 'CODESAFE_SHIELD_DETECT');
 	}
 	
 	/**

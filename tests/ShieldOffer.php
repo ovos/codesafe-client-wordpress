@@ -779,6 +779,48 @@ class ShieldOffer extends Test
 	}
 	
 	/**
+	 * RULE: a step back pressed while the store's ruleset file takes no
+	 * record and still reads, where no APCu holds the record, is answered as
+	 * stopped at this stage alone (OUTCOME_STEPPED_HERE): the next admin page
+	 * says the layers before WordPress may still refuse the request, and not
+	 * that it is blocked for no one. A file that does not read either judges
+	 * nothing, and with APCu every layer reads the one record: both answer
+	 * as any step back, as does a store nothing is noted of. Falsify: answer
+	 * `stepped` whatever the store — the administrator reads that the block
+	 * stopped for anyone while the stub refuses the visitor; or leave the
+	 * outcome out of OFFER_OUTCOMES — the page after the press says nothing.
+	 */
+	public function aStepBackTheLayersBeforeWordPressDoNotReadIsSaidSo(): bool
+	{
+		$admin = $this->admin();
+		$seed = [['rule' => 81, 'cookie' => self::ADMIN_OTHER, 'age' => 60]];
+		$back = ['HTTP_REFERER' => 'https://site.example/wp-admin/edit.php'];
+		$pressed = fn(array $store): mixed => $this->stage([$this->press(true, $admin) + $store], $seed)[0] ?? null;
+		$frozen = $pressed(['store' => Adapter::STORE_FROZEN]);
+		$unreadable = $pressed(['store' => Adapter::STORE_UNREADABLE]);
+		$whole = $pressed([]);
+		$told = $this->stage([
+			['op' => 'handle', 'store' => Adapter::STORE_FROZEN] + $this->press(true, $admin, server: $back),
+			['op' => 'notice', 'get' => self::ANSWERED] + $admin,
+		], $seed);
+		$notice = (string)($told[1] ?? '');
+		$pure = Adapter::stopsHereAlone(Adapter::STORE_FROZEN, false)
+			&& Adapter::stopsHereAlone(Adapter::STORE_FROZEN, true) === false
+			&& Adapter::stopsHereAlone(Adapter::STORE_UNREADABLE, false) === false
+			&& Adapter::stopsHereAlone(Adapter::STORE_MISSING, false) === false
+			&& Adapter::stopsHereAlone('', false) === false;
+		$here = '<div class="notice notice-warning is-dismissible"><p>The Shield no longer blocks that request where WordPress loads this plugin, and codesafe is told. The layers before WordPress (the auto_prepend_file stub, the must-use plugin) still judge by the rules they read last';
+		
+		return $pure
+			&& $frozen === Adapter::OUTCOME_STEPPED_HERE
+			&& $unreadable === 'stepped'
+			&& $whole === 'stepped'
+			&& str_contains($notice, $here)
+			&& str_contains($notice, 'they may still refuse that request')
+			&& str_contains($notice, 'for anyone, visitors who are not signed in included') === false;
+	}
+	
+	/**
 	 * RULE: a button's post goes back only to a page of this site: a path,
 	 * or a URL on the admin's own host and port, the scheme's own port where
 	 * none is named; anything else — another port, another scheme's port,

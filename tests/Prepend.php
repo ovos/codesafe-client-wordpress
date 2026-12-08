@@ -6,6 +6,7 @@ namespace Tests;
 use Closure;
 use ErrorException;
 use Ovos\Codesafe\Config;
+use Ovos\Codesafe\Legacy;
 use Ovos\Codesafe\Redactor;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
@@ -39,6 +40,7 @@ use function base64_encode;
 use function basename;
 use function chmod;
 use function clearstatcache;
+use function copy;
 use function count;
 use function dirname;
 use function end;
@@ -50,6 +52,7 @@ use function file_get_contents;
 use function file_put_contents;
 use function fileinode;
 use function filemtime;
+use function filesize;
 use function flock;
 use function fopen;
 use function function_exists;
@@ -2531,6 +2534,229 @@ class Prepend extends Test
 	}
 	
 	/**
+	 * RULE: where WordPress lives in its own directory the site's index.php
+	 * lies above the site root, and a request through it runs WordPress as
+	 * one through the root's own index.php does: once a request through it
+	 * told the plugin of the file, this layer leaves a caller with a login
+	 * cookie on it to the adapter, which knows the user, and still refuses
+	 * there what holds whoever asks. Before it is told, and on any other
+	 * script outside the root, the caller is judged as no one. Falsify: never
+	 * take the front controller told — an editor's own request to a route
+	 * patched for anonymous callers is refused; take any index.php above the
+	 * root — a login cookie's NAME walks past the patch on a script no
+	 * adapter judges.
+	 */
+	public function aSignedInCallerThroughAFrontControllerAboveTheRootIsLeftToTheAdapter(): bool
+	{
+		$rules = [
+			['id' => 7, 'origin' => 'manual', 'finding' => '', 'cve' => '', 'field' => 'ua', 'op' => 'contains',
+				'value' => 'zz-prepend-bot', 'ci' => true, 'mode' => 'proven', 'expires_at' => null],
+			['id' => 41, 'kind' => 'vpatch', 'origin' => 'finding', 'finding' => '', 'cve' => '', 'mode' => 'proven',
+				'expires_at' => null, 'who' => 'anonymous',
+				'conditions' => [['target' => 'query:action', 'test' => 'equals', 'value' => 'fx_save']]],
+		];
+		$ruleset = Ruleset::fromPayload(
+			['contract' => 1, 'dialect' => 're2-2026', 'project' => 'harness', 'rules' => $rules],
+			time(),
+			platforms: BasePrepend::platforms(),
+		);
+		$store = new Store($this->dir . DIRECTORY_SEPARATOR . self::RULES_NAME, '');
+		$store->write($ruleset->toRecord(Kernel::sealKey(self::KEY)));
+		[$front, $root] = $this->ownDirectory();
+		$cookie = ['wordpress_logged_in_x' => '1'];
+		$consent = ['root' => $root, 'prefix' => 'tests:prepend-front:' . uniqid()] + self::ENFORCE;
+		$save = fn(string $script, array $cookies, string $agent = 'Mozilla/5.0'): ?array => BasePrepend::judge(
+			$this->dir,
+			$this->server($agent, '/?action=fx_save', $script),
+			[],
+			$cookies,
+		);
+		// the rule a request was refused by, 0 for a request not refused
+		$refusedBy = static fn(?array $judged): int => ($judged['verdict'] ?? null)?->isBlock() === true
+			? (int)$judged['verdict']->rule['id']
+			: 0;
+		BasePrepend::writeConsent($this->dir, $consent);
+		$untold = $save($front, $cookie);
+		$told = Adapter::frontSeen(['SCRIPT_FILENAME' => $front], $root, true);
+		BasePrepend::writeConsent($this->dir, $consent + $told);
+		$left = $save($front, $cookie);
+		$visitor = $save($front, []);
+		$bot = $save($front, $cookie, self::BOT);
+		// scripts that are not the one told: beside it, below it outside the root, and outside the site
+		$others = [];
+		$scripts = [dirname($front) . '/other.php', dirname($front) . '/tools/index.php', $this->dir . '/outside.php'];
+		foreach($scripts as $script)
+		{
+			$others[] = $refusedBy($save($script, $cookie));
+		}
+		
+		return $refusedBy($untold) === 41
+			&& $left === null
+			&& $refusedBy($visitor) === 41
+			&& $refusedBy($bot) === 7
+			&& $others === [41, 41, 41];
+	}
+	
+	/**
+	 * RULE: the front controller the plugin tells of is the script of a
+	 * request that runs WordPress as a front controller does, an index.php
+	 * outside the site root in a directory above it — nothing else; and this
+	 * layer takes it only while it is that file: one put in its place, a
+	 * front told for another root, or a field that is not one, proves
+	 * nothing. Falsify: tell of any script that loaded WordPress — a tool
+	 * beside the site that includes wp-load.php makes every request to it
+	 * skip the rules for anonymous callers on a login cookie's name; keep a
+	 * front whose file changed — the script that replaced WordPress's
+	 * index.php is left to an adapter that never runs.
+	 */
+	public function theFrontControllerToldIsOneFileAsItWas(): bool
+	{
+		[$front, $root] = $this->ownDirectory();
+		$elsewhere = $this->site();
+		$tool = dirname($front) . '/tools/index.php';
+		$seen = static fn(string $script, bool $themed = true, ?string $from = null): array => Adapter::frontSeen(
+			['SCRIPT_FILENAME' => $script],
+			$from ?? $root,
+			$themed,
+		);
+		$loads = static fn(string $script, mixed $told, ?string $from = null): bool => BasePrepend::loadsWordPress(
+			['SCRIPT_FILENAME' => $script],
+			$from ?? $root,
+			$told,
+		);
+		$told = $seen($front);
+		$shape = $told === ['front' => ['file' => $front, 'size' => filesize($front), 'mtime' => filemtime($front)]];
+		// not run as a front controller runs it; the root's own; beside the root; below the front's directory;
+		// no root; another root
+		$none = [
+			$seen($front, false),
+			$seen($root . '/index.php'),
+			$seen(dirname($front) . '/other.php'),
+			$seen($tool),
+			$seen($front, true, ''),
+			$seen($front, true, $elsewhere),
+		];
+		$mark = ['size' => filesize($tool), 'mtime' => filemtime($tool)];
+		// the same bytes of the same time under the same name, one directory further up
+		$twin = dirname($front, 2) . '/index.php';
+		copy($front, $twin);
+		touch($twin, filemtime($front));
+		clearstatcache();
+		$refused = [
+			$loads($front, $told['front'] ?? null, $elsewhere),
+			$loads($front, $front),
+			$loads($front, ['file' => $front]),
+			$loads($front, ['file' => $front, 'size' => (string)filesize($front), 'mtime' => filemtime($front)]),
+			$loads($front, null),
+			$loads($tool, ['file' => $tool] + $mark),
+			$loads(dirname($front) . '/other.php', ['file' => $front] + ($told['front'] ?? [])),
+			$loads($twin, $told['front'] ?? null),
+		];
+		$taken = $loads($front, $told['front'] ?? null);
+		// the same bytes at another time
+		touch($front, filemtime($front) - 60);
+		clearstatcache();
+		$touched = $loads($front, $told['front'] ?? null);
+		$retold = $seen($front);
+		$again = $loads($front, $retold['front'] ?? null);
+		// another file in its place, at the time the plugin was told of
+		file_put_contents($front, "<?php\n// another application\n");
+		touch($front, $retold['front']['mtime'] ?? 0);
+		clearstatcache();
+		$replaced = $loads($front, $retold['front'] ?? null);
+		
+		return $shape
+			&& $none === [[], [], [], [], [], []]
+			&& $refused === [false, false, false, false, false, false, false, false]
+			&& $taken
+			&& $touched === false
+			&& $again
+			&& $replaced === false;
+	}
+	
+	/**
+	 * RULE: the consent keeps the front controller a request told it of
+	 * through every write that names none — only a request through that
+	 * file can tell — takes a newer telling, and drops what is no front; a
+	 * site that told none keeps a file without the field. Falsify: write
+	 * only what is given — the next request to wp-admin rewrites the consent
+	 * without it and the editor is refused again.
+	 */
+	public function theConsentKeepsTheFrontControllerItWasTold(): bool
+	{
+		[$front, $root] = $this->ownDirectory();
+		$consent = ['root' => $root] + self::ENFORCE;
+		$file = $this->dir . DIRECTORY_SEPARATOR . BasePrepend::CONSENT;
+		$kept = fn(): mixed => BasePrepend::consent($this->dir)['front'] ?? null;
+		BasePrepend::writeConsent($this->dir, $consent);
+		$without = array_key_exists('front', (array)BasePrepend::consent($this->dir)) === false
+			&& str_contains((string)file_get_contents($file), 'front') === false;
+		$told = Adapter::frontSeen(['SCRIPT_FILENAME' => $front], $root, true);
+		$wrote = BasePrepend::writeConsent($this->dir, $consent + $told);
+		$with = $kept();
+		// a request through another file tells none: nothing to write, and the field stays
+		$rewrote = BasePrepend::writeConsent($this->dir, $consent);
+		$stays = $kept();
+		$newer = $told['front'] ?? [];
+		$newer['mtime'] = ($newer['mtime'] ?? 0) + 5;
+		BasePrepend::writeConsent($this->dir, $consent + ['front' => $newer]);
+		$replaced = $kept();
+		$other = ['file' => 'C:\\site\\index.php', 'size' => 1, 'mtime' => 1];
+		BasePrepend::writeConsent($this->dir, $consent + ['front' => $other]);
+		$dropped = array_key_exists('front', (array)BasePrepend::consent($this->dir)) === false;
+		BasePrepend::writeConsent($this->dir, $consent + $told);
+		$mistyped = ['size' => (string)($told['front']['size'] ?? 0)] + ($told['front'] ?? []);
+		BasePrepend::writeConsent($this->dir, $consent + ['front' => $mistyped]);
+		$dropped = $dropped && array_key_exists('front', (array)BasePrepend::consent($this->dir)) === false;
+		
+		return $without
+			&& $told !== []
+			&& $wrote
+			&& $with === $told['front']
+			&& $rewrote === false
+			&& $stays === $told['front']
+			&& $replaced === $newer
+			&& $dropped;
+	}
+	
+	/**
+	 * RULE: the consent the plugin builds for a request names the front
+	 * controller where the request runs WordPress through an index.php above
+	 * the site root, and none on a request through any other file or one
+	 * that does not run WordPress as a front controller does. Falsify: build
+	 * the consent without it — no request ever tells the layer before
+	 * WordPress of the file, and a signed-in caller stays judged as no one.
+	 */
+	public function thePluginTellsTheConsentOfTheFrontControllerARequestRanThrough(): bool
+	{
+		[$front, $root] = $this->ownDirectory();
+		$given = ['dir' => $this->dir, 'root' => $root, 'wp' => [], 'call' => 'front'];
+		$built = fn(string $script, bool $themed): mixed => json_decode(
+			$this->fixture(PHP_BINARY, $given + ['script' => $script, 'themed' => $themed]),
+			true,
+		);
+		$expected = ['file' => $front, 'size' => filesize($front), 'mtime' => filemtime($front)];
+		
+		return $built($front, true) === $expected
+			&& $built($front, false) === ['none' => true]
+			&& $built($root . '/wp-admin/admin-ajax.php', true) === ['none' => true]
+			&& $built($root . '/index.php', true) === ['none' => true];
+	}
+	
+	/**
+	 * RULE: the kill switch the stages inside WordPress read is the one the
+	 * plugin's configuration reads, under both its names. Falsify: read
+	 * another name — the switch stops the plugin and not the stage before
+	 * it.
+	 */
+	public function theKillSwitchTheEarlyStagesReadIsTheConfigurationsOwn(): bool
+	{
+		$name = (new Config())->constantName('shield_kill');
+		
+		return BasePrepend::KILL_CONSTANTS === [$name, Legacy::CONSTANT_PREFIX . 'SHIELD_KILL'];
+	}
+	
+	/**
 	 * RULE: the layer hands the kernel the host's request bag ($_REQUEST)
 	 * beside the query and the form, so a request: rule meets a value a
 	 * cookie put there. Falsify: build the facts without it — a handler that
@@ -3642,6 +3868,31 @@ class Prepend extends Test
 		file_put_contents($this->dir . DIRECTORY_SEPARATOR . 'outside.php', "<?php\n");
 		
 		return str_replace('\\', '/', (string)realpath($root));
+	}
+	
+	/**
+	 * A site with WordPress in a directory of its own: the front controller
+	 * above the site root, the root below it with its own index.php, and two
+	 * scripts beside the root that are neither. The front controller's path
+	 * and the root, resolved, with forward slashes
+	 *
+	 * @return array{0: string, 1: string}
+	 */
+	protected function ownDirectory(): array
+	{
+		$base = $this->dir . DIRECTORY_SEPARATOR . 'own';
+		$body = "<?php\ndefine('WP_USE_THEMES', true);\nrequire __DIR__ . '/wp/wp-blog-header.php';\n";
+		$this->stage($base, 'index.php', $body);
+		$files = ['other.php', 'tools/index.php', 'wp/index.php', 'wp/wp-admin/admin-ajax.php'];
+		foreach($files as $file)
+		{
+			$this->stage($base, $file);
+		}
+		// the root other tests use, with the script outside every site
+		$this->site();
+		$base = str_replace('\\', '/', (string)realpath($base));
+		
+		return [$base . '/index.php', $base . '/wp'];
 	}
 	
 	/** one file below the site root, made with its directories; its path */

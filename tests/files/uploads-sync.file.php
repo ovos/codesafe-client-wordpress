@@ -9,7 +9,9 @@ declare(strict_types=1);
  * a test names one (`blogsdir`, a path below the site root) and the call:
  * `uploads` runs Adapter::syncUploads() and prints whether it wrote and the
  * consent's uploads after; `prepend` runs Adapter::syncPrepend() (php-cgi,
- * since it does nothing on the CLI) and prints the init callbacks it hooked.
+ * since it does nothing on the CLI) and prints the init callbacks it hooked;
+ * `front` prints the front controller the consent built for a request to
+ * `script` names, WP_USE_THEMES defined as `themed` says.
  *
  * Under tests/files/, so the runner never takes it for a test.
  */
@@ -40,6 +42,15 @@ define('WP_PLUGIN_DIR', $given['root'] . '/wp-content/plugins');
 if(isset($given['blogsdir']))
 {
 	define('UPLOADBLOGSDIR', $given['blogsdir']);
+}
+
+if($given['call'] === 'front')
+{
+	$_SERVER['SCRIPT_FILENAME'] = $given['script'];
+	define('WP_USE_THEMES', $given['themed']);
+	echo json_encode(Adapter::consentOf(new Config())['front'] ?? ['none' => true]);
+	
+	return;
 }
 
 if($given['call'] === 'prepend')

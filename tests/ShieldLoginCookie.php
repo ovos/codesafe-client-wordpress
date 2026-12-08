@@ -647,6 +647,78 @@ class ShieldLoginCookie extends Test
 	}
 	
 	/**
+	 * RULE: through php-cgi, with a consent file that still says the Shield
+	 * is on — the plugin could not rewrite it — and the site's kill switch
+	 * defined in WordPress's configuration: the must-use stage, which runs
+	 * once that configuration is loaded, refuses nothing and reads no user,
+	 * on its first run, on a request the stage before WordPress left it and
+	 * at plugins_loaded; under the switch's older name too. A switch
+	 * defined false switches nothing off, whatever the older name says. The
+	 * stage before WordPress runs before the configuration and still
+	 * refuses by the file. Falsify: judge by the file alone inside
+	 * WordPress — an owner who set the switch because a rule refuses
+	 * visitors keeps refusing them until someone repairs the file's
+	 * permissions.
+	 */
+	public function theStagesInsideWordPressReadTheKillSwitchThemselves(): bool
+	{
+		$cgi = $this->cgiBinary();
+		$stub = Prepend::ensureStub($this->dir);
+		$mu = Prepend::ensureMuPlugin($this->dir, $this->dir . DIRECTORY_SEPARATOR . 'mu-plugins');
+		$entry = $this->root . '/index.php';
+		$fixture = __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'mu-stage.file.php';
+		file_put_contents($entry, "<?php\nrequire " . var_export($fixture, true) . ";\n");
+		$value = 'editor|' . (time() + 3600) . '|' . self::TOKEN . '|' . bin2hex(random_bytes(32));
+		$forged = self::name() . '=' . rawurlencode($value);
+		$token = ['HTTP_AUTHORIZATION' => 'Bearer x'];
+		// one request to ?action=fx_save, WordPress's configuration defining $constants: what it answered
+		$run = function(
+			array $constants,
+			bool $stubbed = false,
+			string $cookie = '',
+			array $headers = [],
+		) use ($cgi, $stub, $mu, $entry): string
+		{
+			$state = $this->dir . DIRECTORY_SEPARATOR . 'state-' . uniqid() . '.json';
+			file_put_contents($state, json_encode([
+				'options' => ['siteurl' => self::SITE, 'active_plugins' => ['ovos-codesafe/' . Prepend::MAIN_FILE]],
+				'user_meta' => [],
+				'users' => self::USERS,
+				'constants' => self::CONSTANTS + $constants,
+				'root' => $this->root,
+				'mu_plugin' => $mu,
+				'loaded' => ['logged_in' => false],
+			]));
+			$output = $this->runCgi($cgi, $stubbed ? $stub : '', $entry, 'action=fx_save', $cookie, $state, $headers);
+			// the queue emptied: each request stands alone
+			Prepend::drain($this->dir, static fn(): bool => true);
+			
+			return $output;
+		};
+		$refused = static fn(string $output): bool => str_contains($output, 'Status: 403')
+			&& str_contains($output, 'X-Shield-Rule: 41');
+		$untouched = static fn(string $output): bool => str_contains($output, 'Status: 403') === false
+			&& str_contains($output, '{"plugins":true,"judged":false,"mark":false,"stash":null,"reports":0,"queries":0')
+			&& str_contains($output, '"loaded":true');
+		$kill = ['CODESAFE_SHIELD_KILL' => true];
+		$both = ['CODESAFE_SHIELD_KILL' => false, 'OVOS_CONSOLE_SHIELD_KILL' => true];
+		$results = [
+			'on' => $refused($run([])),
+			'killed' => $untouched($run($kill)),
+			'killed by the older name' => $untouched($run(['OVOS_CONSOLE_SHIELD_KILL' => true])),
+			'defined false' => $refused($run(['CODESAFE_SHIELD_KILL' => false])),
+			'false beside the older name' => $refused($run($both)),
+			'a cookie left, on' => $refused($run([], true, $forged)),
+			'a cookie left, killed' => $untouched($run($kill, true, $forged)),
+			'a token left, on' => $refused($run([], true, '', $token)),
+			'a token left, killed' => $untouched($run($kill, true, '', $token)),
+			'before WordPress' => $refused($run($kill, true)),
+		];
+		
+		return $results === array_fill_keys(array_keys($results), true);
+	}
+	
+	/**
 	 * RULE: through php-cgi, the must-use stage alone: a token on a script
 	 * WordPress runs while it installs (wp-activate.php, the installer, the
 	 * upgrader define WP_INSTALLING, and no plugin loads after the must-use

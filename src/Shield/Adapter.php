@@ -148,6 +148,7 @@ use function set_transient;
 use function setcookie;
 use function site_url;
 use function sprintf;
+use function stat;
 use function status_header;
 use function str_contains;
 use function str_ends_with;
@@ -390,11 +391,30 @@ final class Adapter
 	
 	/**
 	 * What confirmOffer() answers and the next admin page tells: stopped,
-	 * dismissed, no longer offered, refused, and a step back the browser did
-	 * not say a person pressed. A request that is no button's form at all is
+	 * stopped at this stage alone (OUTCOME_STEPPED_HERE), dismissed, no
+	 * longer offered, refused, and a step back the browser did not say a
+	 * person pressed. A request that is no button's form at all is
 	 * `ignored`, which is kept for no one
 	 */
-	public const OFFER_OUTCOMES = ['stepped', 'dismissed', 'gone', 'refused', 'foreign', 'unpressed', 'held', 'unable', 'off'];
+	public const OFFER_OUTCOMES = [
+		'stepped',
+		self::OUTCOME_STEPPED_HERE,
+		'dismissed',
+		'gone',
+		'refused',
+		'foreign',
+		'unpressed',
+		'held',
+		'unable',
+		'off',
+	];
+	
+	/**
+	 * confirmOffer(): the block is stopped in this stage's record, which the
+	 * layers before WordPress do not read now (stopsHereAlone()): they may
+	 * still refuse the request
+	 */
+	public const OUTCOME_STEPPED_HERE = 'stepped_here';
 	
 	/** the characters of a refused path, of the page it was sent from, or of a user's display name, an offer's row shows; the kernel keeps more */
 	public const OFFER_PATH_SHOWN = 120;
@@ -2258,6 +2278,8 @@ final class Adapter
 	 * a record sealed under this site's key counts; a consent file the early
 	 * layers judge by that the plugin could not rewrite is said with it, and
 	 * a store they read that cannot be written or read (storeWords()).
+	 * Where it is off, a layer that still judges by such a file is said too
+	 * (stillJudged()).
 	 * Beside another plugin's kernel too old for this adapter, that copy
 	 * alone (tooOldLine()). Where neither layer before the plugins runs, the
 	 * pages WordPress serves without them are said unjudged (earlyLine()).
@@ -2269,17 +2291,25 @@ final class Adapter
 		?string $muDir = null,
 	): string
 	{
+		$dir ??= self::storeDir();
+		$muDir ??= defined('WPMU_PLUGIN_DIR') ? (string)constant('WPMU_PLUGIN_DIR') : '';
+		// the consent the layers before the plugins read, also where no store can be written now
+		$read = $dir === '' ? self::storePaths()['store'] : $dir;
+		$prepend = static fn(): string => (string)self::prependStatus()['state'];
 		if($this->config->shieldKill())
 		{
-			return __('off — CODESAFE_SHIELD_KILL is set: nothing is pulled, nothing is matched, no one is called.', 'ovos-codesafe');
+			return __('off — CODESAFE_SHIELD_KILL is set: nothing is pulled, nothing is matched, no one is called.', 'ovos-codesafe')
+				. self::stillJudged($read, $muDir, $prepend(), true);
 		}
 		if($this->config->shieldDetect() === false)
 		{
-			return __('off — CODESAFE_SHIELD_DETECT switches detection off on this site: no rules are pulled and no request is matched.', 'ovos-codesafe');
+			return __('off — CODESAFE_SHIELD_DETECT switches detection off on this site: no rules are pulled and no request is matched.', 'ovos-codesafe')
+				. self::stillJudged($read, $muDir, $prepend(), false);
 		}
 		if($this->config->enabled() === false || $this->config->url() === '' || $this->config->apiKey() === '')
 		{
-			return __('off — the codesafe URL and API key above are what the rules are pulled with.', 'ovos-codesafe');
+			return __('off — the codesafe URL and API key above are what the rules are pulled with.', 'ovos-codesafe')
+				. self::stillJudged($read, $muDir, $prepend(), false);
 		}
 		// nothing is judged then: the store's rules and the route sentence would describe a Shield that is not running
 		$older = self::tooOld();
@@ -2288,9 +2318,7 @@ final class Adapter
 			return self::tooOldLine(self::loadedFrom($older));
 		}
 		$line = $this->storeLine() . self::routeLine(self::routeReady()) . self::standLine(self::standsReady());
-		$dir ??= self::storeDir();
 		$consent = $dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
-		$muDir ??= defined('WPMU_PLUGIN_DIR') ? (string)constant('WPMU_PLUGIN_DIR') : '';
 		// a store there that cannot be written or read: what the layers before WordPress judge by, and the fix
 		$state = self::storeState();
 		$user = self::processUser();
@@ -2314,7 +2342,55 @@ final class Adapter
 		};
 		
 		// a store no one can write is still the one the must-use file names: it is in place and runs on the consent there
-		return $line . self::earlyLine($dir === '' ? self::storePaths()['store'] : $dir, $muDir, self::prependStatus()['state']);
+		return $line . self::earlyLine($read, $muDir, $prepend());
+	}
+	
+	/**
+	 * What the settings line adds where the Shield is switched off on this
+	 * site and a layer before the plugins still judges: the consent in the
+	 * store $dir says the Shield is on, since the plugin could not rewrite
+	 * it, and one of the layers that judge by it runs — the stub PHP
+	 * prepends ($prepend: Prepend::status()'s state), which knows that file
+	 * alone, or the must-use file in $muDir. The must-use file reads the
+	 * kill constant itself (Prepend::consentHere()), so it is no such layer
+	 * where that constant is what switched the Shield off ($killed). ''
+	 * where none judges. Never throws
+	 */
+	public static function stillJudged(
+		string $dir,
+		string $muDir,
+		string $prepend,
+		bool $killed,
+	): string
+	{
+		try
+		{
+			$written = $dir === '' ? null : Prepend::consent($dir);
+			if($written === null || $written['kill'] || $written['detect'] === false)
+			{
+				return '';
+			}
+			$file = $dir . DIRECTORY_SEPARATOR . Prepend::CONSENT;
+			$stub = in_array($prepend, ['active', 'legacy'], true);
+			$muFile = rtrim($muDir, '/\\') . DIRECTORY_SEPARATOR . Prepend::MU_PLUGIN;
+			$mu = $killed === false && $muDir !== '' && is_file($muFile);
+			if($mu)
+			{
+				/* translators: %s: the consent file's path */
+				return ' ' . sprintf(__('WARNING: this has not reached the layers before WordPress (the auto_prepend_file stub, the must-use plugin): they still judge and may refuse requests by their consent file %s, which the plugin could not rewrite. Check that the web server can write that file and its directory, or delete the file.', 'ovos-codesafe'), $file);
+			}
+			if($stub)
+			{
+				/* translators: %s: the consent file's path */
+				return ' ' . sprintf(__('WARNING: this has not reached the stage before WordPress (the auto_prepend_file stub): it still judges and may refuse requests by its consent file %s, which the plugin could not rewrite. Check that the web server can write that file and its directory, or delete the file.', 'ovos-codesafe'), $file);
+			}
+		}
+		catch(Throwable)
+		{
+			// the settings page never fails over this line
+		}
+		
+		return '';
 	}
 	
 	/**
@@ -3840,6 +3916,7 @@ final class Adapter
 			'stepped' => ['notice-success', $network
 				? __('The Shield no longer blocks that request on any site of this network, for anyone, visitors who are not signed in included. codesafe is told, and the block returns after 30 days, or sooner when codesafe sets the rule again.', 'ovos-codesafe')
 				: __('The Shield no longer blocks that request on this site, for anyone, visitors who are not signed in included. codesafe is told, and the block returns after 30 days, or sooner when codesafe sets the rule again.', 'ovos-codesafe')],
+			self::OUTCOME_STEPPED_HERE => ['notice-warning', __('The Shield no longer blocks that request where WordPress loads this plugin, and codesafe is told. The layers before WordPress (the auto_prepend_file stub, the must-use plugin) still judge by the rules they read last, because the Shield\'s store cannot be written: until it can, they may still refuse that request, a visitor\'s who is not signed in included. The Shield line on the plugin\'s settings page says what to repair.', 'ovos-codesafe')],
 			'dismissed' => ['notice-info', __('Dismissed. The Shield keeps blocking that request.', 'ovos-codesafe')],
 			'gone' => ['notice-warning', __('That refusal is no longer offered: it was answered already, it expired after an hour, or codesafe decided on its rule again. The Shield keeps blocking it.', 'ovos-codesafe')],
 			'refused' => ['notice-error', __('Nothing was changed: only an administrator who may switch plugins off here can answer a refusal, signed in, with its button on a page of this site. The Shield keeps blocking it.', 'ovos-codesafe')],
@@ -4336,13 +4413,30 @@ final class Adapter
 				return 'gone';
 			}
 			self::keepStep($rule, $at);
+			$apcu = function_exists('apcu_enabled') && apcu_enabled();
 			
-			return 'stepped';
+			return self::stopsHereAlone(self::storeState()['state'], $apcu) ? self::OUTCOME_STEPPED_HERE : 'stepped';
 		}
 		catch(Throwable)
 		{
 			return 'refused';
 		}
+	}
+	
+	/**
+	 * Whether a block stopped at this stage may still be refused by a layer
+	 * before WordPress: the store's ruleset file took no record at the last
+	 * pull and still reads ($state: STORE_FROZEN), so this stage keeps its
+	 * record, the stop with it, in the temp copy (file()) while those layers
+	 * judge by the file as it was. With APCu ($apcu) every layer reads the
+	 * one record there, and a file that does not read judges nothing
+	 */
+	public static function stopsHereAlone(
+		string $state,
+		bool $apcu,
+	): bool
+	{
+		return $state === self::STORE_FROZEN && $apcu === false;
 	}
 	
 	/**
@@ -5159,7 +5253,9 @@ final class Adapter
 	 * never the key: syncPrepend() compares it on every request, so a new
 	 * key — a settings save, a Connect, a constant — reaches the file on the
 	 * next one, whose shutdown pull seals the store under that key. On a
-	 * network it also names the must-use directory (networkMu())
+	 * network it also names the must-use directory (networkMu()), and a
+	 * request through a front controller outside WordPress's own directory
+	 * names that file (frontSeen())
 	 *
 	 * @return array{detect: bool, enforce: bool, kill: bool, prefix: string, root: string, content: string, plugins: string, uploads_guard: bool, entries: bool, proxy_header: string, proxies: list<string>, seal: string, network_mu?: string}
 	 */
@@ -5190,7 +5286,53 @@ final class Adapter
 			// the key kernel() seals the store under: the layer reads the record with it and the same modules (Prepend::platforms());
 			// another plugin's kernel without sealKey() (this plugin's 1.0.1, php-library's up to v8.5.50) seals nothing
 			'seal' => $connected && class_exists(Kernel::class, false) && method_exists(Kernel::class, 'sealKey') ? Kernel::sealKey($config->apiKey()) : '',
-		] + ($mu === '' ? [] : ['network_mu' => $mu]);
+		] + ($mu === '' ? [] : ['network_mu' => $mu]) + self::frontSeen($_SERVER, Entries::root(), self::themed());
+	}
+	
+	/** whether this request runs WordPress as its front controller does: wp-blog-header.php, the theme wanted */
+	protected static function themed(): bool
+	{
+		return defined('WP_USE_THEMES') && constant('WP_USE_THEMES') === true;
+	}
+	
+	/**
+	 * The consent's `front` this request tells (Prepend::frontOf()): the
+	 * script it runs, where that is an index.php outside the site root in a
+	 * directory above it and WordPress runs through it as a front controller
+	 * ($themed) — WordPress in its own directory. The stage before WordPress
+	 * leaves a signed-in caller to this plugin only on a file it knows to
+	 * load WordPress (Prepend::loadsWordPress()), and this file it cannot
+	 * know by its place. Nothing on any other request: the consent keeps
+	 * what an earlier one told
+	 *
+	 * @param array<string, mixed> $server
+	 * @param string $root the site root (Entries::root())
+	 * @return array{front?: array{file: string, size: int, mtime: int}}
+	 */
+	public static function frontSeen(
+		array $server,
+		string $root,
+		bool $themed,
+	): array
+	{
+		$script = $server['SCRIPT_FILENAME'] ?? '';
+		$file = $themed && $root !== '' && is_string($script) && $script !== '' ? realpath($script) : false;
+		if($file === false)
+		{
+			return [];
+		}
+		$file = str_replace('\\', '/', $file);
+		$root = rtrim(str_replace('\\', '/', $root), '/') . '/';
+		$above = str_ends_with($file, '/' . Prepend::FRONT)
+			&& str_starts_with($file, $root) === false
+			&& str_starts_with($root, substr($file, 0, -strlen(Prepend::FRONT)));
+		$now = $above ? @stat($file) : false;
+		if($now === false)
+		{
+			return [];
+		}
+		
+		return Prepend::frontOf(['file' => $file, 'size' => $now['size'], 'mtime' => $now['mtime']]);
 	}
 	
 	/**
