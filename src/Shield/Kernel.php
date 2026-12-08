@@ -12058,7 +12058,11 @@ final class Kernel
 		return $facts->keptShared($key, static fn(): bool => self::passes($test, $value, $condition, $host));
 	}
 	
-	/** one value under one test — the literal ops fold ASCII, as a match rule's do */
+	/**
+	 * one value under one test — the literal ops fold ASCII, as a match
+	 * rule's do; `in` and `not_in` read a list, and hold on nothing where
+	 * the value is none
+	 */
 	public static function passes(
 		string $test,
 		string $value,
@@ -12073,8 +12077,8 @@ final class Kernel
 		return match($test)
 		{
 			'equals' => $ci ? strcasecmp($text, $value) === 0 : $text === $value,
-			'in' => self::among($value, (array)$expected, $ci),
-			'not_in' => self::among($value, (array)$expected, $ci) === false,
+			'in' => is_array($expected) && self::among($value, $expected, $ci),
+			'not_in' => is_array($expected) && self::among($value, $expected, $ci) === false,
 			'prefix' => self::match(['op' => Ruleset::OP_PREFIX, 'value' => $text, 'ci' => $ci], $value) !== null,
 			'suffix' => self::endsWith($value, $text, $ci),
 			'contains' => self::match(['op' => Ruleset::OP_CONTAINS, 'value' => $text, 'ci' => $ci], $value) !== null,

@@ -1247,8 +1247,10 @@ final class Wordpress implements Platform
 		$ci = ($member['ci'] ?? true) === true || $facts->caseless;
 		$root = '/' . self::restPrefix($facts);
 		$root = $ci ? strtolower($root) : $root;
-		// `in` reads the texts of its list; `equals` and `prefix` one text, anything else as ''
-		$values = $test === 'in' ? array_filter((array)$given, is_string(...)) : [is_string($given) ? $given : ''];
+		// `in` reads the texts of its list, none where the value is no list; `equals` and `prefix` one text,
+		// anything else as ''
+		$listed = is_array($given) ? array_filter($given, is_string(...)) : [];
+		$values = $test === 'in' ? $listed : [is_string($given) ? $given : ''];
 		foreach($values as $value)
 		{
 			$value = $ci ? strtolower($value) : $value;
