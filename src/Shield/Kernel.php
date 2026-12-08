@@ -251,6 +251,7 @@ use function chmod;
 use function chown;
 use function chr;
 use function class_exists;
+use function clearstatcache;
 use function count;
 use function count_chars;
 use function decbin;
@@ -309,6 +310,7 @@ use function is_writable;
 use function json_decode;
 use function json_encode;
 use function json_last_error;
+use function link;
 use function lstat;
 use function ltrim;
 use function max;
@@ -329,6 +331,7 @@ use function rawurldecode;
 use function realpath;
 use function rename;
 use function rtrim;
+use function scandir;
 use function serialize;
 use function sort;
 use function spl_autoload_register;
@@ -5291,6 +5294,9 @@ final class Store
 	
 	public const LOCK_STEP_MS = 5;
 	
+	/** a lock file with two names made within these seconds may be one whose name is being made: hold() asks again */
+	public const LOCK_MAKING = 2;
+	
 	/**
 	 * the second copy of the record beside the file, `<file>` this suffix:
 	 * written whole before the file is written in place (write()), and read
@@ -5332,6 +5338,9 @@ final class Store
 	
 	/** @var ?resource the lock file this store holds the record's lock on (hold()); null for none */
 	protected mixed $held = null;
+	
+	/** whether this store looked for a temp left as the lock file's second name (detached()): once a request */
+	protected bool $detached = false;
 	
 	/** this instance's word on the last failed pull (pullFailed()); null until it read or wrote one */
 	protected ?int $failedAt = null;
@@ -5768,12 +5777,17 @@ final class Store
 	
 	/**
 	 * A name nothing is at made this user's file, empty: a new file beside
-	 * the record (fresh()) renamed into it while nothing is there — a rename
-	 * follows no link, and takes the place of one planted after the check;
-	 * two processes making one name at once each rename theirs, the later
-	 * one's standing. The rename, or the new file's removal where it is not
-	 * renamed, empties PHP's realpath cache once, a name being made once.
-	 * True where this call made it
+	 * the record (fresh()) given the name as a second one, then its first
+	 * removed. A second name is made only where nothing is at it, a link
+	 * planted after the check too, and follows no link: of two processes
+	 * making one name at once one makes it and the other opens that file, so
+	 * both lock the same one (hold()). Until the first name is removed the
+	 * file has two, which hold() waits out. Where the file system gives a
+	 * file no second name the new file is renamed into the name while
+	 * nothing is there: a rename follows no link either, but of two at once
+	 * the later one's file stands. The first name's removal, or the rename,
+	 * empties PHP's realpath cache once, a name being made once. True where
+	 * this call made it
 	 */
 	protected function named(
 		string $path,
@@ -5789,6 +5803,13 @@ final class Store
 		{
 			return false;
 		}
+		if(@link($temp, $path))
+		{
+			@unlink($temp);
+			
+			return true;
+		}
+		// refused with nothing at the name: a file system without second names
 		if(file_exists($path) === false && is_link($path) === false && @rename($temp, $path))
 		{
 			return true;
@@ -6012,14 +6033,18 @@ final class Store
 	 * LOCK_WAIT_MS have passed while another holds it — what a write onto
 	 * the record (Kernel::rewrite()) and a pull's write hold from their read
 	 * of the record to its write, so neither replaces what the other wrote.
-	 * True once held; false where another holds it past the wait. A store
-	 * without a file holds nothing, nor one whose lock file cannot be opened
-	 * (its directory out of reach, where the record's file cannot be written
-	 * either) or whose file system takes no lock (flock() fails without
-	 * would-block), or where a link is planted at the lock's name or the
-	 * lock file is another local user's (ours()): true, the write goes on
-	 * unlocked — no other user can hold a write off. The lock file is made
-	 * 0600 (opened()), the only file the store locks. The operating
+	 * True once held; false where another holds it past the wait. Asked
+	 * again within the same wait, too, while the file it opened is not the
+	 * lock yet: another process is giving it its name this instant (named():
+	 * a file made within LOCK_MAKING seconds that has two names), or the
+	 * name holds another file by now. A store without a file holds nothing,
+	 * nor one whose lock file cannot be opened (its directory out of reach,
+	 * where the record's file cannot be written either) or whose file system
+	 * takes no lock (flock() fails without would-block), or where a link is
+	 * planted at the lock's name, the lock file is another local user's or
+	 * has a second name that is not one being made (ours()): true, the write
+	 * goes on unlocked — no other user can hold a write off. The lock file
+	 * is made 0600 (opened()), the only file the store locks. The operating
 	 * system lets go of the lock of a process that died
 	 */
 	public function hold(): bool
@@ -6029,53 +6054,141 @@ final class Store
 			return true;
 		}
 		$path = $this->file . '.lock';
-		// a link planted at the name is never what the lock opens (opened()): it could name anyone's file, and removing it would empty the
-		// realpath cache
-		$handle = $this->opened($path, $made);
-		if($handle === false)
-		{
-			return true;
-		}
-		$opened = fstat($handle);
-		$named = @lstat($path);
-		// a lock file another local user made (a shared /tmp), a second name of another file, or a link swapped in after the check: none
-		// of this user's processes' lock
-		if($opened === false
-			|| $named === false
-			|| is_link($path)
-			|| $opened['ino'] !== $named['ino']
-			|| self::ours($opened) === false)
-		{
-			fclose($handle);
-			
-			return true;
-		}
-		// one root's run made in a site user's folder is that user's (settled())
-		if($made)
-		{
-			self::settled($path, false);
-		}
-		// flock() needs no write access: a lock file another local user may read is one they can hold for good
-		if(($opened['mode'] & 0077) !== 0)
-		{
-			@chmod($path, 0600);
-		}
 		$until = hrtime(true) + self::LOCK_WAIT_MS * 1000000;
-		$busy = 0;
-		while(flock($handle, LOCK_EX | LOCK_NB, $busy) === false)
+		while(true)
 		{
-			// held by another: waited for; any other failure is a file system without locks
-			if($busy !== 1 || hrtime(true) >= $until)
+			// what PHP remembers of the name is from an earlier ask
+			clearstatcache();
+			// a link planted at the name is never what the lock opens (opened()): it could name anyone's file, and
+			// removing it would empty the realpath cache
+			$handle = $this->opened($path, $made);
+			if($handle === false)
+			{
+				return true;
+			}
+			$opened = fstat($handle);
+			$named = @lstat($path);
+			// a lock file another local user made (a shared /tmp), or a link swapped in after the check: none of this
+			// user's processes' lock
+			if($opened === false || is_link($path) || $opened['uid'] !== self::uid())
 			{
 				fclose($handle);
 				
+				return true;
+			}
+			$busy = 0;
+			$atName = $named !== false && $opened['ino'] === $named['ino'];
+			if($atName && self::ours($opened))
+			{
+				// one root's run made in a site user's folder is that user's (settled())
+				if($made)
+				{
+					self::settled($path, false);
+				}
+				// flock() needs no write access: a lock file another local user may read is one they can hold for good
+				if(($opened['mode'] & 0077) !== 0)
+				{
+					@chmod($path, 0600);
+				}
+				$locked = flock($handle, LOCK_EX | LOCK_NB, $busy);
+				// any failure but another's hold is a file system without locks
+				if($locked === false && $busy !== 1)
+				{
+					fclose($handle);
+					
+					return true;
+				}
+				// held, and on the file the name still holds: where a rename made the name, another's may have taken
+				// its place
+				if($locked && self::single($handle, $path))
+				{
+					$this->held = $handle;
+					
+					return true;
+				}
+			}
+			fclose($handle);
+			// a second name that stood before this instant is no name being made: a planted one, a backup's, or the
+			// temp of a process that died making the lock, which is removed so that the next ask finds the lock
+			$twoNames = $atName && $opened['nlink'] !== 1;
+			$making = time() - $opened['ctime'] <= self::LOCK_MAKING;
+			if($twoNames && ($making === false || hrtime(true) >= $until))
+			{
+				$this->detached($path, $opened);
+				
+				return true;
+			}
+			if(hrtime(true) >= $until)
+			{
 				return $busy !== 1;
 			}
+			// held by another, a name being made, or a file the name no longer holds: asked again
 			usleep(self::LOCK_STEP_MS * 1000);
 		}
-		$this->held = $handle;
+	}
+	
+	/**
+	 * Whether an open file is this user's, is the one $path names and has
+	 * that name alone: the lock, held on the file every other process opens
+	 *
+	 * @param resource $handle
+	 */
+	protected static function single(
+		mixed $handle,
+		string $path,
+	): bool
+	{
+		$opened = fstat($handle);
+		// the name as it is now, not as PHP remembers it from before the file was opened
+		clearstatcache();
+		$named = @lstat($path);
 		
-		return true;
+		return $opened !== false
+			&& $named !== false
+			&& $opened['ino'] === $named['ino']
+			&& self::ours($opened);
+	}
+	
+	/**
+	 * The lock file at $path left with its name alone, once a request: a
+	 * temp file of this store's that is its second name is removed, which a
+	 * process that died between giving the lock its name and removing the
+	 * temp's left there (named()). While it stands no hold() takes the file
+	 * for this user's lock and every write goes on unlocked. A second name
+	 * elsewhere is not looked for, and nothing is removed but such a temp;
+	 * nothing where the platform numbers no files (an inode of 0)
+	 *
+	 * @param array<int|string, int> $opened the lock file's stat
+	 */
+	protected function detached(
+		string $path,
+		array $opened,
+	): void
+	{
+		if($this->detached || $opened['ino'] === 0 || $opened['nlink'] < 2)
+		{
+			return;
+		}
+		$this->detached = true;
+		$folder = dirname($this->file);
+		$prefix = basename($this->file) . '.';
+		foreach((array)@scandir($folder) as $name)
+		{
+			$ownTemp = is_string($name) && str_starts_with($name, $prefix) && str_ends_with($name, '.tmp');
+			if($ownTemp === false)
+			{
+				continue;
+			}
+			$temp = @lstat($folder . DIRECTORY_SEPARATOR . $name);
+			$same = $temp !== false
+				&& $temp['ino'] === $opened['ino']
+				&& $temp['dev'] === $opened['dev']
+				&& ($temp['mode'] & 0170000) === 0100000;
+			if($same)
+			{
+				@unlink($folder . DIRECTORY_SEPARATOR . $name);
+			}
+		}
 	}
 	
 	/** the record's lock let go (hold()); nothing where none is held */
