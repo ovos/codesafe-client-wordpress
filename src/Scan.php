@@ -5343,8 +5343,9 @@ class Scan
 	 * Who owns an arbitrary path a directive points at: a file inside an
 	 * installed plugin's directory, or a known root file whose plugin is
 	 * installed (Wordfence's prepend), or this plugin's own prepend stub in
-	 * its store directory (wp-content/ovos-codesafe/, or ovos-console/ under its
-	 * first name) while the plugin is installed. Anything else is nobody's.
+	 * its store directory (isOwnStub()) while the plugin is installed under
+	 * its own name. Anything else is nobody's, any other file in that
+	 * directory too: what a directive prepends there runs on every request.
 	 */
 	protected function ownerOfPath(
 		string $target,
@@ -5353,10 +5354,11 @@ class Scan
 		$target = $this->normalize($target);
 		$name = basename($target);
 		
-		// wp-content/ovos-console/ is the same directory under the plugin's first
-		// name: its stub may still be what PHP prepends, and runs this plugin
-		if((str_starts_with($target, $this->roots['content'] . '/ovos-codesafe/') || str_starts_with($target, $this->roots['content'] . '/ovos-console/'))
-			&& (is_dir($this->roots['plugins'] . '/ovos-codesafe') || is_dir($this->roots['mu'] . '/ovos-codesafe')))
+		$installed = is_dir($this->roots['plugins'] . '/ovos-codesafe')
+			|| is_dir($this->roots['mu'] . '/ovos-codesafe');
+		// the stub under each name it has, the first store directory's too: it may still be what PHP prepends, and
+		// runs this plugin
+		if($installed && $this->isOwnStub($target))
 		{
 			return 'plugin:ovos-codesafe';
 		}
@@ -5393,7 +5395,7 @@ class Scan
 	 * Whether a directive's target is this plugin's prepend stub by one of
 	 * the paths it has (Adapter::storePaths()): beside the data under either
 	 * name, or in the legacy directory. Exactly the file, not any file in
-	 * the store directory as ownerOfPath() allows
+	 * the store directory
 	 */
 	protected function isOwnStub(
 		string $target,

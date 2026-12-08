@@ -1749,6 +1749,52 @@ class Scan extends Test
 	}
 	
 	/**
+	 * RULE: of the files in the plugin's store only the stub is the plugin's
+	 * to a directive, under each name it has and in the first store
+	 * directory: any other file there is nobody's, and the directive that
+	 * prepends it is directive_prepend URGENT where the plugin stands under
+	 * its own name too. Falsify: own the directory — a shell written into
+	 * the store and prepended by a .user.ini is directive_owned INFO, the
+	 * shell itself only content_php HIGH.
+	 */
+	public function onlyTheStubInTheStoreIsThePluginsToADirective(): bool
+	{
+		$content = $this->roots['content'];
+		$own = $content . '/ovos-codesafe';
+		$first = $content . '/ovos-console';
+		$store = ['store' => $own, 'stub' => $own, 'legacy' => $first];
+		mkdir($this->roots['plugins'] . '/ovos-codesafe', 0700, true);
+		$this->write($own . '/' . Prepend::STUB, Prepend::stubText(Prepend::source(), '__DIR__'));
+		$this->write($own . '/other.php', "<?php system(\$_GET['c']);\n");
+		// what the scan finds at the site root while its .user.ini prepends $file
+		$prepending = function(string $file) use ($store): array
+		{
+			$this->write($this->root . '/.user.ini', 'auto_prepend_file = "' . $file . '"' . "\n");
+			
+			return $this->found($this->walk($store, ['root']));
+		};
+		$owned = ['root .user.ini directive_owned info'];
+		$nobodys = ['root .user.ini directive_prepend urgent'];
+		$stubs = [
+			$prepending($own . '/' . Prepend::STUB),
+			$prepending($own . '/' . Prepend::STUB_OLD),
+			$prepending($first . '/' . Prepend::LEGACY_STUB),
+		];
+		$others = [
+			$prepending($own . '/other.php'),
+			$prepending($first . '/other.php'),
+			$prepending($own . '/sub/' . Prepend::STUB),
+			$prepending($first . '/' . Prepend::STUB),
+		];
+		// the shell is judged by what it holds, as before
+		$shell = $this->found($this->walk($store, ['root', 'content']));
+		
+		return $stubs === [$owned, $owned, $owned]
+			&& $others === [$nobodys, $nobodys, $nobodys, $nobodys]
+			&& $shell === [$nobodys[0], 'content ovos-codesafe/other.php content_php high'];
+	}
+	
+	/**
 	 * RULE: the cache walk is bounded: past `cache_entries` names it stops and
 	 * names where in scan.skipped, and the pass still completes; a directory
 	 * deeper than `cache_depth` is not descended, is named the same way and
