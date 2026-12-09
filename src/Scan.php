@@ -513,6 +513,23 @@ class Scan
 	protected const STUB_STRICT = '~^\s*<\?php(?:\s|//(?:[^\r\n?]|\?(?!>))*+|/\*.*?\*/)*+(?:\?>\s*)?$~s';
 	
 	/**
+	 * The one header a directory guard may send, whole: a refusal, as a status
+	 * line or as CGI's Status field. Every other header is code: one can have
+	 * the web server hand out a file of its own, set a cookie, send the
+	 * visitor elsewhere or change what the printed text is read as
+	 */
+	protected const GUARD_STATUS = '~^(?:HTTP/[0-9](?:\.[0-9])?|Status:) (?:403 Forbidden|404 Not Found)$~D';
+	
+	/** the status a directory guard may set by number */
+	protected const GUARD_CODES = ['403', '404'];
+	
+	/**
+	 * What a directory guard's exit may print: text and a few tags without
+	 * attributes, so no script, frame or refresh rides along
+	 */
+	protected const GUARD_PAGE = '~^(?:[^<]|</?(?:html|head|title|body|h[1-6]|p|b|i|em|strong|center|div|span|br|hr)\s*/?>)*+$~i';
+	
+	/**
 	 * Drop-ins and other wp-content files WordPress or a plugin writes, and
 	 * the plugins that write them. A file here with none of its owners
 	 * installed is a stranger wearing a known name.
@@ -2029,20 +2046,13 @@ class Scan
 		array $meta,
 	): void
 	{
-		$store = $this->storePaths()['store'];
 		$content = $size > self::STORE_BYTES ? null : $this->head($path, self::STORE_BYTES);
 		
 		// the stub by the names it has in this directory: a configuration may still name an earlier one
 		$names = $parent === $this->normalize($this->storePaths()['legacy']) ? [Prepend::LEGACY_STUB] : Prepend::STUB_NAMES;
 		if(in_array($name, $names, true) && $content !== null)
 		{
-			// beside the data the stub runs against __DIR__; elsewhere it names the data's directory
-			$expression = $parent === $this->normalize($store) ? '__DIR__' : var_export($store, true);
-			
-			// or the stub 1.0.2 and 1.0.3 wrote, where PHP held it open when this version wrote its own
-			$source = Prepend::source();
-			if($content === Prepend::stubText($source, $expression)
-				|| $content === self::stubTextV1($source, $expression))
+			if($this->stubWritten($content, $parent))
 			{
 				$state['areas']['content']['verified']++;
 				
@@ -5343,9 +5353,12 @@ class Scan
 	 * Who owns an arbitrary path a directive points at: a file inside an
 	 * installed plugin's directory, or a known root file whose plugin is
 	 * installed (Wordfence's prepend), or this plugin's own prepend stub in
-	 * its store directory (isOwnStub()) while the plugin is installed under
-	 * its own name. Anything else is nobody's, any other file in that
-	 * directory too: what a directive prepends there runs on every request.
+	 * its store directory (isOwnStub()) while the plugin is installed. Under
+	 * its own name the plugin is known by its folder; under another name by
+	 * the folder this code runs from (ownFolder()), and the stub then by its
+	 * text too (stubWritten()). Anything else is nobody's, any other file in
+	 * that directory too: what a directive prepends there runs on every
+	 * request.
 	 */
 	protected function ownerOfPath(
 		string $target,
@@ -5358,9 +5371,22 @@ class Scan
 			|| is_dir($this->roots['mu'] . '/ovos-codesafe');
 		// the stub under each name it has, the first store directory's too: it may still be what PHP prepends, and
 		// runs this plugin
-		if($installed && $this->isOwnStub($target))
+		$stub = $this->isOwnStub($target);
+		if($installed && $stub)
 		{
 			return 'plugin:ovos-codesafe';
+		}
+		
+		$folder = $stub ? $this->ownFolder() : null;
+		if($folder !== null)
+		{
+			// one byte more than the store's files may have tells a longer file from the stub
+			$content = $this->head($target, self::STORE_BYTES + 1);
+			
+			if($content !== null && $this->stubWritten($content, dirname($target)))
+			{
+				return 'plugin:' . $folder;
+			}
 		}
 		
 		if(isset(self::ROOT_OWNERS[$name]))
@@ -5389,6 +5415,53 @@ class Scan
 		}
 		
 		return null;
+	}
+	
+	/**
+	 * The folder a site runs this plugin from, when it stands directly in the
+	 * plugins or the must-use directory: its name; null anywhere else. By the
+	 * path this code runs from, never by a folder of the same name
+	 */
+	protected function ownFolder(): ?string
+	{
+		$directory = $this->normalize($this->ownDirectory());
+		$name = basename($directory);
+		
+		foreach(['plugins', 'mu'] as $root)
+		{
+			// compared as isOwnStub() compares paths
+			if($name !== '' && strtolower($directory) === strtolower($this->roots[$root] . '/' . $name))
+			{
+				return $name;
+			}
+		}
+		
+		return null;
+	}
+	
+	/** the directory this plugin's code runs from */
+	protected function ownDirectory(): string
+	{
+		return dirname(__DIR__);
+	}
+	
+	/**
+	 * Whether $content is the prepend stub byte for byte as the plugin writes
+	 * it into $parent: this version's, or the one 1.0.2 and 1.0.3 wrote, which
+	 * stays where PHP held it open when this version wrote its own
+	 */
+	protected function stubWritten(
+		string $content,
+		string $parent,
+	): bool
+	{
+		$store = $this->storePaths()['store'];
+		// beside the data the stub runs against __DIR__; elsewhere it names the data's directory
+		$expression = $parent === $this->normalize($store) ? '__DIR__' : var_export($store, true);
+		$source = Prepend::source();
+		
+		return $content === Prepend::stubText($source, $expression)
+			|| $content === self::stubTextV1($source, $expression);
 	}
 	
 	/**
@@ -5473,9 +5546,10 @@ class Scan
 	
 	/**
 	 * Whether $source is a stub by what PHP would run: an opener, comments and
-	 * whitespace, an optional closer with only whitespace after it. The
-	 * tokenizer judges because a pattern cannot: PHP ends a `//` comment at a
-	 * bare CR or at `?>`, and a `#[` line is an attribute
+	 * whitespace, an optional closer with only whitespace after it, and in
+	 * between nothing or a directory guard (guardShaped()). The tokenizer
+	 * judges because a pattern cannot: PHP ends a `//` comment at a bare CR or
+	 * at `?>`, and a `#[` line is an attribute. Without it a guard is no stub
 	 */
 	public static function stubShaped(
 		string $source,
@@ -5489,6 +5563,10 @@ class Scan
 		
 		// 0 before the opener, 1 inside PHP, 2 after the closer
 		$phase = 0;
+		// the PHP block's tokens but whitespace and comments
+		$code = [];
+		// whether the block holds a token of its own, the closer apart
+		$coded = false;
 		
 		foreach(token_get_all($source) as $token)
 		{
@@ -5507,14 +5585,245 @@ class Scan
 			elseif($phase === 1 && $id === T_CLOSE_TAG)
 			{
 				$phase = 2;
+				// the closer ends a statement as `;` does
+				$code[] = ';';
 			}
-			elseif($phase !== 1 || in_array($id, [T_COMMENT, T_DOC_COMMENT, T_WHITESPACE], true) === false)
+			elseif($phase !== 1)
+			{
+				return false;
+			}
+			elseif(in_array($id, [T_COMMENT, T_DOC_COMMENT, T_WHITESPACE], true) === false)
+			{
+				$code[] = $token;
+				$coded = true;
+			}
+		}
+		
+		return $phase !== 0
+			&& ($coded === false || self::guardShaped($code));
+	}
+	
+	/**
+	 * Whether a stub's code is a directory guard and nothing else: one or more
+	 * refusals (guardRefuses()), then at most an exit or die, bare or with one
+	 * literal that prints no more than GUARD_PAGE allows, and nothing after
+	 * it. An exit without a refusal before it is no guard
+	 *
+	 * @param list<array{0: int, 1: string, 2: int}|string> $code the PHP block's tokens but whitespace and comments
+	 */
+	protected static function guardShaped(
+		array $code,
+	): bool
+	{
+		$at = 0;
+		$refused = false;
+		$exited = false;
+		
+		while(isset($code[$at]))
+		{
+			$token = $code[$at];
+			
+			if($token === ';')
+			{
+				$at++;
+				
+				continue;
+			}
+			
+			// a guard stops at its exit: code after it, even code that never runs, is no guard's
+			if($exited || is_array($token) === false)
+			{
+				return false;
+			}
+			
+			if($token[0] === T_EXIT)
+			{
+				$exited = true;
+				$at++;
+				
+				if(($code[$at] ?? null) === '(')
+				{
+					$printed = self::guardLiteral($code[$at + 1] ?? null);
+					$close = $printed === null ? $at + 1 : $at + 2;
+					
+					if(($code[$close] ?? null) !== ')'
+						|| ($printed !== null && preg_match(self::GUARD_PAGE, $printed) !== 1))
+					{
+						return false;
+					}
+					
+					$at = $close + 1;
+				}
+			}
+			elseif($token[0] === T_STRING && ($code[$at + 1] ?? null) === '(')
+			{
+				$at+= 2;
+				$arguments = self::guardArguments($code, $at);
+				
+				if($arguments === null || self::guardRefuses(strtolower($token[1]), $arguments) === false)
+				{
+					return false;
+				}
+				
+				$refused = true;
+			}
+			else
+			{
+				return false;
+			}
+			
+			// a statement ends at `;` or at the closer
+			if(($code[$at] ?? null) !== ';')
 			{
 				return false;
 			}
 		}
 		
-		return $phase !== 0;
+		return $refused;
+	}
+	
+	/**
+	 * Whether a call a guard makes only refuses the request: header() with
+	 * the one argument GUARD_STATUS allows, or http_response_code() with one
+	 * of GUARD_CODES. A second argument is no guard's: header()'s third sets
+	 * any status
+	 *
+	 * @param list<string> $arguments the call's arguments as guardArguments() reads them
+	 */
+	protected static function guardRefuses(
+		string $function,
+		array $arguments,
+	): bool
+	{
+		if(count($arguments) !== 1)
+		{
+			return false;
+		}
+		
+		return match($function)
+		{
+			'header' => preg_match(self::GUARD_STATUS, $arguments[0]) === 1,
+			'http_response_code' => in_array($arguments[0], self::GUARD_CODES, true),
+			default => false,
+		};
+	}
+	
+	/**
+	 * A guard call's arguments from $at, just past its `(`, to its `)`: each
+	 * one's text when every argument is literals joined by `.`; null for
+	 * anything else. $_SERVER['SERVER_PROTOCOL'] is read as a protocol: the
+	 * web server sets it. $at is left past the `)`
+	 *
+	 * @param list<array{0: int, 1: string, 2: int}|string> $code
+	 * @return list<string>|null
+	 */
+	protected static function guardArguments(
+		array $code,
+		int &$at,
+	): ?array
+	{
+		$arguments = [];
+		$text = '';
+		
+		while(isset($code[$at]))
+		{
+			$value = self::guardLiteral($code[$at]);
+			
+			if($value !== null)
+			{
+				$at++;
+			}
+			elseif(self::guardProtocol($code, $at))
+			{
+				$value = 'HTTP/1.1';
+				$at+= 4;
+			}
+			else
+			{
+				return null;
+			}
+			
+			$text.= $value;
+			$next = $code[$at] ?? null;
+			$at++;
+			
+			if($next === '.')
+			{
+				continue;
+			}
+			
+			$arguments[] = $text;
+			$text = '';
+			
+			if($next === ')')
+			{
+				return $arguments;
+			}
+			
+			if($next !== ',')
+			{
+				return null;
+			}
+		}
+		
+		return null;
+	}
+	
+	/**
+	 * Whether the four tokens from $at read $_SERVER['SERVER_PROTOCOL'], the
+	 * key as one plain literal
+	 *
+	 * @param list<array{0: int, 1: string, 2: int}|string> $code
+	 */
+	protected static function guardProtocol(
+		array $code,
+		int $at,
+	): bool
+	{
+		$variable = $code[$at];
+		
+		return is_array($variable)
+			&& $variable[0] === T_VARIABLE
+			&& $variable[1] === '$_SERVER'
+			&& ($code[$at + 1] ?? null) === '['
+			&& self::guardLiteral($code[$at + 2] ?? null) === 'SERVER_PROTOCOL'
+			&& ($code[$at + 3] ?? null) === ']';
+	}
+	
+	/**
+	 * A guard's literal token as PHP reads it: a whole number written in plain
+	 * decimal, a string unquoted (literal()); null for any other token: a
+	 * number in another notation, whose text is not its value, and a
+	 * double-quoted string with an escape, which can spell what a plain
+	 * reading misses (`\u{4c}ocation`)
+	 */
+	protected static function guardLiteral(
+		array|string|null $token,
+	): ?string
+	{
+		if(is_array($token) === false)
+		{
+			return null;
+		}
+		
+		if($token[0] === T_LNUMBER)
+		{
+			return preg_match('~^[1-9][0-9]*$~D', $token[1]) === 1 ? $token[1] : null;
+		}
+		
+		if($token[0] !== T_CONSTANT_ENCAPSED_STRING)
+		{
+			return null;
+		}
+		
+		$quoted = ltrim($token[1], 'bB');
+		
+		if($quoted[0] === '"' && str_contains($quoted, '\\'))
+		{
+			return null;
+		}
+		
+		return self::literal($token[1]);
 	}
 	
 	/**

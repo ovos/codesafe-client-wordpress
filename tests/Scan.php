@@ -65,6 +65,7 @@ use function str_repeat;
 use function str_replace;
 use function str_starts_with;
 use function stream_get_contents;
+use function strlen;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
@@ -118,10 +119,14 @@ class Scan extends Test
 	/** @var array<string, string> */
 	protected array $roots;
 	
+	/** the directory the scanned site runs the plugin from, '' for the one these tests run from */
+	protected string $runsFrom = '';
+	
 	#[Internal]
 	public function prepare(): void
 	{
 		wp_shim_reset();
+		$this->runsFrom = '';
 		
 		$base = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-scan-' . uniqid();
 		mkdir($base, 0700, true);
@@ -185,7 +190,7 @@ class Scan extends Test
 		string $userIni = '',
 	): PluginScan
 	{
-		return new class(new Config, $this->roots, $store, $versions, $limits, $userIni) extends PluginScan
+		$scan = new class(new Config, $this->roots, $store, $versions, $limits, $userIni) extends PluginScan
 		{
 			public function __construct(
 				Config $config,
@@ -197,6 +202,14 @@ class Scan extends Test
 			)
 			{
 				parent::__construct($config);
+			}
+			
+			/** @var string the directory the site runs the plugin from, '' for the one this code runs from */
+			public string $runsFrom = '';
+			
+			protected function ownDirectory(): string
+			{
+				return $this->runsFrom === '' ? parent::ownDirectory() : $this->runsFrom;
 			}
 			
 			protected function userIniName(): string
@@ -226,6 +239,9 @@ class Scan extends Test
 				return $this->limits[$name] ?? parent::limit($name);
 			}
 		};
+		$scan->runsFrom = $this->runsFrom;
+		
+		return $scan;
 	}
 	
 	/**
@@ -736,27 +752,105 @@ class Scan extends Test
 	}
 	
 	/**
-	 * RULE: a directory guard is no stub. PHP that sends a header and exits
-	 * is code: a header can hand a file of the server to the visitor
-	 * (X-Sendfile, X-Accel-Redirect), set a cookie on the site, or serve the
-	 * text its exit prints as a script with the site as its scope. The two
-	 * guards backup and form plugins write under uploads are uploads_php
-	 * URGENT, with or without the tokenizer. Falsify: take a header() call
-	 * over literals for a stub (every file here walks without a finding).
+	 * RULE: a directory guard in its exact shape is a stub: one or more
+	 * refusals, a 403 or 404 sent as a status line, as the Status field or by
+	 * http_response_code(), then at most an exit that prints text with no
+	 * markup but a few bare tags. The two guards backup and form plugins
+	 * write under uploads, byte for byte, walk without a finding. Any other
+	 * header is code, since a header can hand a file of the server to the
+	 * visitor (X-Sendfile, X-Accel-Redirect), set a cookie, send the visitor
+	 * elsewhere or serve the text the exit prints as a script; so is a second
+	 * argument, another status, a read, a call and code after the exit. An
+	 * exit without a refusal is no guard, and without the tokenizer a guard
+	 * is no stub. Falsify: judge comments alone (both guards turn uploads_php
+	 * URGENT); allow every header but a redirect (the X-Sendfile file walks
+	 * without a finding).
 	 */
-	public function aDirectoryGuardIsNoStub(): bool
+	public function aDirectoryGuardIsAStubInItsExactShapeAlone(): bool
 	{
+		$refusal = "header('HTTP/1.0 403 Forbidden');";
 		$guards = [
 			'backwpup-a1b2c3-backups/index.php' => "<?php\nheader( \$_SERVER['SERVER_PROTOCOL'] . ' 404 Not Found' );\nheader( 'Status: 404 Not Found' );\n",
 			'wpforms/cache/index.php' => "<?php header('HTTP/1.0 403 Forbidden'); die('<h1>Forbidden</h1>');",
+			'code/index.php' => "<?php\n// no listing\nhttp_response_code(403);\nexit;\n",
+			'closed/index.php' => "<?php HEADER(\"Status: 403 Forbidden\") ?>\n",
+			'joined/index.php' => "<?php header('HTTP/1.1' . ' 404 ' . 'Not Found'); DIE();",
+			'said/index.php' => "<?php http_response_code(404); header('HTTP/2 404 Not Found'); exit('Not found.');",
+		];
+		$code = [
 			'sent/index.php' => "<?php header('X-Sendfile: /var/www/html/wp-config.php'); exit;",
 			'passed/index.php' => "<?php header('X-Accel-Redirect: /wp-content/debug.log');",
 			'cookie/index.php' => "<?php header('Set-Cookie: sid=fixed; Path=/'); die('ok');",
 			'worker/index.php' => "<?php header('Content-Type: text/javascript'); header('Service-Worker-Allowed: /'); die('self.addEventListener(\"fetch\", () => {})');",
+			'beside/index.php' => "<?php " . $refusal . " header('X-Sendfile: /etc/passwd');",
+			'moved/index.php' => "<?php header('Location: http://evil.example/'); exit;",
 			'bare/index.php' => "<?php exit;",
+		];
+		$others = [
+			"<?php header('Clear-Site-Data: \"*\"');",
+			"<?php header('Link: <https://evil.example/x.css>; rel=stylesheet');",
+			"<?php header('Refresh: 0; url=http://evil.example/');",
+			"<?php header('Loca' . 'tion: http://evil.example/');",
+			"<?php header(\"\\u{4c}ocation: http://evil.example/\");",
+			// a second argument, and the third that sets any status
+			"<?php header('HTTP/1.0 403 Forbidden', 1);",
+			"<?php header('HTTP/1.0 403 Forbidden', 1, 302);",
+			"<?php http_response_code(403, 1);",
+			// another status, and a status that is not all of the header
+			"<?php header('HTTP/1.0 302 Found');",
+			"<?php header('HTTP/1.0 200 OK');",
+			"<?php header('Status: 401 Unauthorized');",
+			"<?php header('HTTP/1.0 403 Forbidden ');",
+			"<?php header('HTTP/1.0 403 Forbidden\n');",
+			"<?php header(' HTTP/1.0 403 Forbidden');",
+			"<?php header('X-HTTP/1.0 403 Forbidden');",
+			"<?php header('HTTP/1.0 403 Forbidden' . \"\\r\\nSet-Cookie: a=b\");",
+			"<?php http_response_code(302);",
+			"<?php http_response_code(0x193);",
+			"<?php http_response_code(4_03);",
+			// a number and an escape PHP reads otherwise than they are written
+			"<?php header('HTTP/1.0 4' . 04 . ' Not Found');",
+			"<?php header(\"HTTP/1.0\\ 403 Forbidden\");",
+			"<?php http_response_code();",
+			// a read, but the protocol
+			"<?php header(\$_GET['x']);",
+			"<?php header(\$_SERVER['HTTP_X'] . ' 403 Forbidden');",
+			"<?php header('Status: 403 Forbidden' . \$_SERVER['SERVER_PROTOCOL']);",
+			"<?php header(\$_SERVER['SERVER_' . 'PROTOCOL'] . ' 403 Forbidden');",
+			"<?php header(\$_SERVER['SERVER_PROTOCOL'] . ': x');",
+			"<?php header(\$_SERVER['SERVER_PROTOCOL']);",
+			// another call, and code around a refusal
+			"<?php setcookie('sid', 'fixed');",
+			"<?php " . $refusal . " eval(\$_POST['x']);",
+			"<?php " . $refusal . " include 'x.png';",
+			"<?php " . $refusal . " echo 'x';",
+			"<?php " . $refusal . " `id`;",
+			"<?php " . $refusal . " die(); system('id');",
+			"<?php " . $refusal . " system('id'); die();",
+			"<?php " . $refusal . " die(); " . $refusal,
+			"<?php " . $refusal . " ?><script>x</script>",
+			"<?php " . $refusal . " ?><?php system('id');",
+			"<?php header('HTTP/1.0 403 Forbidden')->x();",
+			"<?php header('HTTP/1.0 403 Forbidden') exit;",
+			// what the exit prints, and an exit alone
+			"<?php " . $refusal . " die('<script>alert(1)</script>');",
+			"<?php " . $refusal . " die('<meta http-equiv=\"refresh\" content=\"0;url=http://evil.example/\">');",
+			"<?php " . $refusal . " die('<div onclick=x>');",
+			"<?php " . $refusal . " die(file_get_contents('x'));",
+			"<?php " . $refusal . " exit(1 . \$_GET['x']);",
+			"<?php die('Forbidden');",
+			"<?php ;",
 		];
 		
 		foreach($guards as $source)
+		{
+			if(PluginScan::stubShaped($source) === false || PluginScan::stubShaped($source, tokenizer: false))
+			{
+				return false;
+			}
+		}
+		
+		foreach([...array_values($code), ...$others] as $source)
 		{
 			if(PluginScan::stubShaped($source) || PluginScan::stubShaped($source, tokenizer: false))
 			{
@@ -764,7 +858,7 @@ class Scan extends Test
 			}
 		}
 		
-		foreach($guards as $path => $source)
+		foreach($guards + $code as $path => $source)
 		{
 			$this->write($this->roots['uploads'] . '/' . $path, $source);
 		}
@@ -773,6 +867,14 @@ class Scan extends Test
 		
 		foreach($guards as $path => $source)
 		{
+			if($this->verdict($walked, $path) !== '')
+			{
+				return false;
+			}
+		}
+		
+		foreach($code as $path => $source)
+		{
 			if($path !== 'bare/index.php' && $this->verdict($walked, $path) !== 'uploads_php urgent')
 			{
 				return false;
@@ -780,7 +882,9 @@ class Scan extends Test
 		}
 		
 		// a bare exit stops before any code runs: listed, not urgent
-		return $this->verdict($walked, 'bare/index.php') === 'inert_php info'
+		return strlen($guards['backwpup-a1b2c3-backups/index.php']) === 99
+			&& strlen($guards['wpforms/cache/index.php']) === 66
+			&& $this->verdict($walked, 'bare/index.php') === 'inert_php info'
 			&& $this->verdict($walked, 'silent/index.php') === '';
 	}
 	
@@ -1693,59 +1797,98 @@ class Scan extends Test
 	}
 	
 	/**
-	 * RULE: a prepend into the plugin's store is owned only where the plugin
-	 * stands under its own name, ovos-codesafe. On a site that runs it from a
-	 * directory of another name the directive is directive_prepend URGENT,
-	 * whichever file of the store it names. The stub itself is judged by its
-	 * text all the same: the stub
-	 * 1.0.2 and 1.0.3 wrote and this version's have no finding, and the
-	 * earlier text with one byte more is store_modified URGENT. Falsify: know
-	 * the plugin by the directory it runs from too (the directive that
-	 * prepends a shell in the store turns directive_owned INFO, the shell
-	 * itself only content_php HIGH).
+	 * RULE: on a site that runs the plugin from a folder of another name, a
+	 * prepend of the plugin's stub is the plugin's when the folder this code
+	 * runs from stands in the plugins or the must-use directory and the stub
+	 * is byte for byte what the plugin writes, this version's or the one
+	 * 1.0.2 and 1.0.3 wrote: directive_owned INFO, naming that folder.
+	 * Everything else there is directive_prepend URGENT: the stub with one
+	 * byte more (store_modified URGENT itself), a shell under the stub's
+	 * name, another file of the store, the first store directory's stub with
+	 * the text of the other directory, and the stub while the code runs from
+	 * elsewhere and only a folder of its name stands under plugins. Falsify:
+	 * know the plugin by a folder's name (the last case is owned); own the
+	 * stub by its path alone (the altered stub's and the shell's directives
+	 * are owned).
 	 */
-	public function aPrependIntoTheStoreIsOwnedOnlyUnderThePluginsOwnName(): bool
+	public function aPrependOfTheStubIsOwnedUnderAnotherFolderNameByItsTextAlone(): bool
 	{
 		$content = $this->roots['content'];
 		$own = $content . '/ovos-codesafe';
-		$store = ['store' => $own, 'stub' => $own, 'legacy' => $content . '/ovos-console'];
-		// the checkout the tests run from stands for the directory a site installed the plugin under
-		mkdir($this->roots['plugins'] . '/' . basename(dirname(__DIR__)), 0700, true);
+		$first = $content . '/ovos-console';
+		$store = ['store' => $own, 'stub' => $own, 'legacy' => $first];
+		$folder = $this->roots['plugins'] . '/codesafe-renamed';
+		mkdir($folder, 0700, true);
+		$this->runsFrom = $folder;
 		$earlier = new ReflectionMethod(PluginScan::class, 'stubTextV1');
 		$text = (string)$earlier->invoke(null, Prepend::source(), '__DIR__');
+		$current = Prepend::stubText(Prepend::source(), '__DIR__');
 		$stubs = [
 			'earlier' => $text,
-			'current' => Prepend::stubText(Prepend::source(), '__DIR__'),
+			'current' => $current,
 			'longer' => $text . ' ',
+			'shell' => "<?php system(\$_GET['c']);\n",
 		];
-		$this->write($this->root . '/.user.ini', "auto_prepend_file = \"" . $own . '/' . Prepend::STUB . "\"\n");
+		// what the scan finds while the site root's .user.ini prepends $file
+		$prepending = function(string $file, array $areas = ['root']) use ($store): array
+		{
+			$this->write($this->root . '/.user.ini', 'auto_prepend_file = "' . $file . '"' . "\n");
+			
+			return $this->walk($store, $areas);
+		};
 		$renamed = [];
 		
 		foreach($stubs as $label => $stub)
 		{
 			$this->write($own . '/' . Prepend::STUB, $stub);
-			$renamed[$label] = $this->found($this->walk($store, ['root', 'content']));
+			$renamed[$label] = $this->found($prepending($own . '/' . Prepend::STUB, ['root', 'content']));
 		}
 		
-		// the directive names a shell beside the stub
-		$this->write($own . '/' . Prepend::STUB, $stubs['current']);
-		$this->write($own . '/other.php', "<?php system(\$_GET['c']);\n");
-		$this->write($this->root . '/.user.ini', "auto_prepend_file = \"" . $own . "/other.php\"\n");
-		$shell = $this->found($this->walk($store, ['root', 'content']));
+		$this->write($own . '/' . Prepend::STUB, $current);
+		$owner = $this->detail($prepending($own . '/' . Prepend::STUB), '.user.ini');
 		
-		// the plugin under its own name beside it
-		$this->write($this->root . '/.user.ini', "auto_prepend_file = \"" . $own . '/' . Prepend::STUB . "\"\n");
+		// another file of the store, beside the stub as written
+		$this->write($own . '/other.php', $current);
+		$other = $this->found($prepending($own . '/other.php'));
 		unlink($own . '/other.php');
-		mkdir($this->roots['plugins'] . '/ovos-codesafe', 0700, true);
-		$named = $this->found($this->walk($store, ['root', 'content']));
 		
+		// the first store directory's stub names the data's directory; the text written beside the data is not its own
+		$this->write($first . '/' . Prepend::LEGACY_STUB, Prepend::stubText(Prepend::source(), var_export($own, true)));
+		$legacy = $this->found($prepending($first . '/' . Prepend::LEGACY_STUB));
+		$this->write($first . '/' . Prepend::LEGACY_STUB, $current);
+		$misplaced = $this->found($prepending($first . '/' . Prepend::LEGACY_STUB));
+		
+		// the code runs from elsewhere: a folder of its name under plugins, and one deeper than plugins
+		$this->runsFrom = $this->root . '/elsewhere/codesafe-renamed';
+		$namesake = $this->found($prepending($own . '/' . Prepend::STUB));
+		$this->runsFrom = $folder . '/codesafe-renamed';
+		$deeper = $this->found($prepending($own . '/' . Prepend::STUB));
+		
+		// from the must-use directory
+		$this->runsFrom = $this->roots['mu'] . '/codesafe-must';
+		$must = $this->detail($prepending($own . '/' . Prepend::STUB), '.user.ini');
+		
+		// under its own name the plugin is known by its folder, wherever this code runs from
+		$this->runsFrom = $this->root . '/elsewhere/codesafe-renamed';
+		mkdir($this->roots['plugins'] . '/ovos-codesafe', 0700, true);
+		$named = $this->detail($prepending($own . '/' . Prepend::STUB), '.user.ini');
+		$this->runsFrom = '';
+		
+		$owned = ['root .user.ini directive_owned info'];
 		$nobodys = 'root .user.ini directive_prepend urgent';
 		
-		return $renamed['earlier'] === [$nobodys]
-			&& $renamed['current'] === [$nobodys]
+		return $renamed['earlier'] === $owned
+			&& $renamed['current'] === $owned
 			&& $renamed['longer'] === [$nobodys, 'content ovos-codesafe/' . Prepend::STUB . ' store_modified urgent']
-			&& $shell === [$nobodys, 'content ovos-codesafe/other.php content_php high']
-			&& $named === ['root .user.ini directive_owned info'];
+			&& $renamed['shell'] === [$nobodys, 'content ovos-codesafe/' . Prepend::STUB . ' content_php high']
+			&& $owner === 'auto_prepend_file owned by plugin:codesafe-renamed'
+			&& $other === [$nobodys]
+			&& $legacy === $owned
+			&& $misplaced === [$nobodys]
+			&& $namesake === [$nobodys]
+			&& $deeper === [$nobodys]
+			&& $must === 'auto_prepend_file owned by plugin:codesafe-must'
+			&& $named === 'auto_prepend_file owned by plugin:ovos-codesafe';
 	}
 	
 	/**
