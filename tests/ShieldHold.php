@@ -9,12 +9,15 @@ use Ovos\Test\Exception\SkipException;
 
 use function apcu_enabled;
 use function array_diff;
+use function dirname;
+use function explode;
 use function fclose;
 use function function_exists;
 use function getenv;
 use function in_array;
 use function is_array;
 use function is_dir;
+use function is_file;
 use function is_resource;
 use function json_decode;
 use function json_encode;
@@ -30,6 +33,7 @@ use function unlink;
 
 use const DIRECTORY_SEPARATOR;
 use const PHP_BINARY;
+use const PHP_OS_FAMILY;
 
 /**
  * A request the kernel holds, through WordPress's adapter
@@ -104,6 +108,31 @@ class ShieldHold extends Test
 	}
 	
 	/**
+	 * RULE: the hold's refusal names rule 0 in the Shield's header: no rule
+	 * of the site's decided it. Read under php-cgi, the one SAPI here that
+	 * keeps headers. Falsify: send no header — a refused visitor's page
+	 * says nothing of the Shield.
+	 */
+	public function theRefusalNamesRuleZero(): bool
+	{
+		$dir = dirname(PHP_BINARY) . DIRECTORY_SEPARATOR;
+		$cgi = is_file($dir . 'php-cgi.exe') ? $dir . 'php-cgi.exe' : $dir . 'php-cgi';
+		if(is_file($cgi) === false)
+		{
+			throw new SkipException('No php-cgi beside ' . PHP_BINARY . '.');
+		}
+		$refused = $this->stage('judge', ['hold' => true], 'refuse', 200, $cgi);
+		if(($refused['kinds'] ?? []) === [])
+		{
+			throw new SkipException('php-cgi runs without APCu here: nothing is armed.');
+		}
+		$passed = $this->stage('judge', ['hold' => true], 'pass', 200, $cgi);
+		
+		return $refused === self::answer(1, 'refused', false, false, '403') + ['rule' => '0']
+			&& $passed === self::answer(1, 'passed') + ['rule' => null];
+	}
+	
+	/**
 	 * RULE: the Sender takes the kind `shield_hold` under the Shield's
 	 * switch, at most 6 a minute. Falsify: leave the kind out — every
 	 * report of a held request is dropped at the Sender.
@@ -141,7 +170,7 @@ class ShieldHold extends Test
 	/**
 	 * One request through the stage: where the adapter settles it
 	 * ($entry), under the ruleset's $limits, codesafe answering $verdict
-	 * with $status
+	 * with $status; through php-cgi where $cgi names one
 	 *
 	 * @return array{asked: int, states: list<string>, kinds: list<string>, ran: bool, watched: bool, refused: string}
 	 */
@@ -150,6 +179,7 @@ class ShieldHold extends Test
 		array $limits,
 		string $verdict = 'refuse',
 		int $status = 200,
+		?string $cgi = null,
 	): array
 	{
 		if(function_exists('apcu_enabled') === false || apcu_enabled() === false)
@@ -167,8 +197,22 @@ class ShieldHold extends Test
 			$environment['SYSTEMROOT'] = (string)getenv('SYSTEMROOT');
 		}
 		$command = [PHP_BINARY, '-d', 'opcache.enable_cli=0', '-d', 'apc.enable_cli=1', $file];
+		if($cgi !== null)
+		{
+			// php-cgi reads its script from the environment, and runs with the machine's ini for its APCu
+			$environment+= [
+				'GATEWAY_INTERFACE' => 'CGI/1.1',
+				'SCRIPT_FILENAME' => $file,
+				'REQUEST_METHOD' => 'GET',
+				'REQUEST_URI' => '/x.php',
+			];
+			$command = [$cgi, '-d', 'cgi.force_redirect=0', '-d', 'opcache.enable=0'];
+		}
 		$output = '';
-		$process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $dir, $environment);
+		// stdin from the null device: php-cgi takes an inherited pipe for a FastCGI server and answers nothing
+		$null = ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'r'];
+		$streams = [0 => $null, 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+		$process = proc_open($command, $streams, $pipes, $dir, $environment);
 		if(is_resource($process))
 		{
 			$output = (string)stream_get_contents($pipes[1]);
@@ -184,7 +228,9 @@ class ShieldHold extends Test
 		{
 			rmdir($dir);
 		}
-		$answer = json_decode($output, true);
+		// php-cgi prints its headers first
+		$body = $cgi === null ? $output : (explode("\r\n\r\n", $output, 2)[1] ?? '');
+		$answer = json_decode($body, true);
 		
 		return is_array($answer) ? $answer : [];
 	}

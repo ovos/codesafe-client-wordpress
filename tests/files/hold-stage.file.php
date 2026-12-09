@@ -17,7 +17,8 @@ declare(strict_types=1);
  *
  * Printed once the process ends: the status a refusal ended the request
  * with ('' for none), how often codesafe was asked, the states the kernel reported, whether the site's code ran after
- * the adapter, and whether a witness watches the request.
+ * the adapter, and whether a witness watches the request; under a web SAPI
+ * also the rule the refusal's header names (null for no header).
  *
  * Under tests/files/, so the runner never takes it for a test.
  */
@@ -38,6 +39,7 @@ use function class_exists;
 use function dirname;
 use function getenv;
 use function getmypid;
+use function headers_list;
 use function ini_set;
 use function is_array;
 use function is_file;
@@ -47,11 +49,14 @@ use function register_shutdown_function;
 use function spl_autoload_register;
 use function str_replace;
 use function str_starts_with;
+use function stripos;
 use function substr;
 use function time;
+use function trim;
 use function uniqid;
 
 use const DIRECTORY_SEPARATOR;
+use const PHP_SAPI;
 
 $given = json_decode((string)getenv('OVOS_HOLD_STAGE'), true);
 $src = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR;
@@ -81,7 +86,20 @@ register_shutdown_function(static function() use (&$answer): void
 	}
 	// what the plugin's own shutdown handlers raise after this one is not the stage's
 	ini_set('display_errors', '0');
-	echo json_encode($answer + ['refused' => $GLOBALS['stage_refused'] ?? '']);
+	$answer+= ['refused' => $GLOBALS['stage_refused'] ?? ''];
+	// the command line keeps no headers: only a web SAPI can say which rule the refusal named
+	if(PHP_SAPI !== 'cli')
+	{
+		$answer['rule'] = null;
+		foreach(headers_list() as $line)
+		{
+			if(stripos($line, 'X-Shield-Rule:') === 0)
+			{
+				$answer['rule'] = trim(substr($line, 14));
+			}
+		}
+	}
+	echo json_encode($answer);
 });
 
 $file = $given['dir'] . DIRECTORY_SEPARATOR . 'shield-hold-' . getmypid() . '.json';
