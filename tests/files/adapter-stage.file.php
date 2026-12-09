@@ -1001,7 +1001,10 @@ $gone = static fn(string ...$members): string => '~\b(' . implode('|', $members)
 $tooOld = in_array($given['mode'], ['too-old', 'too-old-judge'], true);
 $renamed = match($given['mode'])
 {
-	'older-verdict' => ['Kernel' => [$gone('also', 'rated', 'rejudge', 'routed') => '$1Gone'], 'Wordpress' => [$gone('OPTION_ROUTE', 'OPTION_METHODS') => '$1Gone']],
+	'older-verdict' => [
+		'Kernel' => [$gone('also', 'rated', 'rejudge', 'routed', 'bait', 'decoyPath') => '$1Gone'],
+		'Wordpress' => [$gone('OPTION_ROUTE', 'OPTION_METHODS') => '$1Gone'],
+	],
 	'older-module' => ['Wordpress' => [$gone('OPTION_ROUTE', 'OPTION_METHODS') => '$1Gone']],
 	// sealKey() by its calls alone: the stage hands the constructor its seal by that argument's name
 	'older-fits' => [
@@ -1234,7 +1237,7 @@ $anonymous = ['authed' => false, 'user' => '', 'can' => static fn(string $capabi
 $handler = ['methods' => ['POST' => true]];
 $server = static fn(string $uri, array $extra = []): array => $extra + ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => $uri, 'HTTP_USER_AGENT' => 'fx/2.1',
 	'REMOTE_ADDR' => '203.0.113.9'];
-
+	
 if($given['mode'] === 'marked')
 {
 	define('CODESAFE_STORE_DIR', $given['dir']);
@@ -1292,8 +1295,22 @@ elseif($given['mode'] === 'older-verdict')
 	], 'claimed' => false];
 	$sent = $adapter->sendClaimed();
 	$hooks[] = $adapter->judgeRoute('kept', $handler, new WP_REST_Request('POST', '/fx/v1/obs', [], ['x' => 'evil']));
+	// the decoy, which that kernel has none of: the robots answer and the status go back as they came, and no
+	// header is handed
+	$hooks[] = $adapter->robotsLine('kept');
+	$hooks[] = $adapter->baitStatus('kept', 404);
+	$shape['bait'] = method_exists(Kernel::class, 'bait') || $adapter->bait() !== null;
 	echo json_encode(['shape' => $shape, 'block' => $block?->outcome, 'blocked' => $blocked, 'observed' => $observed, 'held' => $held, 'settled' => $settled,
 		'sent' => $sent, 'said' => $sender->said, 'after' => $reports, 'hooks' => $hooks]);
+}
+elseif($given['mode'] === 'decoy-folder')
+{
+	// a site served under /blog: the decoy's path in the robots answer and in the header of a write by no one
+	require __DIR__ . DIRECTORY_SEPARATOR . 'decoy.file.php';
+	$GLOBALS['wp']['home_url'] = 'https://site.example/blog';
+	$adapter->judgeRequest([$server('/blog/xmlrpc.php'), [], [], [], []], $anonymous, '203.0.113.9', 'wp-json');
+	$robots = $adapter->robotsLine("User-agent: *\n");
+	echo json_encode(['robots' => $robots, 'header' => $adapter->bait(), 'word' => Kernel::decoyWord('stage-key')]);
 }
 elseif($given['mode'] === 'older-module')
 {

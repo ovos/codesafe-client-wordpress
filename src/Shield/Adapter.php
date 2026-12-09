@@ -94,7 +94,9 @@ use function has_filter;
 use function hash;
 use function hash_equals;
 use function header;
+use function header_remove;
 use function headers_sent;
+use function home_url;
 use function html_entity_decode;
 use function htmlspecialchars;
 use function htmlspecialchars_decode;
@@ -114,6 +116,7 @@ use function is_link;
 use function is_main_network;
 use function is_main_site;
 use function is_multisite;
+use function is_numeric;
 use function is_object;
 use function is_scalar;
 use function is_ssl;
@@ -210,6 +213,7 @@ use const LOGGED_IN_COOKIE;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
 use const PHP_SAPI;
+use const PHP_URL_PATH;
 use const PHP_URL_QUERY;
 use const WP_CONTENT_DIR;
 use const WPINC;
@@ -607,6 +611,15 @@ final class Adapter
 	/** the Sender's per-event context of the reports the kernel sends now (reportAs()): the user they were judged for; [] for none */
 	protected array $judgedFor = [];
 	
+	/**
+	 * The request for the caller WordPress settled, while its answer may
+	 * carry the decoy's header (baitLine()); null before, and for a refusal
+	 */
+	protected ?Facts $settled = null;
+	
+	/** the decoy's header line this answer carries (setBait()); null for none */
+	protected ?string $bait = null;
+	
 	/** what a press of an offer's button was refused for (confirmOffer()): the row's reason for `held`, the capability for `unable` */
 	protected string $refusedFor = '';
 	
@@ -692,6 +705,12 @@ final class Adapter
 		add_action('set_user_role', self::behindGuard([$this, 'roleChanged']));
 		add_action('add_user_role', self::behindGuard([$this, 'roleChanged']));
 		add_action('remove_user_role', self::behindGuard([$this, 'roleChanged']));
+		// the decoy: a line of the robots answer, and a header that follows the answer's status behind every
+		// other callback
+		add_filter('robots_txt', self::behindGuard([$this, 'robotsLine']), PHP_INT_MAX);
+		add_filter('status_header', self::behindGuard([$this, 'baitStatus']), PHP_INT_MAX, 2);
+		add_filter('wp_redirect', self::behindGuard([$this, 'baitStatus']), PHP_INT_MAX, 2);
+		add_action('set_logged_in_cookie', self::behindGuard([$this, 'baitSignedIn']));
 	}
 	
 	/** the software version on the pull's answer goes to $hook — the inventory's nudge */
@@ -1133,8 +1152,20 @@ final class Adapter
 				
 				return;
 			}
-			$this->tallied($this->kernel()->tally(self::facts($request[0], $request[1], $request[2], $request[3], $request[4], $caller, $ip, $restPrefix,
-				$request[5] ?? null, $standing), $this->consent()));
+			$facts = self::facts(
+				$request[0],
+				$request[1],
+				$request[2],
+				$request[3],
+				$request[4],
+				$caller,
+				$ip,
+				$restPrefix,
+				$request[5] ?? null,
+				$standing,
+			);
+			$this->tallied($this->kernel()->tally($facts, $this->consent()));
+			$this->baitFor($facts);
 		}
 		catch(Throwable)
 		{
@@ -1169,6 +1200,8 @@ final class Adapter
 		$this->tallies = [];
 		$this->waiting = [];
 		$this->refusals = null;
+		$this->settled = null;
+		$this->bait = null;
 	}
 	
 	/** WordPress's shutdown: a held request nobody settled is settled for the caller WordPress ran it as, too late to refuse */
@@ -1375,6 +1408,7 @@ final class Adapter
 		{
 			$this->tallied($this->kernel()->tally($facts, $consent));
 			$this->tallyWaiting($consent);
+			$this->baitFor($facts);
 			
 			return;
 		}
@@ -1409,6 +1443,144 @@ final class Adapter
 		{
 			$this->refuse((int)$verdict->rule['id'], $verdict->status(), $verdict->retryAfter);
 		}
+		// a refusal carries no decoy
+		$this->baitFor($verdict->isBlock() ? null : $facts);
+	}
+	
+	/**
+	 * The request as WordPress settled its caller, kept for the decoy's
+	 * header (baitLine()), and the header set where its answer may carry
+	 * one before its status is known; null takes it off: a refusal, a caller
+	 * who signs in on this answer
+	 */
+	protected function baitFor(
+		?Facts $facts,
+	): void
+	{
+		$this->settled = $facts;
+		$this->setBait(null);
+	}
+	
+	/**
+	 * The decoy's header line for the caller WordPress settled, at the
+	 * answer's $status, null while that is not known. Null where none is
+	 * handed (Kernel::bait()), before the caller is settled, and beside an
+	 * older kernel loaded first, which has no bait
+	 */
+	public function baitLine(
+		?int $status = null,
+	): ?string
+	{
+		$kernel = $this->settled === null ? null : $this->kernel();
+		if($kernel === null || method_exists($kernel, 'bait') === false)
+		{
+			return null;
+		}
+		$path = $kernel->bait($this->settled, $this->consent(), $status);
+		
+		return $path === null ? null : Kernel::HEADER_BAIT . ': ' . self::folder() . $path;
+	}
+	
+	/** the decoy's header line this answer carries; null for none */
+	public function bait(): ?string
+	{
+		return $this->bait;
+	}
+	
+	/** the answer carries the decoy's header exactly where one is handed at $status: set, or taken off again */
+	protected function setBait(
+		?int $status,
+	): void
+	{
+		$line = $this->baitLine($status);
+		if($line === $this->bait)
+		{
+			return;
+		}
+		$this->bait = $line;
+		if(headers_sent())
+		{
+			return;
+		}
+		if($line === null)
+		{
+			header_remove(Kernel::HEADER_BAIT);
+			
+			return;
+		}
+		header($line);
+	}
+	
+	/**
+	 * status_header and wp_redirect: the answer's status is known, and the
+	 * decoy's header follows it — handed from 400 on, taken off a redirect
+	 * and off a page a cache may keep. The filter's value goes back
+	 * unchanged; never throws
+	 */
+	public function baitStatus(
+		mixed $value = null,
+		mixed $status = null,
+	): mixed
+	{
+		try
+		{
+			if(is_numeric($status))
+			{
+				$this->setBait((int)$status);
+			}
+		}
+		catch(Throwable)
+		{
+			// the answer goes out as WordPress made it
+		}
+		
+		return $value;
+	}
+	
+	/** set_logged_in_cookie: the caller signs in on this answer, which carries no decoy; never throws */
+	public function baitSignedIn(): void
+	{
+		try
+		{
+			$this->baitFor(null);
+		}
+		catch(Throwable)
+		{
+			// never break the sign-in
+		}
+	}
+	
+	/**
+	 * robots_txt: the decoy's path disallowed for every reader, in a group
+	 * of its own, so it stands whatever the text above it holds. Only while
+	 * the Shield is on; the text goes back unchanged otherwise; never throws
+	 */
+	public function robotsLine(
+		mixed $output = '',
+	): mixed
+	{
+		try
+		{
+			$path = is_string($output) && $this->isEnabled() ? Kernel::decoyPath($this->config->apiKey()) : '';
+			if($path !== '')
+			{
+				$output.= "\nUser-agent: *\nDisallow: " . self::folder() . $path . "\n";
+			}
+		}
+		catch(Throwable)
+		{
+			// an older kernel loaded first has no decoy: the robots answer goes out as WordPress made it
+		}
+		
+		return $output;
+	}
+	
+	/** the folder the site is served under, '' at its host's root: the decoy's path is shown under it */
+	protected static function folder(): string
+	{
+		$path = function_exists('home_url') ? parse_url(home_url('/'), PHP_URL_PATH) : null;
+		
+		return is_string($path) ? rtrim($path, '/') : '';
 	}
 	
 	/**

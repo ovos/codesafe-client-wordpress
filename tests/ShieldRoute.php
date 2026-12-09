@@ -479,20 +479,23 @@ class ShieldRoute extends Test
 	 * the route reading judged it: a block refused with one report, an
 	 * observe reported once, a held request refused once WordPress names its
 	 * caller, the prepend layer's report sent once; each REST handler hook
-	 * hands its response back. Falsify: read the verdict's `also` as every
-	 * kernel had it — the read throws, the hook's catch swallows it, and
-	 * nothing is counted, reported or refused.
+	 * hands its response back; and that kernel, which has no decoy, leaves
+	 * the robots answer and the status as they came and hands no header.
+	 * Falsify: read the verdict's `also` as every kernel had it — the read
+	 * throws, the hook's catch swallows it, and nothing is counted, reported
+	 * or refused; or ask that kernel for its bait — the request ends there.
 	 */
 	public function anOlderKernelIsJudgedAsBefore(): bool
 	{
 		$answer = $this->stage('older-verdict');
 		
 		return $answer === [
-			'shape' => ['also' => false, 'rated' => false, 'rejudge' => false, 'routed' => false, 'route' => false, 'ready' => false],
+			'shape' => ['also' => false, 'rated' => false, 'rejudge' => false, 'routed' => false, 'route' => false, 'ready' => false,
+				'bait' => false],
 			'block' => Verdict::BLOCK, 'blocked' => [[Verdict::KIND_BLOCK, 31]], 'observed' => [[Verdict::KIND_OBSERVE, 32]],
 			'held' => true, 'settled' => [[Verdict::KIND_BLOCK, 33]],
 			'sent' => 1, 'said' => [[Verdict::KIND_OBSERVE, ['rule' => 32, 'layer' => 'prepend']]], 'after' => [],
-			'hooks' => ['kept', 'kept', 'kept', 'kept', 'kept'],
+			'hooks' => ['kept', 'kept', 'kept', 'kept', 'kept', 'kept', 'kept'],
 		];
 	}
 	

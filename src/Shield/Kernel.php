@@ -6713,6 +6713,30 @@ final class Kernel
 	 */
 	public const HEADER_KINDS = 'X-Shield-Kinds';
 	
+	/** the response header a host hands the decoy's path in (bait()), in the style of a framework's debug link */
+	public const HEADER_BAIT = 'X-Debug-Link';
+	
+	/** what the decoy's word is keyed over (decoyWord()), and how many characters of the digest it is */
+	public const DECOY_WORD = 'codesafe-decoy-word-v1';
+	
+	public const DECOY_WORD_LENGTH = 16;
+	
+	/** what a bait's suffix is keyed over, before the address and the hour (decoySuffix()) */
+	public const DECOY_SUFFIX = 'codesafe-decoy-suffix-v1';
+	
+	/**
+	 * The suffix's length: with the word 23 hex digits. A path segment of 24
+	 * or more reads as a token to the senders and to codesafe, which store
+	 * `[redacted]` in its place, and the touch could not be told
+	 */
+	public const DECOY_SUFFIX_LENGTH = 7;
+	
+	/** what stands before the decoy's word in a path a host shows, under the host's own folder */
+	public const DECOY_FOLDER = '/_debug/';
+	
+	/** the methods whose answer a page cache may keep and hand to another caller: no bait below status 400 */
+	public const BAIT_KEPT_METHODS = ['GET', 'HEAD'];
+	
 	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits';
 	
 	/**
@@ -6837,6 +6861,9 @@ final class Kernel
 	
 	/** the bytes JavaScript's trim() takes off a byte string, as the Node twin reads an address: never `\0`, which PHP's trim() takes */
 	protected const TRIM_BYTES = " \t\n\x0B\f\r\xA0";
+	
+	/** the 12 bytes a v4 address written as a v6 one starts with (`::ffff:`) */
+	protected const V4_MAPPED = "\0\0\0\0\0\0\0\0\0\0\xFF\xFF";
 	
 	/** an IPv4 part as Node's net.isIPv4() reads one: 0 to 255, no leading zero */
 	protected const IPV4_PART = '(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])';
@@ -7054,6 +7081,115 @@ final class Kernel
 	): string
 	{
 		return $apiKey === '' ? '' : hash_hmac('sha256', 'codesafe-shield-seal', $apiKey);
+	}
+	
+	/**
+	 * The project's decoy word: the head of an HMAC under the project's key
+	 * over a fixed word, in lowercase hex. A path that holds it is one the
+	 * site does not serve, and codesafe's rule for the project watches for
+	 * it; '' for no key
+	 */
+	public static function decoyWord(
+		string $apiKey,
+	): string
+	{
+		$digest = $apiKey === '' ? '' : hash_hmac('sha256', self::DECOY_WORD, $apiKey);
+		
+		return substr($digest, 0, self::DECOY_WORD_LENGTH);
+	}
+	
+	/**
+	 * The decoy's path as a robots answer disallows it, under the host's own
+	 * folder: the same for every reader; '' for no key
+	 */
+	public static function decoyPath(
+		string $apiKey,
+	): string
+	{
+		$word = self::decoyWord($apiKey);
+		
+		return $word === '' ? '' : self::DECOY_FOLDER . $word;
+	}
+	
+	/**
+	 * What follows the decoy's word in the path handed to the caller at $ip
+	 * in the hour of $now: the head of an HMAC under the project's key over
+	 * the address (decoyAddress()) and the hour, so codesafe can tell which
+	 * caller a path was handed to and nobody without the key can; '' for no
+	 * key or what is no address
+	 */
+	public static function decoySuffix(
+		string $apiKey,
+		string $ip,
+		int $now,
+	): string
+	{
+		$address = self::decoyAddress($ip);
+		if($apiKey === '' || $address === '')
+		{
+			return '';
+		}
+		$hour = intdiv($now, 3600);
+		$digest = hash_hmac('sha256', self::DECOY_SUFFIX . "\n" . $address . "\n" . $hour, $apiKey);
+		
+		return substr($digest, 0, self::DECOY_SUFFIX_LENGTH);
+	}
+	
+	/**
+	 * An address as the decoy's suffix reads it, in lowercase hex: the 4
+	 * bytes of a v4 one, also where it is written as a v6 one (`::ffff:`),
+	 * the first 8 of any other v6 one, its /64; '' for what is no address
+	 */
+	public static function decoyAddress(
+		string $ip,
+	): string
+	{
+		$ip = trim($ip, self::TRIM_BYTES);
+		$v4 = preg_match('~^' . self::IPV4 . '$~D', $ip) === 1;
+		if($v4 === false && preg_match(self::IPV6, $ip) !== 1)
+		{
+			return '';
+		}
+		// a zone id names an interface of this host, no address of a caller
+		$packed = str_contains($ip, '%') ? false : Ruleset::pack($ip);
+		if($packed === false || strlen($packed) !== ($v4 ? 4 : 16))
+		{
+			return '';
+		}
+		if($v4 === false && str_starts_with($packed, self::V4_MAPPED))
+		{
+			return bin2hex(substr($packed, 12));
+		}
+		
+		return bin2hex(substr($packed, 0, $v4 ? 4 : 8));
+	}
+	
+	/**
+	 * The decoy's path to hand the caller of $facts in a response header
+	 * (HEADER_BAIT), under the host's own folder; null where none is handed:
+	 * the consent is not active, the kernel holds no key, the caller is
+	 * signed in or the host cannot tell, the address is none, the answer is
+	 * a redirect, or a page cache may keep it and hand it to another caller
+	 * — a GET's or a HEAD's below status 400. $status is the answer's, null
+	 * while the host does not know it. The path is this hour's alone
+	 */
+	public function bait(
+		Facts $facts,
+		Consent $consent,
+		?int $status = null,
+		?int $now = null,
+	): ?string
+	{
+		if($consent->active() === false || $facts->callerKnown === false || $facts->authed)
+		{
+			return null;
+		}
+		$kept = in_array(strtoupper($facts->method), self::BAIT_KEPT_METHODS, true)
+			&& ($status === null || $status < 400);
+		$redirect = $status !== null && $status >= 300 && $status < 400;
+		$suffix = $kept || $redirect ? '' : self::decoySuffix($this->key, $facts->ip, $now ?? time());
+		
+		return $suffix === '' ? null : self::decoyPath($this->key) . $suffix;
 	}
 	
 	/** @return list<string> the names of the platform modules this kernel pulls with, in their order */
