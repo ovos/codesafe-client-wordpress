@@ -62,8 +62,8 @@ class KeyHeader extends Test
 		}
 		
 		// Sender (five: the batch, the test error, the release, the hello, the word to a console left), Rollup, Inventory (two: curl and
-		// WordPress's HTTP API), ScanRunner and the Shield kernel
-		return $sites === 10;
+		// WordPress's HTTP API), ScanRunner and the Shield kernel (two: the pull and a held request's question)
+		return $sites === 11;
 	}
 	
 	/**

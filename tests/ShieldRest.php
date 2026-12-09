@@ -8,6 +8,7 @@ use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Hold;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Codesafe\Shield\Ruleset;
@@ -1013,6 +1014,11 @@ class ShieldRest extends Test
 			static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''],
 			static function(string $kind, string $message, array $extra) use (&$reports): void
 			{
+				// what the hold says of a request is Tests\ShieldHold's
+				if($kind === Hold::KIND)
+				{
+					return;
+				}
 				$reports[] = [$kind, $message, $extra];
 			}, sealKey: Kernel::sealKey(self::KEY));
 		$config = new class extends Config

@@ -1148,6 +1148,7 @@ final class Adapter
 		?array $standing = null,
 	): void
 	{
+		$refusal = null;
 		try
 		{
 			if(self::tooOld() !== '')
@@ -1175,12 +1176,14 @@ final class Adapter
 			);
 			$this->tallied($this->kernel()->tally($facts, $this->consent()));
 			$this->baitFor($facts);
-			$this->armFor($facts);
+			$refusal = $this->armFor($facts);
 		}
 		catch(Throwable)
 		{
 			// a lost count never breaks the host site
 		}
+		// outside the try: what ends the request is not a failure to swallow
+		$this->refuseHeld($refusal);
 	}
 	
 	/**
@@ -1419,7 +1422,7 @@ final class Adapter
 			$this->tallied($this->kernel()->tally($facts, $consent));
 			$this->tallyWaiting($consent);
 			$this->baitFor($facts);
-			$this->armFor($facts);
+			$this->refuseHeld($this->armFor($facts, null, $refuses));
 			
 			return;
 		}
@@ -1430,13 +1433,19 @@ final class Adapter
 			// an older kernel loaded first — php-library's, bundled by another plugin, or this one's mid-upgrade — has judge() alone
 			$verdict = method_exists($kernel, 'rejudge') ? $kernel->rejudge($verdict, $facts, $judgedUnder) : $kernel->judge($facts, $judgedUnder);
 		}
-		$this->settle($facts, $verdict);
+		$this->settle($facts, $verdict, $refuses);
 	}
 	
-	/** a verdict counted, reported and its evidence tallied as Kernel::handle() would, and a block refused the WordPress way */
+	/**
+	 * A verdict counted, reported and its evidence tallied as Kernel::handle()
+	 * would, and a block refused the WordPress way. Without $refuses the
+	 * request has run already, and a request the kernel would hold is only
+	 * reported
+	 */
 	protected function settle(
 		Facts $facts,
 		Verdict $verdict,
+		bool $refuses = true,
 	): void
 	{
 		$kernel = $this->kernel();
@@ -1456,7 +1465,7 @@ final class Adapter
 		}
 		// a refusal carries no decoy
 		$this->baitFor($verdict->isBlock() ? null : $facts);
-		$this->armFor($facts, $verdict);
+		$this->refuseHeld($this->armFor($facts, $verdict, $refuses));
 	}
 	
 	/**
@@ -1464,26 +1473,37 @@ final class Adapter
 	 * kernel arms it (Kernel::arm()), WordPress's witnesses watch what the
 	 * site does with it and report at the shutdown (Witness). Without a
 	 * verdict the request is armed by its values alone. Nothing beside an
-	 * older kernel loaded first, which arms none; never throws
+	 * older kernel loaded first, which arms none; never throws.
+	 *
+	 * An armed request is held first where the kernel holds it
+	 * (Kernel::hold()): the refusal codesafe signed for it comes back, for
+	 * refuseHeld(), and such a request is not watched. Without $refuses
+	 * the request has run already and codesafe is not asked
 	 */
 	protected function armFor(
 		Facts $facts,
 		?Verdict $verdict = null,
-	): void
+		bool $refuses = true,
+	): ?Verdict
 	{
 		try
 		{
 			$kernel = $this->kernel();
 			if($this->witness !== null || method_exists($kernel, 'arm') === false)
 			{
-				return;
+				return null;
 			}
 			$began = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
 			$started = is_numeric($began) ? (float)$began : null;
 			$armed = $kernel->arm($facts, $this->consent(), $verdict ?? Verdict::pass('none'), $started);
 			if($armed === null)
 			{
-				return;
+				return null;
+			}
+			$held = $this->heldBy($kernel, $armed, $facts, $refuses);
+			if($held !== null)
+			{
+				return $held;
 			}
 			$this->witness = new Witness($armed, fn(Armed $saw) => $this->land($kernel, $saw, $facts));
 			$this->witness->watch();
@@ -1492,6 +1512,53 @@ final class Adapter
 		{
 			// fail open: served as if the sensor were not there
 		}
+		
+		return null;
+	}
+	
+	/**
+	 * The armed request held before the site runs it (Kernel::hold()), its
+	 * report naming the user it was judged for: the refusal where
+	 * codesafe's signed answer refuses it, else null. null beside an older
+	 * kernel loaded first, which holds none, and where WordPress cannot
+	 * refuse: then nobody is asked
+	 */
+	protected function heldBy(
+		Kernel $kernel,
+		Armed $armed,
+		Facts $facts,
+		bool $refuses,
+	): ?Verdict
+	{
+		if(method_exists($kernel, 'hold') === false)
+		{
+			return null;
+		}
+		$this->judgedFor = ['userId' => self::reportedUser($facts)];
+		try
+		{
+			return $kernel->hold($armed, $facts, $this->consent(), null, $refuses && function_exists('wp_die'));
+		}
+		finally
+		{
+			$this->judgedFor = [];
+		}
+	}
+	
+	/**
+	 * A held request codesafe refused, ended the WordPress way: no rule of
+	 * the site's decided it, so it names rule 0, and it carries no decoy
+	 */
+	protected function refuseHeld(
+		?Verdict $refusal,
+	): void
+	{
+		if($refusal === null || $refusal->isBlock() === false)
+		{
+			return;
+		}
+		$this->baitFor(null);
+		$this->refuse(0, $refusal->status());
 	}
 	
 	/** what the witnesses of an armed request saw, reported through the kernel as a request of no user */

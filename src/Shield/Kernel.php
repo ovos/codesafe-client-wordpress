@@ -375,14 +375,18 @@ use const CURLOPT_CONNECTTIMEOUT_MS;
 use const CURLOPT_HEADER;
 use const CURLOPT_HTTPHEADER;
 use const CURLOPT_NOSIGNAL;
+use const CURLOPT_POST;
+use const CURLOPT_POSTFIELDS;
 use const CURLOPT_RETURNTRANSFER;
 use const CURLOPT_TIMEOUT_MS;
 use const CURLOPT_URL;
 use const CURLOPT_USERAGENT;
+use const CURLOPT_WRITEFUNCTION;
 use const DIRECTORY_SEPARATOR;
 use const FILTER_VALIDATE_BOOLEAN;
 use const JSON_BIGINT_AS_STRING;
 use const JSON_ERROR_DEPTH;
+use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_PRESERVE_ZERO_FRACTION;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
@@ -3453,6 +3457,9 @@ final class Verdict
 	/** a machine's block that held only on the sign-in form's own fields, on a request that signs in: observed */
 	public const REASON_SIGN_IN = 'sign_in';
 	
+	/** the reason of a refusal codesafe answered a held request with (Kernel::hold()): no rule stands behind it */
+	public const REASON_HOLD = 'hold';
+	
 	/**
 	 * @param ?array<string, mixed> $rule the rule that matched, as served
 	 * @param string $matched the fragment that matched, capped by the kernel
@@ -3725,7 +3732,9 @@ final class Ruleset
 	 * Facts::RAW_CAP and Facts::JSON_CAP
 	 */
 	public const LIMITS = ['unread_match' => true, 'unread_upload' => true, 'work_budget' => Facts::WORK_BUDGET,
-		'batch_max' => 1000, 'raw_cap' => Facts::RAW_CAP, 'json_cap' => Facts::JSON_CAP];
+		'batch_max' => 1000, 'raw_cap' => Facts::RAW_CAP, 'json_cap' => Facts::JSON_CAP,
+		// hold and ask (Kernel::hold()): off, the milliseconds a question waits, the requests a minute a pool
+		'hold' => false, 'hold_wait' => 1500, 'hold_minute' => 6];
 	
 	/**
 	 * the least a section may set each to: past every honest request's
@@ -3735,7 +3744,7 @@ final class Ruleset
 	 * document is decoded
 	 */
 	public const LIMIT_FLOORS = ['work_budget' => 262144, 'batch_max' => 25, 'raw_cap' => Facts::FORM_CAP,
-		'json_cap' => Facts::JSON_UNCOUNTED_MAX];
+		'json_cap' => Facts::JSON_UNCOUNTED_MAX, 'hold_wait' => 100, 'hold_minute' => 1];
 	
 	/**
 	 * the browser sessions a record keeps vouched for at most
@@ -4709,8 +4718,8 @@ final class Ruleset
 	 * The door's `limits` section, read key by key: a JSON integer from its
 	 * floor (LIMIT_FLOORS) to the shipped value (LIMITS) is taken, anything
 	 * else gives the shipped value; `unread_match` and `unread_upload`
-	 * false clear their place, anything else keeps it; other keys are left
-	 * out. A float JSON writes whole is its integer, as the Node twin reads it
+	 * false clear their place, anything else keeps it; `hold` is on for
+	 * true alone; other keys are left out. A float JSON writes whole is its integer, as the Node twin reads it
 	 *
 	 * @return array<string, int|bool>
 	 */
@@ -4728,6 +4737,8 @@ final class Ruleset
 		}
 		$limits['unread_match'] = ($given['unread_match'] ?? null) !== false;
 		$limits['unread_upload'] = ($given['unread_upload'] ?? null) !== false;
+		// on only by the word itself: anything else leaves the site asking nobody
+		$limits['hold'] = ($given['hold'] ?? null) === true;
 		
 		return $limits;
 	}
@@ -6597,6 +6608,25 @@ final class Store
 		return $this->apcu && apcu_add($this->key('once:' . $name), 1, max(1, $ttl));
 	}
 	
+	/** whether a name claimed by once() is still held; false without APCu */
+	public function claimed(
+		string $name,
+	): bool
+	{
+		return $this->apcu && apcu_exists($this->key('once:' . $name));
+	}
+	
+	/** a name claimed by once() given back before its ttl */
+	public function unclaim(
+		string $name,
+	): void
+	{
+		if($this->apcu)
+		{
+			apcu_delete($this->key('once:' . $name));
+		}
+	}
+	
 	/**
 	 * Whether one more claim under a name stays within $limit for its ttl,
 	 * counted from the first: the cap of a report sent a few times a window.
@@ -6753,7 +6783,7 @@ final class Kernel
 	/** the methods whose answer a page cache may keep and hand to another caller: no bait below status 400 */
 	public const BAIT_KEPT_METHODS = ['GET', 'HEAD'];
 	
-	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits';
+	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold';
 	
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one
@@ -6923,6 +6953,9 @@ final class Kernel
 	
 	protected ?Closure $log;
 	
+	/** the host's transport for a held request's question (hold()); null = curl */
+	protected ?Closure $ask;
+	
 	protected ?Ruleset $ruleset = null;
 	
 	protected bool $rulesetRead = false;
@@ -7006,6 +7039,8 @@ final class Kernel
 	 *     and a kernel with '' reads no store
 	 * @param ?bool $callerTold whether the host tells who is signed in (callerTold()), for a kernel no host adapter is built
 	 *     around that pulls for one — a host's own tick; null says nothing
+	 * @param ?callable(string, array<string>, string, int): array{status: int, body: string} $ask the transport of a
+	 *     held request's question (hold()), which must give up after $timeoutMs; null = curl
 	 */
 	public function __construct(
 		protected string $url,
@@ -7020,9 +7055,11 @@ final class Kernel
 		protected array $platforms = [],
 		?string $sealKey = null,
 		?bool $callerTold = null,
+		?callable $ask = null,
 	)
 	{
 		$this->callerTold = $callerTold;
+		$this->ask = $ask === null ? null : Closure::fromCallable($ask);
 		$this->sealKey = $sealKey ?? self::sealKey($key);
 		$this->url = rtrim($url, '/');
 		$this->http = $http === null ? null : Closure::fromCallable($http);
@@ -7474,6 +7511,205 @@ final class Kernel
 			$this->log('landed failed: ' . $e->getMessage());
 			
 			return false;
+		}
+	}
+	
+	/**
+	 * Why an armed request would be held before the site runs it: it
+	 * changes state (Hold::METHODS), and/or its path names a PHP script
+	 * other than the front controller. An empty list: not held
+	 *
+	 * @return list<string>
+	 */
+	public static function holds(
+		Facts $facts,
+	): array
+	{
+		$why = in_array(strtoupper($facts->method), Hold::METHODS, true) ? [Hold::WHY_METHOD] : [];
+		$script = $facts->scriptPath();
+		$slash = strrpos($script, '/');
+		$name = $slash === false ? $script : substr($script, $slash + 1);
+		$named = preg_match('~\.php$~Di', $name) === 1 && strcasecmp($name, Hold::FRONT) !== 0;
+		
+		return $named ? [...$why, Hold::WHY_SCRIPT] : $why;
+	}
+	
+	/**
+	 * An armed request held before the site runs it: a refusal, or null to
+	 * let it run. Where the ruleset's `hold` is not on, the site does not
+	 * enforce, $refuses is false or the kernel cannot keep the wait within
+	 * its limit, the request is only reported as one that would be held.
+	 * Else codesafe is asked and waited for, `hold_wait` milliseconds at
+	 * most, and only a signed refusal of this very question refuses
+	 * (Hold::verdictOf()); anything else lets the request run, and after a
+	 * question without a valid answer the pool asks nothing for Hold::OFF
+	 * seconds. `hold_minute` requests a minute a pool are reported or
+	 * asked about, one question waits at a time; past either the request
+	 * runs and nothing is said. Never throws
+	 *
+	 * @param bool $refuses whether the host can still refuse the request
+	 */
+	public function hold(
+		Armed $armed,
+		Facts $facts,
+		Consent $consent,
+		?int $now = null,
+		bool $refuses = true,
+	): ?Verdict
+	{
+		try
+		{
+			$why = self::holds($facts);
+			if($why === [] || $this->report === null || $consent->active() === false)
+			{
+				return null;
+			}
+			$limits = $facts->limits();
+			$now ??= time();
+			$asks = $limits['hold'] === true && $consent->blocks() && $refuses && $this->key !== '' && $this->canAsk();
+			// after a question nobody answered the pool keeps quiet; a request that is only reported is not asked about
+			if($asks && $this->store->claimed('hold:off'))
+			{
+				return null;
+			}
+			if($this->store->within('hold:' . intdiv($now, 60), (int)$limits['hold_minute'], 60) === false)
+			{
+				return null;
+			}
+			$extra = ['why' => $why, 'armed' => $armed->extra()['armed'], 'authed' => false];
+			if($asks === false)
+			{
+				($this->report)(Hold::KIND, Hold::MESSAGE_WOULD, ['state' => Hold::WOULD] + $extra);
+				
+				return null;
+			}
+			$wait = (int)$limits['hold_wait'];
+			$question = Hold::question(
+				$facts,
+				$why,
+				['rules' => $extra['armed']['rules'], 'marks' => $armed->asked()],
+				bin2hex(random_bytes(16)),
+				$now,
+			);
+			// one question at a time: the mark outlives the wait by a second, should this process die with it
+			$alone = $question !== null
+				&& strlen($question) <= Hold::QUESTION_MAX
+				&& $this->store->once('hold:asking', intdiv($wait + 999, 1000) + 1);
+			if($alone === false)
+			{
+				return null;
+			}
+			$began = hrtime(true);
+			try
+			{
+				$verdict = $this->ask($question, $wait);
+			}
+			finally
+			{
+				$this->store->unclaim('hold:asking');
+			}
+			$waited = intdiv(hrtime(true) - $began, 1000000);
+			// the wait is not the site's own time: the time witness reads the request without it
+			$armed->waited($waited);
+			$state = match($verdict)
+			{
+				Hold::REFUSE => Hold::REFUSED,
+				Hold::PASS => Hold::PASSED,
+				default => Hold::FAILED,
+			};
+			if($state === Hold::FAILED)
+			{
+				$this->store->once('hold:off', Hold::OFF);
+			}
+			($this->report)(Hold::KIND, Hold::MESSAGE_HELD, ['state' => $state] + $extra + ['waited_ms' => $waited]);
+			
+			return $state === Hold::REFUSED ? new Verdict(Verdict::BLOCK, null, '', Verdict::REASON_HOLD) : null;
+		}
+		catch(Throwable $e)
+		{
+			$this->log('hold failed: ' . $e->getMessage());
+			
+			return null;
+		}
+	}
+	
+	/** whether this kernel can put a question and stop waiting at its limit: the host's own transport, or curl */
+	protected function canAsk(): bool
+	{
+		return $this->ask !== null || function_exists('curl_init');
+	}
+	
+	/**
+	 * A question put to codesafe and its verdict (Hold::verdictOf()): one
+	 * POST with the project's key, given up after $waitMs; null for no valid
+	 * answer. Never throws
+	 */
+	protected function ask(
+		string $question,
+		int $waitMs,
+	): ?string
+	{
+		try
+		{
+			$headers = [
+				'X-Codesafe-Key: ' . $this->key, 'X-Console-Key: ' . $this->key,
+				'Content-Type: application/json',
+				'Accept: application/json',
+			];
+			$post = $this->ask ?? Closure::fromCallable([$this, 'post']);
+			$response = $post($this->url . Hold::DOOR, $headers, $question, $waitMs);
+			$status = (int)($response['status'] ?? 0);
+			$answer = is_string($response['body'] ?? null) ? $response['body'] : '';
+			
+			return Hold::verdictOf(Hold::key($this->key), $question, $status, $answer);
+		}
+		catch(Throwable)
+		{
+			return null;
+		}
+	}
+	
+	/**
+	 * The default transport of a question: curl, one limit over connecting
+	 * and reading, no redirect followed, the answer read no further than a
+	 * byte past its cap; never throws
+	 */
+	protected function post(
+		string $url,
+		array $headers,
+		string $body,
+		int $timeoutMs,
+	): array
+	{
+		try
+		{
+			$read = '';
+			$curl = curl_init();
+			curl_setopt_array($curl, [
+				CURLOPT_URL => $url,
+				CURLOPT_POST => true,
+				CURLOPT_POSTFIELDS => $body,
+				CURLOPT_HTTPHEADER => $headers,
+				CURLOPT_USERAGENT => self::USER_AGENT,
+				CURLOPT_CONNECTTIMEOUT_MS => $timeoutMs,
+				CURLOPT_TIMEOUT_MS => $timeoutMs,
+				CURLOPT_NOSIGNAL => true,
+				// an answer is read no further than a byte past its cap: taking less than a piece ends the transfer
+				CURLOPT_WRITEFUNCTION => static function(mixed $handle, string $piece) use (&$read): int
+				{
+					$read.= $piece;
+					
+					return strlen($read) > Hold::ANSWER_MAX ? 0 : strlen($piece);
+				},
+			]);
+			$done = curl_exec($curl) === true;
+			$status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+			
+			return ['status' => $done ? $status : 0, 'headers' => [], 'body' => $done ? $read : ''];
+		}
+		catch(Throwable)
+		{
+			return ['status' => 0, 'headers' => [], 'body' => ''];
 		}
 	}
 	
@@ -14564,6 +14800,35 @@ final class Armed
 		}
 	}
 	
+	/** a wait that was not the site's own work (Kernel::hold()), taken off the time the request took */
+	public function waited(
+		int $ms,
+	): void
+	{
+		$this->started+= max(0, $ms) / 1000;
+	}
+	
+	/**
+	 * The marks as a held request's question names them: the parameter,
+	 * the kinds and the value's first Hold::VALUE_MAX bytes — no value for a
+	 * parameter whose name is not a plain one or is a secret's
+	 *
+	 * @return list<array{param: string, kinds: list<string>, value?: string}>
+	 */
+	public function asked(): array
+	{
+		$marks = [];
+		foreach($this->marks as $mark)
+		{
+			$name = substr($mark['param'], (int)strpos($mark['param'], ':') + 1);
+			$shown = $name !== '?' && Kernel::secretName($name) === false;
+			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']]
+				+ ($shown ? ['value' => substr($mark['value'], 0, Hold::VALUE_MAX)] : []);
+		}
+		
+		return $marks;
+	}
+	
 	public function spoke(): bool
 	{
 		return $this->signs !== [];
@@ -14631,6 +14896,150 @@ final class Armed
 
 // the pull side's classes come from the file beside this one (Kernel::loadPull()): asked ahead of any other autoloader,
 // which knows no such file
+/**
+ * Hold and ask: the words, the caps and the signature of the question a
+ * kernel puts to codesafe about an armed request before the site runs it
+ * (Kernel::hold()). The answer holds for the bytes of one question alone
+ */
+final class Hold
+{
+	/** the report's kind */
+	public const KIND = 'shield_hold';
+	
+	/** the report's message where nothing was asked, and where a question went out */
+	public const MESSAGE_WOULD = 'shield would hold a request';
+	
+	public const MESSAGE_HELD = 'shield held a request';
+	
+	/** the states a report names: not asked, asked and refused, asked and passed, asked without a valid answer */
+	public const WOULD = 'would';
+	
+	public const REFUSED = 'refused';
+	
+	public const PASSED = 'passed';
+	
+	public const FAILED = 'failed';
+	
+	/** why a request would be held: it changes state, its path names a script of its own */
+	public const WHY_METHOD = 'method';
+	
+	public const WHY_SCRIPT = 'script';
+	
+	/** the methods that change state */
+	public const METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
+	
+	/** the script every route of a site runs through: a request to it names no script of its own */
+	public const FRONT = 'index.php';
+	
+	/** the door's path for the question, under the instance's URL */
+	public const DOOR = '/api/v1/shield/hold';
+	
+	/** what the answer's key is derived from the project's key with */
+	public const KEY_LABEL = 'codesafe-shield-hold-v1';
+	
+	/** the question's format */
+	public const VERSION = 1;
+	
+	/** the two verdicts an answer may hold */
+	public const REFUSE = 'refuse';
+	
+	public const PASS = 'pass';
+	
+	/** the seconds a pool asks nothing after a question that got no valid answer */
+	public const OFF = 60;
+	
+	/** the bytes of a question at most; of its URI, user agent, method and each value */
+	public const QUESTION_MAX = 16384;
+	
+	public const URI_MAX = 2048;
+	
+	public const UA_MAX = 512;
+	
+	public const METHOD_MAX = 16;
+	
+	public const VALUE_MAX = 200;
+	
+	/** the bytes of an answer at most: a longer one is no answer */
+	public const ANSWER_MAX = 4096;
+	
+	/** the key an answer is signed under, from the project's key; '' for none */
+	public static function key(
+		string $apiKey,
+	): string
+	{
+		return $apiKey === '' ? '' : hash_hmac('sha256', self::KEY_LABEL, $apiKey);
+	}
+	
+	/** the signature of a verdict for one question: over the hash of the question's bytes and the verdict */
+	public static function sign(
+		string $holdKey,
+		string $question,
+		string $verdict,
+	): string
+	{
+		return hash_hmac('sha256', hash('sha256', $question) . "\n" . $verdict, $holdKey);
+	}
+	
+	/**
+	 * The verdict an answer holds for this question, REFUSE or PASS: status
+	 * 200, a JSON object of at most ANSWER_MAX bytes, one of the two words
+	 * and a signature that verifies, compared in constant time. Null for
+	 * anything else
+	 */
+	public static function verdictOf(
+		string $holdKey,
+		string $question,
+		int $status,
+		string $answer,
+	): ?string
+	{
+		if($holdKey === '' || $status !== 200 || strlen($answer) > self::ANSWER_MAX)
+		{
+			return null;
+		}
+		$said = json_decode($answer, true);
+		$verdict = is_array($said) ? ($said['verdict'] ?? null) : null;
+		$sig = is_array($said) ? ($said['sig'] ?? null) : null;
+		if(($verdict !== self::REFUSE && $verdict !== self::PASS) || is_string($sig) === false)
+		{
+			return null;
+		}
+		
+		return hash_equals(self::sign($holdKey, $question, $verdict), $sig) ? $verdict : null;
+	}
+	
+	/**
+	 * The question's body: the request's method, URI, address and user
+	 * agent, why it is held and what armed it, each marked value cut to
+	 * VALUE_MAX bytes (Armed::asked()). Null where it cannot be written
+	 *
+	 * @param list<string> $why
+	 * @param array{rules: list<int>, marks: list<array{param: string, kinds: list<string>, value?: string}>} $armed
+	 */
+	public static function question(
+		Facts $facts,
+		array $why,
+		array $armed,
+		string $nonce,
+		int $now,
+	): ?string
+	{
+		$body = json_encode([
+			'v' => self::VERSION,
+			'nonce' => $nonce,
+			'at' => $now,
+			'method' => substr($facts->method, 0, self::METHOD_MAX),
+			'uri' => substr($facts->uri, 0, self::URI_MAX),
+			'ip' => $facts->ip,
+			'ua' => substr($facts->ua, 0, self::UA_MAX),
+			'why' => $why,
+			'armed' => $armed,
+		], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+		
+		return is_string($body) ? $body : null;
+	}
+}
+
 spl_autoload_register(static function(string $class): void
 {
 	if($class === Pull::class || $class === RegexGate::class)

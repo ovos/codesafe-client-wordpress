@@ -10,6 +10,7 @@ use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Hold;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Codesafe\Shield\Ruleset;
@@ -1496,6 +1497,11 @@ class ShieldRoute extends Test
 				?int $priority = null,
 			): void
 			{
+				// what the hold says of a request is Tests\ShieldHold's
+				if($kind === Hold::KIND)
+				{
+					return;
+				}
 				$this->sent[] = [$kind, $message, $extra];
 			}
 		};
@@ -1539,6 +1545,11 @@ class ShieldRoute extends Test
 				?int $priority = null,
 			): void
 			{
+				// what the hold says of a request is Tests\ShieldHold's
+				if($kind === Hold::KIND)
+				{
+					return;
+				}
 				$this->sent[] = [(int)($extra['rule'] ?? 0), $context];
 			}
 		};
@@ -2820,6 +2831,11 @@ class ShieldRoute extends Test
 			static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''],
 			static function(string $kind, string $message, array $extra) use (&$reports): void
 			{
+				// what the hold says of a request is Tests\ShieldHold's
+				if($kind === Hold::KIND)
+				{
+					return;
+				}
 				$reports[] = [$kind, $message, $extra];
 			}, sealKey: Kernel::sealKey(self::KEY), platforms: [new Wordpress]);
 		
@@ -2904,6 +2920,11 @@ class ShieldRoute extends Test
 				?int $priority = null,
 			): void
 			{
+				// what the hold says of a request is Tests\ShieldHold's
+				if($kind === Hold::KIND)
+				{
+					return;
+				}
 				$this->said[] = [$kind, $extra];
 			}
 		};

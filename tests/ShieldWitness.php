@@ -9,6 +9,7 @@ use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Armed;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
+use Ovos\Codesafe\Shield\Hold;
 use Ovos\Codesafe\Shield\Kernel;
 use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Store;
@@ -516,6 +517,11 @@ class ShieldWitness extends Test
 			static fn(): array => ['status' => 0, 'headers' => [], 'body' => ''],
 			function(string $kind, string $message, array $extra): void
 			{
+				// what the hold says of a request is Tests\ShieldHold's
+				if($kind === Hold::KIND)
+				{
+					return;
+				}
 				$this->reports[] = [$kind, $message, $extra];
 			},
 			platforms: [new Wordpress],

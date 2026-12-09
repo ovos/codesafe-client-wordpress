@@ -153,6 +153,8 @@ class Sender
 		'shield_rate',
 		// a request the Shield let pass and then saw land: what the site did with it
 		'shield_landed',
+		// a request the Shield would hold, or held and asked codesafe about
+		'shield_hold',
 		// the executed-file watch (Entries): a PHP file nobody shipped ran
 		Entries::KIND,
 		// the sensor's own words (Sensors): the goodbye a deactivation says,
@@ -175,7 +177,7 @@ class Sender
 	 * (summariseSecurity) — and shield_block, whose every refusal is also in
 	 * the rollups' per-rule counts, gets the widest budget of all
 	 */
-	protected const SECURITY_BUDGETS = [
+	public const SECURITY_BUDGETS = [
 		'auth_failure' => 30,
 		'auth_success' => 30,
 		'csrf_reject' => 30,
@@ -187,6 +189,8 @@ class Sender
 		'shield_block' => 120,
 		// what the kernel lets a pool send in a minute
 		'shield_landed' => 20,
+		// what the kernel lets a pool hold in a minute
+		'shield_hold' => 6,
 		// one per save by hand; a script flipping options in a loop must not flood
 		Sensors::KIND_SETTINGS => 10,
 	];
