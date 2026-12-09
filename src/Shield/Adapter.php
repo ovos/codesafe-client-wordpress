@@ -13,6 +13,7 @@ use Ovos\Codesafe\Redactor;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Settings;
 use Ovos\Codesafe\Spool;
+use Ovos\Codesafe\Shield\Armed;
 use Ovos\Codesafe\Shield\Consent;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
@@ -20,6 +21,7 @@ use Ovos\Codesafe\Shield\Platform;
 use Ovos\Codesafe\Shield\Ruleset;
 use Ovos\Codesafe\Shield\Store;
 use Ovos\Codesafe\Shield\Verdict;
+use Ovos\Codesafe\Shield\Witness;
 use Ovos\Codesafe\Shield\Wordpress;
 use ReflectionClass;
 use ReflectionFunction;
@@ -620,6 +622,13 @@ final class Adapter
 	/** the decoy's header line this answer carries (setBait()); null for none */
 	protected ?string $bait = null;
 	
+	/**
+	 * WordPress's witnesses of the request this process serves, where the
+	 * kernel armed it (armFor()); null for none. Kept for the process: a
+	 * request read a second time is watched once
+	 */
+	protected ?Witness $witness = null;
+	
 	/** what a press of an offer's button was refused for (confirmOffer()): the row's reason for `held`, the capability for `unable` */
 	protected string $refusedFor = '';
 	
@@ -1166,6 +1175,7 @@ final class Adapter
 			);
 			$this->tallied($this->kernel()->tally($facts, $this->consent()));
 			$this->baitFor($facts);
+			$this->armFor($facts);
 		}
 		catch(Throwable)
 		{
@@ -1409,6 +1419,7 @@ final class Adapter
 			$this->tallied($this->kernel()->tally($facts, $consent));
 			$this->tallyWaiting($consent);
 			$this->baitFor($facts);
+			$this->armFor($facts);
 			
 			return;
 		}
@@ -1445,6 +1456,60 @@ final class Adapter
 		}
 		// a refusal carries no decoy
 		$this->baitFor($verdict->isBlock() ? null : $facts);
+		$this->armFor($facts, $verdict);
+	}
+	
+	/**
+	 * The request armed for the caller WordPress settled, once: where the
+	 * kernel arms it (Kernel::arm()), WordPress's witnesses watch what the
+	 * site does with it and report at the shutdown (Witness). Without a
+	 * verdict the request is armed by its values alone. Nothing beside an
+	 * older kernel loaded first, which arms none; never throws
+	 */
+	protected function armFor(
+		Facts $facts,
+		?Verdict $verdict = null,
+	): void
+	{
+		try
+		{
+			$kernel = $this->kernel();
+			if($this->witness !== null || method_exists($kernel, 'arm') === false)
+			{
+				return;
+			}
+			$began = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
+			$started = is_numeric($began) ? (float)$began : null;
+			$armed = $kernel->arm($facts, $this->consent(), $verdict ?? Verdict::pass('none'), $started);
+			if($armed === null)
+			{
+				return;
+			}
+			$this->witness = new Witness($armed, fn(Armed $saw) => $this->land($kernel, $saw, $facts));
+			$this->witness->watch();
+		}
+		catch(Throwable)
+		{
+			// fail open: served as if the sensor were not there
+		}
+	}
+	
+	/** what the witnesses of an armed request saw, reported through the kernel as a request of no user */
+	protected function land(
+		Kernel $kernel,
+		Armed $armed,
+		Facts $facts,
+	): void
+	{
+		$this->judgedFor = ['userId' => self::reportedUser($facts)];
+		try
+		{
+			$kernel->landed($armed, $facts);
+		}
+		finally
+		{
+			$this->judgedFor = [];
+		}
 	}
 	
 	/**

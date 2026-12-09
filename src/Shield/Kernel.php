@@ -232,6 +232,7 @@ use function array_combine;
 use function array_diff;
 use function array_diff_key;
 use function array_filter;
+use function array_intersect;
 use function array_is_list;
 use function array_key_exists;
 use function array_keys;
@@ -315,6 +316,7 @@ use function lstat;
 use function ltrim;
 use function max;
 use function method_exists;
+use function microtime;
 use function min;
 use function ord;
 use function parse_str;
@@ -6596,6 +6598,20 @@ final class Store
 	}
 	
 	/**
+	 * Whether one more claim under a name stays within $limit for its ttl,
+	 * counted from the first: the cap of a report sent a few times a window.
+	 * A claim past the limit counts on; false without APCu
+	 */
+	public function within(
+		string $name,
+		int $limit,
+		int $ttl,
+	): bool
+	{
+		return $this->apcu && $this->increment($this->key('within:' . $name), max(1, $ttl)) <= $limit;
+	}
+	
+	/**
 	 * A minute's counters, taken (fetched and deleted) for the fragment that
 	 * ships them: [rule id => [outcome => n]], the verdicts (observe, block)
 	 * and a vpatch's evidence (entry, match, authed, spared, unread —
@@ -7190,6 +7206,275 @@ final class Kernel
 		$suffix = $kept || $redirect ? '' : self::decoySuffix($this->key, $facts->ip, $now ?? time());
 		
 		return $suffix === '' ? null : self::decoyPath($this->key) . $suffix;
+	}
+	
+	/**
+	 * The host a URL names, as authorityHost() reads one: a URL with a web
+	 * scheme, or one that begins with two slashes; '' for anything else
+	 */
+	public static function urlHost(
+		string $url,
+	): string
+	{
+		$url = trim(str_replace(["\t", "\n", "\r"], '', $url), "\x00..\x20");
+		if(preg_match('~^(?:(?:https?|ftp|wss?):[/\\\\]*|[/\\\\]{2,})([^/\\\\?#]+)~i', $url, $found) !== 1)
+		{
+			return '';
+		}
+		
+		return self::authorityHost($found[1]);
+	}
+	
+	/**
+	 * The marks one value carries, or null for none: `kinds` in Armed's
+	 * words, the value itself, the host it names and the seconds it asks a
+	 * database to sleep. Only the first Armed::VALUE_BYTES bytes are read
+	 *
+	 * @return ?array{kinds: list<string>, value: string, host: string, asked: int}
+	 */
+	public static function markOf(
+		string $value,
+		string $host,
+	): ?array
+	{
+		$text = strlen($value) > Armed::VALUE_BYTES ? substr($value, 0, Armed::VALUE_BYTES) : $value;
+		// most values hold none of the bytes a mark is written with
+		if(strcspn($text, Armed::MARK_BYTES) === strlen($text))
+		{
+			return null;
+		}
+		$kinds = [];
+		if(strpbrk($text, '\'"') !== false && preg_match(Armed::SQL_WORD, $text) === 1)
+		{
+			$kinds[] = Armed::MARK_SQL;
+		}
+		$asked = 0;
+		if(preg_match(Armed::SLEEP, $text, $found) === 1)
+		{
+			$seconds = (int)(($found[1] ?? '') !== '' ? $found[1] : ($found[2] ?? ''));
+			$asked = $seconds >= 1 && $seconds <= Armed::SLEEP_MAX ? $seconds : 0;
+		}
+		if($asked > 0)
+		{
+			$kinds[] = Armed::MARK_SLEEP;
+		}
+		if(preg_match(Armed::CLIMB, $text) === 1)
+		{
+			$kinds[] = Armed::MARK_PATH;
+		}
+		if(preg_match(Armed::WRAPPER, $text) === 1)
+		{
+			$kinds[] = Armed::MARK_WRAPPER;
+		}
+		if(preg_match(Armed::OBJECT, $text) === 1)
+		{
+			$kinds[] = Armed::MARK_OBJECT;
+		}
+		if(self::markup($text))
+		{
+			$kinds[] = Armed::MARK_MARKUP;
+		}
+		$named = self::urlHost($text);
+		$named = $named === $host ? '' : $named;
+		if($named !== '')
+		{
+			$kinds[] = Armed::MARK_HOST;
+		}
+		
+		return $kinds === [] ? null : ['kinds' => $kinds, 'value' => $value, 'host' => $named, 'asked' => $asked];
+	}
+	
+	/**
+	 * The marks a request's values carry: the string values of the query,
+	 * the form and a JSON body, the body's only where the request declares
+	 * at most Armed::BODY_MAX bytes; Armed::VALUES_MAX values and
+	 * Armed::MARKS_MAX marks at most. Refuses and changes nothing
+	 *
+	 * @return list<array{param: string, kinds: list<string>, value: string, host: string, asked: int}>
+	 */
+	public static function marksOf(
+		Facts $facts,
+	): array
+	{
+		$declared = $facts->bodyBytes();
+		$small = $declared !== null && $declared <= Armed::BODY_MAX;
+		$json = $small ? $facts->json() : null;
+		$bags = [
+			'query' => $facts->query,
+			'form' => $small ? $facts->form() : $facts->form,
+			// a document that is one string is a value without a name
+			'json' => is_array($json) ? $json : (is_string($json) ? ['' => $json] : []),
+		];
+		$host = $facts->host();
+		$marks = [];
+		$seen = 0;
+		foreach($bags as $bag => $fields)
+		{
+			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen);
+		}
+		
+		return $marks;
+	}
+	
+	/**
+	 * marksOf() for one bag or a list nested in it: every string value of at
+	 * least Armed::NEEDLE_MIN bytes, named `bag:key.key`, the name kept only
+	 * in the shape a report may carry (Armed::PARAM), else `?`
+	 *
+	 * @param array<int|string, mixed> $fields
+	 * @param list<array<string, mixed>> $marks
+	 */
+	protected static function marksIn(
+		string $bag,
+		array $fields,
+		string $name,
+		int $depth,
+		string $host,
+		array &$marks,
+		int &$seen,
+	): void
+	{
+		foreach($fields as $key => $value)
+		{
+			if($seen >= Armed::VALUES_MAX || count($marks) >= Armed::MARKS_MAX)
+			{
+				return;
+			}
+			$path = $name === '' ? (string)$key : $name . '.' . $key;
+			if(is_array($value))
+			{
+				if($depth < Armed::DEPTH)
+				{
+					self::marksIn($bag, $value, $path, $depth + 1, $host, $marks, $seen);
+				}
+				
+				continue;
+			}
+			if(is_string($value) === false || strlen($value) < Armed::NEEDLE_MIN)
+			{
+				continue;
+			}
+			$seen++;
+			$mark = self::markOf($value, $host);
+			if($mark !== null)
+			{
+				$marks[] = ['param' => $bag . ':' . (preg_match(Armed::PARAM, $path) === 1 ? $path : '?')] + $mark;
+			}
+		}
+	}
+	
+	/**
+	 * The ids of the watching rules a verdict holds: the rules that observed
+	 * the request, a listed address and a rate rule left out,
+	 * Armed::RULES_MAX at most
+	 *
+	 * @return list<int>
+	 */
+	protected static function watching(
+		Verdict $verdict,
+	): array
+	{
+		$ids = [];
+		foreach([$verdict, ...$verdict->also] as $one)
+		{
+			$kind = $one->rule['kind'] ?? '';
+			$counted = $one->isPass() || $one->isBlock() || $one->isRate();
+			if($counted || $one->rule === null || $kind === Ruleset::KIND_THREAT)
+			{
+				continue;
+			}
+			$ids[] = (int)$one->rule['id'];
+		}
+		$ids = array_unique($ids);
+		
+		return array_slice(array_values($ids), 0, Armed::RULES_MAX);
+	}
+	
+	/**
+	 * The request armed, after it was judged: an Armed for the host's
+	 * witnesses to speak to, or null. Armed is a request that was not
+	 * refused, from a caller the host knows is not signed in, that matched
+	 * a watching rule or carries a mark (marksOf()). Null too where nothing
+	 * could be reported: no active consent, no reporter, a store that does
+	 * not count. Judges and refuses nothing; never throws
+	 *
+	 * @param ?float $started when the request began, in seconds; null takes now
+	 */
+	public function arm(
+		Facts $facts,
+		Consent $consent,
+		Verdict $verdict,
+		?float $started = null,
+	): ?Armed
+	{
+		try
+		{
+			$silent = $consent->active() === false || $this->report === null || $this->store->hasApcu() === false;
+			if($silent || $facts->callerKnown === false || $facts->authed || $verdict->isBlock())
+			{
+				return null;
+			}
+			$rules = self::watching($verdict);
+			$marks = self::marksOf($facts);
+			
+			return $rules === [] && $marks === [] ? null : new Armed($marks, $rules, $started ?? microtime(true));
+		}
+		catch(Throwable $e)
+		{
+			$this->log('arm failed: ' . $e->getMessage());
+			
+			return null;
+		}
+	}
+	
+	/**
+	 * What the witnesses of an armed request saw, reported once through the
+	 * host's sender as Armed::KIND. A witness goes out once an hour for the
+	 * same parameters and address and Armed::PER_HOUR times an hour in all,
+	 * and Armed::PER_MINUTE reports a minute leave the pool; a witness past
+	 * its cap is left out, and a request none is left of is not reported.
+	 * Whether a report went out; never throws
+	 */
+	public function landed(
+		Armed $armed,
+		Facts $facts,
+		?int $now = null,
+	): bool
+	{
+		if($this->report === null || $armed->spoke() === false)
+		{
+			return false;
+		}
+		try
+		{
+			$now ??= time();
+			foreach($armed->witnesses() as $witness)
+			{
+				$same = substr(hash('sha256', $facts->ip . '|' . $armed->keyed($witness)), 0, 24);
+				// the same sight first: a repeat spends none of the hour's reports
+				$hour = 'landed:' . $witness . ':' . intdiv($now, Armed::HOUR);
+				$room = $this->store->once('landed:' . $same, Armed::HOUR)
+					&& $this->store->within($hour, Armed::PER_HOUR, Armed::HOUR);
+				if($room === false)
+				{
+					$armed->drop($witness);
+				}
+			}
+			$minute = 'landed:' . intdiv($now, 60);
+			if($armed->spoke() === false || $this->store->within($minute, Armed::PER_MINUTE, 60) === false)
+			{
+				return false;
+			}
+			($this->report)(Armed::KIND, Armed::MESSAGE, $armed->extra());
+			
+			return true;
+		}
+		catch(Throwable $e)
+		{
+			$this->log('landed failed: ' . $e->getMessage());
+			
+			return false;
+		}
 	}
 	
 	/** @return list<string> the names of the platform modules this kernel pulls with, in their order */
@@ -13879,6 +14164,468 @@ final class Kernel
 				// the host's log never fails the request
 			}
 		}
+	}
+}
+
+/**
+ * A request the kernel let pass and armed (Kernel::arm()): the marks its
+ * values carried and the watching rules it matched, and what the host then
+ * saw the site do with it. A witness only watches: nothing here changes a
+ * statement, a fetch or an answer. The values are kept to compare with,
+ * never reported (extra())
+ */
+final class Armed
+{
+	/** the kind a landed request is reported under */
+	public const KIND = 'shield_landed';
+	
+	public const MESSAGE = 'shield saw an armed request land';
+	
+	public const DATABASE = 'database';
+	
+	public const FETCH = 'fetch';
+	
+	public const USERS = 'users';
+	
+	public const CONTENT = 'content';
+	
+	public const TIME = 'time';
+	
+	/** the witnesses, in the order a report names them */
+	public const WITNESSES = [self::DATABASE, self::FETCH, self::USERS, self::CONTENT, self::TIME];
+	
+	public const MARK_SQL = 'sql';
+	
+	public const MARK_SLEEP = 'sleep';
+	
+	public const MARK_PATH = 'path';
+	
+	public const MARK_WRAPPER = 'wrapper';
+	
+	public const MARK_OBJECT = 'object';
+	
+	public const MARK_MARKUP = 'markup';
+	
+	public const MARK_HOST = 'host';
+	
+	/** what the users witness may say */
+	public const ADMIN_CREATED = 'admin_created';
+	
+	public const ROLE_RAISED = 'role_raised';
+	
+	public const REGISTRATION_OPENED = 'registration_opened';
+	
+	public const DEFAULT_ROLE_RAISED = 'default_role_raised';
+	
+	public const USER_WORDS = [
+		self::ADMIN_CREATED,
+		self::ROLE_RAISED,
+		self::REGISTRATION_OPENED,
+		self::DEFAULT_ROLE_RAISED,
+	];
+	
+	public const SAW_PASSWD = 'passwd';
+	
+	public const SAW_SQL_ERROR = 'sql_error';
+	
+	public const SAW_SECRETS = 'secrets';
+	
+	public const SAW_ECHO = 'echo';
+	
+	/** the string values of one request that are looked at for marks */
+	public const VALUES_MAX = 64;
+	
+	/** the bytes of one value that are looked at */
+	public const VALUE_BYTES = 2048;
+	
+	/** how deep a nested bag is walked */
+	public const DEPTH = 4;
+	
+	public const MARKS_MAX = 8;
+	
+	public const SIGNS_MAX = 4;
+	
+	public const RULES_MAX = 4;
+	
+	/** the declared body size up to which the form and a JSON body are looked at */
+	public const BODY_MAX = 65536;
+	
+	/** the shortest and the longest value looked for in a statement */
+	public const NEEDLE_MIN = 3;
+	
+	public const NEEDLE_MAX = 512;
+	
+	/** the bytes of one statement that are looked at */
+	public const STATEMENT_MAX = 65536;
+	
+	/** the places of one value in one statement that are read */
+	public const PLACES_MAX = 8;
+	
+	/** the bytes of an answer that are kept to look at */
+	public const ANSWER_MAX = 262144;
+	
+	/** the marks the content witness can speak for */
+	public const CONTENT_MARKS = [
+		self::MARK_PATH,
+		self::MARK_WRAPPER,
+		self::MARK_SQL,
+		self::MARK_SLEEP,
+		self::MARK_MARKUP,
+	];
+	
+	/** the shortest markup whose return in the answer counts */
+	public const ECHO_MIN = 8;
+	
+	/** the longest sleep a payload may ask for and still be a mark */
+	public const SLEEP_MAX = 30;
+	
+	/** the hour a witness is reported once in for the same parameters and address, and five times in all */
+	public const HOUR = 3600;
+	
+	public const PER_HOUR = 5;
+	
+	public const PER_MINUTE = 20;
+	
+	/** a parameter's name as a report may carry it */
+	public const PARAM = '~^[A-Za-z0-9_.\[\]-]{1,64}$~D';
+	
+	/** a value that can carry no mark holds none of these bytes */
+	public const MARK_BYTES = '\'"<:(=&/\\';
+	
+	public const SQL_WORD = '~(?<![A-Za-z0-9_])(?:select|union|insert|update|delete|drop|or|and|having|where|from|order|group|like|into|sleep|benchmark|waitfor|exec)(?![A-Za-z0-9_])~i';
+		
+	public const SLEEP = '~(?<![A-Za-z0-9_])(?:pg_)?sleep[\x09-\x0d\x20]*\([\x09-\x0d\x20]*([0-9]{1,2})[\x09-\x0d\x20]*\)|waitfor[\x09-\x0d\x20]+delay[\x09-\x0d\x20]+[\'"]0{1,2}:0{1,2}:([0-9]{1,2})[\'"]~i';
+		
+	public const CLIMB = '~(?:^|[/\\\\])\.\.[/\\\\]~';
+	
+	public const WRAPPER = '~(?<![A-Za-z0-9])(?:php|phar|expect|zip|glob|file|zlib|data|compress\.zlib|compress\.bzip2|ogg|rar|ssh2\.[a-z]{2,8})://~i';
+		
+	public const OBJECT = '~(?:^|[;{|])[OC]:\+?[0-9]{1,9}:"~';
+	
+	public const PASSWD = '~root:[^:\n]{0,64}:0:0:~';
+	
+	public const SQL_ERROR = '~You have an error in your SQL syntax|SQLSTATE\[[0-9A-Z]{5}\]|WordPress database error|mysqli?_[a-z_]{3,32}\(\)|PG::[A-Z][A-Za-z]{2,40}Error|ORA-[0-9]{5}|unterminated quoted string|Unclosed quotation mark|SQLITE_ERROR|near "[^"\n]{1,40}": syntax error~';
+		
+	public const SECRET_NAMES = '~DB_(?:USER|HOST)~';
+	
+	/** @var array<string, list<string>|array{asked: int, took_ms: int}> what each witness that spoke saw */
+	protected array $signs = [];
+	
+	/** the answer's first bytes as the host handed them (heard()) */
+	protected string $answer = '';
+	
+	/**
+	 * @param list<array{param: string, kinds: list<string>, value: string, host: string, asked: int}> $marks
+	 *     Kernel::marksOf()
+	 * @param list<int> $rules the watching rules the request matched
+	 * @param float $started when the request began, in seconds
+	 */
+	public function __construct(
+		protected array $marks,
+		protected array $rules,
+		protected float $started,
+	)
+	{
+	}
+	
+	/** whether a mark of one of these kinds was carried */
+	protected function carries(
+		string ...$kinds,
+	): bool
+	{
+		foreach($this->marks as $mark)
+		{
+			if(array_intersect($kinds, $mark['kinds']) !== [])
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * Whether a witness can speak for this request at all: a host watches
+	 * only what is wanted, so a request that carried no quote costs no look
+	 * at any statement
+	 */
+	public function wants(
+		string $witness,
+	): bool
+	{
+		return match($witness)
+		{
+			self::DATABASE => $this->carries(self::MARK_SQL),
+			self::FETCH => $this->carries(self::MARK_HOST),
+			self::USERS => true,
+			self::CONTENT => $this->carries(...self::CONTENT_MARKS),
+			self::TIME => $this->carries(self::MARK_SLEEP),
+			default => false,
+		};
+	}
+	
+	/** one more word for a witness, each once, SIGNS_MAX at most */
+	protected function say(
+		string $witness,
+		string $word,
+	): void
+	{
+		$said = $this->signs[$witness] ?? [];
+		if(in_array($word, $said, true) === false && count($said) < self::SIGNS_MAX)
+		{
+			$this->signs[$witness] = [...$said, $word];
+		}
+	}
+	
+	/**
+	 * The database witness: a statement the site runs. It speaks where a
+	 * value that carried a quote stands in the statement as it was sent and
+	 * that quote opens or closes a string there (quoted()): an escaped value
+	 * does not, whatever it holds
+	 */
+	public function statement(
+		string $sql,
+	): void
+	{
+		$sql = strlen($sql) > self::STATEMENT_MAX ? substr($sql, 0, self::STATEMENT_MAX) : $sql;
+		foreach($this->marks as $mark)
+		{
+			$value = $mark['value'];
+			$length = strlen($value);
+			$sized = $length >= self::NEEDLE_MIN && $length <= self::NEEDLE_MAX;
+			if($sized === false || in_array(self::MARK_SQL, $mark['kinds'], true) === false)
+			{
+				continue;
+			}
+			$quote = strcspn($value, '\'"');
+			$from = 0;
+			for($place = 0; $place < self::PLACES_MAX; $place++)
+			{
+				$at = strpos($sql, $value, $from);
+				if($at === false)
+				{
+					break;
+				}
+				if(self::quoted($sql, $at + $quote))
+				{
+					$this->say(self::DATABASE, $mark['param']);
+					break;
+				}
+				$from = $at + 1;
+			}
+		}
+	}
+	
+	/**
+	 * Whether the quote at $at of a statement is the statement's own: it
+	 * opens a string, or closes the one it stands in. A quote after a
+	 * backslash, one of a doubled pair and one inside a string of another
+	 * quote are the string's content. Backticks open and close a name and
+	 * take no backslash; comments are not read
+	 */
+	public static function quoted(
+		string $sql,
+		int $at,
+	): bool
+	{
+		if($at < 0 || $at >= strlen($sql))
+		{
+			return false;
+		}
+		$in = '';
+		$i = 0;
+		while($i < $at)
+		{
+			$byte = $sql[$i];
+			if($in === '')
+			{
+				$in = $byte === '\'' || $byte === '"' || $byte === '`' ? $byte : '';
+				$i++;
+				
+				continue;
+			}
+			// the byte after a backslash, and the second quote of a doubled pair, are content
+			$pair = ($byte === '\\' && $in !== '`') || ($byte === $in && ($sql[$i + 1] ?? '') === $in);
+			if($pair === false && $byte === $in)
+			{
+				$in = '';
+			}
+			$i+= $pair ? 2 : 1;
+		}
+		// stepped over: the quote was escaped or doubled
+		if($i !== $at)
+		{
+			return false;
+		}
+		
+		return $in === '' || ($in === $sql[$at] && ($sql[$at + 1] ?? '') !== $in);
+	}
+	
+	/** the fetch witness: a URL the site asks for. It speaks where its host is one the request itself named */
+	public function fetched(
+		string $url,
+	): void
+	{
+		$host = Kernel::urlHost($url);
+		foreach($this->marks as $mark)
+		{
+			if($host !== '' && $mark['host'] === $host)
+			{
+				$this->say(self::FETCH, $mark['param']);
+			}
+		}
+	}
+	
+	/** the users witness: what the site changed of its users or its sign-up while it served this request */
+	public function user(
+		string $word,
+	): void
+	{
+		if(in_array($word, self::USER_WORDS, true))
+		{
+			$this->say(self::USERS, $word);
+		}
+	}
+	
+	/** a piece of the answer as it goes out, kept up to ANSWER_MAX bytes for answered() */
+	public function heard(
+		string $bytes,
+	): void
+	{
+		$room = self::ANSWER_MAX - strlen($this->answer);
+		if($room > 0 && $bytes !== '')
+		{
+			$this->answer.= strlen($bytes) > $room ? substr($bytes, 0, $room) : $bytes;
+		}
+	}
+	
+	/**
+	 * The content witness, over what heard() kept and $bytes after it: the
+	 * lines of a password file or the configuration's secret names on a
+	 * request that carried a path climb or a stream wrapper, a database
+	 * error's text on one that carried SQL, and on an HTML answer the
+	 * request's own markup come back as it was sent
+	 */
+	public function answered(
+		bool $html,
+		string $bytes = '',
+	): void
+	{
+		$this->heard($bytes);
+		$answer = $this->answer;
+		if($answer === '')
+		{
+			return;
+		}
+		if($this->carries(self::MARK_PATH, self::MARK_WRAPPER))
+		{
+			if(preg_match(self::PASSWD, $answer) === 1)
+			{
+				$this->say(self::CONTENT, self::SAW_PASSWD);
+			}
+			if(str_contains($answer, 'DB_PASSWORD') && preg_match(self::SECRET_NAMES, $answer) === 1)
+			{
+				$this->say(self::CONTENT, self::SAW_SECRETS);
+			}
+		}
+		if($this->carries(self::MARK_SQL, self::MARK_SLEEP) && preg_match(self::SQL_ERROR, $answer) === 1)
+		{
+			$this->say(self::CONTENT, self::SAW_SQL_ERROR);
+		}
+		foreach($html ? $this->marks : [] as $mark)
+		{
+			$length = strlen($mark['value']);
+			$whole = $length >= self::ECHO_MIN && $length <= self::VALUE_BYTES;
+			if($whole && in_array(self::MARK_MARKUP, $mark['kinds'], true) && str_contains($answer, $mark['value']))
+			{
+				$this->say(self::CONTENT, self::SAW_ECHO);
+			}
+		}
+	}
+	
+	/**
+	 * The time witness: the request took $ms milliseconds, or what passed
+	 * since it began. It speaks where a value asked the database to sleep
+	 * and the request took at least that long
+	 */
+	public function took(
+		?int $ms = null,
+	): void
+	{
+		$asked = 0;
+		foreach($this->marks as $mark)
+		{
+			$asked = $mark['asked'] > 0 && ($asked === 0 || $mark['asked'] < $asked) ? $mark['asked'] : $asked;
+		}
+		$ms ??= (int)((microtime(true) - $this->started) * 1000);
+		if($asked > 0 && $ms >= $asked * 1000)
+		{
+			$this->signs[self::TIME] = ['asked' => $asked, 'took_ms' => $ms];
+		}
+	}
+	
+	public function spoke(): bool
+	{
+		return $this->signs !== [];
+	}
+	
+	/** @return list<string> the witnesses that spoke, in WITNESSES' order */
+	public function witnesses(): array
+	{
+		return array_values(array_filter(self::WITNESSES, fn(string $witness): bool => isset($this->signs[$witness])));
+	}
+	
+	/** a witness taken back: the caps let its report through no more (Kernel::landed()) */
+	public function drop(
+		string $witness,
+	): void
+	{
+		unset($this->signs[$witness]);
+	}
+	
+	/**
+	 * What a witness's hourly gate is keyed by beside the address: the
+	 * parameters it named, or every marked parameter and the words it said
+	 */
+	public function keyed(
+		string $witness,
+	): string
+	{
+		$said = $this->signs[$witness] ?? [];
+		$names = $witness === self::DATABASE || $witness === self::FETCH;
+		$params = $names ? [] : array_column($this->marks, 'param');
+		$words = $witness === self::TIME ? [] : $said;
+		
+		return $witness . '|' . implode(',', [...$params, ...$words]);
+	}
+	
+	/**
+	 * What the report says beside its message: the witnesses and their
+	 * signs, the rules and the marks that armed the request, and that the
+	 * caller was not signed in. A parameter's name and closed words only:
+	 * no value, no statement, no answer
+	 *
+	 * @return array{witnesses: list<string>, signs: array<string, mixed>, armed: array<string, list>, authed: bool}
+	 */
+	public function extra(): array
+	{
+		$signs = [];
+		foreach($this->witnesses() as $witness)
+		{
+			$signs[$witness] = $this->signs[$witness];
+		}
+		$marks = [];
+		foreach($this->marks as $mark)
+		{
+			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']];
+		}
+		
+		return [
+			'witnesses' => $this->witnesses(),
+			'signs' => $signs,
+			'armed' => ['rules' => $this->rules, 'marks' => $marks],
+			'authed' => false,
+		];
 	}
 }
 

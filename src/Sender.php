@@ -151,6 +151,8 @@ class Sender
 		'shield_observe',
 		'shield_block',
 		'shield_rate',
+		// a request the Shield let pass and then saw land: what the site did with it
+		'shield_landed',
 		// the executed-file watch (Entries): a PHP file nobody shipped ran
 		Entries::KIND,
 		// the sensor's own words (Sensors): the goodbye a deactivation says,
@@ -183,6 +185,8 @@ class Sender
 		'shield_observe' => 60,
 		'shield_rate' => 30,
 		'shield_block' => 120,
+		// what the kernel lets a pool send in a minute
+		'shield_landed' => 20,
 		// one per save by hand; a script flipping options in a loop must not flood
 		Sensors::KIND_SETTINGS => 10,
 	];
