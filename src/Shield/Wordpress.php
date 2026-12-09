@@ -81,6 +81,7 @@ use function trim;
 
 use const ENT_QUOTES;
 use const ENT_XML1;
+use const PHP_INT_MAX;
 use const PREG_SET_ORDER;
 
 final class Wordpress implements Platform
@@ -1371,13 +1372,23 @@ final class Wordpress implements Platform
 	 * (shortcodeAttributes()): an occurrence not followed by a word character
 	 * or a hyphen, its attribute text up to the first `]` less a
 	 * self-closing `/` — get_shortcode_regex()'s third group — read in
-	 * do_shortcode()'s view of the value (shortcodeView()) and, where it holds
-	 * markup, in the value as written too: a shortcode inside an element's
-	 * attribute runs there. Every occurrence, an escaped `[[tag]]` too: a
-	 * nested do_shortcode() sees only its content and may run one the whole
-	 * value shows escaped. An attribute text that spans a tag WordPress
-	 * rewrites first is not read in full; so is the rest past OCCURRENCES_MAX
+	 * do_shortcode()'s view of the value and, where it holds markup, in the
+	 * value as written too: a shortcode inside an element's attribute runs
+	 * there. Every occurrence, an escaped `[[tag]]` too: a nested
+	 * do_shortcode() sees only its content and may run one the whole value
+	 * shows escaped. An attribute text that spans a tag WordPress rewrites
+	 * first is not read in full; so is the rest past OCCURRENCES_MAX
 	 * occurrences or ATTRIBUTES_MAX bytes of attribute text — the second value says so
+	 *
+	 * The view is the value after do_shortcodes_in_html_tags(): `&#91;` and
+	 * `&#93;` written `&#091;` and `&#093;`, and the brackets inside every HTML
+	 * element escaped (elementEnd()). So an occurrence inside an element is
+	 * none there, and an attribute text runs on past a `]` inside one
+	 * (shortcodeClose()). The view is never written out whole: the elements
+	 * are walked once, in step with the occurrences, and only an attribute
+	 * text is written as the view shows it (shortcodeShown()) — a value costs
+	 * its length, whatever it holds, and no more memory than the texts read.
+	 * $tag is one shortcodeStep() reads
 	 *
 	 * @return array{list<array<int|string, string>>, bool}
 	 */
@@ -1390,89 +1401,204 @@ final class Wordpress implements Platform
 		$cut = false;
 		$budget = self::ATTRIBUTES_MAX;
 		$open = '[' . $tag;
-		[$shown, $rewritten] = self::shortcodeView($value);
-		foreach(str_contains($value, '<') ? [[$shown, $rewritten], [$value, []]] : [[$shown, $rewritten]] as [$view, $spans])
+		// not in the value as written: not in the view either, which adds no bracket and no byte a tag may hold
+		if(str_contains($value, $open) === false)
 		{
-			$length = strlen($view);
-			for($at = strpos($view, $open); $at !== false; $at = strpos($view, $open, $at + 1))
+			return [$found, $cut];
+		}
+		// the two entities as the view writes them: any `&#91;` it holds is a bracket it escaped
+		$text = strtr($value, ['&#91;' => '&#091;', '&#93;' => '&#093;']);
+		$length = strlen($text);
+		// the element the walk stands in or before, [$from, $to): none yet, and both past the end when none is left
+		$from = 0;
+		$to = 0;
+		for($at = strpos($text, $open); $at !== false; $at = strpos($text, $open, $at + 1))
+		{
+			// the walk is written out here, not called: a value may hold millions of elements
+			while($to <= $at)
 			{
-				$after = $at + strlen($open);
-				// `[tagx` and `[tag-x` are other tags
-				if($after < $length && strspn($view, self::WORD_BYTES, $after, 1) === 1)
+				$from = strpos($text, '<', $to);
+				if($from === false)
 				{
-					continue;
-				}
-				$close = strpos($view, ']', $after);
-				// no `]` after this one: none after a later one either
-				if($close === false)
-				{
+					$from = $length;
+					$to = PHP_INT_MAX;
+					
 					break;
 				}
-				$budget-= $close - $after;
-				if(count($found) === self::OCCURRENCES_MAX || $budget < 0)
-				{
-					return [$found, true];
-				}
-				foreach($spans as [$from, $to])
-				{
-					// a tag WordPress rewrites before it reads this text: what it reads there is not known
-					$cut = $cut || ($from < $close && $to > $after);
-				}
-				$end = $close > $after && $view[$close - 1] === '/' ? $close - 1 : $close;
-				$found[] = self::shortcodeAttributes(substr($view, $after, $end - $after));
+				$shut = ($text[$from + 1] ?? '!') === '!' ? false : strpos($text, '>', $from + 1);
+				$to = $shut === false ? self::elementEnd($text, $from) : $shut + 1;
 			}
+			$after = $at + strlen($open);
+			// inside an element the view holds no bracket; `[tagx` and `[tag-x` are other tags
+			if($from < $at || ($after < $length && strspn($text, self::WORD_BYTES, $after, 1) === 1))
+			{
+				continue;
+			}
+			$closing = self::shortcodeClose($text, $after, $budget);
+			// no `]` outside an element after this one: none after a later one either
+			if($closing === null)
+			{
+				break;
+			}
+			[$close, $grown, $rewritten] = $closing;
+			$budget-= $close - $after + $grown;
+			if(count($found) === self::OCCURRENCES_MAX || $budget < 0)
+			{
+				return [$found, true];
+			}
+			// a tag WordPress rewrites before it reads this text: what it reads there is not known
+			$cut = $cut || $rewritten;
+			$end = $close > $after && $text[$close - 1] === '/' ? $close - 1 : $close;
+			$written = substr($text, $after, $end - $after);
+			$found[] = self::shortcodeAttributes($grown > 0 ? self::shortcodeShown($written) : $written);
+		}
+		if(str_contains($value, '<') === false)
+		{
+			return [$found, $cut];
+		}
+		// the value as written: what an element's attribute holds runs there
+		$length = strlen($value);
+		for($at = strpos($value, $open); $at !== false; $at = strpos($value, $open, $at + 1))
+		{
+			$after = $at + strlen($open);
+			if($after < $length && strspn($value, self::WORD_BYTES, $after, 1) === 1)
+			{
+				continue;
+			}
+			$close = strpos($value, ']', $after);
+			if($close === false)
+			{
+				break;
+			}
+			$budget-= $close - $after;
+			if(count($found) === self::OCCURRENCES_MAX || $budget < 0)
+			{
+				return [$found, true];
+			}
+			$end = $close > $after && $value[$close - 1] === '/' ? $close - 1 : $close;
+			$found[] = self::shortcodeAttributes(substr($value, $after, $end - $after));
 		}
 		
 		return [$found, $cut];
 	}
 	
 	/**
-	 * A value as WordPress's do_shortcode() matches shortcodes in it, after
-	 * do_shortcodes_in_html_tags(): `&#91;` and `&#93;` written `&#091;` and
-	 * `&#093;`, and the brackets inside every HTML element escaped — an
-	 * element as wp_html_split() cuts one: a comment to its `-->`, a CDATA
-	 * section to its `]]>`, anything else to its `>`, each to the end when
-	 * unclosed. So a shortcode's attribute text runs on past a `]` inside an
-	 * element, as WordPress reads it. With the view, the spans of the tags
-	 * WordPress rewrites before it reads it — a tag holding both brackets,
-	 * whose attributes' shortcodes run first and are filtered through kses —
-	 * as [start, end) offsets in the view
+	 * Where a shortcode's attribute text ends in do_shortcode()'s view of a
+	 * value: the first `]` at or after $after that no element holds. With it,
+	 * the bytes the view adds before it — four for each bracket an element
+	 * holds, which it writes as an entity — and whether a tag WordPress
+	 * rewrites first lies before it: an element, no comment and no CDATA
+	 * section, that holds both brackets, whose attributes' shortcodes run
+	 * first and are filtered through kses. Null when no such `]` follows.
+	 * $after stands outside every element. Past $room bytes of the view the
+	 * two are counted no further: the text is then longer than may be read,
+	 * and only its end is looked for
 	 *
-	 * @return array{string, list<array{int, int}>}
+	 * @return ?array{int, int, bool}
 	 */
-	public static function shortcodeView(
-		string $value,
-	): array
+	protected static function shortcodeClose(
+		string $text,
+		int $after,
+		int $room,
+	): ?array
 	{
-		$value = strtr($value, ['&#91;' => '&#091;', '&#93;' => '&#093;']);
-		$view = '';
-		$rewritten = [];
-		$at = 0;
-		for($open = strpos($value, '<'); $open !== false; $open = strpos($value, '<', $at))
+		$grown = 0;
+		$rewritten = false;
+		$at = $after;
+		$close = strpos($text, ']', $at);
+		while($close !== false)
 		{
-			$escaped = substr($value, $open + 1, 3) === '!--' || substr($value, $open + 1, 8) === '![CDATA[';
-			$close = match(true)
+			// the next element before the bracket: looked for no further than the bracket
+			$from = $at + strcspn($text, '<', $at, $close - $at);
+			if($from === $close)
 			{
-				substr($value, $open + 1, 3) === '!--' => self::through($value, '-->', $open + 2),
-				substr($value, $open + 1, 8) === '![CDATA[' => self::through($value, ']]>', $open + 9),
-				default => self::through($value, '>', $open + 1),
-			};
-			$element = substr($value, $open, $close - $open);
-			$view.= substr($value, $at, $open - $at);
-			$start = strlen($view);
-			$view.= strtr($element, ['[' => '&#91;', ']' => '&#93;']);
-			if($escaped === false && str_contains($element, '[') && str_contains($element, ']'))
-			{
-				$rewritten[] = [$start, strlen($view)];
+				return [$close, $grown, $rewritten];
 			}
-			$at = $close;
-			if($at >= strlen($value))
+			$shut = ($text[$from + 1] ?? '!') === '!' ? false : strpos($text, '>', $from + 1);
+			$to = $shut === false ? self::elementEnd($text, $from) : $shut + 1;
+			$at = $to;
+			if($from - $after + $grown <= $room)
 			{
-				break;
+				$opening = substr_count($text, '[', $from, $to - $from);
+				$closing = substr_count($text, ']', $from, $to - $from);
+				$grown+= 4 * ($opening + $closing);
+				$rewritten = $rewritten
+					|| ($opening > 0 && $closing > 0 && self::elementRemark($text, $from) === false);
 			}
+			// the bracket is the element's: the next one after it
+			$close = $close < $to ? strpos($text, ']', $to) : $close;
 		}
 		
-		return [$view . substr($value, $at), $rewritten];
+		return null;
+	}
+	
+	/**
+	 * A text as do_shortcode()'s view shows it: the brackets inside every
+	 * element written as `&#91;` and `&#93;`. The text starts and ends outside
+	 * every element
+	 */
+	protected static function shortcodeShown(
+		string $text,
+	): string
+	{
+		$shown = '';
+		$at = 0;
+		$length = strlen($text);
+		for($from = self::elementFrom($text, 0); $from < $length; $from = self::elementFrom($text, $at))
+		{
+			$to = self::elementEnd($text, $from);
+			$shown.= substr($text, $at, $from - $at);
+			$shown.= strtr(substr($text, $from, $to - $from), ['[' => '&#91;', ']' => '&#93;']);
+			$at = $to;
+		}
+		
+		return $shown . substr($text, $at);
+	}
+	
+	/** where the next HTML element opens at or after $at: the next `<`, or the value's end when none is left */
+	protected static function elementFrom(
+		string $value,
+		int $at,
+	): int
+	{
+		$open = strpos($value, '<', $at);
+		
+		return $open === false ? strlen($value) : $open;
+	}
+	
+	/**
+	 * Where the HTML element that opens at $open ends, as wp_html_split()
+	 * cuts one: a comment past its `-->`, a CDATA section past its `]]>`,
+	 * anything else past its `>`, each at the value's end when unclosed
+	 */
+	protected static function elementEnd(
+		string $value,
+		int $open,
+	): int
+	{
+		if(($value[$open + 1] ?? '') === '!')
+		{
+			if(substr($value, $open + 1, 3) === '!--')
+			{
+				return self::through($value, '-->', $open + 2);
+			}
+			if(substr($value, $open + 1, 8) === '![CDATA[')
+			{
+				return self::through($value, ']]>', $open + 9);
+			}
+		}
+		$close = strpos($value, '>', $open + 1);
+		
+		return $close === false ? strlen($value) : $close + 1;
+	}
+	
+	/** whether the HTML element that opens at $open is a comment or a CDATA section: WordPress rewrites neither */
+	protected static function elementRemark(
+		string $value,
+		int $open,
+	): bool
+	{
+		return substr($value, $open + 1, 3) === '!--' || substr($value, $open + 1, 8) === '![CDATA[';
 	}
 	
 	/** the offset just past the first `$end` at or after `$from`, or the value's end */
