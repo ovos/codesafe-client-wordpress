@@ -337,7 +337,13 @@ class Scan
 	 * SSI. `.php.` inside the name counts too — `shell.php.jpg` executes
 	 * wherever AddHandler (not SetHandler) maps .php.
 	 */
-	protected const EXECUTABLE = '~\.(?:ph(?:p\d?|tml|ar)|inc|shtml)(?:\.|$)~i';
+	public const EXECUTABLE = '~\.(?:ph(?:p\d?|tml|ar)|inc|shtml)(?:\.|$)~i';
+	
+	/** the mode word of a state made to judge single files (judgeFiles()): no pass, never reported */
+	protected const MODE_SINGLE = 'single';
+	
+	/** the areas judgeFiles() reads a file of: the ones no checksum list vouches for */
+	protected const SINGLE_AREAS = ['root', 'uploads', 'content'];
 	
 	/**
 	 * Media-shaped names probed for a PHP opener. Binary formats everywhere;
@@ -788,6 +794,130 @@ class Scan
 			'posture' => null,
 			'done' => false,
 		];
+	}
+	
+	/**
+	 * What the walk says of single files where they stand, outside any pass: each judged as visit() judges a
+	 * file it meets (inspect()), with the flags the walk reaches its folder with (flagsOf()). Asked by the
+	 * compiled-script sweep of the files PHP ran in the document root, under uploads and in wp-content, the
+	 * places no list vouches for; a file in another area, a link and a file in a place the walk does not read
+	 * get no finding. Each file's findings come back as a report lists them, under the file's own key
+	 *
+	 * @param array<int, array{0: string, 1: string}> $files area and absolute path
+	 * @return array<int, list<array<string, mixed>>>
+	 */
+	public function judgeFiles(
+		array $files,
+	): array
+	{
+		$state = $this->start(self::MODE_SINGLE);
+		$this->roots = $state['roots'];
+		$this->deadline = PHP_FLOAT_MAX;
+		
+		$said = [];
+		
+		foreach($files as $key => [$area, $path])
+		{
+			$flags = in_array($area, self::SINGLE_AREAS, true) ? $this->flagsOf($area, $path) : null;
+			$state['findings'] = [];
+			
+			if($flags !== null && @is_link($path) === false && @is_file($path))
+			{
+				$this->inspect($state, $area, $path, basename($path), $flags);
+			}
+			
+			$said[$key] = $state['findings'];
+		}
+		
+		return $said;
+	}
+	
+	/**
+	 * The flags the walk reaches a file's folder with: hidden below a dot folder, the cache's bound under
+	 * wp-content/cache. Null where the walk does not read a single file, or reads it as part of something:
+	 * the must-use root, the upgrade folders and a plugin-owned data directory (classifyContentDir())
+	 *
+	 * @return ?array<string, mixed>
+	 */
+	protected function flagsOf(
+		string $area,
+		string $path,
+	): ?array
+	{
+		$base = $this->roots[$area];
+		$folder = $this->relative(dirname($path), $base);
+		$folders = dirname($path) === $base ? [] : explode('/', $folder);
+		$top = $folders[0] ?? '';
+		$flags = [];
+		
+		if($area === 'content')
+		{
+			$apart = isset(self::WRITER_DIRS[$top]) || in_array($top, self::CONTENT_SKIP, true);
+			
+			if($apart || str_starts_with($path, $this->roots['mu'] . '/'))
+			{
+				return null;
+			}
+			
+			if($top === 'cache')
+			{
+				$flags['bound'] = 'cache';
+			}
+		}
+		
+		foreach($folders as $name)
+		{
+			if(str_starts_with($name, '.'))
+			{
+				$flags['hidden'] = true;
+			}
+		}
+		
+		return $flags;
+	}
+	
+	/**
+	 * Whether a PHP file gone from disk stood where software, WordPress or a deploy writes and removes PHP by
+	 * design, so that its going says nothing: the cache, a plugin-owned data directory (its owner installed or
+	 * cleaned away with it), the upgrade folders, a translation file, a drop-in by its name, the must-use root,
+	 * a folder of the document root (a second application), and under uploads an installed engine's compiled
+	 * templates and an installed writer's folder
+	 */
+	public function removedByDesign(
+		string $area,
+		string $path,
+	): bool
+	{
+		$this->roots = $this->roots === [] ? $this->roots() : $this->roots;
+		
+		if($area === 'root')
+		{
+			return dirname($path) !== $this->roots['root'];
+		}
+		
+		$top = explode('/', $this->relative($path, $this->roots[$area] ?? ''), 2)[0];
+		
+		if($area === 'uploads')
+		{
+			$writer = isset(self::UPLOAD_WRITERS[$top]) ? $this->installedOwner(self::UPLOAD_WRITERS[$top]) : null;
+			
+			return $writer !== null || $this->uploadCompiler($path) !== null;
+		}
+		
+		if($area !== 'content')
+		{
+			return true;
+		}
+		
+		$translation = $top === 'languages' && preg_match(self::TRANSLATION, basename($path)) === 1;
+		$dropIn = isset(self::CONTENT_OWNERS[$top]) || in_array($top, Sender::CONTENT_DROPINS, true);
+		
+		return isset(self::WRITER_DIRS[$top])
+			|| $translation
+			|| $dropIn
+			|| $top === 'cache'
+			|| in_array($top, self::CONTENT_SKIP, true)
+			|| str_starts_with($path, $this->roots['mu'] . '/');
 	}
 	
 	/**
@@ -3419,8 +3549,7 @@ class Scan
 			'area' => $area,
 			// codesafe refuses a whole report over one path with a `..` segment, and an
 			// intruder names a cron hook or an active plugin entry; either separator counts
-			'path' => $this->clean((string)preg_replace('~(?<=^|[/\\\\])\.\.(?=$|[/\\\\])~', '%2E%2E',
-				$this->relative($path, (string)$state['areas'][$area]['root']))),
+			'path' => $this->cleanPath($this->relative($path, (string)$state['areas'][$area]['root'])),
 		];
 		
 		if(isset($meta['size']))
@@ -6151,6 +6280,16 @@ class Scan
 		return $root !== '' && str_starts_with($path, $root . '/')
 			? substr($path, strlen($root) + 1)
 			: $path;
+	}
+	
+	/** a path as a report carries it: a `..` segment spelled out, by either separator, and cleaned (clean()) */
+	public function cleanPath(
+		string $path,
+	): string
+	{
+		$path = (string)preg_replace('~(?<=^|[/\\\\])\.\.(?=$|[/\\\\])~', '%2E%2E', $path);
+		
+		return $this->clean($path);
 	}
 	
 	/**

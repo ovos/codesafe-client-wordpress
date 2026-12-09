@@ -341,6 +341,13 @@ final class Plugin
 		$entries = new Entries($this->config, $this->sender);
 		$entries->register();
 		
+		// the compiled-script sweep: what PHP's OPcache holds under the site that belongs to nothing, read once an
+		// hour after the response; an update that copies the files one by one may bring this file before the class's
+		if(class_exists(Compiled::class))
+		{
+			(new Compiled($this->config, $entries))->register();
+		}
+		
 		(new JsClient($this->config, $this->file))->register();
 		
 		// self-update from the plugin's GitHub releases, through core's

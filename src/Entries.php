@@ -964,7 +964,7 @@ class Entries
 	 * @param array<string, string> $roots
 	 * @return array{0: string, 1: string}
 	 */
-	protected function locate(
+	public function locate(
 		string $relative,
 		array $roots,
 	): array
@@ -1112,7 +1112,7 @@ class Entries
 	 * @param list<array> $findings
 	 * @param array<string, int> $counts
 	 */
-	protected function report(
+	public function report(
 		array $roots,
 		array $findings,
 		array $counts,

@@ -79,7 +79,7 @@ final class Lifecycle
 	/**
 	 * Every option the plugin writes — Config::OPTION and the state the
 	 * features keep. Enumerated from the code: Config, Inventory, Plugin,
-	 * ScanRunner, Entries, Hello, Rollup, CoreUpdate and the Shield's
+	 * ScanRunner, Entries, Compiled, Hello, Rollup, CoreUpdate and the Shield's
 	 * sessions and step backs (site options — on a single site the same
 	 * row; on a network SITE_OPTIONS removes them once)
 	 */
@@ -94,6 +94,10 @@ final class Lifecycle
 		ScanRunner::JUDGING,
 		Entries::OPTION,
 		Entries::LOCK,
+		// Compiled::OPTION, Compiled::SEEN and Compiled::LOCK by their values, as the Adapter's below
+		'ovos_codesafe_compiled',
+		'ovos_codesafe_compiled_seen',
+		'ovos_codesafe_compiled_lock',
 		Hello::OPTION,
 		Rollup::OPTION_REFUSED,
 		CoreUpdate::OPTION,
