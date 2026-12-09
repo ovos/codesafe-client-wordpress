@@ -8,6 +8,7 @@ use ErrorException;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Legacy;
 use Ovos\Codesafe\Redactor;
+use Ovos\Codesafe\Rollup;
 use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Codesafe\Shield\Facts;
 use Ovos\Codesafe\Shield\Kernel;
@@ -40,6 +41,7 @@ use function base64_encode;
 use function basename;
 use function chmod;
 use function clearstatcache;
+use function constant;
 use function copy;
 use function count;
 use function dirname;
@@ -1232,6 +1234,115 @@ class Prepend extends Test
 			
 		return $named === [8, 'none', 'none', 'none']
 			&& $drained === ['8', '4294967296', 'none', 'none', 'none', 'none', 'none', 'none', 'none'];
+	}
+	
+	/**
+	 * RULE: a queued refusal names the route of the WordPress entry it was
+	 * sent to, in the rollup's word and never the URI, by the script's place
+	 * under the consent's site root and by nothing else: the layer's own
+	 * status says nothing of what the site serves. Any other script (the
+	 * front controller, a plugin's file of an entry's name, a file outside
+	 * the root, an asset loader) names none, and so does every script where
+	 * the consent tells no root. Falsify: name the route by the script's base
+	 * name — a plugin's own wp-login.php reads as the sign-in page; read the
+	 * refusal's status — a refusal answered 404 reads as the site's error
+	 * page; name wp-admin by its directory — an asset loader, which runs no
+	 * plugin, reads as an admin page.
+	 */
+	public function aQueuedRefusalNamesTheWordPressEntryItReached(): bool
+	{
+		$root = $this->site();
+		$plugin = 'wp-content/plugins/some-plugin/wp-login.php';
+		foreach(['xmlrpc.php', 'wp-login.php', 'wp-cron.php', 'wp-admin/edit.php', $plugin] as $file)
+		{
+			$this->stage($root, $file);
+		}
+		$scripts = ['xmlrpc.php', 'wp-login.php', 'wp-cron.php', 'wp-admin/admin-ajax.php', 'wp-admin/edit.php',
+			'wp-admin/network/sites.php', 'index.php', 'wp-admin/load-styles.php', $plugin, '../outside.php'];
+		$refuse = function(string $uri, string $script, int $status): void
+		{
+			$reports = [[Verdict::KIND_BLOCK, 'shield rule 7 refused GET ' . $uri, ['rule' => 7]]];
+			$server = $this->server(self::BOT, $uri, $script);
+			BasePrepend::queueRefused($this->dir, $reports, $server, $status, '203.0.113.9');
+		};
+		BasePrepend::writeConsent($this->dir, ['root' => $root] + self::ENFORCE);
+		foreach($scripts as $at => $script)
+		{
+			$refuse('/' . $at, $root . '/' . $script, $script === 'index.php' ? 404 : 403);
+		}
+		BasePrepend::writeConsent($this->dir, self::ENFORCE);
+		$refuse('/rootless', $root . '/xmlrpc.php', 403);
+		$named = [];
+		BasePrepend::drain($this->dir, $this->routeNamer($named));
+		
+		return $named === ['/0' => '/xmlrpc', '/1' => '/login', '/2' => '/cron', '/3' => '/admin/ajax',
+			'/4' => '/admin', '/5' => '/admin', '/6' => 'none', '/7' => 'none', '/8' => 'none', '/9' => 'none',
+			'/rootless' => 'none'];
+	}
+	
+	/**
+	 * RULE: an observe's report queued at the request's end names the site's
+	 * error page where the request ended 404, the entry's route where it ran
+	 * one of WordPress's, and no route for any other answered request.
+	 * Falsify: leave the status out — a probe the site answered with its 404
+	 * page reaches codesafe as a handler's answer; name the error page for
+	 * every request the layer cannot name — an attack a plugin's own file
+	 * answered reads as one that reached nothing.
+	 */
+	public function aQueuedObserveNamesTheErrorPageByTheStatusItEndedWith(): bool
+	{
+		$observed = $this->observed();
+		$root = $this->site();
+		$this->stage($root, 'wp-login.php');
+		BasePrepend::writeConsent($this->dir, ['root' => $root] + self::ENFORCE);
+		$plugin = 'wp-content/plugins/some-plugin/file.php';
+		$ended = [['/gone', 'index.php', 404], ['/page', 'index.php', 200], ['/sign-in', 'wp-login.php', 200],
+			['/direct', $plugin, 200], ['/direct-gone', $plugin, 404]];
+		foreach($ended as [$uri, $script, $status])
+		{
+			$stash = ['verdict' => $observed['verdict'], 'reports' => $observed['reports'], 'claimed' => false];
+			$GLOBALS[BasePrepend::STASH] = $stash;
+			BasePrepend::settle($this->dir, $this->server('Mozilla/5.0', $uri, $root . '/' . $script), $status);
+		}
+		$named = [];
+		BasePrepend::drain($this->dir, $this->routeNamer($named));
+		
+		return $named === ['/gone' => '__unmatched', '/page' => 'none', '/sign-in' => '/login', '/direct' => 'none',
+			'/direct-gone' => '__unmatched'];
+	}
+	
+	/**
+	 * RULE: the layer's route words are the rollup's own (it references no
+	 * other plugin class), and the drain hands the Sender one of them or
+	 * none: the queue file is read back, never trusted. Falsify: change a
+	 * word in one place — the queued reports and the plugin's own name one
+	 * surface twice; hand on whatever `route` the file holds — an edited
+	 * queue puts a URI, or a list, into the event's context.
+	 */
+	public function theLayersRoutesAreTheRollupsAndTheDrainHandsOnNoOther(): bool
+	{
+		// loads the queue's part
+		BasePrepend::contextOf([], null);
+		$queue = BasePrepend::class . 'Queue';
+		$words = array_values(constant($queue . '::ROUTES'));
+		$words[] = constant($queue . '::ROUTE_ADMIN');
+		$words[] = constant($queue . '::ROUTE_UNMATCHED');
+		$rollup = (string)file_get_contents(dirname(__DIR__) . '/src/Rollup.php');
+		$known = true;
+		foreach($words as $word)
+		{
+			$known = $known && ($word === Rollup::AJAX_FAMILY || str_contains($rollup, "return '" . $word . "';"));
+		}
+		$held = ['/login', '__unmatched', '/admin/ajax', '/wp-login.php?x=1', '__other', '/rest/x', '', 8, ['/login'],
+			true, null];
+		$handed = static fn(mixed $route): mixed => Adapter::drained(['uri' => '/x', 'route' => $route])['route']
+			?? 'none';
+		$drained = array_map($handed, $held);
+			
+		return $known
+			&& $words === Adapter::QUEUED_ROUTES
+			&& $drained === ['/login', '__unmatched', '/admin/ajax', ...array_fill(0, 8, 'none')]
+			&& isset(Adapter::drained(['uri' => '/x'])['route']) === false;
 	}
 	
 	/**
@@ -3832,6 +3943,21 @@ class Prepend extends Test
 	}
 	
 	// ---- helpers --------------------------------------------------------------
+	
+	/**
+	 * A drain's callback that keeps each report's route under its uri in $named, `none` for a report without one
+	 *
+	 * @param array<string, string> $named
+	 */
+	protected function routeNamer(
+		array &$named,
+	): Closure
+	{
+		return static function(string $kind, string $message, array $extra, array $context) use (&$named): void
+		{
+			$named[(string)$context['uri']] = $context['route'] ?? 'none';
+		};
+	}
 	
 	protected function server(
 		string $ua,

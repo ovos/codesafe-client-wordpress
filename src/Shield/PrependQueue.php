@@ -45,6 +45,7 @@ use function random_int;
 use function rawurldecode;
 use function rawurlencode;
 use function readdir;
+use function realpath;
 use function rtrim;
 use function sort;
 use function sprintf;
@@ -86,6 +87,21 @@ if(Prepend::PARTS === 'a8c570306edf')
 	 */
 	class PrependQueue extends Prepend
 	{
+		/**
+		 * The route of each WordPress entry this layer names (routeOf()), by the
+		 * script under the site root, in the words of the plugin's rollup
+		 * (Rollup::routeFor()), restated: this layer references no other plugin
+		 * class. Tests\Prepend holds them to the rollup's
+		 */
+		public const ROUTES = ['xmlrpc.php' => '/xmlrpc', 'wp-login.php' => '/login', 'wp-cron.php' => '/cron',
+			'wp-admin/admin-ajax.php' => '/admin/ajax'];
+		
+		/** any other page of wp-admin's */
+		public const ROUTE_ADMIN = '/admin';
+		
+		/** a request that matched nothing the site serves: its 404 */
+		public const ROUTE_UNMATCHED = '__unmatched';
+		
 		/**
 		 * A report, kept for the plugin's next request — the layer has no
 		 * Sender: appended as a record to one of the queue's slots (appended()),
@@ -142,7 +158,8 @@ if(Prepend::PARTS === 'a8c570306edf')
 			}
 			try
 			{
-				$context = self::contextOf($server, $status, $ip);
+				// by the script alone: this layer's own answer says nothing of what the site serves
+				$context = self::routed($dir, self::contextOf($server, $status, $ip), $server, null);
 				// the id alone: nothing else of the session, neither the cookie nor the login, enters the file
 				if($userId !== null && $userId > 0)
 				{
@@ -726,9 +743,11 @@ if(Prepend::PARTS === 'a8c570306edf')
 					$code = http_response_code();
 					$status = is_int($code) ? $code : null;
 				}
+				$server ??= $_SERVER;
+				$context = self::routed($dir, self::contextOf($server, $status, $ip), $server, $status);
 				foreach($reports as $report)
 				{
-					self::queue($dir, $report, self::contextOf($server ?? $_SERVER, $status, $ip), false);
+					self::queue($dir, $report, $context, false);
 				}
 				
 				return true;
@@ -755,7 +774,9 @@ if(Prepend::PARTS === 'a8c570306edf')
 			try
 			{
 				$code = http_response_code();
-				self::queue($dir, $report, self::contextOf($_SERVER, is_int($code) ? $code : null, $ip), false);
+				$status = is_int($code) ? $code : null;
+				$context = self::contextOf($_SERVER, $status, $ip);
+				self::queue($dir, $report, self::routed($dir, $context, $_SERVER, $status), false);
 			}
 			catch(Throwable)
 			{
@@ -803,6 +824,73 @@ if(Prepend::PARTS === 'a8c570306edf')
 			}
 			
 			return $context;
+		}
+		
+		/**
+		 * $context with the route the request reached (routeOf()) where this
+		 * layer can name one, against the site root the consent in $dir
+		 * carries; as it is where it cannot, or no consent reads
+		 *
+		 * @param array<string, mixed> $context
+		 * @param array<string, mixed> $server
+		 * @return array<string, mixed>
+		 */
+		protected static function routed(
+			string $dir,
+			array $context,
+			array $server,
+			?int $status,
+		): array
+		{
+			$consent = self::attempt(static fn(): ?array => self::consent($dir));
+			$route = self::routeOf($server, $status, (string)($consent['root'] ?? ''));
+			
+			return $route === '' ? $context : $context + ['route' => $route];
+		}
+		
+		/**
+		 * The route a request reached, in the words the plugin's rollup counts
+		 * requests under and never the URI, as far as this layer can tell
+		 * without WordPress: a 404 answer matched nothing the site serves; else
+		 * the WordPress entry the request ran, by the script's place under the
+		 * site root $root. '' for any other request (the front controller's, a
+		 * plugin's own file, a root this layer does not know): its report then
+		 * names no route, which codesafe reads as a handler's answer
+		 *
+		 * @param array<string, mixed> $server
+		 */
+		public static function routeOf(
+			array $server,
+			?int $status,
+			string $root,
+		): string
+		{
+			if($status === 404)
+			{
+				return self::ROUTE_UNMATCHED;
+			}
+			$script = $server['SCRIPT_FILENAME'] ?? '';
+			$file = $root !== '' && is_string($script) && $script !== '' ? realpath($script) : false;
+			if($file === false)
+			{
+				return '';
+			}
+			$file = str_replace('\\', '/', $file);
+			$root = rtrim(str_replace('\\', '/', $root), '/') . '/';
+			if(str_starts_with($file, $root) === false)
+			{
+				return '';
+			}
+			$relative = substr($file, strlen($root));
+			if(isset(self::ROUTES[$relative]))
+			{
+				return self::ROUTES[$relative];
+			}
+			// wp-admin's own pages, but the asset loaders and the installer's, which WordPress runs without its plugins
+			$admin = preg_match('~^wp-admin/(?:(?:network|user)/)?([a-z0-9_-]+\.php)$~', $relative, $match) === 1
+				&& in_array($match[1], self::ADMIN_WITHOUT_PLUGINS, true) === false;
+				
+			return $admin ? self::ROUTE_ADMIN : '';
 		}
 		
 		/**

@@ -638,6 +638,13 @@ final class Adapter
 	 */
 	protected $software = null;
 	
+	/**
+	 * The routes a queued report may name (drained()): the ones the layer
+	 * before WordPress names (PrependQueue::ROUTES, ROUTE_ADMIN,
+	 * ROUTE_UNMATCHED). Tests\Prepend holds both equal
+	 */
+	public const QUEUED_ROUTES = ['/xmlrpc', '/login', '/cron', '/admin/ajax', '/admin', '__unmatched'];
+	
 	/** $kernel stands in for the one kernel() builds from the configuration */
 	public function __construct(
 		protected Config $config,
@@ -5568,8 +5575,8 @@ final class Adapter
 	 * refused request's Fetch Metadata — the Sender would otherwise attach
 	 * the DRAINING request's GET and headers (the body is not kept: the
 	 * kernel's report says whether one was read), and the id of the user its
-	 * proven login cookie signs in. Nothing else from the file reaches the
-	 * payload
+	 * proven login cookie signs in, and the route the layer named
+	 * (QUEUED_ROUTES). Nothing else from the file reaches the payload
 	 *
 	 * @param array<string, mixed> $context
 	 * @return array<string, mixed>
@@ -5624,6 +5631,13 @@ final class Adapter
 			{
 				$clean[$number] = $context[$number];
 			}
+		}
+		// the route the layer named, one of its few words alone: the file is read back, never trusted;
+		// an older layer named none
+		$route = $context['route'] ?? null;
+		if(is_string($route) && in_array($route, self::QUEUED_ROUTES, true))
+		{
+			$clean['route'] = $route;
 		}
 		// the user the must-use stage proved the refused request's login cookie signs in (Prepend::queueRefused()), as the
 		// Sender sends an id: a positive integer alone, else no one. The Sender keeps it, and takes no user of the sending request

@@ -7,6 +7,7 @@ use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Rollup;
 use Ovos\Codesafe\Sender;
 use Ovos\Codesafe\Sensors;
+use Ovos\Codesafe\Shield\Adapter;
 use Ovos\Test;
 use Ovos\Test\Internal;
 use RuntimeException;
@@ -288,6 +289,34 @@ class SenderRefusal extends Test
 		
 		return $foreign === ['dir' => '/srv/site', 'host' => 'site.test', 'uri' => '/?action=fx_sweep', 'ip' => '203.0.113.9', 'userId' => '8']
 			&& array_key_exists('userId', $judged) === false && $judged['uri'] === '/de/' && $judged['sessionId'] === 's1';
+	}
+	
+	/**
+	 * A queued report that names its own route, the entry the layer before
+	 * WordPress saw the request run, keeps it; one that names none takes
+	 * none: never the route of the request that sends it. Falsify: fill
+	 * every request-bound key over the queued context — the named route is
+	 * lost; or take `route` off the request-bound keys — a refused probe
+	 * reaches codesafe on the sending page's route.
+	 */
+	public function aQueuedReportKeepsItsOwnRouteAndNeverTheSendingRequests(): bool
+	{
+		$sender = $this->sender();
+		$queued = ['uri' => '/xmlrpc.php', 'ip' => '203.0.113.9', 'at' => 1789390120, 'status' => 403];
+		$routed = Adapter::drained($queued + ['route' => '/xmlrpc']);
+		$sender->reportRefusal('shield_block', 'shield rule 7 refused POST /xmlrpc.php', ['rule' => 7], $routed);
+		$routeless = Adapter::drained($queued);
+		$sender->reportRefusal('shield_block', 'shield rule 7 refused GET /x.php', ['rule' => 7], $routeless);
+		[$named, $unnamed] = $sender->queued();
+		$base = ['host' => 'site.test', 'uri' => '/de/', 'ip' => '198.51.100.7', 'status' => 200];
+		$base['route'] = '/front-page';
+		$own = $sender->decorated($named, $base)['context'];
+		$none = $sender->decorated($unnamed, $base)['context'];
+		
+		return ($own['route'] ?? null) === '/xmlrpc'
+			&& $own['status'] === 403
+			&& array_key_exists('route', $none) === false
+			&& $none['status'] === 403;
 	}
 	
 	/**
