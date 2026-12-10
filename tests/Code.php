@@ -114,10 +114,13 @@ class Code extends Test
 		'paid-builder.php',
 		'a-b/x.php',
 		'a/x.php',
+		'conf/app.php',
+		'config/map.php',
 		'lib/app.js',
 		'lib/template.twig',
 		'include/classes/vc-btn.php',
 		'lib/Deep/x.inc',
+		'lib/configs/routes.php',
 	];
 	
 	/** the files of the fixture plugin no list may name and no post may hold, with why */
@@ -137,14 +140,21 @@ class Code extends Test
 		'.hidden/tool.php' => 'sensitive',
 		'lib/.git/hook.php' => 'sensitive',
 		'Secrets/api.php' => 'sensitive',
-		'config/map.php' => 'sensitive',
 		'lib/id_rsa' => 'sensitive',
 		'lib/keys.php' => 'sensitive',
 		'include/Big.php' => 'too_large',
+		'config/settings.php' => 'sensitive',
+		'config/keys.php' => 'sensitive',
+		'config/data.json' => 'not_code',
+		'config/.cache/x.php' => 'sensitive',
+		'conf/secrets/api.php' => 'sensitive',
 	];
 	
+	/** the listed files a folder of configuration holds, one under each of its three names */
+	protected const array CONFIGURED = ['conf/app.php', 'config/map.php', 'lib/configs/routes.php'];
+	
 	/** the files of WITHHELD whose bytes may be read: a private key and a size show only there */
-	protected const array READ = ['lib/keys.php', 'include/Big.php'];
+	protected const array READ = ['lib/keys.php', 'include/Big.php', 'config/keys.php'];
 	
 	/** the site on disk, removed after each test */
 	protected string $tree = '';
@@ -377,7 +387,7 @@ class Code extends Test
 		return $list['files'] === $expected
 			&& CodeConsole::ordered($list['files'])
 			&& $list['hits'] === ['hover_custom_background' => ['paid-builder.php'], 'vc_btn' => ['include/classes/vc-btn.php']]
-			&& $list['skipped'] === ['not_code' => 3, 'dropped' => 6, 'too_large' => 1, 'sensitive' => 9, 'unreadable' => 0, 'over' => 0]
+			&& $list['skipped'] === ['not_code' => 4, 'dropped' => 6, 'too_large' => 1, 'sensitive' => 12, 'unreadable' => 0, 'over' => 0]
 			&& $list['complete'] === true
 			&& $list['parts'] === 1
 			&& $this->leaked() === []
@@ -807,9 +817,9 @@ class Code extends Test
 		ksort($kept);
 		
 		return $list !== null
-			&& $list['parts'] === 2
+			&& $list['parts'] === 3
 			&& count($this->console->posts[0]['files'] ?? []) < count(self::LISTED)
-			&& ($counted['list'] ?? 0) === 2
+			&& ($counted['list'] ?? 0) === 3
 			&& ($counted['files'] ?? 0) > 2
 			&& $most === 1
 			&& max(array_map(strlen(...), $this->console->bodies)) <= 1536
@@ -874,7 +884,7 @@ class Code extends Test
 	public function aWantedPathThatWasNotInTheListIsNeverSent(): bool
 	{
 		$this->console->want[self::ASK] = ['WP-Config.php', '../other/other.php', $this->builder('WP-Config.php'),
-			'config/map.php', 'lib/keys.php', '/etc/passwd', 'readme.txt', '.env'];
+			'config/settings.php', 'lib/keys.php', '/etc/passwd', 'readme.txt', '.env'];
 		$this->hear([$this->ask(self::ASK)]);
 		$this->run();
 		
@@ -900,7 +910,7 @@ class Code extends Test
 		$this->hear([$this->ask(self::ASK)]);
 		$this->tick($this->now);
 		$this->tick($this->now);
-		$planted = ['../other/other.php', 'WP-Config.php', 'readme.txt', 'config/map.php', 'lib/keys.php', 'lib/./app.js',
+		$planted = ['../other/other.php', 'WP-Config.php', 'readme.txt', 'config/settings.php', 'lib/keys.php', 'lib/./app.js',
 			'assets/js/front.js', 'lib//app.js', "lib/app.js\x00", '9.php'];
 		$want = [];
 		
@@ -923,7 +933,7 @@ class Code extends Test
 				'../other/other.php' => 'gone',
 				'WP-Config.php' => 'sensitive',
 				'readme.txt' => 'gone',
-				'config/map.php' => 'sensitive',
+				'config/settings.php' => 'sensitive',
 				'lib/keys.php' => 'sensitive',
 				'lib/./app.js' => 'gone',
 				'assets/js/front.js' => 'gone',
@@ -1361,7 +1371,10 @@ class Code extends Test
 	 * RULE: the three rule sets are codesafe's own: the extensions of code,
 	 * the patterns of what a request never runs, the names and folders of
 	 * credentials, compared with the console's source when a checkout is at
-	 * hand. Falsify: drop `vendor` from the plugin's copy.
+	 * hand. One difference, by the format: the folders the console's
+	 * CONFIG_DIRECTORIES names keep a repository's files back and none of a
+	 * site's, so the plugin has no such list and withholds under none of
+	 * its names. Falsify: drop `vendor` from the plugin's copy.
 	 */
 	public function theRulesAreTheConsolesOwn(): bool
 	{
@@ -1373,6 +1386,7 @@ class Code extends Test
 		}
 		
 		$plugin = dirname(__DIR__) . '/src/Code.php';
+		$folders = explode('|', str_replace("'", '', self::constant($console . 'Github/CodeContext.php', 'CONFIG_DIRECTORIES')));
 		
 		return self::constant($plugin, 'KEEP') === self::constant($console . 'Learn/Advisory.php', 'KEEP')
 			&& self::constant($plugin, 'KEEP') !== ''
@@ -1381,24 +1395,69 @@ class Code extends Test
 			&& self::constant($plugin, 'SENSITIVE_NAME') === self::constant($console . 'Github/CodeContext.php', 'SENSITIVE_NAME')
 			&& strlen(self::constant($plugin, 'SENSITIVE_NAME')) > 500
 			&& self::constant($plugin, 'SENSITIVE_DIRECTORIES') === self::constant($console . 'Github/CodeContext.php', 'SENSITIVE_DIRECTORIES')
-			&& self::constant($plugin, 'CONFIG_DIRECTORIES') === self::constant($console . 'Github/CodeContext.php', 'CONFIG_DIRECTORIES')
-			&& self::constant($plugin, 'SETTINGS_DIRECTORY') === self::constant($console . 'Github/CodeContext.php', 'SETTINGS_DIRECTORY');
+			&& self::constant($plugin, 'SETTINGS_DIRECTORY') === self::constant($console . 'Github/CodeContext.php', 'SETTINGS_DIRECTORY')
+			&& self::constant($plugin, 'CONFIG_DIRECTORIES') === ''
+			&& $folders === ['config', 'configs', 'conf']
+			&& array_filter($folders, static fn(string $folder): bool => PluginCode::sensitive($folder . '/map.php')) === []
+			&& array_filter($folders, static fn(string $folder): bool => PluginCode::sensitive('lib/' . $folder . '/map.php')) === [];
+	}
+	
+	/**
+	 * RULE: a folder called config, configs or conf is listed and sent as
+	 * any other: a plugin keeps code there. Inside one, every other rule
+	 * holds: a credential's name, a private key in the bytes, an extension
+	 * that is no code, a dot folder and a folder of secrets are neither
+	 * named, hashed nor sent, whatever the answer wants, and the ones kept
+	 * out by name are never opened.
+	 * Falsify: keep such a folder back; let one of the rules go inside it.
+	 */
+	public function aFolderOfConfigurationIsSentAndTheRulesHoldInsideIt(): bool
+	{
+		$inside = ['config/settings.php', 'config/keys.php', 'config/data.json', 'config/.cache/x.php', 'conf/secrets/api.php'];
+		$this->console->want[self::ASK] = [...self::CONFIGURED, ...$inside];
+		$this->hear([$this->ask(self::ASK)]);
+		$this->run();
+		$list = $this->console->lists[self::ASK] ?? ['files' => []];
+		$sent = $this->console->files[self::ASK] ?? [];
+		$expected = [];
+		
+		foreach(self::CONFIGURED as $path)
+		{
+			$expected[$path] = (string)file_get_contents($this->builder($path));
+		}
+		
+		$opened = $this->opened('paid-builder');
+		$unread = ['config/settings.php', 'config/data.json', 'config/.cache/x.php', 'conf/secrets/api.php'];
+		
+		return array_intersect(self::CONFIGURED, array_column($list['files'], 0)) === self::CONFIGURED
+			&& array_intersect($inside, array_column($list['files'], 0)) === []
+			&& $sent === $expected
+			&& count($sent) === 3
+			&& ($this->console->withheld[self::ASK] ?? []) === []
+			&& array_intersect($unread, $opened) === []
+			&& in_array('config/keys.php', $opened, true)
+			&& $this->leaked() === []
+			&& $this->console->refused === [];
 	}
 	
 	/**
 	 * RULE: what the rules say of a path, row by row: a credential's name
-	 * in any case, a dot folder at any depth, the folders of secrets and of
-	 * configuration, what a request never runs, the extensions of code.
-	 * Falsify: compare a name with its case.
+	 * in any case, a dot folder at any depth, the folders of secrets, what a
+	 * request never runs, the extensions of code. A folder called config,
+	 * configs or conf keeps nothing back by its name, and every other row
+	 * holds inside it. Falsify: compare a name with its case.
 	 */
 	public function theRulesSayWhatStays(): bool
 	{
 		$sensitive = ['wp-config.php', 'WP-CONFIG.PHP', 'wp-config-sample.php', 'lib/Config.php', 'settings.php', 'Settings.Local.php',
 			'.env', 'lib/.env.local', 'production.env', '.git/config', 'a/b/.svn/entries.php', '.htaccess', 'keys/server.KEY',
-			'cert.pem', 'id_rsa', 'id_ed25519.pub', 'secrets/list.php', 'Credentials/api.php', 'CERTS/ca.php', 'config/routes.php',
-			'conf/app.php', 'lib/configs/x.php', 'api-tokens.json', 'credentials.yml', 'auth.json', 'config.inc.php'];
+			'cert.pem', 'id_rsa', 'id_ed25519.pub', 'secrets/list.php', 'Credentials/api.php', 'CERTS/ca.php', 'api-tokens.json',
+			'credentials.yml', 'auth.json', 'config.inc.php', 'settings/base.py', 'config/settings.php', 'config/wp-config.php',
+			'config/config.php', 'conf/.env', 'configs/.git/x.php', 'config/secrets/a.php', 'lib/conf/Certs/a.php', 'config/server.key',
+			'config/settings/base.py'];
 		$plain = ['paid-builder.php', 'Config/Loader.php', 'lib/configuration-reader.php', 'config', 'settings/page.php',
-			'my-settings.php', 'environment.php', 'tokens.php', 'secret-santa.php', 'include/classes/vc-btn.php'];
+			'my-settings.php', 'environment.php', 'tokens.php', 'secret-santa.php', 'include/classes/vc-btn.php', 'config/routes.php',
+			'conf/app.php', 'lib/configs/x.php', 'config/conf/configs/map.php', 'config/base.py'];
 		$dropped = ['assets/x.php', 'lib/Assets/x.js', 'build/index.js', 'DIST/app.js', 'vendor/autoload.php', 'a/node_modules/m/i.js',
 			'languages/de.php', 'blocks/index.asset.php', 'js/app.min.js', 'css/app.MIN.css'];
 		$kept = ['asset.php', 'lib/vendors.php', 'minify.js', 'distribution/x.php', 'builder/x.php'];
@@ -1700,6 +1759,7 @@ class Code extends Test
 		}
 		
 		$this->put($builder . 'lib/keys.php', '<?php // MARK-' . hash('crc32b', 'lib/keys.php') . "\n\$key = '" . self::PEM . "';");
+		$this->put($builder . 'config/keys.php', '<?php // MARK-' . hash('crc32b', 'config/keys.php') . "\n\$key = '" . self::PEM . "';");
 		$this->put($builder . 'include/Big.php', '<?php // MARK-' . hash('crc32b', 'include/Big.php') . str_repeat("\n// pad", 150000));
 		
 		foreach(['other/other.php', 'stray.php'] as $path)

@@ -236,9 +236,6 @@ class Code
 	/** Folders whose every file is withheld, without case, as codesafe's SENSITIVE_DIRECTORIES */
 	public const SENSITIVE_DIRECTORIES = ['secrets', 'secret', 'credentials', 'certs'];
 	
-	/** Folders that hold configuration, as written, as codesafe's CONFIG_DIRECTORIES */
-	public const CONFIG_DIRECTORIES = ['config', 'configs', 'conf'];
-	
 	/** A folder whose Python files are settings, as codesafe's SETTINGS_DIRECTORY */
 	public const SETTINGS_DIRECTORY = 'settings';
 	
@@ -862,9 +859,11 @@ class Code
 	
 	/**
 	 * Pure: whether a path's content must stay on the site by its name:
-	 * codesafe's Github\CodeContext::sensitive(), for a path relative to the
-	 * item's folder. The folder names it knows are ASCII, so they are
-	 * compared without mbstring, which a host may lack
+	 * codesafe's Github\CodeContext::sensitive() as it stands for code a
+	 * site sends, for a path relative to the item's folder. A folder called
+	 * config, configs or conf withholds nothing: a plugin keeps code there.
+	 * The folder names the rule knows are ASCII, so they are compared
+	 * without mbstring, which a host may lack
 	 */
 	public static function sensitive(
 		string $path,
@@ -885,15 +884,13 @@ class Code
 				return true;
 			}
 			
-			// the folders only: a file that is merely called config is not one
+			// the folder only: a file that is merely called settings is not one
 			if($index === count($segments) - 1)
 			{
 				continue;
 			}
 			
-			$settings = $segment === self::SETTINGS_DIRECTORY && str_ends_with(strtolower($name), '.py');
-			
-			if($settings || in_array($segment, self::CONFIG_DIRECTORIES, true))
+			if($segment === self::SETTINGS_DIRECTORY && str_ends_with(strtolower($name), '.py'))
 			{
 				return true;
 			}

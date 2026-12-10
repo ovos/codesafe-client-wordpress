@@ -279,7 +279,7 @@ class TestCodeSmallPosts extends TestCode
 	
 	protected const ENVELOPE_BYTES = 1024;
 	
-	public const PARTS = 3;
+	public const PARTS = 4;
 }
 
 /**

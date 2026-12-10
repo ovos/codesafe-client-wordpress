@@ -438,8 +438,8 @@ What happens to an ask:
   `*.env`, keys and certificates (`*.pem`, `*.key`, `id_rsa` …), `config.php`,
   `settings.php`, `config.inc.php`;
 - everything in a folder whose name starts with a dot (`.git`), or is
-  `secrets`, `secret`, `credentials` or `certs` in any case, or `config`,
-  `configs` or `conf`. Such a folder is counted once and never opened;
+  `secrets`, `secret`, `credentials` or `certs` in any case. Such a folder
+  is counted once and never opened;
 - a file with a private key's first line (`-----BEGIN … PRIVATE KEY-----`)
   anywhere in its bytes;
 - a file larger than 1 MiB;
@@ -447,8 +447,15 @@ What happens to an ask:
   `node_modules` and `languages`, minified scripts and styles, `*.asset.php`;
 - everything that is no code by its extension.
 
-The three rule sets are codesafe's own, the ones it applies to code it
-fetches itself, and a test compares them with its source.
+A folder called `config`, `configs` or `conf` is listed and sent as any
+other: a plugin keeps code there (a page builder its shortcode maps). Every
+line above holds inside it. Known and accepted: a PHP file under `config/`
+with a name the name rule does not know and a password written into it would
+be sent.
+
+The three rule sets are codesafe's own, and a test compares them with its
+source. They are the ones it applies to code it fetches from a repository,
+with one difference: there those three folders are kept back.
 
 **When it runs.** Never on a request's path: one step at the end of a
 request, after the response went out, and only where PHP can let the visitor
