@@ -6,14 +6,22 @@ namespace Tests;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Security;
 use Ovos\Codesafe\Sender;
+use Ovos\Codesafe\Shield\Kernel;
+use Ovos\Codesafe\Shield\Prepend;
 use Ovos\Test;
 use Ovos\Test\Internal;
+use ReflectionClass;
 
 use function array_column;
 use function array_filter;
+use function array_intersect;
+use function array_unique;
 use function array_values;
 use function count;
+use function file_get_contents;
 use function gmdate;
+use function in_array;
+use function preg_match_all;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
@@ -273,6 +281,36 @@ class SecurityBudget extends Test
 		$sender->reportRefusal('auth_failure', 'login failed');
 		
 		return count($this->of($sender, 'auth_failure')) === 1;
+	}
+	
+	/**
+	 * RULE: every kind the Shield reports under — the kernel's named kinds
+	 * and the prepended layer's — is on the sender's list, has a budget of
+	 * its own and is sent. The kernel's are read off its source, so a kind
+	 * it gains is asked for here. Falsify: leave a kind off the list — its
+	 * report is dropped without a word; leave it without a budget — a flood
+	 * of it leaves without a cap.
+	 */
+	public function everyKindTheShieldReportsUnderIsSentOnABudget(): bool
+	{
+		$source = (string)(new ReflectionClass(Kernel::class))->getFileName();
+		preg_match_all('/\bKIND\w* = \'(shield_[a-z_]+)\'/', (string)file_get_contents($source), $named);
+		$kinds = array_unique([...$named[1], ...array_values(Prepend::GUARD_KINDS)]);
+		$dropped = [];
+		foreach($kinds as $kind)
+		{
+			$sender = $this->sender();
+			$sender->reportRefusal($kind, 'shield line');
+			if(in_array($kind, Sender::SECURITY_KINDS, true) === false
+				|| isset(Sender::SECURITY_BUDGETS[$kind]) === false
+				|| count($this->of($sender, $kind)) !== 1)
+			{
+				$dropped[] = $kind;
+			}
+		}
+		$known = ['shield_observe', 'shield_block', 'shield_rate', 'shield_landed', 'shield_hold'];
+		
+		return $dropped === [] && count(array_intersect($known, $kinds)) === 5;
 	}
 	
 	/** a sender with every gate open whose queue and clock the test holds */
