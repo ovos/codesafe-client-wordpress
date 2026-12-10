@@ -324,6 +324,7 @@ use function ord;
 use function parse_str;
 use function posix_geteuid;
 use function preg_grep;
+use function preg_last_error;
 use function preg_last_error_msg;
 use function preg_match;
 use function preg_match_all;
@@ -402,6 +403,8 @@ use const PHP_ZTS;
 use const PCRE_JIT_SUPPORT;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
+use const PREG_BAD_UTF8_ERROR;
+use const PREG_BAD_UTF8_OFFSET_ERROR;
 use const PREG_OFFSET_CAPTURE;
 use const PREG_SET_ORDER;
 
@@ -7601,12 +7604,31 @@ final class Kernel
 			}
 			// what may be sent is settled before the minute is counted: a request not asked
 			// about takes no question's place
-			$own = $asks ? $this->ownFor($armed) : null;
+			$own = null;
+			$fault = null;
+			if($asks)
+			{
+				// the site's own patterns have Hold::OWN_MS from here, for this request
+				Hold::ownTimed(true);
+				try
+				{
+					$own = $this->ownFor($armed);
+				}
+				catch(Throwable $failed)
+				{
+					$fault = $failed->getMessage();
+				}
+			}
 			$unasked = $asks && $own === null;
 			$counted = ($unasked ? 'hold:unasked:' : 'hold:') . intdiv($now, 60);
 			if($this->store->within($counted, (int)$limits['hold_minute'], 60) === false)
 			{
 				return null;
+			}
+			// said within the minute's count: a pattern that fails on every request fills no log
+			if($fault !== null)
+			{
+				$this->log('hold: a pattern of the site\'s own failed, nothing is asked: ' . $fault);
 			}
 			$extra = ['why' => $why, 'armed' => $armed->extra()['armed'], 'authed' => false];
 			$rules = $extra['armed']['rules'];
@@ -7658,14 +7680,18 @@ final class Kernel
 			
 			return null;
 		}
+		finally
+		{
+			Hold::ownTimed(false);
+		}
 	}
 	
 	/**
 	 * The site's own patterns as its host holds them now (Hold::own()), for
 	 * a request that may be asked about. Null where it may not: it has marks
-	 * and none of their values may be sent (Armed::askable()), or what the
-	 * host handed over is no list of patterns, or one of them failed. Never
-	 * throws
+	 * and none of their values may be sent (Armed::askable()). Throws where
+	 * what the host handed over is no list of patterns, or one of them
+	 * failed: nothing is asked then either
 	 *
 	 * @return ?array{names: list<string>, texts: list<string>}
 	 */
@@ -7673,18 +7699,9 @@ final class Kernel
 		Armed $armed,
 	): ?array
 	{
-		try
-		{
-			$own = Hold::own($this->own === null ? [] : ($this->own)());
-			
-			return $armed->askable($own['names']) ? $own : null;
-		}
-		catch(Throwable $e)
-		{
-			$this->log('hold: a pattern of the site\'s own failed, nothing is asked: ' . $e->getMessage());
-			
-			return null;
-		}
+		$own = Hold::own($this->own === null ? [] : ($this->own)());
+		
+		return $armed->askable($own['names']) ? $own : null;
 	}
 	
 	/**
@@ -7708,7 +7725,6 @@ final class Kernel
 		try
 		{
 			$armed = ['rules' => $rules, 'marks' => $armed->asked($own)];
-			
 			$nonce = bin2hex(random_bytes(16));
 			
 			return Hold::question($facts, $why, $armed, $nonce, $now, $own);
@@ -15125,6 +15141,20 @@ final class Hold
 	/** the match limit one run of a site's pattern may spend, where the host allows more */
 	public const OWN_LIMIT = 100000;
 	
+	/**
+	 * The backtracks one run of a site's pattern may take over all the
+	 * places of its text, and the least a place gets
+	 */
+	public const OWN_STEPS = 4000000;
+	
+	public const OWN_LEAST = 1000;
+	
+	/** the time all runs of a site's patterns have for one request, in ms */
+	public const OWN_MS = 50;
+	
+	/** when that time is over, as hrtime() counts; null while no request's patterns are timed */
+	protected static ?int $ownEnds = null;
+	
 	/** the short words that name a credential as a parameter and are a route's own words as a segment */
 	public const PATH_PLAIN = '~^(?:key|code|sig|pin|hash)$~i';
 	
@@ -15372,10 +15402,24 @@ final class Hold
 		return $own;
 	}
 	
+	/** starts the time a request's own patterns have (OWN_MS), or ends it */
+	public static function ownTimed(
+		bool $on,
+	): void
+	{
+		self::$ownEnds = $on ? hrtime(true) + self::OWN_MS * 1000000 : null;
+	}
+	
 	/**
-	 * One of the site's own patterns run over a text within OWN_LIMIT: the
+	 * One of the site's own patterns run over a text within its bounds: the
 	 * text with every match reading REDACTED where $cut, else '1' or '' for
-	 * whether it matched. Throws where PCRE refuses the pattern or gives up
+	 * whether it matched. The bounds: the request's time for all runs
+	 * (ownTimed()), asked before each, and this run's backtracks, which are
+	 * PCRE's for each place of the text a match is tried from, so the longer
+	 * the text the fewer (OWN_STEPS over its length, OWN_LEAST to OWN_LIMIT).
+	 * A text that is no UTF-8 under a pattern that asks for it matches
+	 * nothing, as in the host's own reports. Throws where PCRE refuses the
+	 * pattern or gives up, and where the time is over
 	 */
 	protected static function ownRun(
 		string $pattern,
@@ -15383,11 +15427,17 @@ final class Hold
 		bool $cut,
 	): string
 	{
+		if(self::$ownEnds !== null && hrtime(true) > self::$ownEnds)
+		{
+			throw new RuntimeException('the site\'s own patterns ran past ' . self::OWN_MS . ' ms');
+		}
+		$limit = intdiv(self::OWN_STEPS, max(1, strlen($text)));
+		$limit = min(self::OWN_LIMIT, max(self::OWN_LEAST, $limit));
 		$host = ini_get('pcre.backtrack_limit');
 		// lowered for this run alone, never raised: a host that allows less keeps it
 		$lowered = is_string($host)
-			&& (int)$host > self::OWN_LIMIT
-			&& ini_set('pcre.backtrack_limit', (string)self::OWN_LIMIT) !== false;
+			&& (int)$host > $limit
+			&& ini_set('pcre.backtrack_limit', (string)$limit) !== false;
 		try
 		{
 			// @: a pattern PCRE refuses warns
@@ -15400,7 +15450,12 @@ final class Hold
 				ini_set('pcre.backtrack_limit', (string)$host);
 			}
 		}
-		if($said === null || $said === false)
+		$failed = $said === null || $said === false;
+		if($failed && in_array(preg_last_error(), [PREG_BAD_UTF8_ERROR, PREG_BAD_UTF8_OFFSET_ERROR], true))
+		{
+			return $cut ? $text : '';
+		}
+		if($failed)
 		{
 			throw new RuntimeException('a pattern did not run: ' . preg_last_error_msg());
 		}
