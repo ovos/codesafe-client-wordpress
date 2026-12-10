@@ -7222,9 +7222,13 @@ final class Kernel
 	 * (HEADER_BAIT), under the host's own folder; null where none is handed:
 	 * the consent is not active, the kernel holds no key, the caller is
 	 * signed in or the host cannot tell, the address is none, the answer is
-	 * a redirect, or a page cache may keep it and hand it to another caller
-	 * — a GET's or a HEAD's below status 400. $status is the answer's, null
-	 * while the host does not know it. The path is this hour's alone
+	 * a redirect, or it is a GET's or a HEAD's below status 400. A cache
+	 * between the site and its visitors may keep a GET's or a HEAD's answer
+	 * and hand it to another caller, so from 400 on such an answer carries
+	 * the path every reader gets (decoyPath()), which says nothing of this
+	 * caller; any other method's carries this caller's suffix after it, this
+	 * hour's alone. $status is the answer's, null while the host does not
+	 * know it
 	 */
 	public function bait(
 		Facts $facts,
@@ -7237,12 +7241,19 @@ final class Kernel
 		{
 			return null;
 		}
-		$kept = in_array(strtoupper($facts->method), self::BAIT_KEPT_METHODS, true)
-			&& ($status === null || $status < 400);
 		$redirect = $status !== null && $status >= 300 && $status < 400;
-		$suffix = $kept || $redirect ? '' : self::decoySuffix($this->key, $facts->ip, $now ?? time());
+		// '' for no key or what is no address: no caller to hand a path to
+		$suffix = $redirect ? '' : self::decoySuffix($this->key, $facts->ip, $now ?? time());
+		if($suffix === '')
+		{
+			return null;
+		}
+		if(in_array(strtoupper($facts->method), self::BAIT_KEPT_METHODS, true))
+		{
+			return $status === null || $status < 400 ? null : self::decoyPath($this->key);
+		}
 		
-		return $suffix === '' ? null : self::decoyPath($this->key) . $suffix;
+		return self::decoyPath($this->key) . $suffix;
 	}
 	
 	/**

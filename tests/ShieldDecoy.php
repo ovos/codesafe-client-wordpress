@@ -47,7 +47,8 @@ require_once __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src' 
  * The decoy a WordPress site shows (Adapter::robotsLine(), baitLine(),
  * baitStatus(), baitSignedIn()): the path in the robots answer for every
  * reader, and in a response header for a caller WordPress settled as no
- * one, on an answer no page cache keeps. Tests\Shield\KernelDecoy in the
+ * one: the caller's own path where no cache keeps the answer, the robots
+ * answer's path on a missing page. Tests\Shield\KernelDecoy in the
  * console's repository holds the derivation.
  *
  * @author Marcin Gil <mg@ovos.at>
@@ -92,31 +93,43 @@ class ShieldDecoy extends Test
 	 * RULE: a request by no one that is neither a GET nor a HEAD carries the
 	 * decoy's header from the moment WordPress settled its caller:
 	 * `X-Debug-Link: /_debug/<word><suffix>`, the suffix this hour's for the
-	 * address the Sender reports. A page asked by GET carries none until its
-	 * status says 400 or more (status_header), and loses it again when the
+	 * address the Sender reports, also where WordPress answers it 404. A page
+	 * asked by GET carries none until its status says 400 or more
+	 * (status_header), then the robots line's path, `/_debug/<word>`, the
+	 * same for a caller at another address: a cache may keep a missing page
+	 * and hand it to the next caller. It loses the header again when the
 	 * status goes back below; the filter's value goes back as it came.
 	 * Falsify: hand it at plugins_loaded whatever the method — every cached
-	 * page shows the first caller's path to all the others.
+	 * page shows the first caller's path to all the others; hand a missing
+	 * page the caller's own path — a cached 404 does the same.
 	 */
-	public function aWriteAndAMissingPageCarryTheHeaderAndAPageDoesNot(): bool
+	public function aWriteCarriesTheCallersPathAMissingPageTheSharedOneAndAPageNone(): bool
 	{
 		$lines = $this->lines();
+		$shared = 'X-Debug-Link: /_debug/' . self::WORD;
 		$post = $this->adapter();
 		$post->judgeRequest($this->request('POST', '/wp-comments-post.php'), self::anonymous(), self::IP, 'wp-json');
+		$written = $post->bait();
+		$post->baitStatus('HTTP/1.1 404 Not Found', 404);
 		$page = $this->adapter();
 		$page->judgeRequest($this->request('GET', '/a-page/'), self::anonymous(), self::IP, 'wp-json');
 		$before = $page->bait();
 		$kept = $page->baitStatus('HTTP/1.1 404 Not Found', 404);
 		$missing = $page->bait();
 		$page->baitStatus('HTTP/1.1 200 OK', '200');
+		$other = $this->adapter();
+		$other->judgeRequest($this->request('GET', '/a-page/'), self::anonymous(), '198.51.100.7', 'wp-json');
+		$other->baitStatus('HTTP/1.1 404 Not Found', 404);
 		
-		return in_array($post->bait(), $lines, true)
-			&& preg_match('~^X-Debug-Link: /_debug/[0-9a-f]{23}\z~', (string)$post->bait()) === 1
+		return in_array($written, $lines, true)
+			&& preg_match('~^X-Debug-Link: /_debug/[0-9a-f]{23}\z~', (string)$written) === 1
+			&& $post->bait() === $written
 			&& $before === null
 			&& $kept === 'HTTP/1.1 404 Not Found'
-			&& in_array($missing, $lines, true)
+			&& $missing === $shared
+			&& $other->bait() === $shared
 			&& $page->bait() === null
-			&& $page->baitLine(500) === $missing
+			&& $page->baitLine(500) === $shared
 			&& $page->baitLine() === null;
 	}
 	

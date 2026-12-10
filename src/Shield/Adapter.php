@@ -1645,9 +1645,10 @@ final class Adapter
 	
 	/**
 	 * status_header and wp_redirect: the answer's status is known, and the
-	 * decoy's header follows it — handed from 400 on, taken off a redirect
-	 * and off a page a cache may keep. The filter's value goes back
-	 * unchanged; never throws
+	 * decoy's header follows it — handed from 400 on, where a GET's answer
+	 * carries the path every reader gets, taken off a redirect and off a
+	 * page a cache may keep. The filter's value goes back unchanged; never
+	 * throws
 	 */
 	public function baitStatus(
 		mixed $value = null,
