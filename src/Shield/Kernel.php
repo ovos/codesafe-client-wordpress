@@ -15152,8 +15152,8 @@ final class Hold
 	/** the time all runs of a site's patterns have for one request, in ms */
 	public const OWN_MS = 50;
 	
-	/** when that time is over, as hrtime() counts; null while no request's patterns are timed */
-	protected static ?int $ownEnds = null;
+	/** the time the runs for this request took so far, in ns; null while no request's patterns are timed */
+	protected static ?int $ownSpent = null;
 	
 	/** the short words that name a credential as a parameter and are a route's own words as a segment */
 	public const PATH_PLAIN = '~^(?:key|code|sig|pin|hash)$~i';
@@ -15402,12 +15402,16 @@ final class Hold
 		return $own;
 	}
 	
-	/** starts the time a request's own patterns have (OWN_MS), or ends it */
+	/**
+	 * Starts the time a request's own patterns have (OWN_MS), or ends it.
+	 * Only their runs count: what the host's function or the store takes
+	 * is not theirs
+	 */
 	public static function ownTimed(
 		bool $on,
 	): void
 	{
-		self::$ownEnds = $on ? hrtime(true) + self::OWN_MS * 1000000 : null;
+		self::$ownSpent = $on ? 0 : null;
 	}
 	
 	/**
@@ -15417,9 +15421,10 @@ final class Hold
 	 * (ownTimed()), asked before each, and this run's backtracks, which are
 	 * PCRE's for each place of the text a match is tried from, so the longer
 	 * the text the fewer (OWN_STEPS over its length, OWN_LEAST to OWN_LIMIT).
-	 * A text that is no UTF-8 under a pattern that asks for it matches
+	 * A name that is no UTF-8 under a pattern that asks for it matches
 	 * nothing, as in the host's own reports. Throws where PCRE refuses the
-	 * pattern or gives up, and where the time is over
+	 * pattern or gives up, where a text to cut is no UTF-8 under such a
+	 * pattern, and where the time is over
 	 */
 	protected static function ownRun(
 		string $pattern,
@@ -15427,7 +15432,7 @@ final class Hold
 		bool $cut,
 	): string
 	{
-		if(self::$ownEnds !== null && hrtime(true) > self::$ownEnds)
+		if(self::$ownSpent !== null && self::$ownSpent > self::OWN_MS * 1000000)
 		{
 			throw new RuntimeException('the site\'s own patterns ran past ' . self::OWN_MS . ' ms');
 		}
@@ -15438,6 +15443,7 @@ final class Hold
 		$lowered = is_string($host)
 			&& (int)$host > $limit
 			&& ini_set('pcre.backtrack_limit', (string)$limit) !== false;
+		$began = hrtime(true);
 		try
 		{
 			// @: a pattern PCRE refuses warns
@@ -15449,11 +15455,17 @@ final class Hold
 			{
 				ini_set('pcre.backtrack_limit', (string)$host);
 			}
+			if(self::$ownSpent !== null)
+			{
+				self::$ownSpent+= hrtime(true) - $began;
+			}
 		}
 		$failed = $said === null || $said === false;
-		if($failed && in_array(preg_last_error(), [PREG_BAD_UTF8_ERROR, PREG_BAD_UTF8_OFFSET_ERROR], true))
+		// a name that is no UTF-8 is none the pattern means; a text is not let through unread
+		$unread = in_array(preg_last_error(), [PREG_BAD_UTF8_ERROR, PREG_BAD_UTF8_OFFSET_ERROR], true);
+		if($failed && $cut === false && $unread)
 		{
-			return $cut ? $text : '';
+			return '';
 		}
 		if($failed)
 		{
