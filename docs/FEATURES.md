@@ -449,9 +449,9 @@ What happens to an ask:
 
 A folder called `config`, `configs` or `conf` is listed and sent as any
 other: a plugin keeps code there (a page builder its shortcode maps). Every
-line above holds inside it. Known and accepted: a PHP file under `config/`
-with a name the name rule does not know and a password written into it would
-be sent.
+line above holds inside it. Known and accepted, in one sentence: A PHP file
+under `config/` with a name the name rule does not know and a password
+written into it would be sent.
 
 The three rule sets are codesafe's own, and a test compares them with its
 source. They are the ones it applies to code it fetches from a repository,
@@ -1896,7 +1896,7 @@ again on its side as a backstop, but the first cut happens here:
   configured; **the scan** sends paths, sizes and dates, never content;
   **code on codesafe's request** never names or sends a file outside the
   asked item's folder, a link, a file with a credential's name, a folder of
-  secrets or configuration, a file with a private key in it or one past
+  secrets, a file with a private key in it or one past
   1 MiB ([the whole list](#code-on-codesafes-request)); **the
   Shield** sends the matched fragment, capped at 200 bytes, none where a
   secret could be it and scrubbed of secrets by text, and reads the body only

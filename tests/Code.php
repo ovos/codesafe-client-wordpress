@@ -1386,7 +1386,8 @@ class Code extends Test
 		}
 		
 		$plugin = dirname(__DIR__) . '/src/Code.php';
-		$folders = explode('|', str_replace("'", '', self::constant($console . 'Github/CodeContext.php', 'CONFIG_DIRECTORIES')));
+		$folders = self::constant($console . 'Github/CodeContext.php', 'CONFIG_DIRECTORIES');
+		$folders = explode('|', str_replace("'", '', $folders));
 		
 		return self::constant($plugin, 'KEEP') === self::constant($console . 'Learn/Advisory.php', 'KEEP')
 			&& self::constant($plugin, 'KEEP') !== ''
