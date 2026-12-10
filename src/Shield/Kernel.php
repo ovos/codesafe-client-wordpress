@@ -214,7 +214,9 @@ namespace Ovos\Codesafe\Shield;
 
 use APCUIterator;
 use Closure;
+use InvalidArgumentException;
 use LengthException;
+use RuntimeException;
 use Throwable;
 
 use function abs;
@@ -322,6 +324,7 @@ use function ord;
 use function parse_str;
 use function posix_geteuid;
 use function preg_grep;
+use function preg_last_error_msg;
 use function preg_match;
 use function preg_match_all;
 use function preg_quote;
@@ -6958,6 +6961,9 @@ final class Kernel
 	/** the host's transport for a held request's question (hold()); null = curl */
 	protected ?Closure $ask;
 	
+	/** the site's own patterns for a question, as the host's sender holds them when asked (Hold::own()); null = none */
+	protected ?Closure $own;
+	
 	protected ?Ruleset $ruleset = null;
 	
 	protected bool $rulesetRead = false;
@@ -7043,6 +7049,9 @@ final class Kernel
 	 *     around that pulls for one — a host's own tick; null says nothing
 	 * @param ?callable(string, array<string>, string, int): array{status: int, body: string} $ask the transport of a
 	 *     held request's question (hold()), which must give up after $timeoutMs; null = curl
+	 * @param ?callable(): array{names?: list<string>, texts?: list<string>} $own the patterns a site added to its
+	 *     sender, read when a question is written: `names` are asked of a parameter's name, every match of `texts`
+	 *     goes (Hold::own()); null = none
 	 */
 	public function __construct(
 		protected string $url,
@@ -7058,10 +7067,12 @@ final class Kernel
 		?string $sealKey = null,
 		?bool $callerTold = null,
 		?callable $ask = null,
+		?callable $own = null,
 	)
 	{
 		$this->callerTold = $callerTold;
 		$this->ask = $ask === null ? null : Closure::fromCallable($ask);
+		$this->own = $own === null ? null : Closure::fromCallable($own);
 		$this->sealKey = $sealKey ?? self::sealKey($key);
 		$this->url = rtrim($url, '/');
 		$this->http = $http === null ? null : Closure::fromCallable($http);
@@ -7556,8 +7567,11 @@ final class Kernel
 	 * most, and only a signed refusal of this very question refuses
 	 * (Hold::verdictOf()); anything else lets the request run, and after a
 	 * question without a valid answer the pool asks nothing for Hold::OFF
-	 * seconds. `hold_minute` requests a minute a pool are reported or
-	 * asked about, one question waits at a time; past either the request
+	 * seconds. A request whose marked values may none be sent, or for which
+	 * a pattern of the site's own failed, is not asked about and reported as
+	 * one that would be held. `hold_minute` requests a minute a pool are
+	 * reported or asked about, as many again are reported for not being
+	 * asked about, one question waits at a time; past these the request
 	 * runs and nothing is said. Never throws
 	 *
 	 * @param bool $refuses whether the host can still refuse the request
@@ -7585,28 +7599,28 @@ final class Kernel
 			{
 				return null;
 			}
-			if($this->store->within('hold:' . intdiv($now, 60), (int)$limits['hold_minute'], 60) === false)
+			// what may be sent is settled before the minute is counted: a request not asked
+			// about takes no question's place
+			$own = $asks ? $this->ownFor($armed) : null;
+			$unasked = $asks && $own === null;
+			$counted = ($unasked ? 'hold:unasked:' : 'hold:') . intdiv($now, 60);
+			if($this->store->within($counted, (int)$limits['hold_minute'], 60) === false)
 			{
 				return null;
 			}
 			$extra = ['why' => $why, 'armed' => $armed->extra()['armed'], 'authed' => false];
-			if($asks === false)
+			$rules = $extra['armed']['rules'];
+			$question = $own === null ? null : $this->questionOf($armed, $facts, $why, $rules, $now, $own);
+			// not asked: the hold is off here, no marked value may be sent, or a pattern of the site's own failed
+			if($question === null)
 			{
 				($this->report)(Hold::KIND, Hold::MESSAGE_WOULD, ['state' => Hold::WOULD] + $extra);
 				
 				return null;
 			}
 			$wait = (int)$limits['hold_wait'];
-			$question = Hold::question(
-				$facts,
-				$why,
-				['rules' => $extra['armed']['rules'], 'marks' => $armed->asked()],
-				bin2hex(random_bytes(16)),
-				$now,
-			);
 			// one question at a time: the mark outlives the wait by a second, should this process die with it
-			$alone = $question !== null
-				&& strlen($question) <= Hold::QUESTION_MAX
+			$alone = strlen($question) <= Hold::QUESTION_MAX
 				&& $this->store->once('hold:asking', intdiv($wait + 999, 1000) + 1);
 			if($alone === false)
 			{
@@ -7641,6 +7655,67 @@ final class Kernel
 		catch(Throwable $e)
 		{
 			$this->log('hold failed: ' . $e->getMessage());
+			
+			return null;
+		}
+	}
+	
+	/**
+	 * The site's own patterns as its host holds them now (Hold::own()), for
+	 * a request that may be asked about. Null where it may not: it has marks
+	 * and none of their values may be sent (Armed::askable()), or what the
+	 * host handed over is no list of patterns, or one of them failed. Never
+	 * throws
+	 *
+	 * @return ?array{names: list<string>, texts: list<string>}
+	 */
+	protected function ownFor(
+		Armed $armed,
+	): ?array
+	{
+		try
+		{
+			$own = Hold::own($this->own === null ? [] : ($this->own)());
+			
+			return $armed->askable($own['names']) ? $own : null;
+		}
+		catch(Throwable $e)
+		{
+			$this->log('hold: a pattern of the site\'s own failed, nothing is asked: ' . $e->getMessage());
+			
+			return null;
+		}
+	}
+	
+	/**
+	 * The question about an armed request, written before the wait begins.
+	 * Null where it cannot be written or one of the site's own patterns
+	 * failed on it: it is then not asked. Never throws
+	 *
+	 * @param list<string> $why
+	 * @param list<int> $rules
+	 * @param array{names: list<string>, texts: list<string>} $own
+	 */
+	protected function questionOf(
+		Armed $armed,
+		Facts $facts,
+		array $why,
+		array $rules,
+		int $now,
+		array $own,
+	): ?string
+	{
+		try
+		{
+			$armed = ['rules' => $rules, 'marks' => $armed->asked($own)];
+			
+			$nonce = bin2hex(random_bytes(16));
+			
+			return Hold::question($facts, $why, $armed, $nonce, $now, $own);
+		}
+		catch(Throwable $e)
+		{
+			$this->log('hold: a pattern of the site\'s own failed, nothing is asked: ' . $e->getMessage());
 			
 			return null;
 		}
@@ -14823,23 +14898,49 @@ final class Armed
 	
 	/**
 	 * The marks as a held request's question names them: the parameter,
-	 * the kinds and the value's first Hold::VALUE_MAX bytes — no value for a
-	 * parameter whose name is not a plain one or is a secret's
+	 * the kinds and the value as a question carries it (Hold::valued()) —
+	 * no value for a parameter whose name is not a plain one or is a
+	 * credential's (Hold::withheld())
 	 *
+	 * @param array{names: list<string>, texts: list<string>} $own the site's own patterns (Hold::own())
 	 * @return list<array{param: string, kinds: list<string>, value?: string}>
 	 */
-	public function asked(): array
+	public function asked(
+		array $own = Hold::OWN_NONE,
+	): array
 	{
 		$marks = [];
 		foreach($this->marks as $mark)
 		{
 			$name = substr($mark['param'], (int)strpos($mark['param'], ':') + 1);
-			$shown = $name !== '?' && Kernel::secretName($name) === false;
-			$value = Hold::text(substr($mark['value'], 0, Hold::VALUE_MAX));
-			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']] + ($shown ? ['value' => $value] : []);
+			$shown = $name !== '?' && Hold::withheld($name, $own['names']) === false;
+			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']]
+				+ ($shown ? ['value' => Hold::valued($mark['value'], $own['texts'])] : []);
 		}
 		
 		return $marks;
+	}
+	
+	/**
+	 * Whether a question about this request has something to judge: it has
+	 * no mark, or a mark whose value may be sent (asked())
+	 *
+	 * @param list<string> $names the site's own patterns for a name (Hold::own())
+	 */
+	public function askable(
+		array $names = [],
+	): bool
+	{
+		foreach($this->marks as $mark)
+		{
+			$name = substr($mark['param'], (int)strpos($mark['param'], ':') + 1);
+			if($name !== '?' && Hold::withheld($name, $names) === false)
+			{
+				return true;
+			}
+		}
+		
+		return $this->marks === [];
 	}
 	
 	public function spoke(): bool
@@ -14995,6 +15096,35 @@ final class Hold
 	/** and in a query's parameter alone: a name that holds `key`, and `auth` at a word's end (`oauth`) */
 	public const QUERY_MORE = '~key|auth(?![a-z])~i';
 	
+	/**
+	 * The names under which a marked value is a credential's to a sender
+	 * beside Kernel::SECRET_NAME: `auth` at a word's end, a session's id, an
+	 * account's number, a one-time code's name in one word, and a name that
+	 * holds `key` — the search word `keyword` apart, whose value is judged
+	 */
+	public const VALUE_NAME = '~auth(?![a-z])|sess[-_]id|(?:account|acct)[-_]?(?:num|no)|(?<![a-z0-9])(?:otp|totp|mfa|2fa)codes?(?![a-z0-9])|key(?!words?(?![a-z]))~i';
+	
+	/**
+	 * What stands in a text between a credential's name and its value: the
+	 * name's end, a quote, `:`, `=` or `=>`, an auth scheme
+	 */
+	public const PAIR_BETWEEN = '[A-Za-z0-9_.\-\[\]]{0,24}["\']?[ \t\r\n]*(?:=>|[:=])[ \t\r\n]*["\']?(?:(?:bearer|basic|token|digest)[ \t\r\n]+)?';
+	
+	/** and that value: up to the punctuation or the white space that ends it */
+	public const PAIR_VALUE = '[^"\' \t\r\n,;)&}>\\\\]{1,512}';
+	
+	/** a run of a marked value that may be a URL or a query: it holds `=` and no white space, quote, `<` or `>` */
+	public const VALUE_RUN = '~[^\x00-\x20"\'<>=]*=[^\x00-\x20"\'<>]*~';
+	
+	/** no pattern of a site's own */
+	public const OWN_NONE = ['names' => [], 'texts' => []];
+	
+	/** the patterns of a site's own a question reads at most, of each kind: more is taken for a fault */
+	public const OWN_MAX = 64;
+	
+	/** the match limit one run of a site's pattern may spend, where the host allows more */
+	public const OWN_LIMIT = 100000;
+	
 	/** the short words that name a credential as a parameter and are a route's own words as a segment */
 	public const PATH_PLAIN = '~^(?:key|code|sig|pin|hash)$~i';
 	
@@ -15088,10 +15218,33 @@ final class Hold
 	 */
 	public static function reduced(
 		string $uri,
+		array $own = self::OWN_NONE,
 	): string
 	{
 		$uri = Facts::originForm(substr($uri === '' ? '/' : $uri, 0, self::URI_READ));
 		$taken = self::taken($uri, 0);
+		// asked of the URI as sent: a name the kernel's own rule takes out is still a name to the site's
+		$taken = $own['names'] === [] ? $taken : [...$taken, ...self::ownTaken($uri, $own['names'])];
+		$kept = self::ownCut(self::without($uri, $taken), $own['texts']);
+		$escaped = preg_replace_callback(
+			'~[^\x21-\x7e]~',
+			static fn(array $byte): string => sprintf('%%%02X', ord($byte[0])),
+			$kept,
+		);
+		
+		return substr((string)$escaped, 0, self::URI_MAX);
+	}
+	
+	/**
+	 * A text without the parts taken out of it: each reads REDACTED
+	 *
+	 * @param list<array{int, int}> $taken
+	 */
+	protected static function without(
+		string $text,
+		array $taken,
+	): string
+	{
 		sort($taken);
 		$kept = '';
 		$at = 0;
@@ -15100,18 +15253,237 @@ final class Hold
 			// a part that begins inside the one before it, or where that one ends, is the same gap
 			if($start > $at)
 			{
-				$kept.= substr($uri, $at, $start - $at) . self::REDACTED;
+				$kept.= substr($text, $at, $start - $at) . self::REDACTED;
 			}
 			$at = max($at, $end);
 		}
-		$kept.= substr($uri, $at);
-		$escaped = preg_replace_callback(
-			'~[^\x21-\x7e]~',
-			static fn(array $byte): string => sprintf('%%%02X', ord($byte[0])),
-			$kept,
-		);
 		
-		return substr((string)$escaped, 0, self::URI_MAX);
+		return $kept . substr($text, $at);
+	}
+	
+	/**
+	 * Whether a marked value under this name is not sent: a secret's name to
+	 * the kernel (Kernel::SECRET_NAME), a credential's to a sender
+	 * (VALUE_NAME) or one of the site's own, asked of the whole name and of
+	 * each part of it between `[`, `]` and `.`
+	 *
+	 * @param list<string> $names the site's own patterns for a name (own())
+	 */
+	public static function withheld(
+		string $name,
+		array $names = [],
+	): bool
+	{
+		foreach([$name, ...preg_split('~[\[\].]+~', $name)] as $part)
+		{
+			// the bytes around a name that are no printable ASCII hide it from neither kernel
+			$read = (string)preg_replace('~^[^\x21-\x7e]+|[^\x21-\x7e]+$~D', '', $part);
+			if(preg_match(Kernel::SECRET_NAME, $read) === 1
+				|| preg_match(self::VALUE_NAME, $read) === 1
+				|| self::ownNamed($read, $names))
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * A marked value as a question carries it, read from its first
+	 * Armed::VALUE_BYTES bytes. Each run of it without white space, a quote,
+	 * `<` or `>` that holds `=` is read as a URL (it holds a `?`) or as a
+	 * query, and what a reduction takes out of one (taken()) reads REDACTED;
+	 * so does the value of a pair written otherwise under a credential's
+	 * name (PAIR_BETWEEN) and every match of the site's own patterns. Every
+	 * other byte stays. Then its first VALUE_MAX bytes, as text() reads
+	 * them. Throws where a pattern does not run. The Node twin's
+	 * Hold.valued(), byte for byte
+	 *
+	 * @param list<string> $texts the site's own patterns for a text (own())
+	 */
+	public static function valued(
+		string $value,
+		array $texts = [],
+	): string
+	{
+		$value = substr($value, 0, Armed::VALUE_BYTES);
+		$value = preg_replace_callback(self::VALUE_RUN, self::runReduced(...), $value);
+		$names = substr(Kernel::SECRET_NAME, 1, -2) . '|' . substr(self::VALUE_NAME, 1, -2);
+		$pair = '~((?:' . $names . ')' . self::PAIR_BETWEEN . ')' . self::PAIR_VALUE . '~i';
+		$value = $value === null ? null : preg_replace($pair, '$1' . self::REDACTED, $value);
+		if($value === null)
+		{
+			throw new RuntimeException('a marked value was not read: ' . preg_last_error_msg());
+		}
+		$value = self::ownCut($value, $texts);
+		
+		return self::text(substr($value, 0, self::VALUE_MAX));
+	}
+	
+	/**
+	 * One run of a marked value that holds `=` (VALUE_RUN), without what a
+	 * reduction takes out of a URL
+	 *
+	 * @param array{string} $run
+	 */
+	protected static function runReduced(
+		array $run,
+	): string
+	{
+		// a query is read as a URL's: behind a `?` of its own, which is taken off again
+		$query = str_contains($run[0], '?') === false;
+		$read = $query ? '?' . $run[0] : $run[0];
+		$kept = self::without($read, self::taken($read, 0));
+		
+		return $query ? substr($kept, 1) : $kept;
+	}
+	
+	/**
+	 * A site's own patterns as a question reads them, from what its host
+	 * handed over: `names`, asked of a parameter's name, and `texts`, whose
+	 * every match goes. Throws where that is anything but two lists of at
+	 * most OWN_MAX patterns: the question is then not asked
+	 *
+	 * @return array{names: list<string>, texts: list<string>}
+	 */
+	public static function own(
+		mixed $given,
+	): array
+	{
+		if(is_array($given) === false)
+		{
+			throw new InvalidArgumentException('no list of patterns');
+		}
+		$own = self::OWN_NONE;
+		foreach(array_keys($own) as $kind)
+		{
+			$patterns = $given[$kind] ?? [];
+			$strings = is_array($patterns) ? array_filter($patterns, is_string(...)) : [];
+			if(is_array($patterns) === false
+				|| count($patterns) > self::OWN_MAX
+				|| count($strings) !== count($patterns))
+			{
+				throw new InvalidArgumentException($kind . ' is no list of at most ' . self::OWN_MAX . ' patterns');
+			}
+			$own[$kind] = array_values($patterns);
+		}
+		
+		return $own;
+	}
+	
+	/**
+	 * One of the site's own patterns run over a text within OWN_LIMIT: the
+	 * text with every match reading REDACTED where $cut, else '1' or '' for
+	 * whether it matched. Throws where PCRE refuses the pattern or gives up
+	 */
+	protected static function ownRun(
+		string $pattern,
+		string $text,
+		bool $cut,
+	): string
+	{
+		$host = ini_get('pcre.backtrack_limit');
+		// lowered for this run alone, never raised: a host that allows less keeps it
+		$lowered = is_string($host)
+			&& (int)$host > self::OWN_LIMIT
+			&& ini_set('pcre.backtrack_limit', (string)self::OWN_LIMIT) !== false;
+		try
+		{
+			// @: a pattern PCRE refuses warns
+			$said = $cut ? @preg_replace($pattern, self::REDACTED, $text) : @preg_match($pattern, $text);
+		}
+		finally
+		{
+			if($lowered)
+			{
+				ini_set('pcre.backtrack_limit', (string)$host);
+			}
+		}
+		if($said === null || $said === false)
+		{
+			throw new RuntimeException('a pattern did not run: ' . preg_last_error_msg());
+		}
+		
+		return $cut ? (string)$said : ($said === 1 ? '1' : '');
+	}
+	
+	/**
+	 * Whether one of the site's own patterns for a name matches this one,
+	 * as it stands or without the bytes around it that are no printable
+	 * ASCII
+	 */
+	protected static function ownNamed(
+		string $name,
+		array $names,
+	): bool
+	{
+		$bare = (string)preg_replace('~^[^\x21-\x7e]+|[^\x21-\x7e]+$~D', '', $name);
+		foreach($names as $pattern)
+		{
+			if(self::ownRun($pattern, $name, false) === '1'
+				|| ($bare !== $name && self::ownRun($pattern, $bare, false) === '1'))
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/** a text with every match of the site's own patterns for a text reading REDACTED */
+	protected static function ownCut(
+		string $text,
+		array $texts,
+	): string
+	{
+		foreach($texts as $pattern)
+		{
+			$text = self::ownRun($pattern, $text, true);
+		}
+		
+		return $text;
+	}
+	
+	/**
+	 * The parts of a URL that the site's own patterns for a name take
+	 * out: the value of a pair behind `?`, `&` or `#` under such a
+	 * name, as sent or decoded once, and the path's segment after a segment
+	 * under such a name
+	 *
+	 * @param list<string> $names
+	 * @return list<array{int, int}>
+	 */
+	protected static function ownTaken(
+		string $url,
+		array $names,
+	): array
+	{
+		$taken = [];
+		$start = 0;
+		$before = '';
+		$path = substr($url, 0, strcspn($url, '?'));
+		foreach(explode('/', $path) as $segment)
+		{
+			if($segment !== '' && $before !== '' && self::ownNamed(Facts::decodeOnce($before), $names))
+			{
+				$taken[] = [$start, $start + strlen($segment)];
+			}
+			$before = $segment;
+			$start+= strlen($segment) + 1;
+		}
+		// a name runs from a `?`, `&` or `#`, and from the last `?` in it too: `&a?name=` names both
+		preg_match_all('~[?&#]([^=&#]*)=([^&#]+)~', $url, $pairs, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+		preg_match_all('~\?([^=&#?]*)=([^&#]+)~', $url, $last, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+		foreach([...$pairs, ...$last] as $pair)
+		{
+			if(self::ownNamed($pair[1][0], $names) || self::ownNamed(Facts::decodeOnce($pair[1][0]), $names))
+			{
+				$taken[] = [$pair[2][1], $pair[2][1] + strlen($pair[2][0])];
+			}
+		}
+		
+		return $taken;
 	}
 	
 	/**
@@ -15328,8 +15700,10 @@ final class Hold
 	/**
 	 * The question's body: the request's method, its URI as reduced()
 	 * leaves it, the address and the user agent, why it is held and what
-	 * armed it, each marked value cut to VALUE_MAX bytes (Armed::asked()),
-	 * every text as text() reads it. Null where it cannot be written
+	 * armed it, each marked value as Armed::asked() gives it, every text as
+	 * text() reads it, the URI without what the site's own patterns take
+	 * out ($own, own()). Null where it cannot be written; throws where one
+	 * of those patterns does not run
 	 *
 	 * @param list<string> $why
 	 * @param array{rules: list<int>, marks: list<array{param: string, kinds: list<string>, value?: string}>} $armed
@@ -15340,6 +15714,7 @@ final class Hold
 		array $armed,
 		string $nonce,
 		int $now,
+		array $own = self::OWN_NONE,
 	): ?string
 	{
 		$body = json_encode([
@@ -15347,7 +15722,7 @@ final class Hold
 			'nonce' => $nonce,
 			'at' => $now,
 			'method' => self::text(substr($facts->method, 0, self::METHOD_MAX)),
-			'uri' => self::reduced($facts->sentUri() ?? $facts->uri),
+			'uri' => self::reduced($facts->sentUri() ?? $facts->uri, $own),
 			'ip' => $facts->ip,
 			'ua' => self::text(substr($facts->ua, 0, self::UA_MAX)),
 			'why' => $why,
