@@ -11,6 +11,7 @@ not enough.
 - [Traffic rollups](#traffic-rollups)
 - [Software inventory](#software-inventory)
 - [Auto-update on codesafe's word](#auto-update-on-codesafes-word)
+- [Code on codesafe's request](#code-on-codesafes-request)
 - [The Shield](#the-shield)
 - [Integrity scan](#integrity-scan)
 - [Security events](#security-events)
@@ -388,6 +389,93 @@ own security releases off. The hold lives in codesafe: while an operator's
 OFF stands, codesafe names that item in no switch-on, the vulnerable-and-probed
 path included. An item named both ways in one answer ends off. Unticking
 *Auto-update on codesafe's word* stops both directions.
+
+## Code on codesafe's request
+
+codesafe reads a vulnerability where it can read the code. For a plugin or
+theme from wordpress.org or a public repository it fetches the code itself;
+the code of a **paid** plugin or theme is in no public source, and stands only
+on the sites that run it. So the answer to an inventory report may carry
+`code_wanted`: up to three asks, each naming one plugin or theme **this site
+reported**, at **exactly the version it reported**, with up to 12 words to
+look for. The plugin says in its hello (`code`) whether it answers them.
+
+On whenever the inventory is sent; there is no settings box.
+**`CODESAFE_CODE` set to `false` in `wp-config.php` keeps every code file on
+the site**, and so does `CODESAFE_INVENTORY` set to `false`. The settings page
+has a line, *Code on codesafe's request*, that says whether anything is asked
+for.
+
+What happens to an ask:
+
+1. **It is checked against the site's own list.** An ask is kept only when it
+   is well-formed and the site's own inventory holds that type and slug at
+   that version. Anything else is dropped without a word: another version, a
+   slug the site does not report, a must-use plugin, WordPress core. The list
+   is asked again before every later step, so an update in between ends the
+   ask.
+2. **The list.** The item's own folder is walked, and one list is posted to
+   `/api/v1/ingest/code`: for every code file (`.php`, `.phtml`, `.inc`,
+   `.js`, `.mjs`, `.twig`, `.blade`) its path inside the folder, its size and
+   the SHA-256 of its bytes, at most 3,000 files; under each word codesafe
+   named, up to 50 files that hold it; and how many entries were left out, by
+   why. A plugin that is a single file is that file alone.
+3. **The files.** codesafe answers the list with the paths it wants. Only
+   paths of the list this site sent are taken, at most 120 files and 6 MiB by
+   the list's sizes; each is read again and sent gzip-compressed (base64 of
+   the bytes on a host without zlib) only while its bytes still hash to what
+   the list said. A file that changed is reported as `changed`, one that is
+   gone as `gone`, and its bytes stay.
+
+**Never listed, hashed or sent**, whatever the answer says:
+
+- a file outside the asked item's folder: the folder comes from the site's own
+  list, never from the answer, and every path is resolved again when it is
+  read;
+- a link to a file or to a folder, wherever it points, and an item whose own
+  folder is a link;
+- a file with a credential's name, in any case: `wp-config.php`, `.env` and
+  `*.env`, keys and certificates (`*.pem`, `*.key`, `id_rsa` …), `config.php`,
+  `settings.php`, `config.inc.php`;
+- everything in a folder whose name starts with a dot (`.git`), or is
+  `secrets`, `secret`, `credentials` or `certs` in any case, or `config`,
+  `configs` or `conf`. Such a folder is counted once and never opened;
+- a file with a private key's first line (`-----BEGIN … PRIVATE KEY-----`)
+  anywhere in its bytes;
+- a file larger than 1 MiB;
+- what a request never runs: the folders `assets`, `build`, `dist`, `vendor`,
+  `node_modules` and `languages`, minified scripts and styles, `*.asset.php`;
+- everything that is no code by its extension.
+
+The three rule sets are codesafe's own, the ones it applies to code it
+fetches itself, and a test compares them with its source.
+
+**When it runs.** Never on a request's path: one step at the end of a
+request, after the response went out, and only where PHP can let the visitor
+go first (PHP-FPM, LiteSpeed) or in WordPress's own cron. On any other server
+nothing is walked or sent. A step is half a second of the walk, or one post;
+no post is larger than 256 KB, so a long list goes in up to 8 parts and the
+files a few a post. One ask is worked on at a time, under a lock.
+
+**Limits the plugin keeps, whatever the answer says:** 6 asks begun in a day,
+12 kept, an ask dropped 7 days after it was heard; a post codesafe does not
+answer is made again after 1, 5, 15 and 60 minutes; a post it refuses ends
+the ask; an ask named again starts nothing. A walk looks at no more than
+20,000 names and goes no deeper than 32 folders; a list that stopped at a cap
+says it is not whole.
+
+**What it costs.** Measured on a plugin of 2,001 PHP files, 20 MiB with its
+styles, images and bundles: the walk, with six words looked for, took 0.09 s
+in one request on Linux and 0.97 s in two requests on a Windows development
+machine (the half-second budget, `Code::BUDGET_MS`, cut it once), with no
+step using more than 2.2 MiB of memory; the list went in one post of 225 KB
+and the 120 files in two (260 KB and 69 KB). While a list waits for its post
+the plugin's option holds it — 295 KB for 2,001 files — in a row WordPress
+does not load with every request. A request with nothing to do reads that
+one option and ends.
+
+Kept in the option `ovos_codesafe_code` (and its lock,
+`ovos_codesafe_code_lock`); uninstalling removes both.
 
 ## The Shield
 
@@ -1798,7 +1886,11 @@ again on its side as a backstop, but the first cut happens here:
 - **Traffic rollups** carry counts under names WordPress itself defines —
   never a URL, an address, a user agent or a cookie.
 - **The inventory** says what is installed, never where or how it is
-  configured; **the scan** sends paths, sizes and dates, never content; **the
+  configured; **the scan** sends paths, sizes and dates, never content;
+  **code on codesafe's request** never names or sends a file outside the
+  asked item's folder, a link, a file with a credential's name, a folder of
+  secrets or configuration, a file with a private key in it or one past
+  1 MiB ([the whole list](#code-on-codesafes-request)); **the
   Shield** sends the matched fragment, capped at 200 bytes, none where a
   secret could be it and scrubbed of secrets by text, and reads the body only
   while a body rule is live.

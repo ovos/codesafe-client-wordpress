@@ -115,6 +115,9 @@ final class Hello
 			'security' => $this->config->securityEvents(),
 			'inventory' => $this->config->inventory(),
 			'auto_update' => $this->config->autoUpdateVulnerable(),
+			// whether codesafe may ask this site for a plugin's or theme's code; a Config older than this file
+			// knows no such switch
+			'code' => method_exists($this->config, 'code') && $this->config->code(),
 			'files' => $this->config->scan(),
 			'entry_watch' => $this->config->entryWatch(),
 			'shield_detect' => $detect,

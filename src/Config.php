@@ -242,6 +242,30 @@ class Config
 	}
 	
 	/**
+	 * A plugin's or theme's code files sent when codesafe asks for them
+	 * (Code): on wherever the inventory is sent, unless CODESAFE_CODE is
+	 * false. A constant only, kept out of DEFAULTS so no form or setting
+	 * stores it
+	 */
+	public function code(): bool
+	{
+		if($this->inventory() === false)
+		{
+			return false;
+		}
+		
+		if($this->isConstant('code') === false)
+		{
+			return true;
+		}
+		
+		$value = constant($this->constantName('code'));
+		
+		// read as a boolean, so 'false' or 'off' turns it off; a value that is no boolean keeps it on
+		return filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) !== false;
+	}
+	
+	/**
 	 * Switch on WordPress's automatic update for the plugins the console
 	 * names as vulnerable AND probed (Inventory::apply) — on by default here,
 	 * codesafe names nothing until the project's Auto-update switch is on

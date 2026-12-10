@@ -376,6 +376,7 @@ class Settings
 		// the inventory and the Shield run without asking: codesafe's project switches decide
 		// (codesafe docs/plans/shield-auto-deploy.md D3, D8); the CODESAFE_* constants stay the site's own off
 		$this->inventoryStatusRow();
+		$this->codeStatusRow();
 		$this->shieldStatusRow();
 		$this->prependStatusRow();
 		$this->storeStatusRow();
@@ -809,6 +810,23 @@ class Settings
 		}
 		echo '<tr><th scope="row">' . esc_html__('Software inventory', 'ovos-codesafe') . '</th><td>'
 			. '<p class="description" style="margin: 0;">' . esc_html((new Inventory($this->config, $this->sender))->status()) . '</p>'
+			. '</td></tr>';
+	}
+	
+	/**
+	 * The code codesafe may ask for, in one line (Code::status()): what may
+	 * leave the site, what is asked for now, and the constant that keeps it
+	 * here. No row beside files of before an update, which know no such class
+	 */
+	protected function codeStatusRow(): void
+	{
+		if(class_exists(Code::class) === false || method_exists(Inventory::class, 'installed') === false)
+		{
+			return;
+		}
+		$code = new Code($this->config, new Inventory($this->config, $this->sender));
+		echo '<tr><th scope="row">' . esc_html__('Code on codesafe\'s request', 'ovos-codesafe') . '</th><td>'
+			. '<p class="description" style="margin: 0;">' . esc_html($code->status()) . '</p>'
 			. '</td></tr>';
 	}
 	

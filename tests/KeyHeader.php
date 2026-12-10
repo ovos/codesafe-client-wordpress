@@ -62,8 +62,8 @@ class KeyHeader extends Test
 		}
 		
 		// Sender (five: the batch, the test error, the release, the hello, the word to a console left), Rollup, Inventory (two: curl and
-		// WordPress's HTTP API), ScanRunner and the Shield kernel (two: the pull and a held request's question)
-		return $sites === 11;
+		// WordPress's HTTP API), ScanRunner, Code and the Shield kernel (two: the pull and a held request's question)
+		return $sites === 12;
 	}
 	
 	/**
@@ -127,7 +127,7 @@ class KeyHeader extends Test
 		
 		// Checksums asks wordpress.org, and the Updater GitHub, whose release assets are served through a redirect
 		// Adapter's second asks the site's own address for the Shield's store: no key, and no redirect followed either
-		return $follows === 0 && $sites === ['Adapter.php:1' => true, 'Adapter.php:2' => true, 'Checksums.php:1' => false, 'Connect.php:1' => true, 'Inventory.php:1' => true,
+		return $follows === 0 && $sites === ['Adapter.php:1' => true, 'Adapter.php:2' => true, 'Checksums.php:1' => false, 'Code.php:1' => true, 'Connect.php:1' => true, 'Inventory.php:1' => true,
 			'ScanRunner.php:1' => true, 'Sender.php:1' => true, 'Sender.php:2' => true, 'Sender.php:3' => true, 'Sender.php:4' => true, 'Sender.php:5' => true,
 			'Updater.php:1' => false, 'Updater.php:2' => false];
 	}

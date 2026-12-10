@@ -78,6 +78,7 @@ class Hello extends Test
 				'security' => true,
 				'inventory' => true,
 				'auto_update' => true,
+				'code' => true,
 				'files' => true,
 				'entry_watch' => true,
 				'shield_detect' => true,

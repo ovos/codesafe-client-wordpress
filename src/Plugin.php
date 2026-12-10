@@ -348,6 +348,16 @@ final class Plugin
 			(new Compiled($this->config, $entries))->register();
 		}
 		
+		// a plugin's or theme's code, listed and sent when codesafe's answer to the inventory asks for it: heard
+		// by the inventory, worked on in a shutdown handler after the scan's and the watch's. An update that
+		// copies the files one by one may bring this file before the others
+		if($inventory !== null && class_exists(Code::class) && method_exists($inventory, 'onCode'))
+		{
+			$code = new Code($this->config, $inventory);
+			$inventory->onCode([$code, 'hear']);
+			$code->register();
+		}
+		
 		(new JsClient($this->config, $this->file))->register();
 		
 		// self-update from the plugin's GitHub releases, through core's

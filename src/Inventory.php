@@ -246,12 +246,57 @@ class Inventory
 		'both' => 'requested in codesafe; vulnerable and probed',
 	];
 	
+	/** @var ?callable what hears the answer's `code_wanted` (Code::hear()) */
+	protected mixed $code = null;
+	
 	public function __construct(
 		protected Config $config,
 		protected ?Sender $sender = null,
 		protected ?CoreUpdate $core = null,
 	)
 	{
+	}
+	
+	/** the answer's `code_wanted` is handed to $listener, as it came */
+	public function onCode(
+		callable $listener,
+	): void
+	{
+		$this->code = $listener;
+	}
+	
+	/**
+	 * The plugins and themes as the report lists them, type|slug => {type,
+	 * key: the plugin file or the stylesheet, version}: the report's own
+	 * slug and version (slugOf(), version()), the first occurrence of a slug
+	 * as in gather()
+	 *
+	 * @return array<string, array{type: string, key: string, version: string}>
+	 */
+	public function installed(): array
+	{
+		$items = [];
+		
+		foreach(['plugin' => $this->plugins(), 'theme' => $this->themes()] as $type => $found)
+		{
+			foreach($found as $key => $headers)
+			{
+				$slug = self::slugOf((string)$key);
+				
+				if($slug === '')
+				{
+					continue;
+				}
+				
+				$items[$type . '|' . $slug] ??= [
+					'type' => $type,
+					'key' => (string)$key,
+					'version' => self::version((string)(((array)$headers)['Version'] ?? '')),
+				];
+			}
+		}
+		
+		return $items;
 	}
 	
 	public function register(): void
@@ -1403,17 +1448,31 @@ class Inventory
 	 * (CoreUpdate::switchOff()), never WordPress's own minor switch; each
 	 * switch-off is a privileged_action too. Nothing is downgraded,
 	 * deactivated or deleted here; WordPress updates on its own clock.
+	 *
+	 * The answer's `code_wanted` is handed on as it came (onCode()),
+	 * whatever the auto-update setting says: it has a switch of its own.
 	 */
 	protected function apply(
 		string $body,
 	): void
 	{
-		if($this->config->autoUpdateVulnerable() === false || $body === '')
+		if($body === '')
 		{
 			return;
 		}
 		
 		$answer = json_decode($body, true, 8);
+		
+		if($this->code !== null && is_array($answer) && isset($answer['code_wanted']))
+		{
+			($this->code)($answer['code_wanted']);
+		}
+		
+		if($this->config->autoUpdateVulnerable() === false)
+		{
+			return;
+		}
+		
 		$unwanted = self::unwanted($answer);
 		// an item named both ways ends off: nothing is switched on only to be switched off
 		$wanted = array_diff_key(self::wanted($answer), $unwanted);
