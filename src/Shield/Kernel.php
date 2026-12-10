@@ -388,6 +388,7 @@ use const JSON_BIGINT_AS_STRING;
 use const JSON_ERROR_DEPTH;
 use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_PRESERVE_ZERO_FRACTION;
+use const JSON_UNESCAPED_LINE_TERMINATORS;
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
 use const ARRAY_FILTER_USE_KEY;
@@ -399,6 +400,7 @@ use const PCRE_JIT_SUPPORT;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
 use const PREG_OFFSET_CAPTURE;
+use const PREG_SET_ORDER;
 
 /**
  * A platform's kernel module: the vocabulary only its app gives a request a
@@ -14833,8 +14835,8 @@ final class Armed
 		{
 			$name = substr($mark['param'], (int)strpos($mark['param'], ':') + 1);
 			$shown = $name !== '?' && Kernel::secretName($name) === false;
-			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']]
-				+ ($shown ? ['value' => substr($mark['value'], 0, Hold::VALUE_MAX)] : []);
+			$value = Hold::text(substr($mark['value'], 0, Hold::VALUE_MAX));
+			$marks[] = ['param' => $mark['param'], 'kinds' => $mark['kinds']] + ($shown ? ['value' => $value] : []);
 		}
 		
 		return $marks;
@@ -14973,6 +14975,44 @@ final class Hold
 	/** the bytes of an answer at most: a longer one is no answer */
 	public const ANSWER_MAX = 4096;
 	
+	/** the bytes of a request's URI the question's reduction reads: what lies past them is not sent */
+	public const URI_READ = 8192;
+	
+	/** what stands where a part of the URI is not sent */
+	public const REDACTED = '[redacted]';
+	
+	/** how often an escaped name or value is decoded, and how deep a URL inside a value is read */
+	public const NESTED_MAX = 3;
+	
+	/**
+	 * The names a sender takes out of a report's URL beside Kernel::SECRET_NAME,
+	 * in a path's segment and a query's parameter alike: `auth` as a word, a
+	 * session's id, an account's number, a one-time code's name in one word
+	 * (`otpcodes`)
+	 */
+	public const NAME_MORE = '~(?<![a-z])auth(?![a-z])|sess[-_]id|(?:account|acct)[-_]?(?:num|no)|(?<![a-z0-9])(?:otp|totp|mfa|2fa)codes?(?![a-z0-9])~i';
+	
+	/** and in a query's parameter alone: a name that holds `key`, and `auth` at a word's end (`oauth`) */
+	public const QUERY_MORE = '~key|auth(?![a-z])~i';
+	
+	/** the short words that name a credential as a parameter and are a route's own words as a segment */
+	public const PATH_PLAIN = '~^(?:key|code|sig|pin|hash)$~i';
+	
+	/** a path's segment that may be a generated token (looksSecret()) */
+	public const TOKEN_SEGMENT = '~^[A-Za-z0-9_.-]{20,}\z~';
+	
+	/** a segment ending so names a built asset or a media file, which is fetched without a credential */
+	public const ASSET = '~\.(?:js|mjs|cjs|jsx|ts|tsx|css|scss|less|map|wasm|woff2?|ttf|otf|eot|svg|png|jpe?g|gif|webp|avif|ico|bmp|mp3|mp4|webm|ogg|wav)$~i';
+	
+	/** how the question is written: slashes, characters and line ends as they are */
+	public const JSON = JSON_UNESCAPED_SLASHES
+		| JSON_UNESCAPED_UNICODE
+		| JSON_UNESCAPED_LINE_TERMINATORS
+		| JSON_INVALID_UTF8_SUBSTITUTE;
+	
+	/** one well-formed UTF-8 character, as a pattern's alternatives */
+	public const UTF8 = '[\x00-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2}';
+	
 	/** the key an answer is signed under, from the project's key; '' for none */
 	public static function key(
 		string $apiKey,
@@ -15020,9 +15060,276 @@ final class Hold
 	}
 	
 	/**
-	 * The question's body: the request's method, URI, address and user
-	 * agent, why it is held and what armed it, each marked value cut to
-	 * VALUE_MAX bytes (Armed::asked()). Null where it cannot be written
+	 * Bytes as the UTF-8 text a question carries: every byte that is part of
+	 * no well-formed character reads U+FFFD, one for each such byte. The
+	 * Node twin's Hold.text(), byte for byte
+	 */
+	public static function text(
+		string $bytes,
+	): string
+	{
+		if(preg_match('//u', $bytes) === 1)
+		{
+			return $bytes;
+		}
+		$text = preg_replace('~\G((?:' . self::UTF8 . ')*+)[\x80-\xff]~', "$1\u{FFFD}", $bytes);
+		
+		return is_string($text) ? $text : '';
+	}
+	
+	/**
+	 * The URI a question carries: the request's as sent, in origin form, its
+	 * first URI_READ bytes, without what a sender takes out of a report's
+	 * URL (taken()). Nothing is decoded and written back: a part stays byte
+	 * for byte or reads REDACTED. An e-mail address and a user's name stay.
+	 * Then every byte that is no printable ASCII is written as its escape,
+	 * and the whole is cut to URI_MAX bytes. The Node twin's Hold.reduced(),
+	 * byte for byte
+	 */
+	public static function reduced(
+		string $uri,
+	): string
+	{
+		$uri = Facts::originForm(substr($uri === '' ? '/' : $uri, 0, self::URI_READ));
+		$taken = self::taken($uri, 0);
+		sort($taken);
+		$kept = '';
+		$at = 0;
+		foreach($taken as [$start, $end])
+		{
+			// a part that begins inside the one before it, or where that one ends, is the same gap
+			if($start > $at)
+			{
+				$kept.= substr($uri, $at, $start - $at) . self::REDACTED;
+			}
+			$at = max($at, $end);
+		}
+		$kept.= substr($uri, $at);
+		$escaped = preg_replace_callback(
+			'~[^\x21-\x7e]~',
+			static fn(array $byte): string => sprintf('%%%02X', ord($byte[0])),
+			$kept,
+		);
+		
+		return substr((string)$escaped, 0, self::URI_MAX);
+	}
+	
+	/**
+	 * The parts of a URL a reduction takes out, each from an offset up to
+	 * another, as any sender's reading finds them. In the path, which a
+	 * sender ends at the first `?`: the segment after one that names a
+	 * secret, and a segment but the first shaped like a token, up to a `#`
+	 * in it. From the first `?`, `#` or `&` on, what stands between two `&`
+	 * as one pair: the value under a secret's name, and a value or a name
+	 * that holds such a part as a URL of its own, with what follows it up
+	 * to the next `&`. And what stands between two `&` or `#` as one pair:
+	 * the value under a secret's name
+	 *
+	 * @return list<array{int, int}>
+	 */
+	protected static function taken(
+		string $url,
+		int $depth,
+	): array
+	{
+		$taken = [];
+		$start = 0;
+		$before = '';
+		$path = substr($url, 0, strcspn($url, '?'));
+		foreach(explode('/', $path) as $at => $segment)
+		{
+			$token = strcspn($segment, '#');
+			if($segment !== '' && $before !== '' && self::named($before, false))
+			{
+				$taken[] = [$start, $start + strlen($segment)];
+			}
+			elseif($at > 0 && self::tokenLike(substr($segment, 0, $token)))
+			{
+				$taken[] = [$start, $start + $token];
+			}
+			$before = $segment;
+			$start+= strlen($segment) + 1;
+		}
+		$start = strcspn($url, '?#&') + 1;
+		$groups = $start > strlen($url) ? [] : explode('&', substr($url, $start));
+		$whole = substr($url, 1);
+		foreach($groups as $group)
+		{
+			$end = $start + strlen($group);
+			$from = self::pairTaken($group, $depth, $whole);
+			if($from !== null && $start + $from < $end)
+			{
+				$taken[] = [$start + $from, $end];
+			}
+			$start = $end + 1;
+		}
+		preg_match_all('~[?&#]([^=&#]*)=([^&#]+)~', $url, $pairs, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+		foreach($pairs as $pair)
+		{
+			if(self::named($pair[1][0], true))
+			{
+				$taken[] = [$pair[2][1], $pair[2][1] + strlen($pair[2][0])];
+			}
+		}
+		
+		return $taken;
+	}
+	
+	/**
+	 * From where one pair is taken out: 0 where its name holds what a
+	 * reduction takes out (an encoded `=`, a path), behind its `=` where the
+	 * name is a secret's or the value holds such a thing; null for a pair
+	 * that stays. A name that is $whole, the text this reading began with
+	 * behind its first character, is being read as a URL already
+	 */
+	protected static function pairTaken(
+		string $pair,
+		int $depth,
+		string $whole,
+	): ?int
+	{
+		$at = strpos($pair, '=');
+		$name = $at === false ? $pair : substr($pair, 0, $at);
+		if($name !== $whole && self::holds($name, $depth))
+		{
+			return 0;
+		}
+		if($at === false)
+		{
+			return null;
+		}
+		
+		return self::named($name, true) || self::holds(substr($pair, $at + 1), $depth) ? $at + 1 : null;
+	}
+	
+	/**
+	 * Whether a name or a value holds what a reduction takes out, read as
+	 * decoded and as a query without its `?`. Past NESTED_MAX levels
+	 * whatever could hold a pair or a path is taken to
+	 */
+	protected static function holds(
+		string $text,
+		int $depth,
+	): bool
+	{
+		$stages = self::stages($text);
+		$read = $stages[count($stages) - 1];
+		if(strpbrk($read, '/=') === false)
+		{
+			return false;
+		}
+		
+		return $depth >= self::NESTED_MAX || self::taken('&' . $read, $depth + 1) !== [];
+	}
+	
+	/**
+	 * A text as sent and after each decoding that still changes it,
+	 * NESTED_MAX of them at most
+	 *
+	 * @return list<string>
+	 */
+	protected static function stages(
+		string $text,
+	): array
+	{
+		$stages = [$text];
+		for($round = 0; $round < self::NESTED_MAX; $round++)
+		{
+			$next = Facts::decodeOnce($text);
+			if($next === $text)
+			{
+				break;
+			}
+			$stages[] = $next;
+			$text = $next;
+		}
+		
+		return $stages;
+	}
+	
+	/**
+	 * Whether a name is a secret's to a sender, as sent or at any decoding.
+	 * It is read without the bytes that are no printable ASCII: none at its
+	 * ends, a `_` for a run of them inside. A parameter's name by
+	 * Kernel::secretName(), NAME_MORE and QUERY_MORE, whole and from its
+	 * last `?` on; a path's segment by Kernel::SECRET_NAME and NAME_MORE,
+	 * unless it is a word of PATH_PLAIN
+	 */
+	protected static function named(
+		string $name,
+		bool $query,
+	): bool
+	{
+		foreach(self::stages($name) as $stage)
+		{
+			$read = trim((string)preg_replace('~[^\x21-\x7e]+~', '_', $stage), '_');
+			if(preg_match(self::NAME_MORE, $read) === 1)
+			{
+				return true;
+			}
+			$asked = (int)strrpos($read, '?');
+			$last = trim(substr($read, $asked), '?_');
+			$parameter = Kernel::secretName($read)
+				|| Kernel::secretName($last)
+				|| preg_match(self::QUERY_MORE, $read) === 1;
+			$segment = preg_match(Kernel::SECRET_NAME, $read) === 1 && preg_match(self::PATH_PLAIN, $read) !== 1;
+			if($query ? $parameter : $segment)
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/** whether a segment as sent is shaped like a generated token; one line end after it hides none */
+	protected static function tokenLike(
+		string $segment,
+	): bool
+	{
+		$token = str_ends_with($segment, "\n") ? substr($segment, 0, -1) : $segment;
+		
+		return preg_match(self::TOKEN_SEGMENT, $token) === 1 && self::looksSecret($token);
+	}
+	
+	/**
+	 * Whether a segment of TOKEN_SEGMENT's characters is a generated token
+	 * and no slug, by the senders' rule: a JWT, a UUID, 24 hex digits or
+	 * more; else, unless it names an asset, 24 characters or more with a
+	 * digit and one run between `-`, `_` and `.` of 16 with a capital or of 32
+	 */
+	public static function looksSecret(
+		string $segment,
+	): bool
+	{
+		if(preg_match('~^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$~', $segment) === 1
+			|| preg_match('~^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$~i', $segment) === 1
+			|| preg_match('~^[0-9a-f]{24,}$~i', $segment) === 1)
+		{
+			return true;
+		}
+		if(preg_match(self::ASSET, $segment) === 1 || strlen($segment) < 24)
+		{
+			return false;
+		}
+		$longest = 0;
+		foreach(preg_split('~[-_.]+~', $segment) ?: [] as $run)
+		{
+			$longest = max($longest, strlen($run));
+		}
+		if(preg_match('~[0-9]~', $segment) !== 1)
+		{
+			return false;
+		}
+		
+		return $longest >= 32 || ($longest >= 16 && preg_match('~[A-Z]~', $segment) === 1);
+	}
+	
+	/**
+	 * The question's body: the request's method, its URI as reduced()
+	 * leaves it, the address and the user agent, why it is held and what
+	 * armed it, each marked value cut to VALUE_MAX bytes (Armed::asked()),
+	 * every text as text() reads it. Null where it cannot be written
 	 *
 	 * @param list<string> $why
 	 * @param array{rules: list<int>, marks: list<array{param: string, kinds: list<string>, value?: string}>} $armed
@@ -15039,13 +15346,13 @@ final class Hold
 			'v' => self::VERSION,
 			'nonce' => $nonce,
 			'at' => $now,
-			'method' => substr($facts->method, 0, self::METHOD_MAX),
-			'uri' => substr($facts->uri, 0, self::URI_MAX),
+			'method' => self::text(substr($facts->method, 0, self::METHOD_MAX)),
+			'uri' => self::reduced($facts->sentUri() ?? $facts->uri),
 			'ip' => $facts->ip,
-			'ua' => substr($facts->ua, 0, self::UA_MAX),
+			'ua' => self::text(substr($facts->ua, 0, self::UA_MAX)),
 			'why' => $why,
 			'armed' => $armed,
-		], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+		], self::JSON);
 		
 		return is_string($body) ? $body : null;
 	}
