@@ -21,7 +21,6 @@ use function is_array;
 use function is_object;
 use function is_scalar;
 use function is_super_admin;
-use function max;
 use function md5;
 use function method_exists;
 use function sanitize_text_field;
@@ -49,7 +48,8 @@ use function wp_unslash;
  *
  * The one SUCCESS this class reports is auth_success: a login that worked
  * AFTER recent failures for the same account or from the same address —
- * the credential-stuffing success, the only login that matters. Failures
+ * the credential-stuffing success, the only login that matters; the count
+ * it carries is the account's own, since an address is many people. Failures
  * are counted in short-lived transients; a clean login reports nothing,
  * because reporting every login would be volume and surveillance, not
  * security.
@@ -188,6 +188,12 @@ class Security
 	 * failures preceded it (same account or same address, FAILURE_WINDOW);
 	 * a clean login reports nothing — that would be surveillance, not
 	 * security. The counters clear on report so one success reports once.
+	 *
+	 * The count codesafe judges the login by (extra.failures) is the
+	 * account's own. An address is many people — a school, an office, a
+	 * mobile carrier — and five of them mistyping once each say nothing
+	 * about the sixth who logs in: that login is reported with a count of 0,
+	 * which codesafe stores without opening an issue.
 	 */
 	public function reportLoginAfterFailures(
 		$login,
@@ -208,8 +214,8 @@ class Security
 		$this->clearFailures('ip', $this->clientIp());
 		
 		// extra.failures is the EVIDENCE the console's rules ask about
-		// ("failures >= 3"): the larger of the two counts, since either a
-		// sprayed account or a hammering address is the stuffing signal.
+		// ("failures >= 5" is its account-takeover rule): the account's own
+		// count, never the address's — the line carries both for the reader.
 		// context.userId names the ACCOUNT — wp_login fires before the current
 		// user is set, so the flush's get_current_user_id() is 0 here; the
 		// console groups a security event by kind and account, never by the
@@ -218,7 +224,7 @@ class Security
 			'login succeeded for ' . Redactor::proseName($login)
 			. ' after recent failures (account: ' . $account
 			. ', address: ' . $address . ')',
-			['failures' => max($account, $address)],
+			['failures' => $account],
 			$user instanceof WP_User && (int)$user->ID > 0 ? ['userId' => (string)$user->ID] : []);
 	}
 	

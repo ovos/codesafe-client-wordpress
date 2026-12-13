@@ -10,6 +10,9 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 
 use function count;
+use function md5;
+use function str_ends_with;
+use function strtolower;
 
 use const DIRECTORY_SEPARATOR;
 
@@ -107,5 +110,105 @@ class SecurityLoginFailure extends Test
 		}
 		
 		return count($queued) === 3;
+	}
+	
+	/**
+	 * RULE: the count a login after failures carries (extra.failures) is the
+	 * account's own. Five names mistyped once each from one address, then a
+	 * login of an account nobody mistyped: reported, with a count of 0 and
+	 * both counts in its line. Falsify: carry the larger of the account's and
+	 * the address's count — a school's sixth pupil logs in "after 5
+	 * failures", which codesafe pages as an account takeover.
+	 */
+	public function aLoginAfterOthersFailuresCountsNoneOfItsOwn(): bool
+	{
+		$sender = $this->sender();
+		$security = new Security($sender);
+		$others = ['anna', 'ben', 'cleo', 'dana', 'emil'];
+		$login = $this->loginFrom('203.0.113.5', $security, $sender, $others, 'editor');
+		
+		return $login !== null
+			&& ($login['extra']['failures'] ?? null) === 0
+			&& str_ends_with($login['message'], ' after recent failures (account: 0, address: 5)');
+	}
+	
+	/**
+	 * RULE: an account's own failures are counted whatever address they came
+	 * from, and they are what its login carries: five on the account, then
+	 * its login, is a login after 5 failures
+	 */
+	public function aLoginAfterItsOwnFailuresCountsThem(): bool
+	{
+		$sender = $this->sender();
+		$security = new Security($sender);
+		$this->loginFrom('203.0.113.6', $security, $sender, ['editor', 'editor'], null);
+		$login = $this->loginFrom('203.0.113.7', $security, $sender, ['editor', 'editor', 'editor'], 'editor');
+		
+		return $login !== null
+			&& ($login['extra']['failures'] ?? null) === 5
+			&& str_ends_with($login['message'], ' after recent failures (account: 5, address: 3)');
+	}
+	
+	/**
+	 * The failed logins of $names from one address, then, with $login, that
+	 * name's login from it: the auth_success payload it queued, null when
+	 * none was
+	 *
+	 * @param list<string> $names
+	 */
+	protected function loginFrom(
+		string $address,
+		Security $security,
+		object $sender,
+		array $names,
+		?string $login,
+	): ?array
+	{
+		$before = $_SERVER['REMOTE_ADDR'] ?? null;
+		$_SERVER['REMOTE_ADDR'] = $address;
+		// a counter never written reads as none: the shim answers an unknown
+		// transient with its last write, so each counter starts at 0 here,
+		// under the key Security::failureKey() gives it
+		$counters = [['ip', $address], ['user', (string)$login]];
+		foreach($names as $name)
+		{
+			$counters[] = ['user', $name];
+		}
+		foreach($counters as [$scope, $subject])
+		{
+			$key = 'ovos_codesafe_authfail_' . $scope . '_' . md5(strtolower($subject));
+			$GLOBALS['wp']['transients'][$key] ??= 0;
+		}
+		try
+		{
+			foreach($names as $name)
+			{
+				$security->reportLoginFailed($name);
+			}
+			if($login !== null)
+			{
+				$security->reportLoginAfterFailures($login);
+			}
+		}
+		finally
+		{
+			if($before === null)
+			{
+				unset($_SERVER['REMOTE_ADDR']);
+			}
+			else
+			{
+				$_SERVER['REMOTE_ADDR'] = $before;
+			}
+		}
+		foreach($sender->queued() as $payload)
+		{
+			if(($payload['events'][0]['className'] ?? '') === 'auth_success')
+			{
+				return $payload;
+			}
+		}
+		
+		return null;
 	}
 }

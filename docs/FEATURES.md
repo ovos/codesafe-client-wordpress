@@ -1715,7 +1715,10 @@ default), the plugin reports:
   core's HTML error messages.
 - **The login that succeeded after failures** (`auth_success`) — the
   credential-stuffing success, with the failure counts and the account it
-  landed on. Clean logins are never reported.
+  landed on. The count codesafe judges it by is the account's own: an
+  address is many people, so failures from the same address on other
+  accounts are named in the line and counted for nothing. Clean logins are
+  never reported.
 - **Rejected nonce checks** (`csrf_reject`) — a failed `check_admin_referer` /
   `check_ajax_referer` is the CSRF signal (or an expired-session replay);
   the nonce action name says which form was targeted.
