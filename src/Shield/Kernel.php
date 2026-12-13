@@ -7514,11 +7514,13 @@ final class Kernel
 			$now ??= time();
 			foreach($armed->witnesses() as $witness)
 			{
-				$same = substr(hash('sha256', $facts->ip . '|' . $armed->keyed($witness)), 0, 24);
-				// the same sight first: a repeat spends none of the hour's reports
+				$same = 'landed:' . substr(hash('sha256', $facts->ip . '|' . $armed->keyed($witness)), 0, 24);
 				$hour = 'landed:' . $witness . ':' . intdiv($now, Armed::HOUR);
-				$room = $this->store->once('landed:' . $same, Armed::HOUR)
-					&& $this->store->within($hour, Armed::PER_HOUR, Armed::HOUR);
+				// the same sight first, read alone: a repeat spends none of the hour's reports. A sight is kept only
+				// once it has one of them, so the hour holds no more sights than reports, whatever a caller sends
+				$room = $this->store->claimed($same) === false
+					&& $this->store->within($hour, Armed::PER_HOUR, Armed::HOUR)
+					&& $this->store->once($same, Armed::HOUR);
 				if($room === false)
 				{
 					$armed->drop($witness);
