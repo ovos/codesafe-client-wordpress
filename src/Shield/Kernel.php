@@ -1951,6 +1951,14 @@ final class Facts
 		return $this->root ?? $this;
 	}
 	
+	/**
+	 * The bytes trimmed around a host (hostOf()): the blanks PHP's trim()
+	 * and JavaScript's both take. A NUL, a form feed and a no-break space
+	 * stay part of the host, which then is no host of the site's: each is
+	 * trimmed by one of the two languages alone
+	 */
+	public const HOST_BLANKS = " \t\n\r\x0B";
+	
 	/** the host the request named (its Host header) as authorityHost() reads one: '' when it named none */
 	public function host(): string
 	{
@@ -1963,12 +1971,16 @@ final class Facts
 		return self::hostOf((string)($this->headers['host'] ?? ''));
 	}
 	
-	/** a host and port as a host: the port gone (an IPv6 address keeps its brackets), lower case, no trailing dot */
+	/**
+	 * A host and port as a host: the port gone (an IPv6 address keeps its
+	 * brackets), lower case, no trailing dot. HOST_BLANKS alone are trimmed
+	 * around it, the same bytes in both kernels
+	 */
 	public static function hostOf(
 		string $hostPort,
 	): string
 	{
-		$host = trim($hostPort);
+		$host = trim($hostPort, self::HOST_BLANKS);
 		// the port: digits alone after the last `:`, found from its end; a regex would start at every `:`
 		$colon = strrpos($host, ':');
 		if($colon !== false && strspn($host, '0123456789', $colon + 1) === strlen($host) - $colon - 1)
