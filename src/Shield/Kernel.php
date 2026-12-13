@@ -7352,7 +7352,10 @@ final class Kernel
 	 * The marks a request's values carry: the string values of the query,
 	 * the form and a JSON body, the body's only where the request declares
 	 * at most Armed::BODY_MAX bytes; Armed::VALUES_MAX values and
-	 * Armed::MARKS_MAX marks at most. Refuses and changes nothing
+	 * Armed::MARKS_MAX marks at most, and Armed::VISITS_MAX elements looked
+	 * at in all, whatever they are: a request without a mark costs what the
+	 * caps let the pass visit, never what it sends. Refuses and changes
+	 * nothing
 	 *
 	 * @return list<array{param: string, kinds: list<string>, value: string, host: string, asked: int}>
 	 */
@@ -7372,9 +7375,10 @@ final class Kernel
 		$host = $facts->host();
 		$marks = [];
 		$seen = 0;
+		$visits = 0;
 		foreach($bags as $bag => $fields)
 		{
-			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen);
+			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits);
 		}
 		
 		return $marks;
@@ -7383,7 +7387,8 @@ final class Kernel
 	/**
 	 * marksOf() for one bag or a list nested in it: every string value of at
 	 * least Armed::NEEDLE_MIN bytes, named `bag:key.key`, the name kept only
-	 * in the shape a report may carry (Armed::PARAM), else `?`
+	 * in the shape a report may carry (Armed::PARAM), else `?`. $visits
+	 * counts every element looked at, in every bag of the request
 	 *
 	 * @param array<int|string, mixed> $fields
 	 * @param list<array<string, mixed>> $marks
@@ -7396,20 +7401,25 @@ final class Kernel
 		string $host,
 		array &$marks,
 		int &$seen,
+		int &$visits,
 	): void
 	{
 		foreach($fields as $key => $value)
 		{
-			if($seen >= Armed::VALUES_MAX || count($marks) >= Armed::MARKS_MAX)
+			// a number, an empty list or a short string is a visit as a value read is: a body that holds no string
+			// ends the pass at the cap too
+			$visits++;
+			if($visits > Armed::VISITS_MAX || $seen >= Armed::VALUES_MAX || count($marks) >= Armed::MARKS_MAX)
 			{
 				return;
 			}
-			$path = $name === '' ? (string)$key : $name . '.' . $key;
 			if(is_array($value))
 			{
-				if($depth < Armed::DEPTH)
+				// an empty list holds nothing to enter: a call each would be the cost of a body made of them
+				if($depth < Armed::DEPTH && $value !== [])
 				{
-					self::marksIn($bag, $value, $path, $depth + 1, $host, $marks, $seen);
+					$inner = $name === '' ? (string)$key : $name . '.' . $key;
+					self::marksIn($bag, $value, $inner, $depth + 1, $host, $marks, $seen, $visits);
 				}
 				
 				continue;
@@ -7422,6 +7432,8 @@ final class Kernel
 			$mark = self::markOf($value, $host);
 			if($mark !== null)
 			{
+				// the name is built for a marked value alone
+				$path = $name === '' ? (string)$key : $name . '.' . $key;
 				$marks[] = ['param' => $bag . ':' . (preg_match(Armed::PARAM, $path) === 1 ? $path : '?')] + $mark;
 			}
 		}
@@ -14577,6 +14589,9 @@ final class Armed
 	/** the string values of one request that are looked at for marks */
 	public const VALUES_MAX = 64;
 	
+	/** the elements of one request's bags that are looked at in all, a string or not */
+	public const VISITS_MAX = 512;
+	
 	/** the bytes of one value that are looked at */
 	public const VALUE_BYTES = 2048;
 	
@@ -14589,8 +14604,12 @@ final class Armed
 	
 	public const RULES_MAX = 4;
 	
-	/** the declared body size up to which the form and a JSON body are looked at */
-	public const BODY_MAX = 65536;
+	/**
+	 * The declared body size up to which the form and a JSON body are looked
+	 * at: the pass decodes such a body where no rule did, and a decode costs
+	 * by the byte whatever the body holds
+	 */
+	public const BODY_MAX = 4096;
 	
 	/** the shortest and the longest value looked for in a statement */
 	public const NEEDLE_MIN = 3;
