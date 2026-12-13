@@ -13,21 +13,27 @@ use function class_exists;
 use function function_exists;
 use function get_role;
 use function headers_list;
+use function ini_get;
+use function ini_parse_quantity;
 use function is_numeric;
 use function is_string;
-use function ob_start;
+use function memory_get_usage;
+use function ob_get_contents;
+use function ob_get_length;
+use function ob_get_level;
 use function preg_match;
 use function stripos;
 use function user_can;
 
 use const PHP_INT_MAX;
-use const PHP_OUTPUT_HANDLER_CLEAN;
+use const PHP_INT_MIN;
 
 /**
  * WordPress's witnesses of one armed request (Kernel::arm()): what the site
  * did with it, told to the request's Armed. Every callback only watches: a
- * filter hands its value back as it came, the output handler hands every
- * piece on unchanged and at once, and nothing here throws into WordPress.
+ * filter hands its value back as it came, the answer is read from the
+ * site's own buffer and no buffer is opened, closed or changed, and
+ * nothing here throws into WordPress.
  * Only the witnesses the request's marks can explain are hooked at all
  * (Armed::wants())
  */
@@ -36,13 +42,30 @@ class Witness
 	/** a role that holds one of these runs the site */
 	public const ADMIN_CAPS = ['manage_options', 'promote_users', 'edit_users', 'activate_plugins'];
 	
-	/** each piece of output is handed on as it is written: no answer waits for this buffer */
-	protected const PIECE = 1;
+	/**
+	 * The longest buffer the look reads. PHP hands a buffer only whole, as a
+	 * copy, so a longer one is not read at all; of what is read the kernel
+	 * keeps Armed::ANSWER_MAX bytes
+	 */
+	public const HELD_MAX = 1048576;
+	
+	/** the memory that stays free beside the copy, or the buffer is not read */
+	public const SPARE = 4194304;
+	
+	/**
+	 * The first shutdown hook: before WordPress flushes the buffers
+	 * (wp_ob_end_flush_all, priority 1) and before a plugin's own shutdown
+	 * hook lets its page go, after which only a tail is left to read
+	 */
+	public const LOOK_PRIORITY = PHP_INT_MIN;
 	
 	protected ?Armed $armed;
 	
-	/** whether the output handler was started, so the answer is read at the end */
+	/** whether the answer's content is wanted, so the shutdown reads what the look kept */
 	protected bool $hears = false;
+	
+	/** whether the look ran: the same bytes read twice would join into text no answer held */
+	protected bool $looked = false;
 	
 	/**
 	 * @param Closure(Armed): void $land reports what the witnesses saw (Kernel::landed())
@@ -78,7 +101,8 @@ class Witness
 		add_action('update_option_default_role', self::behindGuard([$this, 'sawDefaultRole']), PHP_INT_MAX, 2);
 		if($armed->wants(Armed::CONTENT))
 		{
-			$this->hears = ob_start([$this, 'sawOutput'], self::PIECE);
+			$this->hears = true;
+			add_action('shutdown', self::behindGuard([$this, 'look']), self::LOOK_PRIORITY);
 		}
 		// behind WordPress's own flush of every buffer, before the sender's
 		add_action('shutdown', self::behindGuard([$this, 'close']), PHP_INT_MAX);
@@ -210,30 +234,44 @@ class Witness
 	}
 	
 	/**
-	 * The output handler: a piece of the answer on its way out, handed on as
-	 * it came. A piece the site throws away is not part of the answer
+	 * shutdown, before anything else of it: what the site's own top buffer
+	 * still holds is read, once. Only reads: a site's code that counts,
+	 * clears or closes its buffers must find them as they are without the
+	 * plugin, so no buffer is opened here and none is touched. What was sent
+	 * before this is not read, and nothing is said of it
 	 */
-	public function sawOutput(
-		string $piece,
-		int $phase = 0,
-	): string
+	public function look(): void
 	{
 		try
 		{
-			if(($phase & PHP_OUTPUT_HANDLER_CLEAN) === 0)
+			$armed = $this->armed;
+			if($armed === null || $this->looked)
 			{
-				$this->armed?->heard($piece);
+				return;
+			}
+			$this->looked = true;
+			$length = ob_get_level() > 0 ? ob_get_length() : false;
+			$unread = $length === false
+				|| $length === 0
+				|| $length > self::HELD_MAX
+				|| self::roomFor($length) === false;
+			if($unread)
+			{
+				return;
+			}
+			$held = ob_get_contents();
+			if(is_string($held))
+			{
+				$armed->heard($held);
 			}
 		}
 		catch(Throwable)
 		{
 			// a witness never breaks the answer
 		}
-		
-		return $piece;
 	}
 	
-	/** shutdown: the answer is read, the time taken, and what the witnesses saw is reported, once */
+	/** shutdown: what the look kept is read, the time taken, and what the witnesses saw is reported, once */
 	public function close(): void
 	{
 		try
@@ -286,6 +324,20 @@ class Witness
 		}
 		
 		return false;
+	}
+	
+	/**
+	 * Whether PHP's memory limit leaves room for a copy of $length bytes, what
+	 * the kernel keeps of it, and SPARE beside them: a limit met at the
+	 * shutdown is a fatal error in the site's answer
+	 */
+	protected static function roomFor(
+		int $length,
+	): bool
+	{
+		$limit = ini_parse_quantity((string)ini_get('memory_limit'));
+		
+		return $limit <= 0 || memory_get_usage(true) + 2 * $length + self::SPARE <= $limit;
 	}
 	
 	/** whether the answer goes out as HTML: its Content-Type says so, or names nothing and PHP's default stands */

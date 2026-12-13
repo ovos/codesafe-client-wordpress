@@ -20,32 +20,54 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 
 use function array_column;
+use function array_diff;
 use function array_filter;
 use function array_keys;
 use function array_unique;
 use function array_values;
 use function count;
 use function dirname;
+use function file_get_contents;
+use function implode;
 use function in_array;
+use function ini_get;
+use function ini_set;
+use function is_array;
 use function is_dir;
 use function json_encode;
+use function ltrim;
+use function memory_get_usage;
 use function microtime;
 use function mkdir;
+use function ob_end_clean;
 use function ob_end_flush;
+use function ob_flush;
+use function ob_get_contents;
 use function ob_get_level;
+use function ob_get_status;
+use function ob_list_handlers;
 use function ob_start;
 use function preg_match;
 use function rmdir;
 use function scandir;
+use function str_repeat;
+use function str_starts_with;
+use function strrchr;
+use function strtolower;
 use function sys_get_temp_dir;
 use function time;
+use function token_get_all;
 use function uniqid;
 use function unlink;
 use function wp_shim_reset;
 
 use const DIRECTORY_SEPARATOR;
 use const PHP_INT_MAX;
+use const PHP_INT_MIN;
 use const PHP_OUTPUT_HANDLER_CLEAN;
+use const T_NAME_FULLY_QUALIFIED;
+use const T_NAME_QUALIFIED;
+use const T_STRING;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 // the kernel file holds Facts, Store and Armed beside Kernel: the adapter's require brings it
@@ -56,8 +78,9 @@ require_once $shield . 'Witness.php';
 /**
  * WordPress's witnesses of an armed request (Adapter::armFor(), Witness):
  * which requests are watched and by which hooks, what each hook tells the
- * request's Armed, that every hook hands its value on unchanged, and the
- * one report at the shutdown. Tests\Shield\KernelArmed in the console's
+ * request's Armed, that every hook hands its value on unchanged, the look
+ * at the site's own buffer that opens none, and the one report at the
+ * shutdown. Tests\Shield\KernelArmed in the console's
  * repository holds the kernel's part.
  *
  * @author Marcin Gil <mg@ovos.at>
@@ -70,6 +93,14 @@ class ShieldWitness extends Test
 	
 	protected const string SQL = "1' or '1'='1";
 	
+	protected const string PASSWD = "root:x:0:0:root:/root:/bin/bash\n";
+	
+	/** the only output-buffer functions the witness may call: each reads */
+	protected const array READS = ['ob_get_level', 'ob_get_length', 'ob_get_contents'];
+	
+	/** the tokens a function's name is written as, with and without a namespace's backslash */
+	protected const array NAME_TOKENS = [T_STRING, T_NAME_FULLY_QUALIFIED, T_NAME_QUALIFIED];
+	
 	protected const array USER_HOOKS = [
 		'user_register',
 		'set_user_role',
@@ -80,8 +111,11 @@ class ShieldWitness extends Test
 	
 	protected string $dir;
 	
-	/** the output buffers open before a test, so the witness's own is closed after it */
+	/** the output buffers open before a test, so a test's own are closed after it */
 	protected int $level = 0;
+	
+	/** PHP's memory limit before a test */
+	protected string $memory = '-1';
 	
 	/** @var list<array{0: string, 1: string, 2: array<string, mixed>}> what the kernel reported */
 	protected array $reports = [];
@@ -102,6 +136,7 @@ class ShieldWitness extends Test
 		];
 		$this->reports = [];
 		$this->level = ob_get_level();
+		$this->memory = (string)ini_get('memory_limit');
 		$this->dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ovos-shield-witness-' . uniqid();
 		mkdir($this->dir, 0700, true);
 	}
@@ -111,8 +146,9 @@ class ShieldWitness extends Test
 	{
 		while(ob_get_level() > $this->level)
 		{
-			ob_end_flush();
+			ob_end_clean();
 		}
+		ini_set('memory_limit', $this->memory);
 		wp_shim_reset();
 		foreach(scandir($this->dir) ?: [] as $name)
 		{
@@ -131,11 +167,13 @@ class ShieldWitness extends Test
 	 * RULE: a request WordPress settled as no one whose value carries a mark
 	 * is watched by the hooks its marks can explain and by no other: the
 	 * `query` filter for a quote with a statement word, `pre_http_request`
-	 * for a host it names, the output handler for what an answer can show,
-	 * the five user and option hooks and the shutdown always. A request
-	 * without a mark, a signed-in caller's, a refused one and one with
-	 * detection off hook nothing. Falsify: hook `query` for every request —
-	 * each statement of each page view costs a search.
+	 * for a host it names, the look as the shutdown's first hook for what an
+	 * answer can show, the five user and option hooks and the shutdown always. No
+	 * request opens an output buffer. A request without a mark, a signed-in
+	 * caller's, a refused one and one with detection off hook nothing.
+	 * Falsify: hook `query` for every request — each statement of each page
+	 * view costs a search; or open a buffer for the answer — a download that
+	 * clears its buffer first sends two blank lines before the file.
 	 */
 	public function anArmedRequestIsWatchedByTheHooksItsMarksExplain(): bool
 	{
@@ -152,7 +190,12 @@ class ShieldWitness extends Test
 		$off = $this->hooksOf(['id' => self::SQL], null, [], $this->config(detect: false));
 		$always = [...self::USER_HOOKS, 'shutdown'];
 		
-		return $sql === ['hooks' => ['query', ...$always], 'buffers' => 1]
+		$looks = $this->looksOf(['id' => self::SQL]);
+		$noLook = $this->looksOf(['u' => 'https://evil.test/x']);
+		
+		return $sql === ['hooks' => ['query', ...$always], 'buffers' => 0]
+			&& $looks === [PHP_INT_MIN]
+			&& $noLook === []
 			&& $host === ['hooks' => ['pre_http_request', ...$always], 'buffers' => 0]
 			&& $plain === ['hooks' => [], 'buffers' => 0]
 			&& $member === ['hooks' => [], 'buffers' => 0]
@@ -191,7 +234,9 @@ class ShieldWitness extends Test
 		// the same request read again by the same adapter
 		$twice->judgeRequest($this->request(['id' => self::SQL]), self::anonymous(), self::IP, 'wp-json');
 		$once = $this->witnessHooks();
-		$closing = static fn(array $hook): bool => $hook[0] === 'shutdown' && ($hook[1][0] ?? null) instanceof Witness;
+		$closing = static fn(array $hook): bool => $hook[0] === 'shutdown'
+			&& ($hook[1][0] ?? null) instanceof Witness
+			&& ($hook[1][1] ?? '') === 'close';
 		$shutdowns = array_filter($GLOBALS['wp']['hooked'], $closing);
 		
 		return $held === []
@@ -205,43 +250,44 @@ class ShieldWitness extends Test
 	 * RULE: what the site does with an armed request reaches one report at
 	 * the shutdown: the statement that holds the value with its quote, the
 	 * fetch of the host it named, the new user who runs the site and the
-	 * answer's lines, as `shield_landed` with names and kinds alone. The
-	 * answer's pieces go on as they are written, none held back. The
-	 * shutdown reports once. Falsify: report from each hook — one request
-	 * becomes four events, and each spends the hour's budget of its witness.
+	 * lines the site's own buffer holds when the look comes, as
+	 * `shield_landed` with names and kinds alone. The site's buffer gets
+	 * every byte as it is written and sends the same bytes on. The shutdown
+	 * reports once. Falsify: report from each hook — one request becomes
+	 * four events, and each spends the hour's budget of its witness.
 	 */
 	public function whatTheSiteDidReachesOneReportAtTheShutdown(): bool
 	{
 		$value = "secret' or '1'='1";
 		$get = ['id' => $value, 'u' => 'https://evil.test/hidden', 'f' => '../../etc/passwd'];
-		// what reaches the layer below the witness's buffer, as it arrives
-		$below = '';
-		ob_start(static function(string $piece) use (&$below): string
+		// what the site's own buffer sends on when it is closed; bytes thrown away are not sent
+		$sent = '';
+		ob_start(static function(string $piece, int $phase) use (&$sent): string
 		{
-			$below.= $piece;
+			$sent.= ($phase & PHP_OUTPUT_HANDLER_CLEAN) === 0 ? $piece : '';
 			
 			return '';
-		}, 1);
+		});
 		$adapter = $this->adapter();
 		$adapter->judgeRequest($this->request($get), self::anonymous(), self::IP, 'wp-json');
 		$sql = "SELECT * FROM wp_posts WHERE ID = '" . $value . "'";
 		$sameSql = $this->hook('query')($sql);
 		$samePre = $this->hook('pre_http_request')(false, [], 'https://evil.test/hidden');
 		$this->hook('user_register')(6);
-		echo "root:x:0:0:root:/root:/bin/bash\n";
-		$atOnce = $below;
-		$this->closeBuffers(2);
-		$answer = $below;
+		echo self::PASSWD;
+		$held = ob_get_contents();
+		$this->hook('shutdown', 'look')();
+		$this->closeBuffers(1);
 		$before = count($this->reports);
-		$this->hook('shutdown')();
-		$this->hook('shutdown')();
+		$this->hook('shutdown', 'close')();
+		$this->hook('shutdown', 'close')();
 		[$kind, $message, $extra] = $this->reports[0] ?? ['', '', []];
 		$text = (string)json_encode($this->reports);
 		
 		return $sameSql === $sql
 			&& $samePre === false
-			&& $atOnce === "root:x:0:0:root:/root:/bin/bash\n"
-			&& $answer === $atOnce
+			&& $held === self::PASSWD
+			&& $sent === self::PASSWD
 			&& $before === 0
 			&& count($this->reports) === 1
 			&& $kind === Armed::KIND
@@ -258,13 +304,167 @@ class ShieldWitness extends Test
 	}
 	
 	/**
+	 * RULE: the look reads and does nothing else. With the site's buffers
+	 * open, one with a handler and one above it, their number, their status,
+	 * their handlers and their bytes are after the look what they were
+	 * before it, and the bytes the site then sends are the bytes it wrote.
+	 * With no buffer open the look reads nothing and opens none. The
+	 * witness's source calls no output-buffer function but the three that
+	 * read, and none that flushes. Falsify: read with ob_get_clean() — the
+	 * page the site was about to send is gone; or open a buffer to read
+	 * through — a plugin that counts its buffers closes the wrong one.
+	 */
+	public function theLookReadsTheSitesBufferAndTouchesNone(): bool
+	{
+		$sent = '';
+		ob_start(static function(string $piece, int $phase) use (&$sent): string
+		{
+			$sent.= ($phase & PHP_OUTPUT_HANDLER_CLEAN) === 0 ? strtolower($piece) : '';
+			
+			return '';
+		});
+		echo 'BELOW ';
+		ob_start();
+		echo self::PASSWD;
+		$witness = $this->witness(['f' => '../../etc/passwd'], $landed);
+		$before = [ob_get_level(), ob_get_status(true), ob_list_handlers(), ob_get_contents()];
+		$witness->look();
+		$after = [ob_get_level(), ob_get_status(true), ob_list_handlers(), ob_get_contents()];
+		$this->closeBuffers();
+		$witness->close();
+		$level = ob_get_level();
+		$none = $this->witness(['f' => '../../etc/passwd'], $silent);
+		$none->look();
+		$opened = ob_get_level() - $level;
+		$none->close();
+		$calls = self::outputCalls();
+		
+		return $before === $after
+			&& $before[0] === $this->level + 2
+			&& $sent === 'below ' . self::PASSWD
+			&& $landed === [['content' => ['passwd']]]
+			&& $opened === 0
+			&& $silent === []
+			&& $calls !== []
+			&& array_diff($calls, self::READS) === [];
+	}
+	
+	/**
+	 * RULE: the look speaks only of what it read. Lines the site sent on
+	 * before the look are not seen and not reported; a sign the buffer's edge
+	 * cut is no sign; a buffer another shutdown hook flushed first holds
+	 * less, and only what it then holds is read; a buffer its owner emptied
+	 * says nothing. The look runs once: a second call reads nothing more, so
+	 * two reads never join into lines no answer held. Falsify: read a second
+	 * time — `root:` at the end of one read and `x:0:0:` at the start of the
+	 * next make a password file's line out of a page that has none.
+	 */
+	public function theLookSpeaksOnlyOfWhatItRead(): bool
+	{
+		$path = ['f' => '../../etc/passwd'];
+		// the head of the answer is sent on before the look, the buffer holds the tail
+		$tail = $this->lookAt($path, static function(): void
+		{
+			echo self::PASSWD;
+			ob_flush();
+			echo 'the last lines of the page';
+		});
+		// the buffer's edge cut the line: what is left is not a password file's line
+		$cut = $this->lookAt($path, static function(): void
+		{
+			echo 'root:x:0';
+			ob_flush();
+			echo ":0:root:/root:/bin/bash\n";
+		});
+		// another plugin's shutdown hook flushed the page and wrote its own last words
+		$flushed = $this->lookAt($path, static function(): void
+		{
+			echo self::PASSWD;
+			ob_flush();
+			echo '<!-- served by a cache -->';
+		});
+		$emptied = $this->lookAt($path, static function(): void
+		{
+			echo self::PASSWD;
+			ob_flush();
+		});
+		$whole = $this->lookAt($path, static function(): void
+		{
+			echo 'a page ' . self::PASSWD . ' and its end';
+		});
+		// two reads of a buffer that ends in a line's head and begins with its tail
+		$joined = [];
+		ob_start();
+		echo 'x:0:0: is how a line goes on after root:';
+		$twice = $this->witness($path, $joined);
+		$twice->look();
+		$twice->look();
+		ob_end_clean();
+		$twice->close();
+		
+		return $tail === []
+			&& $cut === []
+			&& $flushed === []
+			&& $emptied === []
+			&& $whole === [['content' => ['passwd']]]
+			&& $joined === [];
+	}
+	
+	/**
+	 * RULE: the look is bounded. PHP hands a buffer only whole, as a copy: a
+	 * buffer of Witness::HELD_MAX bytes is read, one byte more is not read
+	 * at all, and none is read where PHP's memory limit leaves no room for
+	 * the copy beside Witness::SPARE. Of what is read the kernel keeps
+	 * Armed::ANSWER_MAX bytes: a line behind them is not seen. Falsify: read
+	 * whatever the buffer holds — a site that buffers an export of 100 MB
+	 * meets its memory limit in the shutdown, and the visitor gets a fatal
+	 * error for a file.
+	 */
+	public function theLookIsBounded(): bool
+	{
+		$path = ['f' => '../../etc/passwd'];
+		$fill = static fn(int $bytes): string => self::PASSWD . str_repeat('a', $bytes - 32);
+		$most = $this->lookAt($path, static function() use ($fill): void
+		{
+			echo $fill(Witness::HELD_MAX);
+		});
+		$over = $this->lookAt($path, static function() use ($fill): void
+		{
+			echo $fill(Witness::HELD_MAX + 1);
+		});
+		$behind = $this->lookAt($path, static function(): void
+		{
+			echo str_repeat('a', Armed::ANSWER_MAX) . self::PASSWD;
+		});
+		$length = 65536;
+		$need = 2 * $length + Witness::SPARE;
+		$tight = $this->lookAt($path, static function() use ($fill, $length, $need): void
+		{
+			echo $fill($length);
+			ini_set('memory_limit', (string)(memory_get_usage(true) + $need - 1));
+		});
+		ini_set('memory_limit', $this->memory);
+		$room = $this->lookAt($path, static function() use ($fill, $length, $need): void
+		{
+			echo $fill($length);
+			ini_set('memory_limit', (string)(memory_get_usage(true) + $need + 2097152));
+		});
+		ini_set('memory_limit', $this->memory);
+		
+		return Witness::HELD_MAX === 1048576
+			&& $most === [['content' => ['passwd']]]
+			&& $over === []
+			&& $behind === []
+			&& $tight === []
+			&& $room === [['content' => ['passwd']]];
+	}
+	
+	/**
 	 * RULE: a witness changes nothing: each filter hands back the very value
-	 * it was given, whatever its type, a fetch another callback already
-	 * answered is no fetch, the output handler hands every piece on as it
-	 * came, binary too, and a piece the site throws away is not read. After
-	 * the shutdown the hooks still hand their values on and tell nothing.
-	 * Falsify: return the statement trimmed, or '' for a piece — the site
-	 * runs another query, or answers an empty page.
+	 * it was given, whatever its type, and a fetch another callback already
+	 * answered is no fetch. After the shutdown the hooks still hand their
+	 * values on and tell nothing, and the look reads nothing. Falsify:
+	 * return the statement trimmed — the site runs another query.
 	 */
 	public function aWitnessHandsEveryValueOnAsItCame(): bool
 	{
@@ -275,34 +475,27 @@ class ShieldWitness extends Test
 			$landed[] = $saw->witnesses();
 		});
 		$answered = ['response' => ['code' => 200], 'body' => 'cached'];
-		$binary = "\x00\xff\x89PNG\r\n" . 'root:x:0:0:';
 		$values = [
 			$witness->sawQuery(null) === null,
 			$witness->sawQuery(['not', 'a statement']) === ['not', 'a statement'],
 			$witness->sawQuery('  SELECT 1  ') === '  SELECT 1  ',
 			$witness->sawFetch($answered, [], 'https://evil.test/') === $answered,
 			$witness->sawFetch(false, [], ['no', 'url']) === false,
-			$witness->sawOutput($binary) === $binary,
-			$witness->sawOutput('') === '',
 		];
 		$quiet = $armed->spoke();
-		$thrown = $this->armed(['f' => '../../etc/passwd']);
-		$dropped = new Witness($thrown, static function(): void
-		{
-		});
-		$dropped->sawOutput('root:x:0:0:', PHP_OUTPUT_HANDLER_CLEAN);
-		$thrown->answered(true);
 		$witness->close();
+		ob_start();
+		echo self::PASSWD;
+		$witness->look();
+		ob_end_clean();
 		$after = [
 			$witness->sawQuery("SELECT '" . self::SQL . "'") === "SELECT '" . self::SQL . "'",
 			$witness->sawFetch(false, [], 'https://evil.test/') === false,
-			$witness->sawOutput('x') === 'x',
 		];
 		$witness->close();
 		
 		return in_array(false, $values, true) === false
 			&& $quiet === false
-			&& $thrown->spoke() === false
 			&& in_array(false, $after, true) === false
 			&& $landed === []
 			&& $armed->spoke() === false;
@@ -418,6 +611,88 @@ class ShieldWitness extends Test
 		return ['hooks' => $this->witnessHooks(), 'buffers' => $buffers];
 	}
 	
+	/** the priorities a request's Witness hooked its look at, taken away again */
+	protected function looksOf(
+		array $get,
+	): array
+	{
+		wp_shim_reset();
+		$adapter = $this->adapter();
+		$adapter->judgeRequest($this->request($get), self::anonymous(), self::IP, 'wp-json');
+		$looks = static fn(array $hook): bool => $hook[0] === 'shutdown'
+			&& ($hook[1][0] ?? null) instanceof Witness
+			&& ($hook[1][1] ?? '') === 'look';
+		$hooked = array_filter($GLOBALS['wp']['hooked'], $looks);
+		
+		return array_values(array_column($hooked, 2));
+	}
+	
+	/**
+	 * A Witness of a request armed for these values, hooked as the adapter
+	 * hooks it, whose reports' signs are kept in $landed
+	 *
+	 * @param list<array<string, mixed>>|null $landed
+	 */
+	protected function witness(
+		array $get,
+		?array &$landed,
+	): Witness
+	{
+		$landed = [];
+		$witness = new Witness($this->armed($get), static function(Armed $saw) use (&$landed): void
+		{
+			$landed[] = $saw->extra()['signs'];
+		});
+		$witness->watch();
+		
+		return $witness;
+	}
+	
+	/**
+	 * What a request's witness reported after the site, with one buffer of its
+	 * own open, did $site, the look came and the request ended
+	 *
+	 * @return list<array<string, mixed>> the signs of each report
+	 */
+	protected function lookAt(
+		array $get,
+		callable $site,
+	): array
+	{
+		$witness = $this->witness($get, $landed);
+		ob_start(static fn(string $piece): string => '');
+		$site();
+		$witness->look();
+		ob_end_clean();
+		$witness->close();
+		
+		return $landed;
+	}
+	
+	/**
+	 * The output-buffer and flush functions the witness's source names
+	 *
+	 * @return list<string>
+	 */
+	protected static function outputCalls(): array
+	{
+		$file = implode(DIRECTORY_SEPARATOR, [dirname(__DIR__), 'src', 'Shield', 'Witness.php']);
+		$calls = [];
+		foreach(token_get_all((string)file_get_contents($file)) as $token)
+		{
+			// a name written with its namespace's backslash is one token of another kind
+			$named = is_array($token) && in_array($token[0], self::NAME_TOKENS, true);
+			$last = $named ? strrchr('\\' . $token[1], '\\') : '';
+			$name = strtolower(ltrim((string)$last, '\\'));
+			if(str_starts_with($name, 'ob_') || str_starts_with($name, 'output_') || $name === 'flush')
+			{
+				$calls[] = $name;
+			}
+		}
+		
+		return array_values(array_unique($calls));
+	}
+	
 	/** the names a Witness is hooked on, in the order it hooked them */
 	protected function witnessHooks(): array
 	{
@@ -427,14 +702,17 @@ class ShieldWitness extends Test
 		return array_values(array_unique(array_column($hooked, 0)));
 	}
 	
-	/** the Witness's callback on a hook, as WordPress would call it */
+	/** the Witness's callback on a hook, as WordPress would call it: its first, or the one to $method */
 	protected function hook(
 		string $name,
+		?string $method = null,
 	): callable
 	{
 		foreach($GLOBALS['wp']['handed'] as [$hook, $callback])
 		{
-			if($hook === $name && $this->isWitness($hook, $callback))
+			$inner = $callback->callback ?? $callback;
+			$wanted = $method === null || ($inner[1] ?? '') === $method;
+			if($hook === $name && $wanted && $this->isWitness($hook, $callback))
 			{
 				return $callback;
 			}
@@ -454,7 +732,7 @@ class ShieldWitness extends Test
 		return ($inner[0] ?? null) instanceof Witness;
 	}
 	
-	/** the buffers a test's witnesses opened are closed, their content handed on: all, or as many as given */
+	/** the buffers a test opened are closed, their content handed on: all, or as many as given */
 	protected function closeBuffers(
 		int $most = PHP_INT_MAX,
 	): void
