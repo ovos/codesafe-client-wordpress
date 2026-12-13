@@ -264,6 +264,7 @@ use function curl_getinfo;
 use function curl_init;
 use function curl_setopt_array;
 use function error_log;
+use function dns_get_record;
 use function explode;
 use function fclose;
 use function fflush;
@@ -281,6 +282,8 @@ use function ftruncate;
 use function function_exists;
 use function fwrite;
 use function get_debug_type;
+use function gethostbynamel;
+use function getenv;
 use function getmyuid;
 use function hash;
 use function hash_equals;
@@ -324,6 +327,7 @@ use function ord;
 use function parse_str;
 use function posix_geteuid;
 use function preg_grep;
+use function parse_url;
 use function preg_last_error;
 use function preg_last_error_msg;
 use function preg_match;
@@ -381,13 +385,16 @@ use const CURLOPT_HTTPHEADER;
 use const CURLOPT_NOSIGNAL;
 use const CURLOPT_POST;
 use const CURLOPT_POSTFIELDS;
+use const CURLOPT_RESOLVE;
 use const CURLOPT_RETURNTRANSFER;
 use const CURLOPT_TIMEOUT_MS;
 use const CURLOPT_URL;
 use const CURLOPT_USERAGENT;
 use const CURLOPT_WRITEFUNCTION;
 use const DIRECTORY_SEPARATOR;
+use const DNS_AAAA;
 use const FILTER_VALIDATE_BOOLEAN;
+use const FILTER_VALIDATE_IP;
 use const JSON_BIGINT_AS_STRING;
 use const JSON_ERROR_DEPTH;
 use const JSON_INVALID_UTF8_SUBSTITUTE;
@@ -6648,6 +6655,39 @@ final class Store
 	}
 	
 	/**
+	 * Keeps the addresses a host name resolved to for $ttl seconds, under
+	 * one name whatever the host: a later request connects to them without
+	 * resolving. Nothing without APCu
+	 *
+	 * @param list<string> $addresses
+	 */
+	public function resolved(
+		string $host,
+		array $addresses,
+		int $ttl,
+	): void
+	{
+		if($this->apcu)
+		{
+			apcu_store($this->key('hold:addresses'), ['host' => $host, 'addresses' => $addresses], max(1, $ttl));
+		}
+	}
+	
+	/**
+	 * @return list<string> the addresses resolved() keeps for this host
+	 *     name: none without APCu, past their ttl or for another name
+	 */
+	public function addresses(
+		string $host,
+	): array
+	{
+		$kept = $this->apcu ? apcu_fetch($this->key('hold:addresses')) : false;
+		$known = is_array($kept) && ($kept['host'] ?? null) === $host && is_array($kept['addresses'] ?? null);
+		
+		return $known ? $kept['addresses'] : [];
+	}
+	
+	/**
 	 * Whether one more claim under a name stays within $limit for its ttl,
 	 * counted from the first: the cap of a report sent a few times a window.
 	 * A claim past the limit counts on; false without APCu
@@ -6979,6 +7019,9 @@ final class Kernel
 	/** the site's own patterns for a question, as the host's sender holds them when asked (Hold::own()); null = none */
 	protected ?Closure $own;
 	
+	/** what resolves the console's name after a pull (learn()); null = this machine's resolver */
+	protected ?Closure $resolve;
+	
 	protected ?Ruleset $ruleset = null;
 	
 	protected bool $rulesetRead = false;
@@ -7067,6 +7110,8 @@ final class Kernel
 	 * @param ?callable(): array{names?: list<string>, texts?: list<string>} $own the patterns a site added to its
 	 *     sender, read when a question is written: `names` are asked of a parameter's name, every match of `texts`
 	 *     goes (Hold::own()); null = none
+	 * @param ?callable(string): list<string> $resolve a host name's addresses, asked after a pull where the hold is on
+	 *     (learn()); null = this machine's resolver
 	 */
 	public function __construct(
 		protected string $url,
@@ -7083,9 +7128,11 @@ final class Kernel
 		?bool $callerTold = null,
 		?callable $ask = null,
 		?callable $own = null,
+		?callable $resolve = null,
 	)
 	{
 		$this->callerTold = $callerTold;
+		$this->resolve = $resolve === null ? null : Closure::fromCallable($resolve);
 		$this->ask = $ask === null ? null : Closure::fromCallable($ask);
 		$this->own = $own === null ? null : Closure::fromCallable($own);
 		$this->sealKey = $sealKey ?? self::sealKey($key);
@@ -7667,9 +7714,10 @@ final class Kernel
 				return null;
 			}
 			$wait = (int)$limits['hold_wait'];
-			// one question at a time: the mark outlives the wait by a second, should this process die with it
+			// one question at a time: the mark stays until the question is back, whatever the wait; Hold::OFF
+			// seconds should this process die with it
 			$alone = strlen($question) <= Hold::QUESTION_MAX
-				&& $this->store->once('hold:asking', intdiv($wait + 999, 1000) + 1);
+				&& $this->store->once('hold:asking', Hold::OFF);
 			if($alone === false)
 			{
 				return null;
@@ -7763,10 +7811,144 @@ final class Kernel
 		}
 	}
 	
-	/** whether this kernel can put a question and stop waiting at its limit: the host's own transport, or curl */
+	/**
+	 * Whether this kernel can put a question and stop waiting at its limit:
+	 * the host's own transport, or curl where it connects without resolving
+	 * a name — a resolver that does not answer is waited for past any limit
+	 * curl is given. So no proxy named by the environment, and the console
+	 * named by an address or by a name whose addresses a pull kept (learn())
+	 */
 	protected function canAsk(): bool
 	{
-		return $this->ask !== null || function_exists('curl_init');
+		return $this->ask !== null
+			|| (function_exists('curl_init') && self::proxied() === false && $this->route() !== null);
+	}
+	
+	/** whether the environment names a proxy, which curl would resolve and go through */
+	protected static function proxied(): bool
+	{
+		foreach(Hold::PROXY_NAMES as $name)
+		{
+			if((string)getenv($name) !== '')
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * @return ?array{host: string, port: int} the console's host, an IPv6
+	 *     address without its brackets, and its port; null for a URL that
+	 *     names none
+	 */
+	protected function console(): ?array
+	{
+		$parts = parse_url($this->url);
+		$host = is_array($parts) ? trim((string)($parts['host'] ?? ''), '[]') : '';
+		if($host === '')
+		{
+			return null;
+		}
+		$scheme = strtolower((string)($parts['scheme'] ?? ''));
+		
+		return ['host' => $host, 'port' => (int)($parts['port'] ?? ($scheme === 'http' ? 80 : 443))];
+	}
+	
+	/**
+	 * What curl is told so that a question connects without resolving
+	 * (CURLOPT_RESOLVE's line): '' where the console is named by an address,
+	 * null where no address of its name is kept
+	 */
+	protected function route(): ?string
+	{
+		$console = $this->console();
+		if($console === null)
+		{
+			return null;
+		}
+		if(filter_var($console['host'], FILTER_VALIDATE_IP) !== false)
+		{
+			return '';
+		}
+		$addresses = $this->store->addresses($console['host']);
+		if($addresses === [])
+		{
+			return null;
+		}
+		$listed = array_map(
+			static fn(string $address): string => str_contains($address, ':') ? '[' . $address . ']' : $address,
+			$addresses,
+		);
+		
+		return $console['host'] . ':' . $console['port'] . ':' . implode(',', $listed);
+	}
+	
+	/**
+	 * After a pull the door answered, where the ruleset has the hold on: the
+	 * console's name is resolved and its addresses kept for the questions of
+	 * the requests to come, past the next pull. Not where the host asks by
+	 * its own transport, a proxy is named or the console is named by an
+	 * address; a resolver that finds none leaves what is kept. Never throws
+	 */
+	protected function learn(): void
+	{
+		try
+		{
+			$console = $this->console();
+			$named = $console !== null && filter_var($console['host'], FILTER_VALIDATE_IP) === false;
+			if($named === false || $this->ask !== null || self::proxied())
+			{
+				return;
+			}
+			$ruleset = $this->storedRecord()[1];
+			if($ruleset === null || ($ruleset->limits['hold'] ?? null) !== true)
+			{
+				return;
+			}
+			$found = ($this->resolve ?? Closure::fromCallable([self::class, 'resolved']))($console['host']);
+			$isAddress = static fn(mixed $address): bool => is_string($address)
+				&& filter_var($address, FILTER_VALIDATE_IP) !== false;
+			$addresses = array_filter(is_array($found) ? $found : [], $isAddress);
+			$addresses = array_slice(array_values($addresses), 0, Hold::ADDRESSES_MAX);
+			if($addresses !== [])
+			{
+				$this->store->resolved($console['host'], $addresses, max(Hold::ADDRESSES, 2 * $this->interval));
+			}
+		}
+		catch(Throwable $e)
+		{
+			$this->log('hold: the console\'s name was not resolved: ' . $e->getMessage());
+		}
+	}
+	
+	/**
+	 * @return list<string> a host name's addresses as this machine resolves
+	 *     them now: its IPv4 ones, its IPv6 ones where it has no IPv4 one, so
+	 *     a name the hosts file answers asks no resolver; waits for the
+	 *     resolver
+	 */
+	protected static function resolved(
+		string $host,
+	): array
+	{
+		$found = gethostbynamel($host);
+		if(is_array($found) && $found !== [])
+		{
+			return $found;
+		}
+		$addresses = [];
+		$records = function_exists('dns_get_record') ? @dns_get_record($host, DNS_AAAA) : false;
+		foreach(is_array($records) ? $records : [] as $record)
+		{
+			if(is_string($record['ipv6'] ?? null))
+			{
+				$addresses[] = $record['ipv6'];
+			}
+		}
+		
+		return $addresses;
 	}
 	
 	/**
@@ -7801,8 +7983,8 @@ final class Kernel
 	
 	/**
 	 * The default transport of a question: curl, one limit over connecting
-	 * and reading, no redirect followed, the answer read no further than a
-	 * byte past its cap; never throws
+	 * and reading, no name resolved (route()), no redirect followed, the
+	 * answer read no further than a byte past its cap; never throws
 	 */
 	protected function post(
 		string $url,
@@ -7814,9 +7996,16 @@ final class Kernel
 		try
 		{
 			$read = '';
+			$route = $this->route();
+			// no address kept for the console's name: resolving here could outlast the limit
+			if($route === null)
+			{
+				return ['status' => 0, 'headers' => [], 'body' => ''];
+			}
 			$curl = curl_init();
 			curl_setopt_array($curl, [
 				CURLOPT_URL => $url,
+				CURLOPT_RESOLVE => $route === '' ? [] : [$route],
 				CURLOPT_POST => true,
 				CURLOPT_POSTFIELDS => $body,
 				CURLOPT_HTTPHEADER => $headers,
@@ -10562,6 +10751,11 @@ final class Kernel
 			}
 			// a pull whose write the record's lock held off is asked again after RETRY too, never on the next request's tick
 			$this->store->pullFailed($pulled === self::PULL_FAILED || $pulled === self::PULL_LOCKED ? $now : 0);
+			// the door answered: the name resolves now, and a held request must never wait for a resolver
+			if($pulled === self::PULL_FRESH || $pulled === self::PULL_UNCHANGED)
+			{
+				$this->learn();
+			}
 			
 			return $pulled;
 		}
@@ -15110,6 +15304,14 @@ final class Hold
 	
 	/** the seconds a pool asks nothing after a question that got no valid answer */
 	public const OFF = 60;
+	
+	/** the seconds the console's addresses are kept at least, and how many of them */
+	public const ADDRESSES = 3600;
+	
+	public const ADDRESSES_MAX = 8;
+	
+	/** the environment's names for a proxy, as curl reads them */
+	public const PROXY_NAMES = ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'];
 	
 	/** the bytes of a question at most; of its URI, user agent, method and each value */
 	public const QUESTION_MAX = 16384;
