@@ -14,7 +14,7 @@ use function function_exists;
 use function get_role;
 use function headers_list;
 use function ini_get;
-use function ini_parse_quantity;
+use function intdiv;
 use function is_numeric;
 use function is_string;
 use function memory_get_usage;
@@ -23,6 +23,7 @@ use function ob_get_length;
 use function ob_get_level;
 use function preg_match;
 use function stripos;
+use function strtolower;
 use function user_can;
 
 use const PHP_INT_MAX;
@@ -51,6 +52,18 @@ class Witness
 	
 	/** the memory that stays free beside the copy, or the buffer is not read */
 	public const SPARE = 4194304;
+	
+	/**
+	 * A memory limit PHP takes whole and without a word: digits with no
+	 * leading zero, K, M, G or nothing behind them, blanks around either
+	 */
+	public const LIMIT = '~^[\x09-\x0d\x20]*([1-9][0-9]{0,17})[\x09-\x0d\x20]*([KkMmGg]?)[\x09-\x0d\x20]*$~D';
+	
+	/** what limitOf() gives for a limit that is none */
+	public const NO_LIMIT = -1;
+	
+	/** the bytes a limit's letter stands for */
+	public const UNITS = ['' => 1, 'k' => 1024, 'm' => 1048576, 'g' => 1073741824];
 	
 	/**
 	 * The first shutdown hook: before WordPress flushes the buffers
@@ -329,15 +342,45 @@ class Witness
 	/**
 	 * Whether PHP's memory limit leaves room for a copy of $length bytes, what
 	 * the kernel keeps of it, and SPARE beside them: a limit met at the
-	 * shutdown is a fatal error in the site's answer
+	 * shutdown is a fatal error in the site's answer. No room where the
+	 * limit cannot be told (limitOf())
 	 */
 	protected static function roomFor(
 		int $length,
 	): bool
 	{
-		$limit = ini_parse_quantity((string)ini_get('memory_limit'));
+		$limit = self::limitOf((string)ini_get('memory_limit'));
+		if($limit === null)
+		{
+			return false;
+		}
 		
-		return $limit <= 0 || memory_get_usage(true) + 2 * $length + self::SPARE <= $limit;
+		return $limit === self::NO_LIMIT || memory_get_usage(true) + 2 * $length + self::SPARE <= $limit;
+	}
+	
+	/**
+	 * A memory limit as php.ini writes it, in bytes: NO_LIMIT for -1, null
+	 * for a spelling PHP does not take whole (a fraction, another letter, a
+	 * sign, a leading zero, nothing) or that passes an integer. Read by a
+	 * pattern: PHP's own reader of a quantity raises a warning on such a
+	 * spelling, and that warning would stand in the site's answer or its log
+	 */
+	public static function limitOf(
+		string $written,
+	): ?int
+	{
+		if(preg_match('~^[\x09-\x0d\x20]*-1[\x09-\x0d\x20]*$~D', $written) === 1)
+		{
+			return self::NO_LIMIT;
+		}
+		if(preg_match(self::LIMIT, $written, $found) !== 1)
+		{
+			return null;
+		}
+		$unit = self::UNITS[strtolower($found[2])];
+		$number = (int)$found[1];
+		
+		return $number > intdiv(PHP_INT_MAX, $unit) ? null : $number * $unit;
 	}
 	
 	/** whether the answer goes out as HTML: its Content-Type says so, or names nothing and PHP's default stands */

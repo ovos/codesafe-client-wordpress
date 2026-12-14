@@ -23,6 +23,7 @@ use function array_column;
 use function array_diff;
 use function array_filter;
 use function array_keys;
+use function array_splice;
 use function array_unique;
 use function array_values;
 use function count;
@@ -31,6 +32,7 @@ use function file_get_contents;
 use function implode;
 use function in_array;
 use function ini_get;
+use function ini_parse_quantity;
 use function ini_set;
 use function is_array;
 use function is_dir;
@@ -48,8 +50,11 @@ use function ob_get_status;
 use function ob_list_handlers;
 use function ob_start;
 use function preg_match;
+use function restore_error_handler;
 use function rmdir;
 use function scandir;
+use function set_error_handler;
+use function str_contains;
 use function str_repeat;
 use function str_starts_with;
 use function strrchr;
@@ -100,6 +105,42 @@ class ShieldWitness extends Test
 	
 	/** the tokens a function's name is written as, with and without a namespace's backslash */
 	protected const array NAME_TOKENS = [T_STRING, T_NAME_FULLY_QUALIFIED, T_NAME_QUALIFIED];
+	
+	/**
+	 * PHP's memory limit as a php.ini may write it, and its bytes where PHP
+	 * takes the spelling whole: -1 for no limit, null where it cannot be told
+	 */
+	protected const array LIMITS = [
+		'-1' => -1,
+		' -1 ' => -1,
+		'128M' => 134217728,
+		'128m' => 134217728,
+		'1G' => 1073741824,
+		'64K' => 65536,
+		'512 M' => 536870912,
+		" 256M\n" => 268435456,
+		'268435456' => 268435456,
+		'8589934591G' => 9223372035781033984,
+		'1.5G' => null,
+		'268435456.0' => null,
+		'128.' => null,
+		'128M.' => null,
+		'128MB' => null,
+		'1T' => null,
+		'1 2M' => null,
+		'' => null,
+		' ' => null,
+		'0' => null,
+		'010' => null,
+		'0x10' => null,
+		'+128M' => null,
+		'-2' => null,
+		'--1' => null,
+		'abc' => null,
+		'8589934592G' => null,
+		'9223372036854775808' => null,
+		'99999999999999999999' => null,
+	];
 	
 	protected const array USER_HOOKS = [
 		'user_register',
@@ -457,6 +498,59 @@ class ShieldWitness extends Test
 			&& $behind === []
 			&& $tight === []
 			&& $room === [['content' => ['passwd']]];
+	}
+	
+	/**
+	 * RULE: the look raises no warning, notice or deprecation whatever
+	 * php.ini holds as PHP's memory limit. A spelling PHP takes whole is read
+	 * as PHP reads it; any other (a fraction, a trailing dot, another letter,
+	 * a sign, a leading zero, nothing, a value past an integer) cannot be
+	 * told, and the look then reads nothing. Falsify: read the limit with
+	 * ini_parse_quantity() — on a server whose php.ini says 1.5G every
+	 * watched request gets PHP's warning printed into its answer.
+	 */
+	public function theLookRaisesNothingWhateverTheLimitIsWritten(): bool
+	{
+		$raised = [];
+		set_error_handler(static function(int $level, string $text) use (&$raised): bool
+		{
+			$raised[] = $text;
+			
+			return true;
+		});
+		$read = true;
+		foreach(self::LIMITS as $written => $bytes)
+		{
+			$mine = Witness::limitOf((string)$written);
+			$quiet = $raised === [];
+			$php = ini_parse_quantity((string)$written);
+			// what PHP's own reader raised is not the look's
+			$whole = array_splice($raised, 0) === [];
+			$read = $read && $quiet && $mine === $bytes && ($mine === null || ($whole && $mine === $php));
+		}
+		$looks = [];
+		foreach(['1.5G', '268435456.0', '0x40000000', '1G', '-1'] as $written)
+		{
+			$witness = $this->witness(['f' => '../../etc/passwd'], $landed);
+			ob_start(static fn(string $piece): string => '');
+			echo self::PASSWD;
+			$set = ini_set('memory_limit', $written) !== false;
+			// what setting the limit raised is PHP's own
+			array_splice($raised, 0);
+			$witness->look();
+			$quiet = array_splice($raised, 0) === [];
+			ini_set('memory_limit', $this->memory);
+			ob_end_clean();
+			$witness->close();
+			$looks[] = $set && $quiet ? $landed : null;
+		}
+		restore_error_handler();
+		$source = (string)file_get_contents(implode(DIRECTORY_SEPARATOR, [dirname(__DIR__), 'src', 'Shield', 'Witness.php']));
+		$seen = [['content' => ['passwd']]];
+		
+		return $read
+			&& str_contains($source, 'ini_parse_quantity(') === false
+			&& $looks === [[], [], [], $seen, $seen];
 	}
 	
 	/**
