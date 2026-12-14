@@ -264,7 +264,6 @@ use function curl_getinfo;
 use function curl_init;
 use function curl_setopt_array;
 use function error_log;
-use function dns_get_record;
 use function explode;
 use function fclose;
 use function fflush;
@@ -282,7 +281,6 @@ use function ftruncate;
 use function function_exists;
 use function fwrite;
 use function get_debug_type;
-use function gethostbynamel;
 use function getenv;
 use function getmyuid;
 use function hash;
@@ -378,6 +376,7 @@ use function unlink;
 use function urldecode;
 use function usleep;
 
+use const CURLINFO_PRIMARY_IP;
 use const CURLINFO_RESPONSE_CODE;
 use const CURLOPT_CONNECTTIMEOUT_MS;
 use const CURLOPT_HEADER;
@@ -392,7 +391,6 @@ use const CURLOPT_URL;
 use const CURLOPT_USERAGENT;
 use const CURLOPT_WRITEFUNCTION;
 use const DIRECTORY_SEPARATOR;
-use const DNS_AAAA;
 use const FILTER_VALIDATE_BOOLEAN;
 use const FILTER_VALIDATE_IP;
 use const JSON_BIGINT_AS_STRING;
@@ -6655,7 +6653,7 @@ final class Store
 	}
 	
 	/**
-	 * Keeps the addresses a host name resolved to for $ttl seconds, under
+	 * Keeps the addresses a host name was reached at for $ttl seconds, under
 	 * one name whatever the host: a later request connects to them without
 	 * resolving. Nothing without APCu
 	 *
@@ -7019,8 +7017,8 @@ final class Kernel
 	/** the site's own patterns for a question, as the host's sender holds them when asked (Hold::own()); null = none */
 	protected ?Closure $own;
 	
-	/** what resolves the console's name after a pull (learn()); null = this machine's resolver */
-	protected ?Closure $resolve;
+	/** the address the last pull's transport says it connected to (learn()); null where it said none */
+	protected ?string $connected = null;
 	
 	protected ?Ruleset $ruleset = null;
 	
@@ -7095,7 +7093,9 @@ final class Kernel
 	/**
 	 * @param string $url codesafe instance base URL
 	 * @param string $key the project api_key
-	 * @param ?callable(string $url, array<string> $headers, int $timeoutMs): array{status: int, headers: array<string, string>, body: string} $http the transport; null = curl or streams
+	 * @param ?callable(string $url, array<string> $headers, int $timeoutMs): array{status: int, headers: array<string, string>, body: string, address?: string} $http the transport; null = curl or
+	 *     streams. `address` is the address its connection was made to, said only where that is the console's own and no proxy's:
+	 *     the hold's questions go there (learn()), and a transport that says none leaves the site asking nothing
 	 * @param ?callable(string $kind, string $message, array<string, mixed> $extra): mixed $report the host's sender
 	 * @param ?callable(string $line): mixed $log the host's log
 	 * @param list<Platform> $platforms the platform modules loaded: the rules in their words are kept at the pull; anything else is
@@ -7110,8 +7110,6 @@ final class Kernel
 	 * @param ?callable(): array{names?: list<string>, texts?: list<string>} $own the patterns a site added to its
 	 *     sender, read when a question is written: `names` are asked of a parameter's name, every match of `texts`
 	 *     goes (Hold::own()); null = none
-	 * @param ?callable(string): list<string> $resolve a host name's addresses, asked after a pull where the hold is on
-	 *     (learn()); null = this machine's resolver
 	 */
 	public function __construct(
 		protected string $url,
@@ -7128,11 +7126,9 @@ final class Kernel
 		?bool $callerTold = null,
 		?callable $ask = null,
 		?callable $own = null,
-		?callable $resolve = null,
 	)
 	{
 		$this->callerTold = $callerTold;
-		$this->resolve = $resolve === null ? null : Closure::fromCallable($resolve);
 		$this->ask = $ask === null ? null : Closure::fromCallable($ask);
 		$this->own = $own === null ? null : Closure::fromCallable($own);
 		$this->sealKey = $sealKey ?? self::sealKey($key);
@@ -7816,7 +7812,7 @@ final class Kernel
 	 * the host's own transport, or curl where it connects without resolving
 	 * a name — a resolver that does not answer is waited for past any limit
 	 * curl is given. So no proxy named by the environment, and the console
-	 * named by an address or by a name whose addresses a pull kept (learn())
+	 * named by an address or by a name whose address a pull kept (learn())
 	 */
 	protected function canAsk(): bool
 	{
@@ -7887,10 +7883,12 @@ final class Kernel
 	
 	/**
 	 * After a pull the door answered, where the ruleset has the hold on: the
-	 * console's name is resolved and its addresses kept for the questions of
-	 * the requests to come, past the next pull. Not where the host asks by
-	 * its own transport, a proxy is named or the console is named by an
-	 * address; a resolver that finds none leaves what is kept. Never throws
+	 * address the pull's connection was made to, as its transport says it,
+	 * is kept for the questions of the requests to come, past the next pull.
+	 * No name is resolved here: a resolver that does not answer would hold
+	 * the request the pull runs in. Not where the host asks by its own
+	 * transport, a proxy is named or the console is named by an address; a
+	 * transport that says no address leaves what is kept. Never throws
 	 */
 	protected function learn(): void
 	{
@@ -7898,7 +7896,9 @@ final class Kernel
 		{
 			$console = $this->console();
 			$named = $console !== null && filter_var($console['host'], FILTER_VALIDATE_IP) === false;
-			if($named === false || $this->ask !== null || self::proxied())
+			$address = $this->connected;
+			$said = $address !== null && filter_var($address, FILTER_VALIDATE_IP) !== false;
+			if($named === false || $said === false || $this->ask !== null || self::proxied())
 			{
 				return;
 			}
@@ -7907,48 +7907,12 @@ final class Kernel
 			{
 				return;
 			}
-			$found = ($this->resolve ?? Closure::fromCallable([self::class, 'resolved']))($console['host']);
-			$isAddress = static fn(mixed $address): bool => is_string($address)
-				&& filter_var($address, FILTER_VALIDATE_IP) !== false;
-			$addresses = array_filter(is_array($found) ? $found : [], $isAddress);
-			$addresses = array_slice(array_values($addresses), 0, Hold::ADDRESSES_MAX);
-			if($addresses !== [])
-			{
-				$this->store->resolved($console['host'], $addresses, max(Hold::ADDRESSES, 2 * $this->interval));
-			}
+			$this->store->resolved($console['host'], [$address], max(Hold::ADDRESSES, 2 * $this->interval));
 		}
 		catch(Throwable $e)
 		{
-			$this->log('hold: the console\'s name was not resolved: ' . $e->getMessage());
+			$this->log('hold: the console\'s address was not kept: ' . $e->getMessage());
 		}
-	}
-	
-	/**
-	 * @return list<string> a host name's addresses as this machine resolves
-	 *     them now: its IPv4 ones, its IPv6 ones where it has no IPv4 one, so
-	 *     a name the hosts file answers asks no resolver; waits for the
-	 *     resolver
-	 */
-	protected static function resolved(
-		string $host,
-	): array
-	{
-		$found = gethostbynamel($host);
-		if(is_array($found) && $found !== [])
-		{
-			return $found;
-		}
-		$addresses = [];
-		$records = function_exists('dns_get_record') ? @dns_get_record($host, DNS_AAAA) : false;
-		foreach(is_array($records) ? $records : [] as $record)
-		{
-			if(is_string($record['ipv6'] ?? null))
-			{
-				$addresses[] = $record['ipv6'];
-			}
-		}
-		
-		return $addresses;
 	}
 	
 	/**
@@ -10751,7 +10715,7 @@ final class Kernel
 			}
 			// a pull whose write the record's lock held off is asked again after RETRY too, never on the next request's tick
 			$this->store->pullFailed($pulled === self::PULL_FAILED || $pulled === self::PULL_LOCKED ? $now : 0);
-			// the door answered: the name resolves now, and a held request must never wait for a resolver
+			// the door answered: where it connected is where a held request's question goes, which must never wait for a resolver
 			if($pulled === self::PULL_FRESH || $pulled === self::PULL_UNCHANGED)
 			{
 				$this->learn();
@@ -10856,6 +10820,8 @@ final class Kernel
 			$headers,
 			$this->timeoutMs,
 		);
+		$address = $response['address'] ?? null;
+		$this->connected = is_string($address) ? $address : null;
 		$status = (int)($response['status'] ?? 0);
 		// never the stand-in for a refused record: no If-None-Match went out for it, so a 304 is no answer to this pull
 		if($status === 304 && $current !== null && $current->isRefused() === false)
@@ -14578,7 +14544,10 @@ final class Kernel
 		return true;
 	}
 	
-	/** the default transport: curl when it is there, streams otherwise; never throws */
+	/**
+	 * The default transport: curl when it is there, streams otherwise. curl's
+	 * answer names the address it connected to; never throws
+	 */
 	protected function transport(
 		string $url,
 		array $headers,
@@ -14609,7 +14578,11 @@ final class Kernel
 					return ['status' => 0, 'headers' => [], 'body' => ''];
 				}
 				
-				return ['status' => $status] + self::split($raw);
+				$answer = ['status' => $status] + self::split($raw);
+				// where curl connected: a proxy's address where the environment names one, which learn() keeps none of
+				$address = (string)curl_getinfo($curl, CURLINFO_PRIMARY_IP);
+				
+				return $address === '' ? $answer : $answer + ['address' => $address];
 			}
 			$context = stream_context_create(['http' => [
 				'method' => 'GET',
@@ -15305,10 +15278,8 @@ final class Hold
 	/** the seconds a pool asks nothing after a question that got no valid answer */
 	public const OFF = 60;
 	
-	/** the seconds the console's addresses are kept at least, and how many of them */
+	/** the seconds the console's address is kept at least */
 	public const ADDRESSES = 3600;
-	
-	public const ADDRESSES_MAX = 8;
 	
 	/** the environment's names for a proxy, as curl reads them */
 	public const PROXY_NAMES = ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'];

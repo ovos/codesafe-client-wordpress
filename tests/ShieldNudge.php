@@ -15,6 +15,9 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 use RuntimeException;
 
+use function count;
+use function has_action;
+use function in_array;
 use function str_repeat;
 use function time;
 
@@ -197,6 +200,52 @@ class ShieldNudge extends Test
 			&& $notModified['status'] === 304
 			&& ($notModified['headers']['x-codesafe-software'] ?? null) === 'v1'
 			&& ($notModified['headers']['x-shield-version'] ?? null) === 'r';
+	}
+	
+	/**
+	 * RULE: the Shield's pull says where WordPress connected, and only where
+	 * that is codesafe's own address: the address curl's info names when
+	 * WordPress's curl transport made the request. Nothing is said where
+	 * another transport made it, curl names no address, or WordPress sends
+	 * the request through its proxy; and the action is taken off again after
+	 * each pull. A held request's question goes to that address, so the
+	 * kernel resolves no name for it. Falsify: say the address behind a
+	 * proxy — every question goes to the proxy's address under codesafe's
+	 * name and fails; leave the action hooked — the next request any plugin
+	 * makes through curl is read as the pull's.
+	 */
+	public function theShieldPullSaysWhereWordPressConnected(): bool
+	{
+		$adapter = new Adapter($this->config(true), new Sender(new Config));
+		$url = 'https://console.invalid/api/v1/shield';
+		$GLOBALS['wp']['get_status'] = 200;
+		$before = count($GLOBALS['wp']['hooked']);
+		$pull = static fn(): array => $adapter->transport($url, [], 1000);
+		// another transport of WordPress's: no action, nothing said
+		$streams = $pull();
+		$GLOBALS['wp']['curl_info'] = ['primary_ip' => '203.0.113.5', 'url' => $url];
+		$curl = $pull();
+		$hooks = [count($GLOBALS['wp']['unhooked']), count($GLOBALS['wp']['hooked']) - $before, has_action(Adapter::CURL_DONE)];
+		$guarded = in_array(Adapter::CURL_DONE, $GLOBALS['wp']['unguarded'], true) === false;
+		$GLOBALS['wp']['curl_info'] = ['primary_ip' => ''];
+		$nowhere = $pull();
+		$GLOBALS['wp']['curl_info'] = ['url' => $url];
+		$unnamed = $pull();
+		$GLOBALS['wp']['curl_info'] = ['primary_ip' => '203.0.113.5'];
+		$GLOBALS['wp']['proxy'] = true;
+		$proxied = $pull();
+		$GLOBALS['wp']['proxy_bypass'] = ['console.invalid'];
+		$direct = $pull();
+		// what one pull heard is not the next one's
+		$GLOBALS['wp']['curl_info'] = null;
+		$after = $pull();
+		$said = static fn(array $answer): ?string => $answer['address'] ?? null;
+		
+		return $curl === ['status' => 200, 'headers' => [], 'body' => 'null', 'address' => '203.0.113.5']
+			&& $hooks === [2, 0, false]
+			&& $guarded
+			&& [$said($streams), $said($nowhere), $said($unnamed), $said($proxied), $said($after)] === [null, null, null, null, null]
+			&& $said($direct) === '203.0.113.5';
 	}
 	
 	/**

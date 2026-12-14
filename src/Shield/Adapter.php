@@ -32,6 +32,7 @@ use Throwable;
 use WeakMap;
 use WP_Application_Passwords;
 use WP_Error;
+use WP_HTTP_Proxy;
 use WP_REST_Request;
 use WP_REST_Response;
 use WP_Session_Tokens;
@@ -145,6 +146,7 @@ use function property_exists;
 use function rawurlencode;
 use function realpath;
 use function register_shutdown_function;
+use function remove_action;
 use function rest_get_url_prefix;
 use function restore_current_blog;
 use function rtrim;
@@ -323,6 +325,9 @@ final class Adapter
 	 * after the request was judged
 	 */
 	public const HOOK_PRIORITY = PHP_INT_MIN;
+	
+	/** the action WordPress's curl transport fires once a request is done, with the answer's headers and curl's info */
+	public const CURL_DONE = 'requests-curl.after_request';
 	
 	/** rest_authentication_errors: the last callback, once every authentication method has read its credentials */
 	public const AUTHENTICATED_PRIORITY = PHP_INT_MAX;
@@ -5803,7 +5808,13 @@ final class Adapter
 	 * ovos_codesafe_sslverify filter (a console behind a self-signed
 	 * certificate opts out the way it does for the Sender) and the site's
 	 * HTTP settings all apply. The kernel's shape: status, lowercase
-	 * headers, body; a transport error is status 0 and the cache is left alone
+	 * headers, body; a transport error is status 0 and the cache is left alone.
+	 * `address` is where WordPress's curl transport connected, said only
+	 * where that is codesafe's own address: not where another transport
+	 * made the connection, a proxy of WordPress's stood between
+	 * (throughProxy()) or a callback answered in the request's place. A held
+	 * request's question goes to that address (Kernel::learn()), so no name
+	 * is resolved for it, at the pull or later
 	 *
 	 * @param list<string> $headers `Name: value` lines
 	 */
@@ -5822,15 +5833,30 @@ final class Adapter
 				$named[trim(substr((string)$line, 0, $at))] = trim(substr((string)$line, $at + 1));
 			}
 		}
-		$response = wp_remote_get($url, [
-			'timeout' => max(1, (int)ceil($timeoutMs / 1000)),
-			'redirection' => 0,
-			// the kernel refuses an answer past BODY_MAX unread: one byte more is all it needs to see
-			'limit_response_size' => Kernel::BODY_MAX + 1,
-			'headers' => $named,
-			'user-agent' => Kernel::USER_AGENT . ' wordpress',
-			'sslverify' => (bool)Legacy::filter('ovos_codesafe_sslverify', true),
-		]);
+		$reached = '';
+		// curl's own account of the request it just made, handed on by WordPress's curl transport alone
+		$heard = static function(mixed $headers = null, mixed $info = null) use (&$reached): void
+		{
+			$reached = is_array($info) && is_string($info['primary_ip'] ?? null) ? $info['primary_ip'] : '';
+		};
+		// the guarded callback is kept: only the very one hooked can be taken off again
+		add_action(self::CURL_DONE, $note = self::behindGuard($heard), 10, 2);
+		try
+		{
+			$response = wp_remote_get($url, [
+				'timeout' => max(1, (int)ceil($timeoutMs / 1000)),
+				'redirection' => 0,
+				// the kernel refuses an answer past BODY_MAX unread: one byte more is all it needs to see
+				'limit_response_size' => Kernel::BODY_MAX + 1,
+				'headers' => $named,
+				'user-agent' => Kernel::USER_AGENT . ' wordpress',
+				'sslverify' => (bool)Legacy::filter('ovos_codesafe_sslverify', true),
+			]);
+		}
+		finally
+		{
+			remove_action(self::CURL_DONE, $note, 10);
+		}
 		if(is_wp_error($response))
 		{
 			return ['status' => 0, 'headers' => [], 'body' => ''];
@@ -5857,11 +5883,27 @@ final class Adapter
 			}
 		}
 		
-		return [
+		$answer = [
 			'status' => $status,
 			'headers' => $lower,
 			'body' => (string)wp_remote_retrieve_body($response),
 		];
+		
+		return $reached === '' || self::throughProxy($url) ? $answer : $answer + ['address' => $reached];
+	}
+	
+	/** whether WordPress sends a request for this URL through the proxy its configuration names */
+	protected static function throughProxy(
+		string $url,
+	): bool
+	{
+		if(class_exists(WP_HTTP_Proxy::class) === false)
+		{
+			return false;
+		}
+		$proxy = new WP_HTTP_Proxy();
+		
+		return $proxy->is_enabled() && $proxy->send_through_proxy($url);
 	}
 	
 	/** this site's APCu namespace, the Rollup's scheme: the home URL's hash keeps two sites in one pool apart */

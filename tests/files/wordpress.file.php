@@ -29,6 +29,13 @@ function wp_shim_reset(): void
 		'api' => null,
 		// wp_remote_get(): every [url, args] asked for
 		'got' => [],
+		// curl's info as WordPress's curl transport hands it on (requests-curl.after_request); null: another transport, no such action
+		'curl_info' => null,
+		// WP_HTTP_Proxy: whether a proxy is configured, and the hosts asked directly all the same
+		'proxy' => false,
+		'proxy_bypass' => [],
+		// remove_action(): every [name, callback] taken off
+		'unhooked' => [],
 		// what wp_remote_get() answers anything but a signature: its status and headers
 		'get_status' => 200,
 		'get_headers' => [],
@@ -267,6 +274,40 @@ function add_action(
 ): void
 {
 	wp_shim_hook($arguments);
+}
+
+function remove_action(
+	string $name,
+	mixed $callback,
+	int $priority = 10,
+): bool
+{
+	$GLOBALS['wp']['unhooked'][] = [$name, $callback];
+	// hooked and handed grow together: the same place in both
+	$at = array_search([$name, $callback], $GLOBALS['wp']['handed'], true);
+	if($at === false)
+	{
+		return false;
+	}
+	array_splice($GLOBALS['wp']['handed'], $at, 1);
+	array_splice($GLOBALS['wp']['hooked'], $at, 1);
+	
+	return true;
+}
+
+class WP_HTTP_Proxy
+{
+	public function is_enabled(): bool
+	{
+		return $GLOBALS['wp']['proxy'];
+	}
+	
+	public function send_through_proxy(
+		string $url,
+	): bool
+	{
+		return in_array((string)parse_url($url, PHP_URL_HOST), $GLOBALS['wp']['proxy_bypass'], true) === false;
+	}
 }
 
 // add_filter() and add_action() recorded (wp_shim_reset(): hooked, handed, unguarded)
@@ -575,6 +616,17 @@ function wp_remote_get(
 	}
 	
 	$GLOBALS['wp']['got'][] = [$url, $args];
+	if($GLOBALS['wp']['curl_info'] !== null)
+	{
+		foreach($GLOBALS['wp']['handed'] as [$name, $callback])
+		{
+			if($name === 'requests-curl.after_request')
+			{
+				$headers = '';
+				$callback($headers, $GLOBALS['wp']['curl_info']);
+			}
+		}
+	}
 	
 	return ['code' => $GLOBALS['wp']['get_status'], 'headers' => $GLOBALS['wp']['get_headers'], 'body' => json_encode($GLOBALS['wp']['api'])];
 }
