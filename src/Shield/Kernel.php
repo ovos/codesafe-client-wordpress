@@ -7354,7 +7354,7 @@ final class Kernel
 	public static function markOf(
 		string $value,
 		string $host,
-		?int &$work = null,
+		?int &$references = null,
 	): ?array
 	{
 		$text = strlen($value) > Armed::VALUE_BYTES ? substr($value, 0, Armed::VALUE_BYTES) : $value;
@@ -7382,7 +7382,8 @@ final class Kernel
 		{
 			$kinds[] = Armed::MARK_PATH;
 		}
-		if(preg_match(Armed::WRAPPER, $text) === 1)
+		// a wrapper is named with `://`: without one there is none to find
+		if(str_contains($text, '://') && preg_match(Armed::WRAPPER, $text) === 1)
 		{
 			$kinds[] = Armed::MARK_WRAPPER;
 		}
@@ -7390,7 +7391,7 @@ final class Kernel
 		{
 			$kinds[] = Armed::MARK_OBJECT;
 		}
-		if(self::markup($text, $work))
+		if(self::markup($text, $references))
 		{
 			$kinds[] = Armed::MARK_MARKUP;
 		}
@@ -7409,9 +7410,10 @@ final class Kernel
 	 * the form and a JSON body, the body's only where the request declares
 	 * at most Armed::BODY_MAX bytes; Armed::VALUES_MAX values and
 	 * Armed::MARKS_MAX marks at most, Armed::VISITS_MAX elements looked at
-	 * in all, whatever they are, and Armed::WORK spent on character
-	 * references in all: a request without a mark costs what the caps let
-	 * the pass visit, never what it sends. Refuses and changes nothing
+	 * in all, whatever they are, and Armed::REFERENCES_MAX character
+	 * references decoded in all: a request without a mark costs what the
+	 * caps let the pass visit, never what it sends. Refuses and changes
+	 * nothing
 	 *
 	 * @return list<array{param: string, kinds: list<string>, value: string, host: string, asked: int}>
 	 */
@@ -7432,10 +7434,10 @@ final class Kernel
 		$marks = [];
 		$seen = 0;
 		$visits = 0;
-		$work = Armed::WORK;
+		$references = Armed::REFERENCES_MAX;
 		foreach($bags as $bag => $fields)
 		{
-			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits, $work);
+			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits, $references);
 		}
 		
 		return $marks;
@@ -7446,7 +7448,8 @@ final class Kernel
 	 * least Armed::NEEDLE_MIN bytes, named `bag:key.key`, the name kept only
 	 * in the shape a report may carry (Armed::PARAM), else `?`. $visits
 	 * counts every element looked at, in every bag of the request, and
-	 * $work is what the pass may still spend on references (markup())
+	 * $references is how many character references the pass may still
+	 * decode (markup())
 	 *
 	 * @param array<int|string, mixed> $fields
 	 * @param list<array<string, mixed>> $marks
@@ -7460,7 +7463,7 @@ final class Kernel
 		array &$marks,
 		int &$seen,
 		int &$visits,
-		int &$work,
+		int &$references,
 	): void
 	{
 		foreach($fields as $key => $value)
@@ -7478,7 +7481,7 @@ final class Kernel
 				if($depth < Armed::DEPTH && $value !== [])
 				{
 					$inner = $name === '' ? (string)$key : $name . '.' . $key;
-					self::marksIn($bag, $value, $inner, $depth + 1, $host, $marks, $seen, $visits, $work);
+					self::marksIn($bag, $value, $inner, $depth + 1, $host, $marks, $seen, $visits, $references);
 				}
 				
 				continue;
@@ -7488,7 +7491,7 @@ final class Kernel
 				continue;
 			}
 			$seen++;
-			$mark = self::markOf($value, $host, $work);
+			$mark = self::markOf($value, $host, $references);
 			if($mark !== null)
 			{
 				// the name is built for a marked value alone
@@ -13101,31 +13104,22 @@ final class Kernel
 	 * a slash, or a javascript:, vbscript: or data: scheme at the start or
 	 * after a quote, `=` or `(` whatever control characters and spaces
 	 * stand between, as a browser reads a URL. A rule's test reads the value
-	 * whole ($work null). The sensor's pass hands what it may still spend:
-	 * a reference decoded costs Armed::REFERENCE_WORK and the decoded text
-	 * its bytes, and references past what is left stay as written
+	 * whole ($references null). The sensor's pass hands how many references
+	 * it may still decode, and those past it stay as written
 	 */
 	public static function markup(
 		string $value,
-		?int &$work = null,
+		?int &$references = null,
 	): bool
 	{
 		if(self::marked($value))
 		{
 			return true;
 		}
-		$decoded = self::referencesDecoded($value, $work);
-		// nothing decoded: the same text holds the same nothing
-		if($decoded === $value)
-		{
-			return false;
-		}
-		if($work !== null)
-		{
-			$work-= strlen($decoded);
-		}
+		$decoded = self::referencesDecoded($value, $references, $wrote);
 		
-		return self::marked($decoded);
+		// markup is written with few characters: where none of them was decoded, the text holds what it held
+		return $wrote && self::marked($decoded);
 	}
 	
 	/** markup() for a text as it stands */
@@ -13145,50 +13139,55 @@ final class Kernel
 	
 	/**
 	 * A value with its numeric character references to ASCII decoded, and
-	 * the named ones markup is written with. $work null decodes every one;
-	 * else as many numeric ones as it pays for at Armed::REFERENCE_WORK
-	 * each, the rest left as written, and the named ones only while one
-	 * more is paid for
+	 * the named ones markup is written with. $references null decodes every
+	 * one; else as many numeric ones as it counts, the rest left as written,
+	 * and the named ones of the value while it counts one more. $wrote says
+	 * whether a character markup is written with was decoded
 	 */
 	protected static function referencesDecoded(
 		string $value,
-		?int &$work = null,
+		?int &$references = null,
+		?bool &$wrote = null,
 	): string
 	{
-		if(str_contains($value, '&') === false || ($work !== null && $work < Armed::REFERENCE_WORK))
+		$wrote = false;
+		if(str_contains($value, '&') === false || ($references !== null && $references < 1))
 		{
 			return $value;
 		}
 		$value = (string)preg_replace_callback(
-			'~&#(?:[xX]0*([0-9a-fA-F]{1,6})|0*([0-9]{1,7}));?~',
-			static function(array $reference): string
+			Armed::NUMERIC_REFERENCE,
+			static function(array $reference) use (&$wrote): string
 			{
-				$code = ($reference[1] ?? '') !== '' ? (int)hexdec($reference[1]) : (int)$reference[2];
+				$character = chr(($reference[1] ?? '') !== '' ? (int)hexdec($reference[1]) : (int)$reference[2]);
+				$wrote = $wrote || str_contains(Armed::MARKUP_BYTES, $character);
 				
-				return $code < 128 ? chr($code) : $reference[0];
+				return $character;
 			},
 			$value,
-			$work === null ? -1 : intdiv($work, Armed::REFERENCE_WORK),
+			$references ?? -1,
 			$decoded,
 		);
-		if($work !== null)
+		if($references !== null)
 		{
-			$work-= $decoded * Armed::REFERENCE_WORK;
+			$references-= $decoded;
 		}
-		$named = ($work === null || $work >= Armed::REFERENCE_WORK) && preg_match(Armed::NAMED_REFERENCE, $value) === 1;
-		if($named === false)
+		if(($references !== null && $references < 1) || preg_match(Armed::NAMED_REFERENCE, $value) !== 1)
 		{
 			return $value;
 		}
 		$value = str_ireplace(
-			['&lt;', '&gt;', '&quot;', '&apos;', '&colon;', '&lpar;', '&rpar;', '&tab;', '&newline;', '&amp;'],
-			['<', '>', '"', "'", ':', '(', ')', "\t", "\n", '&'],
+			['&lt;', '&quot;', '&apos;', '&colon;', '&lpar;', '&tab;', '&newline;'],
+			['<', '"', "'", ':', '(', "\t", "\n"],
 			$value,
-			$decoded,
+			$writing,
 		);
-		if($work !== null)
+		// these three write no markup; `&amp;` last, so that what it leaves is not read as a reference again
+		$value = str_ireplace(['&gt;', '&rpar;', '&amp;'], ['>', ')', '&'], $value, $silent);
+		$wrote = $wrote || $writing > 0;
+		if($references !== null)
 		{
-			$work-= $decoded * Armed::REFERENCE_WORK;
+			$references-= $writing + $silent;
 		}
 		
 		return $value;
@@ -14858,14 +14857,17 @@ final class Armed
 	public const VALUE_BYTES = 2048;
 	
 	/**
-	 * What one request's pass may spend on character references: one
-	 * decoded costs REFERENCE_WORK, the decoded text looked at again its
-	 * bytes. Once nothing is left a value is read as written, so the pass
-	 * costs no more for a body made of references
+	 * The character references one request's pass decodes, over all its
+	 * values: past them a value is read as written, so the pass costs no
+	 * more for a body made of references
 	 */
-	public const WORK = 16384;
+	public const REFERENCES_MAX = 1024;
 	
-	public const REFERENCE_WORK = 16;
+	/** a numeric character reference to an ASCII character, decimal or hexadecimal; one to any other character is none */
+	public const NUMERIC_REFERENCE = '~&#(?:[xX]0*([0-7]?[0-9a-fA-F])(?![0-9a-fA-F])|0*(1[01][0-9]|12[0-7]|[0-9]{1,2})(?![0-9]));?~';
+	
+	/** every character the patterns of markup can match: a text that gained none of them holds what it held */
+	public const MARKUP_BYTES = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"'(/:<=?`ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 	
 	/**
 	 * A javascript:, vbscript: or data: scheme at the start or after a
@@ -14935,13 +14937,25 @@ final class Armed
 	/** a value that can carry no mark holds none of these bytes */
 	public const MARK_BYTES = '\'"<:(=&/\\';
 	
-	public const SQL_WORD = '~(?<![A-Za-z0-9_])(?:select|union|insert|update|delete|drop|or|and|having|where|from|order|group|like|into|sleep|benchmark|waitfor|exec)(?![A-Za-z0-9_])~i';
+	/**
+	 * A word a statement is written with, standing alone. No two branches
+	 * begin with the same letter, so a word that fails after its first
+	 * letter is given up at once
+	 */
+	public const SQL_WORD = '~(?<![A-Za-z0-9_])(?:s(*PRUNE)(?:elect|leep)|u(*PRUNE)(?:nion|pdate)|i(*PRUNE)n(?:sert|to)|d(*PRUNE)(?:elete|rop)|o(*PRUNE)r(?:der)?|a(*PRUNE)nd|h(*PRUNE)aving|w(*PRUNE)(?:here|aitfor)|f(*PRUNE)rom|g(*PRUNE)roup|l(*PRUNE)ike|b(*PRUNE)enchmark|e(*PRUNE)xec)(?![A-Za-z0-9_])~i';
 		
-	public const SLEEP = '~(?<![A-Za-z0-9_])(?:pg_)?sleep[\x09-\x0d\x20]*\([\x09-\x0d\x20]*([0-9]{1,2})[\x09-\x0d\x20]*\)|waitfor[\x09-\x0d\x20]+delay[\x09-\x0d\x20]+[\'"]0{1,2}:0{1,2}:([0-9]{1,2})[\'"]~i';
+	/** a database asked to wait: the word is found first, what may stand before it is looked at after */
+	public const SLEEP = '~sleep(?<=(?<![A-Za-z0-9_])sleep|(?<![A-Za-z0-9_])pg_sleep)[\x09-\x0d\x20]*\([\x09-\x0d\x20]*([0-9]{1,2})[\x09-\x0d\x20]*\)|waitfor[\x09-\x0d\x20]+delay[\x09-\x0d\x20]+[\'"]0{1,2}:0{1,2}:([0-9]{1,2})[\'"]~i';
 		
-	public const CLIMB = '~(?:^|[/\\\\])\.\.[/\\\\]~';
+	/** two dots at the start or after a slash, and a slash behind them */
+	public const CLIMB = '~(?<![^/\\\\])\.\.[/\\\\]~';
 	
-	public const WRAPPER = '~(?<![A-Za-z0-9])(?:php|phar|expect|zip|glob|file|zlib|data|compress\.zlib|compress\.bzip2|ogg|rar|ssh2\.[a-z]{2,8})://~i';
+	/**
+	 * A stream wrapper's name and `://`. A name is 3 to 14 letters, digits
+	 * and dots, so a run of them that `://` does not end is passed in one
+	 * step
+	 */
+	public const WRAPPER = '~(?<![A-Za-z0-9])(?=[a-z0-9.]{3,14}+://)(?:p(?:hp|har)|expect|z(?:ip|lib)|glob|file|data|compress\.(?:zlib|bzip2)|ogg|rar|ssh2\.[a-z]{2,8})://~i';
 		
 	public const OBJECT = '~(?:^|[;{|])[OC]:\+?[0-9]{1,9}:"~';
 	
