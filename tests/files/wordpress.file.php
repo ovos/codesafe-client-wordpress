@@ -23,14 +23,20 @@ const ARRAY_A = 'ARRAY_A';
 
 function wp_shim_reset(): void
 {
+	$GLOBALS['wp_filter'] = [];
 	$GLOBALS['wp_version'] = '6.8';
 	$GLOBALS['wp'] = [
 		// the Updater's GitHub API answer, and the transient it caches it in
 		'api' => null,
 		// wp_remote_get(): every [url, args] asked for
 		'got' => [],
-		// curl's info as WordPress's curl transport hands it on (requests-curl.after_request); null: another transport, no such action
+		// how WordPress's curl transport makes a request (wp_shim_exchange()): `to` the loopback address its host stands for ('': nothing
+		// is sent), `ask` another URL asked in its place; null: another transport, no handle
 		'curl_info' => null,
+		// the same for one URL alone
+		'curl_by_url' => [],
+		// what other code does around a request, by hook: pre_http_request, http_api_debug, http_response
+		'http_hooks' => [],
 		// WP_HTTP_Proxy: whether a proxy is configured, and the hosts asked directly all the same
 		'proxy' => false,
 		'proxy_bypass' => [],
@@ -291,6 +297,15 @@ function remove_action(
 	}
 	array_splice($GLOBALS['wp']['handed'], $at, 1);
 	array_splice($GLOBALS['wp']['hooked'], $at, 1);
+	$registry = $GLOBALS['wp_filter'][$name] ?? null;
+	foreach($registry?->callbacks[$priority] ?? [] as $place => $held)
+	{
+		if($held === $callback)
+		{
+			unset($registry->callbacks[$priority][$place]);
+			break;
+		}
+	}
 	
 	return true;
 }
@@ -318,6 +333,12 @@ function wp_shim_hook(
 	$callback = $arguments[1] ?? null;
 	$GLOBALS['wp']['hooked'][] = [$arguments[0] ?? '', $callback instanceof Guard ? $callback->callback : $callback, $arguments[2] ?? 10, $arguments[3] ?? 1];
 	$GLOBALS['wp']['handed'][] = [$arguments[0] ?? '', $callback];
+	// WordPress's own registry, as far as the plugin reads it: the callbacks of a hook by priority
+	if(is_array($GLOBALS['wp_filter'] ?? null))
+	{
+		$GLOBALS['wp_filter'][$arguments[0] ?? '']??= (object)['callbacks' => []];
+		$GLOBALS['wp_filter'][$arguments[0] ?? '']->callbacks[$arguments[2] ?? 10][] = $callback;
+	}
 	if($callback instanceof Guard === false)
 	{
 		$GLOBALS['wp']['unguarded'][] = $arguments[0] ?? '';
@@ -616,19 +637,100 @@ function wp_remote_get(
 	}
 	
 	$GLOBALS['wp']['got'][] = [$url, $args];
-	if($GLOBALS['wp']['curl_info'] !== null)
+	foreach($GLOBALS['wp']['http_hooks']['pre_http_request'] ?? [] as $callback)
 	{
-		foreach($GLOBALS['wp']['handed'] as [$name, $callback])
+		$callback(false, $args, $url);
+	}
+	$how = $GLOBALS['wp']['curl_by_url'][$url] ?? $GLOBALS['wp']['curl_info'];
+	if($how !== null)
+	{
+		wp_shim_exchange($url, $args, $how);
+	}
+	$response = ['code' => $GLOBALS['wp']['get_status'], 'headers' => $GLOBALS['wp']['get_headers'], 'body' => json_encode($GLOBALS['wp']['api'])];
+	foreach($GLOBALS['wp']['http_hooks']['http_api_debug'] ?? [] as $callback)
+	{
+		$callback($response, 'response', 'WpOrg\\Requests\\Requests', $args, $url);
+	}
+	foreach($GLOBALS['wp']['http_hooks']['http_response'] ?? [] as $callback)
+	{
+		$callback($response, $args, $url);
+	}
+	
+	return $response;
+}
+
+// A listener of the stand-in's on a loopback address, made once: the port it took. It answers every request 200
+// (wp_shim_exchange()), so curl's account of a request made to it is curl's own
+function wp_shim_listen(
+	string $address,
+): int
+{
+	static $servers = [];
+	$servers[$address]??= stream_socket_server('tcp://' . $address . ':0');
+	$GLOBALS['wp_shim_servers'] = $servers;
+	
+	return (int)substr(strrchr((string)stream_socket_get_name($servers[$address], false), ':'), 1);
+}
+
+// WordPress's curl transport for one request: the handle goes to http_api_curl before the request is sent, then
+// the request is made for real to the stand-in's own listeners, the URL's host standing for the address $how names
+function wp_shim_exchange(
+	string $url,
+	array $args,
+	array $how,
+): void
+{
+	$handle = curl_init();
+	$asked = (string)($how['ask'] ?? $url);
+	$parts = parse_url($asked);
+	curl_setopt_array($handle, [
+		CURLOPT_URL => $asked,
+		CURLOPT_RETURNTRANSFER => true,
+		CURLOPT_TIMEOUT => 5,
+		CURLOPT_PROXY => '',
+		CURLOPT_RESOLVE => [($parts['host'] ?? '') . ':' . ($parts['port'] ?? 80) . ':' . ($how['to'] ?? '')],
+	]);
+	foreach($GLOBALS['wp']['handed'] as [$name, $callback])
+	{
+		if($name === 'http_api_curl')
 		{
-			if($name === 'requests-curl.after_request')
+			$callback($handle, $args, $url);
+		}
+	}
+	if(($how['to'] ?? '') === '')
+	{
+		return;
+	}
+	$multi = curl_multi_init();
+	curl_multi_add_handle($multi, $handle);
+	$open = [];
+	$until = microtime(true) + 5;
+	do
+	{
+		curl_multi_exec($multi, $running);
+		$read = array_merge(array_values($GLOBALS['wp_shim_servers'] ?? []), $open);
+		$write = $except = null;
+		if($read !== [] && stream_select($read, $write, $except, 0, 2000) > 0)
+		{
+			foreach($read as $stream)
 			{
-				$headers = '';
-				$callback($headers, $GLOBALS['wp']['curl_info']);
+				if(in_array($stream, $open, true) === false)
+				{
+					$open[] = stream_socket_accept($stream, 0);
+					continue;
+				}
+				// the request's head is in: answered, and the connection closed
+				if(str_contains((string)fread($stream, 8192), "\r\n\r\n"))
+				{
+					fwrite($stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+				}
+				fclose($stream);
+				array_splice($open, (int)array_search($stream, $open, true), 1);
 			}
 		}
 	}
-	
-	return ['code' => $GLOBALS['wp']['get_status'], 'headers' => $GLOBALS['wp']['get_headers'], 'body' => json_encode($GLOBALS['wp']['api'])];
+	while($running > 0 && microtime(true) < $until);
+	curl_multi_remove_handle($multi, $handle);
 }
 
 function wp_remote_retrieve_headers(

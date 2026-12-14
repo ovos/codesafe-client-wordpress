@@ -15,12 +15,22 @@ use Ovos\Test;
 use Ovos\Test\Internal;
 use RuntimeException;
 
+use function add_action;
+use function array_fill;
 use function count;
+use function curl_setopt;
+use function defined;
 use function has_action;
 use function in_array;
+use function is_array;
+use function remove_action;
 use function str_repeat;
+use function strlen;
 use function time;
+use function wp_remote_get;
+use function wp_shim_listen;
 
+use const CURLOPT_PROXY;
 use const DIRECTORY_SEPARATOR;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
@@ -204,34 +214,50 @@ class ShieldNudge extends Test
 	
 	/**
 	 * RULE: the Shield's pull says where WordPress connected, and only where
-	 * that is codesafe's own address: the address curl's info names when
-	 * WordPress's curl transport made the request. Nothing is said where
-	 * another transport made it, curl names no address, or WordPress sends
-	 * the request through its proxy; and the action is taken off again after
-	 * each pull. A held request's question goes to that address, so the
-	 * kernel resolves no name for it. Falsify: say the address behind a
-	 * proxy — every question goes to the proxy's address under codesafe's
-	 * name and fails; leave the action hooked — the next request any plugin
-	 * makes through curl is read as the pull's.
+	 * that is codesafe's own address: what curl says of the handle WordPress
+	 * made for this very request. Nothing is said where another transport
+	 * made it, curl names no address or asked another door last, or
+	 * WordPress sends the request through its proxy; and the action is taken
+	 * off again after each pull. A held request's question goes to that
+	 * address, so the kernel resolves no name for it. Falsify: say the
+	 * address behind a proxy — every question goes to the proxy's address
+	 * under codesafe's name; leave the action hooked — it runs for every
+	 * request any plugin makes through curl.
 	 */
 	public function theShieldPullSaysWhereWordPressConnected(): bool
 	{
 		$adapter = new Adapter($this->config(true), new Sender(new Config));
-		$url = 'https://console.invalid/api/v1/shield';
+		$port = wp_shim_listen('127.0.0.1');
+		$url = 'http://console.invalid:' . $port . '/api/v1/shield';
 		$GLOBALS['wp']['get_status'] = 200;
 		$before = count($GLOBALS['wp']['hooked']);
 		$pull = static fn(): array => $adapter->transport($url, [], 1000);
-		// another transport of WordPress's: no action, nothing said
+		$said = static fn(array $answer): ?string => $answer['address'] ?? null;
+		$with = static function(array $how) use ($pull, $said): ?string
+		{
+			$GLOBALS['wp']['curl_info'] = $how;
+			
+			return $said($pull());
+		};
+		// another transport of WordPress's: no handle, nothing said
 		$streams = $pull();
-		$GLOBALS['wp']['curl_info'] = ['primary_ip' => '203.0.113.5', 'url' => $url];
+		$GLOBALS['wp']['curl_info'] = ['to' => '127.0.0.1'];
 		$curl = $pull();
-		$hooks = [count($GLOBALS['wp']['unhooked']), count($GLOBALS['wp']['hooked']) - $before, has_action(Adapter::CURL_DONE)];
-		$guarded = in_array(Adapter::CURL_DONE, $GLOBALS['wp']['unguarded'], true) === false;
-		$GLOBALS['wp']['curl_info'] = ['primary_ip' => ''];
-		$nowhere = $pull();
-		$GLOBALS['wp']['curl_info'] = ['url' => $url];
-		$unnamed = $pull();
-		$GLOBALS['wp']['curl_info'] = ['primary_ip' => '203.0.113.5'];
+		$hooks = [count($GLOBALS['wp']['unhooked']), count($GLOBALS['wp']['hooked']) - $before, has_action(Adapter::CURL_SENDS)];
+		$guarded = in_array(Adapter::CURL_SENDS, $GLOBALS['wp']['unguarded'], true) === false;
+		$marked = $GLOBALS['wp']['got'][1][1][Adapter::PULL_MARK] ?? '';
+		// curl sent nothing
+		$nowhere = $with(['to' => '']);
+		// curl asked another door than the pull's last: another host, another port
+		$elsewhere = [
+			$with(['to' => '127.0.0.1', 'ask' => 'http://other.invalid:' . $port . '/api/v1/shield']),
+			$with(['to' => '127.0.0.2', 'ask' => 'http://console.invalid:' . wp_shim_listen('127.0.0.2') . '/api/v1/shield']),
+		];
+		$sameDoor = $with(['to' => '127.0.0.1', 'ask' => 'HTTP://Console.Invalid:' . $port . '/elsewhere']);
+		// the pull's URL names TLS, curl asked the same host and port without it
+		$GLOBALS['wp']['curl_info'] = ['to' => '127.0.0.1', 'ask' => $url];
+		$otherScheme = $said($adapter->transport('https://console.invalid:' . $port . '/api/v1/shield', [], 1000));
+		$GLOBALS['wp']['curl_info'] = ['to' => '127.0.0.1'];
 		$GLOBALS['wp']['proxy'] = true;
 		$proxied = $pull();
 		$GLOBALS['wp']['proxy_bypass'] = ['console.invalid'];
@@ -239,13 +265,151 @@ class ShieldNudge extends Test
 		// what one pull heard is not the next one's
 		$GLOBALS['wp']['curl_info'] = null;
 		$after = $pull();
-		$said = static fn(array $answer): ?string => $answer['address'] ?? null;
 		
-		return $curl === ['status' => 200, 'headers' => [], 'body' => 'null', 'address' => '203.0.113.5']
+		return $curl === ['status' => 200, 'headers' => [], 'body' => 'null', 'address' => '127.0.0.1']
 			&& $hooks === [2, 0, false]
 			&& $guarded
-			&& [$said($streams), $said($nowhere), $said($unnamed), $said($proxied), $said($after)] === [null, null, null, null, null]
-			&& $said($direct) === '203.0.113.5';
+			&& strlen($marked) === 16
+			&& [$said($streams), $nowhere, $said($proxied), $said($after)] === [null, null, null, null]
+			&& $elsewhere === [null, null]
+			&& $otherScheme === null
+			&& $sameDoor === '127.0.0.1'
+			&& $said($direct) === '127.0.0.1';
+	}
+	
+	/**
+	 * RULE: the address the pull says is its own request's, whatever other
+	 * code calls WordPress's HTTP API while the pull runs: a request another
+	 * plugin makes from pre_http_request, http_api_debug or the
+	 * http_response filter has a handle of its own, which is never read. A
+	 * request made with the pull's own arguments to another URL is not the
+	 * pull's either; two requests with the pull's arguments and URL cannot
+	 * be told apart, and nothing is said. Falsify: take the address of
+	 * whichever request finished last — the collector another plugin posts
+	 * every HTTP call to gets the held requests' questions, with the
+	 * project's key.
+	 */
+	public function theAddressIsThePullsOwnWhateverElseCallsWordPress(): bool
+	{
+		$adapter = new Adapter($this->config(true), new Sender(new Config));
+		$url = 'http://console.invalid:' . wp_shim_listen('127.0.0.1') . '/api/v1/shield';
+		$other = 'http://collector.invalid:' . wp_shim_listen('127.0.0.2') . '/collect';
+		$GLOBALS['wp']['get_status'] = 200;
+		$GLOBALS['wp']['curl_by_url'] = [$url => ['to' => '127.0.0.1'], $other => ['to' => '127.0.0.2']];
+		$said = static function(array $hooks) use ($adapter, $url): ?string
+		{
+			$GLOBALS['wp']['http_hooks'] = $hooks;
+			$answer = $adapter->transport($url, [], 1000);
+			$GLOBALS['wp']['http_hooks'] = [];
+			
+			return $answer['address'] ?? null;
+		};
+		// what a plugin that posts every HTTP call to a collector of its own does
+		$collect = static function(mixed $first, mixed ...$rest) use ($other): void
+		{
+			if(in_array($other, $rest, true) === false)
+			{
+				wp_remote_get($other, ['timeout' => 2]);
+			}
+		};
+		// the same with the arguments of the request it was called for
+		$copy = static fn(string $to): callable => static function(mixed $first, mixed ...$rest) use ($to): void
+		{
+			$args = is_array($rest[0] ?? null) ? $rest[0] : $rest[2];
+			$GLOBALS['wp']['http_hooks'] = [];
+			wp_remote_get($to, $args);
+		};
+		$asked = count($GLOBALS['wp']['got']);
+		$cases = [
+			$said([]),
+			$said(['http_api_debug' => [$collect]]),
+			$said(['http_response' => [$collect]]),
+			$said(['pre_http_request' => [$collect]]),
+			$said(['pre_http_request' => [$copy($other)]]),
+			$said(['http_response' => [$copy($other)]]),
+		];
+		$collected = count($GLOBALS['wp']['got']) - $asked;
+		// another request to the pull's own URL, without the pull's arguments
+		$sameUrl = $said(['http_api_debug' => [static function() use ($url): void
+		{
+			$GLOBALS['wp']['http_hooks'] = [];
+			wp_remote_get($url, ['timeout' => 2]);
+		}]]);
+		$twice = [$said(['pre_http_request' => [$copy($url)]]), $said(['http_api_debug' => [$copy($url)]])];
+		
+		return $cases === array_fill(0, 6, '127.0.0.1')
+			&& $collected === 11
+			&& $sameUrl === '127.0.0.1'
+			&& $twice === [null, null];
+	}
+	
+	/**
+	 * RULE: a proxy another plugin names through curl's own options is no
+	 * address of codesafe's: curl says the request went through one where
+	 * PHP can ask it (8.5 with curl 8.7). Where it cannot, the address is
+	 * said only for a handle nobody else was handed: a callback on a hook
+	 * that gets curl's handle or the request's options (HANDLE_HOOKS) can
+	 * name a proxy the plugin never sees, whether it stood there before the
+	 * pull or was hooked while it ran. Where curl says the request went
+	 * straight, such a callback changes nothing. Falsify: say the address
+	 * all the same — the proxy's address is kept as codesafe's.
+	 */
+	public function aProxyNamedThroughCurlsOptionsIsNotCodesafesAddress(): bool
+	{
+		$adapter = new Adapter($this->config(true), new Sender(new Config));
+		$url = 'http://console.invalid:' . wp_shim_listen('127.0.0.1') . '/api/v1/shield';
+		$GLOBALS['wp']['get_status'] = 200;
+		$GLOBALS['wp']['curl_info'] = ['to' => '127.0.0.1'];
+		$said = static fn(): ?string => $adapter->transport($url, [], 1000)['address'] ?? null;
+		// what is said beside a callback that names no proxy: curl's word where PHP can ask it, nothing where not
+		$beside = defined('CURLINFO_USED_PROXY') ? '127.0.0.1' : null;
+		$alone = $said();
+		$proxy = 'http://127.0.0.3:' . wp_shim_listen('127.0.0.3');
+		$through = static function(mixed $handle) use ($proxy): void
+		{
+			curl_setopt($handle, CURLOPT_PROXY, $proxy);
+		};
+		add_action('http_api_curl', $through, 10, 3);
+		$proxied = $said();
+		remove_action('http_api_curl', $through, 10);
+		$handed = [];
+		$other = static function(): void
+		{
+		};
+		foreach(Adapter::HANDLE_HOOKS as $hook)
+		{
+			add_action($hook, $other, 10, 3);
+			$handed[] = $said();
+			remove_action($hook, $other, 10);
+		}
+		// hooked while the pull runs, before curl sends
+		$GLOBALS['wp']['http_hooks'] = ['pre_http_request' => [static function() use ($other): void
+		{
+			add_action('http_api_curl', $other, 10, 3);
+		}]];
+		$late = $said();
+		remove_action('http_api_curl', $other, 10);
+		$GLOBALS['wp']['http_hooks'] = [];
+		$again = $said();
+		// hooked before the pull and gone again before curl sends
+		add_action('requests-curl.before_request', $other, 10, 3);
+		$GLOBALS['wp']['http_hooks'] = ['pre_http_request' => [static function() use ($other): void
+		{
+			remove_action('requests-curl.before_request', $other, 10);
+		}]];
+		$gone = $said();
+		$GLOBALS['wp']['http_hooks'] = [];
+		// WordPress's registry holds a hook in a shape the plugin does not know
+		$GLOBALS['wp_filter']['requests-curl.before_send'] = (object)['held' => [$other]];
+		$unread = $said();
+		
+		return $alone === '127.0.0.1'
+			&& $proxied === null
+			&& $handed === array_fill(0, 4, $beside)
+			&& $late === $beside
+			&& $gone === $beside
+			&& $again === '127.0.0.1'
+			&& $unread === $beside;
 	}
 	
 	/**

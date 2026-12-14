@@ -460,7 +460,9 @@ class Lifecycle extends Test
 			// the update errors that keep the plugin's folder: a package without the main file, a refused move
 			'ovos_codesafe_package', 'ovos_codesafe_folder',
 			// the start of the cookie that proves a browser opened wp-admin: the browser keeps it, for as long as its login
-			'ovos_codesafe_browser_'];
+			'ovos_codesafe_browser_',
+			// the argument that marks the Shield pull's own request among those WordPress sends
+			'ovos_codesafe_pull'];
 		$known = array_merge(BaseLifecycle::OPTIONS, BaseLifecycle::TRANSIENTS, $storesNothing);
 		$src = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'src';
 		$files = array_merge(glob($src . DIRECTORY_SEPARATOR . '*.php') ?: [], glob($src . DIRECTORY_SEPARATOR . 'Shield' . DIRECTORY_SEPARATOR . '*.php') ?: []);

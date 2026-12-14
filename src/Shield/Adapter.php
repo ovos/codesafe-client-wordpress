@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Ovos\Codesafe\Shield;
 
+use CurlHandle;
 use LengthException;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Entries;
@@ -61,6 +62,7 @@ use function array_sum;
 use function array_unique;
 use function array_values;
 use function basename;
+use function bin2hex;
 use function call_user_func;
 use function ceil;
 use function check_admin_referer;
@@ -69,6 +71,7 @@ use function constant;
 use function content_url;
 use function count;
 use function ctype_digit;
+use function curl_getinfo;
 use function current_user_can;
 use function define;
 use function defined;
@@ -143,6 +146,7 @@ use function posix_getpwuid;
 use function preg_match;
 use function preg_replace;
 use function property_exists;
+use function random_bytes;
 use function rawurlencode;
 use function realpath;
 use function register_shutdown_function;
@@ -326,8 +330,16 @@ final class Adapter
 	 */
 	public const HOOK_PRIORITY = PHP_INT_MIN;
 	
-	/** the action WordPress's curl transport fires once a request is done, with the answer's headers and curl's info */
-	public const CURL_DONE = 'requests-curl.after_request';
+	/** the action WordPress fires before curl sends a request: curl's handle, the request's arguments, its URL */
+	public const CURL_SENDS = 'http_api_curl';
+	
+	/** the argument the pull's own request carries, so its handle is told from any other request's */
+	public const PULL_MARK = 'ovos_codesafe_pull';
+	
+	/** the hooks whose callbacks are handed curl's handle or the request's options: one of them can name a proxy */
+	public const HANDLE_HOOKS = [
+		'http_api_curl', 'requests-curl.before_request', 'requests-curl.before_send', 'requests-requests.before_request',
+	];
 	
 	/** rest_authentication_errors: the last callback, once every authentication method has read its credentials */
 	public const AUTHENTICATED_PRIORITY = PHP_INT_MAX;
@@ -5809,10 +5821,12 @@ final class Adapter
 	 * certificate opts out the way it does for the Sender) and the site's
 	 * HTTP settings all apply. The kernel's shape: status, lowercase
 	 * headers, body; a transport error is status 0 and the cache is left alone.
-	 * `address` is where WordPress's curl transport connected, said only
-	 * where that is codesafe's own address: not where another transport
-	 * made the connection, a proxy of WordPress's stood between
-	 * (throughProxy()) or a callback answered in the request's place. A held
+	 * `address` is where curl connected for this very request, asked of
+	 * the handle WordPress made for it (PULL_MARK tells it from the handle
+	 * of a request another callback makes while the pull runs). Said only
+	 * where that is codesafe's own address: not where another transport made
+	 * the connection, a callback answered in the request's place, a proxy
+	 * stood between (throughProxy(), reached()) or it cannot be told. A held
 	 * request's question goes to that address (Kernel::learn()), so no name
 	 * is resolved for it, at the pull or later
 	 *
@@ -5833,14 +5847,25 @@ final class Adapter
 				$named[trim(substr((string)$line, 0, $at))] = trim(substr((string)$line, $at + 1));
 			}
 		}
-		$reached = '';
-		// curl's own account of the request it just made, handed on by WordPress's curl transport alone
-		$heard = static function(mixed $headers = null, mixed $info = null) use (&$reached): void
+		$mark = bin2hex(random_bytes(8));
+		$own = [];
+		$alone = self::untouched(0);
+		// the handle of the request that carries this pull's mark and URL: no other request's is taken
+		$seen = static function(
+			mixed $handle = null,
+			mixed $request = null,
+			mixed $asked = null,
+		) use (&$own, &$alone, $mark, $url): void
 		{
-			$reached = is_array($info) && is_string($info['primary_ip'] ?? null) ? $info['primary_ip'] : '';
+			$marked = is_array($request) && ($request[self::PULL_MARK] ?? null) === $mark;
+			if($handle instanceof CurlHandle && $marked && $asked === $url)
+			{
+				$own[] = $handle;
+				$alone = $alone && self::untouched(1);
+			}
 		};
 		// the guarded callback is kept: only the very one hooked can be taken off again
-		add_action(self::CURL_DONE, $note = self::behindGuard($heard), 10, 2);
+		add_action(self::CURL_SENDS, $note = self::behindGuard($seen), PHP_INT_MAX, 3);
 		try
 		{
 			$response = wp_remote_get($url, [
@@ -5851,11 +5876,12 @@ final class Adapter
 				'headers' => $named,
 				'user-agent' => Kernel::USER_AGENT . ' wordpress',
 				'sslverify' => (bool)Legacy::filter('ovos_codesafe_sslverify', true),
+				self::PULL_MARK => $mark,
 			]);
 		}
 		finally
 		{
-			remove_action(self::CURL_DONE, $note, 10);
+			remove_action(self::CURL_SENDS, $note, PHP_INT_MAX);
 		}
 		if(is_wp_error($response))
 		{
@@ -5889,7 +5915,108 @@ final class Adapter
 			'body' => (string)wp_remote_retrieve_body($response),
 		];
 		
+		// two handles with the pull's mark: which one answered cannot be told
+		$reached = count($own) === 1 ? static::reached($own[0], $url, $alone) : '';
+		
 		return $reached === '' || self::throughProxy($url) ? $answer : $answer + ['address' => $reached];
+	}
+	
+	/**
+	 * The address curl connected to for the pull's own request; '' where it
+	 * names none, the handle's last URL is another door than the pull's, or
+	 * a proxy stood between: curl says so itself where PHP can ask it, and
+	 * where it cannot, only a handle no other callback was handed ($alone)
+	 * is known to have gone straight
+	 */
+	protected static function reached(
+		CurlHandle $handle,
+		string $url,
+		bool $alone,
+	): string
+	{
+		$said = static::connectionOf($handle);
+		$direct = $said['proxied'] === false || ($said['proxied'] === null && $alone);
+		$door = self::doorOf($url);
+		
+		return $direct && $door !== '' && self::doorOf($said['url']) === $door ? $said['address'] : '';
+	}
+	
+	/**
+	 * curl's own account of a request it made: the address it connected to,
+	 * the URL it asked last, and whether it went through a proxy (null where
+	 * this PHP or its curl cannot say)
+	 *
+	 * @return array{address: string, url: string, proxied: ?bool}
+	 */
+	protected static function connectionOf(
+		CurlHandle $handle,
+	): array
+	{
+		$info = curl_getinfo($handle);
+		$info = is_array($info) ? $info : [];
+		$used = defined('CURLINFO_USED_PROXY') ? curl_getinfo($handle, (int)constant('CURLINFO_USED_PROXY')) : null;
+		
+		return [
+			'address' => is_string($info['primary_ip'] ?? null) ? $info['primary_ip'] : '',
+			'url' => is_string($info['url'] ?? null) ? $info['url'] : '',
+			'proxied' => is_int($used) ? $used !== 0 : null,
+		];
+	}
+	
+	/** a URL's scheme, host and port in one spelling, '' where it names no host: two URLs with the same are one door */
+	protected static function doorOf(
+		string $url,
+	): string
+	{
+		$parts = parse_url($url);
+		$host = is_array($parts) ? strtolower((string)($parts['host'] ?? '')) : '';
+		if($host === '')
+		{
+			return '';
+		}
+		$scheme = strtolower((string)($parts['scheme'] ?? ''));
+		
+		return $scheme . '://' . $host . ':' . (int)($parts['port'] ?? ($scheme === 'http' ? 80 : 443));
+	}
+	
+	/**
+	 * Whether no callback but the pull's own ($own of them on CURL_SENDS)
+	 * stands on a hook that is handed curl's handle or the request's options.
+	 * False too where WordPress's registry cannot be read
+	 */
+	protected static function untouched(
+		int $own,
+	): bool
+	{
+		foreach(self::HANDLE_HOOKS as $hook)
+		{
+			if(self::hookedOn($hook) !== ($hook === self::CURL_SENDS ? $own : 0))
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/** how many callbacks WordPress holds for a hook; null where its registry cannot be read */
+	protected static function hookedOn(
+		string $hook,
+	): ?int
+	{
+		$registry = $GLOBALS['wp_filter'] ?? null;
+		if(is_array($registry) === false)
+		{
+			return null;
+		}
+		$held = $registry[$hook] ?? null;
+		if($held === null)
+		{
+			return 0;
+		}
+		$callbacks = is_object($held) ? ($held->callbacks ?? null) : null;
+		
+		return is_array($callbacks) ? array_sum(array_map(count(...), $callbacks)) : null;
 	}
 	
 	/** whether WordPress sends a request for this URL through the proxy its configuration names */

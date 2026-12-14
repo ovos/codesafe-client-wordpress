@@ -7816,7 +7816,9 @@ final class Kernel
 	 * the host's own transport, or curl where it connects without resolving
 	 * a name — a resolver that does not answer is waited for past any limit
 	 * curl is given. So no proxy named by the environment, and the console
-	 * named by an address or by a name whose address a pull kept (learn())
+	 * named by an address or by a name whose address a pull kept (learn());
+	 * and where the console's URL names no TLS, only for this machine's own
+	 * address (route())
 	 */
 	protected function canAsk(): bool
 	{
@@ -7839,9 +7841,9 @@ final class Kernel
 	}
 	
 	/**
-	 * @return ?array{host: string, port: int} the console's host, an IPv6
-	 *     address without its brackets, and its port; null for a URL that
-	 *     names none
+	 * @return ?array{host: string, port: int, clear: bool} the console's
+	 *     host, an IPv6 address without its brackets, its port, and whether
+	 *     its URL names no TLS; null for a URL that names no host
 	 */
 	protected function console(): ?array
 	{
@@ -7853,13 +7855,41 @@ final class Kernel
 		}
 		$scheme = strtolower((string)($parts['scheme'] ?? ''));
 		
-		return ['host' => $host, 'port' => (int)($parts['port'] ?? ($scheme === 'http' ? 80 : 443))];
+		$clear = $scheme === 'http';
+		
+		return ['host' => $host, 'port' => (int)($parts['port'] ?? ($clear ? 80 : 443)), 'clear' => $clear];
+	}
+	
+	/**
+	 * Whether every address is this machine's own (127.0.0.0/8, ::1)
+	 *
+	 * @param list<string> $addresses
+	 */
+	protected static function local(
+		array $addresses,
+	): bool
+	{
+		foreach($addresses as $address)
+		{
+			$packed = Ruleset::pack($address);
+			$four = is_string($packed) && strlen($packed) === 4 && $packed[0] === "\x7f";
+			$six = is_string($packed) && $packed === Ruleset::pack('::1');
+			if($four === false && $six === false)
+			{
+				return false;
+			}
+		}
+		
+		return true;
 	}
 	
 	/**
 	 * What curl is told so that a question connects without resolving
 	 * (CURLOPT_RESOLVE's line): '' where the console is named by an address,
-	 * null where no address of its name is kept
+	 * null where no address of its name is kept. Null too where the URL
+	 * names no TLS and the address is not this machine's own: the question
+	 * carries the project's key and a visitor's value, and in the clear it
+	 * leaves for no other machine
 	 */
 	protected function route(): ?string
 	{
@@ -7868,14 +7898,15 @@ final class Kernel
 		{
 			return null;
 		}
-		if(filter_var($console['host'], FILTER_VALIDATE_IP) !== false)
-		{
-			return '';
-		}
-		$addresses = $this->store->addresses($console['host']);
-		if($addresses === [])
+		$numbered = filter_var($console['host'], FILTER_VALIDATE_IP) !== false;
+		$addresses = $numbered ? [$console['host']] : $this->store->addresses($console['host']);
+		if($addresses === [] || ($console['clear'] && self::local($addresses) === false))
 		{
 			return null;
+		}
+		if($numbered)
+		{
+			return '';
 		}
 		$listed = array_map(
 			static fn(string $address): string => str_contains($address, ':') ? '[' . $address . ']' : $address,
