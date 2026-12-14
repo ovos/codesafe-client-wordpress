@@ -7354,6 +7354,7 @@ final class Kernel
 	public static function markOf(
 		string $value,
 		string $host,
+		?int &$work = null,
 	): ?array
 	{
 		$text = strlen($value) > Armed::VALUE_BYTES ? substr($value, 0, Armed::VALUE_BYTES) : $value;
@@ -7389,7 +7390,7 @@ final class Kernel
 		{
 			$kinds[] = Armed::MARK_OBJECT;
 		}
-		if(self::markup($text))
+		if(self::markup($text, $work))
 		{
 			$kinds[] = Armed::MARK_MARKUP;
 		}
@@ -7407,10 +7408,10 @@ final class Kernel
 	 * The marks a request's values carry: the string values of the query,
 	 * the form and a JSON body, the body's only where the request declares
 	 * at most Armed::BODY_MAX bytes; Armed::VALUES_MAX values and
-	 * Armed::MARKS_MAX marks at most, and Armed::VISITS_MAX elements looked
-	 * at in all, whatever they are: a request without a mark costs what the
-	 * caps let the pass visit, never what it sends. Refuses and changes
-	 * nothing
+	 * Armed::MARKS_MAX marks at most, Armed::VISITS_MAX elements looked at
+	 * in all, whatever they are, and Armed::WORK spent on character
+	 * references in all: a request without a mark costs what the caps let
+	 * the pass visit, never what it sends. Refuses and changes nothing
 	 *
 	 * @return list<array{param: string, kinds: list<string>, value: string, host: string, asked: int}>
 	 */
@@ -7431,9 +7432,10 @@ final class Kernel
 		$marks = [];
 		$seen = 0;
 		$visits = 0;
+		$work = Armed::WORK;
 		foreach($bags as $bag => $fields)
 		{
-			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits);
+			self::marksIn($bag, $fields, '', 1, $host, $marks, $seen, $visits, $work);
 		}
 		
 		return $marks;
@@ -7443,7 +7445,8 @@ final class Kernel
 	 * marksOf() for one bag or a list nested in it: every string value of at
 	 * least Armed::NEEDLE_MIN bytes, named `bag:key.key`, the name kept only
 	 * in the shape a report may carry (Armed::PARAM), else `?`. $visits
-	 * counts every element looked at, in every bag of the request
+	 * counts every element looked at, in every bag of the request, and
+	 * $work is what the pass may still spend on references (markup())
 	 *
 	 * @param array<int|string, mixed> $fields
 	 * @param list<array<string, mixed>> $marks
@@ -7457,6 +7460,7 @@ final class Kernel
 		array &$marks,
 		int &$seen,
 		int &$visits,
+		int &$work,
 	): void
 	{
 		foreach($fields as $key => $value)
@@ -7474,7 +7478,7 @@ final class Kernel
 				if($depth < Armed::DEPTH && $value !== [])
 				{
 					$inner = $name === '' ? (string)$key : $name . '.' . $key;
-					self::marksIn($bag, $value, $inner, $depth + 1, $host, $marks, $seen, $visits);
+					self::marksIn($bag, $value, $inner, $depth + 1, $host, $marks, $seen, $visits, $work);
 				}
 				
 				continue;
@@ -7484,7 +7488,7 @@ final class Kernel
 				continue;
 			}
 			$seen++;
-			$mark = self::markOf($value, $host);
+			$mark = self::markOf($value, $host, $work);
 			if($mark !== null)
 			{
 				// the name is built for a marked value alone
@@ -13064,35 +13068,66 @@ final class Kernel
 	 * references decoded (numeric ones to ASCII, the named ones markup is
 	 * written with): a tag opener, an on…= handler after a space, a quote or
 	 * a slash, or a javascript:, vbscript: or data: scheme at the start or
-	 * after a quote, `=` or `(` once control characters and spaces are
-	 * squeezed out, as a browser reads a URL
+	 * after a quote, `=` or `(` whatever control characters and spaces
+	 * stand between, as a browser reads a URL. A rule's test reads the value
+	 * whole ($work null). The sensor's pass hands what it may still spend:
+	 * a reference decoded costs Armed::REFERENCE_WORK and the decoded text
+	 * its bytes, and references past what is left stay as written
 	 */
 	public static function markup(
 		string $value,
+		?int &$work = null,
 	): bool
 	{
-		foreach([$value, self::referencesDecoded($value)] as $text)
+		if(self::marked($value))
 		{
-			if(preg_match('~<[a-zA-Z!/?]~', $text) === 1
-				|| preg_match('~[\x09-\x0d\x20"\'`/]on[a-zA-Z]+[\x09-\x0d\x20]*=~i', $text) === 1)
-			{
-				return true;
-			}
-			$squeezed = (string)preg_replace('~[\x00-\x20]+~', '', $text);
-			if(preg_match('~(?:^|["\'`=(])(?:javascript|vbscript|data):~i', $squeezed) === 1)
-			{
-				return true;
-			}
+			return true;
+		}
+		$decoded = self::referencesDecoded($value, $work);
+		// nothing decoded: the same text holds the same nothing
+		if($decoded === $value)
+		{
+			return false;
+		}
+		if($work !== null)
+		{
+			$work-= strlen($decoded);
 		}
 		
-		return false;
+		return self::marked($decoded);
 	}
 	
-	/** a value with its numeric character references to ASCII decoded, and the named ones markup is written with */
+	/** markup() for a text as it stands */
+	protected static function marked(
+		string $text,
+	): bool
+	{
+		if(preg_match('~<[a-zA-Z!/?]~', $text) === 1
+			|| preg_match('~[\x09-\x0d\x20"\'`/]on[a-zA-Z]+[\x09-\x0d\x20]*=~i', $text) === 1)
+		{
+			return true;
+		}
+		
+		// a scheme ends in a colon: without one there is none to find
+		return str_contains($text, ':') && preg_match(Armed::SCHEME, $text) === 1;
+	}
+	
+	/**
+	 * A value with its numeric character references to ASCII decoded, and
+	 * the named ones markup is written with. $work null decodes every one;
+	 * else as many numeric ones as it pays for at Armed::REFERENCE_WORK
+	 * each, the rest left as written, and the named ones only while one
+	 * more is paid for
+	 */
 	protected static function referencesDecoded(
 		string $value,
+		?int &$work = null,
 	): string
 	{
+		if(str_contains($value, '&') === false || ($work !== null && $work < Armed::REFERENCE_WORK))
+		{
+			return $value;
+		}
 		$value = (string)preg_replace_callback(
 			'~&#(?:[xX]0*([0-9a-fA-F]{1,6})|0*([0-9]{1,7}));?~',
 			static function(array $reference): string
@@ -13102,13 +13137,30 @@ final class Kernel
 				return $code < 128 ? chr($code) : $reference[0];
 			},
 			$value,
+			$work === null ? -1 : intdiv($work, Armed::REFERENCE_WORK),
+			$decoded,
 		);
-		
-		return str_ireplace(
+		if($work !== null)
+		{
+			$work-= $decoded * Armed::REFERENCE_WORK;
+		}
+		$named = ($work === null || $work >= Armed::REFERENCE_WORK) && preg_match(Armed::NAMED_REFERENCE, $value) === 1;
+		if($named === false)
+		{
+			return $value;
+		}
+		$value = str_ireplace(
 			['&lt;', '&gt;', '&quot;', '&apos;', '&colon;', '&lpar;', '&rpar;', '&tab;', '&newline;', '&amp;'],
 			['<', '>', '"', "'", ':', '(', ')', "\t", "\n", '&'],
 			$value,
+			$decoded,
 		);
+		if($work !== null)
+		{
+			$work-= $decoded * Armed::REFERENCE_WORK;
+		}
+		
+		return $value;
 	}
 	
 	/** a value ending in a text, ASCII case folded or not */
@@ -14773,6 +14825,26 @@ final class Armed
 	
 	/** the bytes of one value that are looked at */
 	public const VALUE_BYTES = 2048;
+	
+	/**
+	 * What one request's pass may spend on character references: one
+	 * decoded costs REFERENCE_WORK, the decoded text looked at again its
+	 * bytes. Once nothing is left a value is read as written, so the pass
+	 * costs no more for a body made of references
+	 */
+	public const WORK = 16384;
+	
+	public const REFERENCE_WORK = 16;
+	
+	/**
+	 * A javascript:, vbscript: or data: scheme at the start or after a
+	 * quote, `=` or `(`, control characters and spaces between its letters
+	 * passed over as a browser does
+	 */
+	public const SCHEME = '~(?:^|["\'`=(])[\x00-\x20]*(?:j[\x00-\x20]*a[\x00-\x20]*v[\x00-\x20]*a[\x00-\x20]*s[\x00-\x20]*c[\x00-\x20]*r[\x00-\x20]*i[\x00-\x20]*p[\x00-\x20]*t|v[\x00-\x20]*b[\x00-\x20]*s[\x00-\x20]*c[\x00-\x20]*r[\x00-\x20]*i[\x00-\x20]*p[\x00-\x20]*t|d[\x00-\x20]*a[\x00-\x20]*t[\x00-\x20]*a)[\x00-\x20]*:~i';
+	
+	/** a named character reference markup is written with */
+	public const NAMED_REFERENCE = '~&(?:lt|gt|quot|apos|colon|lpar|rpar|tab|newline|amp);~i';
 	
 	/** how deep a nested bag is walked */
 	public const DEPTH = 4;
