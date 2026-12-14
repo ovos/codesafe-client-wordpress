@@ -1720,8 +1720,16 @@ default), the plugin reports:
   accounts are named in the line and counted for nothing. Clean logins are
   never reported.
 - **Rejected nonce checks** (`csrf_reject`) — a failed `check_admin_referer` /
-  `check_ajax_referer` is the CSRF signal (or an expired-session replay);
-  the nonce action name says which form was targeted.
+  `check_ajax_referer` on which WordPress stops the request ("the link you
+  followed has expired", an ajax `-1`) is the CSRF signal (or an
+  expired-session replay), reported each time; the nonce action name says
+  which form was targeted. Where the code that checked told WordPress not
+  to stop and goes on, nothing was rejected: the row then ends in "the
+  request was not stopped on it", and there is none when a signed-in
+  person's own page of the site sent the request (the browser's
+  `Sec-Fetch-Site: same-origin`) — the heartbeat of an open admin tab whose
+  nonce grew old. A request from another site, from a sibling host, or one
+  that says nothing of where it came from is always a row.
 - **Forbidden REST calls** (`permission_denied`) — REST requests answered
   401/403, the shape of user enumeration and capability probing; reported
   with the error code and route.

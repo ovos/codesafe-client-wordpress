@@ -8,8 +8,10 @@ use WP_User;
 
 use function add_action;
 use function add_filter;
+use function admin_url;
 use function class_exists;
 use function current_user_can;
+use function debug_backtrace;
 use function delete_transient;
 use function get_option;
 use function get_role;
@@ -21,13 +23,16 @@ use function is_array;
 use function is_object;
 use function is_scalar;
 use function is_super_admin;
+use function is_user_logged_in;
 use function md5;
 use function method_exists;
 use function sanitize_text_field;
 use function set_transient;
 use function str_contains;
+use function str_starts_with;
 use function strtolower;
 use function user_can;
+use function wp_get_referer;
 use function wp_unslash;
 
 /**
@@ -56,6 +61,20 @@ use function wp_unslash;
  */
 class Security
 {
+	/** the two functions of WordPress whose action reportNonceFailure() hears */
+	public const ADMIN_CHECK = 'check_admin_referer';
+	
+	public const AJAX_CHECK = 'check_ajax_referer';
+	
+	/** how far up the calls the check is looked for: WordPress's hooks put a few between it and a callback */
+	protected const CHECK_DEPTH = 16;
+	
+	/** what a browser says of a request that a page of this site itself sent */
+	public const SAME_ORIGIN = 'same-origin';
+	
+	/** what a report of a failed check says where WordPress did not stop the request on it */
+	public const NOT_STOPPED = ', the request was not stopped on it';
+	
 	/**
 	 * Options whose change is a classic post-compromise move — new admins
 	 * via open signup, redirected site URLs, hijacked recovery e-mail
@@ -95,8 +114,8 @@ class Security
 		add_action('wp_login_failed', self::behindGuard([$this, 'reportLoginFailed']), 10, 2);
 		add_action('wp_login', self::behindGuard([$this, 'reportLoginAfterFailures']), 10, 2);
 		add_action('application_password_failed_authentication', self::behindGuard([$this, 'reportAppPasswordFailed']));
-		add_action('check_admin_referer', self::behindGuard([$this, 'reportNonceFailure']), 10, 2);
-		add_action('check_ajax_referer', self::behindGuard([$this, 'reportNonceFailure']), 10, 2);
+		add_action(self::ADMIN_CHECK, self::behindGuard([$this, 'reportNonceFailure']), 10, 2);
+		add_action(self::AJAX_CHECK, self::behindGuard([$this, 'reportNonceFailure']), 10, 2);
 		add_filter('rest_request_after_callbacks', self::behindGuard([$this, 'inspectRestResponse']), 10, 3);
 		add_action('set_user_role', self::behindGuard([$this, 'reportRoleChange']), 10, 3);
 		add_action('activated_plugin', self::behindGuard([$this, 'reportPluginActivated']));
@@ -248,8 +267,13 @@ class Security
 	
 	/**
 	 * check_admin_referer / check_ajax_referer fire their action on every
-	 * check — $result is false only when the nonce was missing or invalid,
-	 * which is the CSRF (or expired-session replay) signal
+	 * check, before they act on it — $result is false only when the nonce
+	 * was missing or invalid. Where WordPress stops the request on it, that
+	 * is the rejection, reported each time. Where the code that checked
+	 * goes on (check_ajax_referer() told not to stop), nothing was rejected
+	 * here: it is still reported, in words that say so, unless a signed-in
+	 * person's own page of this site sent it — a nonce grown old in an open
+	 * tab, which a forged request from another site cannot look like
 	 */
 	public function reportNonceFailure(
 		$action,
@@ -260,10 +284,54 @@ class Security
 		{
 			return;
 		}
+		$message = 'nonce check failed for action ' . (is_scalar($action) ? (string)$action : '?');
+		if(self::stopsOn($action))
+		{
+			$this->sender->reportRefusal('csrf_reject', $message);
+			
+			return;
+		}
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- compared with a fixed word
+		if(is_user_logged_in() && ($_SERVER['HTTP_SEC_FETCH_SITE'] ?? null) === self::SAME_ORIGIN)
+		{
+			return;
+		}
 		
-		$this->sender->reportRefusal('csrf_reject',
-			'nonce check failed for action '
-			. (is_scalar($action) ? (string)$action : '?'));
+		$this->sender->reportRefusal('csrf_reject', $message . self::NOT_STOPPED);
+	}
+	
+	/**
+	 * Whether WordPress ends the request on the failed check whose action is
+	 * running: check_ajax_referer() unless its caller told it not to stop,
+	 * check_admin_referer() unless the action is the unnamed one and the
+	 * request came from an admin page. The action is not handed what its
+	 * caller was told, so the call is read where it stands; a check that
+	 * cannot be found there is not said to stop
+	 */
+	protected static function stopsOn(
+		mixed $action,
+	): bool
+	{
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- reads what the running check was told
+		foreach(debug_backtrace(0, self::CHECK_DEPTH) as $frame)
+		{
+			if(isset($frame['class']))
+			{
+				continue;
+			}
+			if($frame['function'] === self::AJAX_CHECK)
+			{
+				return (bool)($frame['args'][2] ?? true);
+			}
+			if($frame['function'] === self::ADMIN_CHECK)
+			{
+				$admin = str_starts_with(strtolower((string)wp_get_referer()), strtolower(admin_url()));
+				
+				return ($action === -1 && $admin) === false;
+			}
+		}
+		
+		return false;
 	}
 	
 	/**
