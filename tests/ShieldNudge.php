@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use CurlHandle;
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\Inventory;
 use Ovos\Codesafe\Plugin;
@@ -32,6 +33,7 @@ use function wp_shim_listen;
 
 use const CURLOPT_PROXY;
 use const DIRECTORY_SEPARATOR;
+use const PHP_INT_MAX;
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'wordpress.file.php';
 
@@ -265,16 +267,19 @@ class ShieldNudge extends Test
 		// what one pull heard is not the next one's
 		$GLOBALS['wp']['curl_info'] = null;
 		$after = $pull();
+		// a PHP that cannot ask curl whether a proxy stood between says no address at all
+		$own = self::curlTells() ? '127.0.0.1' : null;
+		$whole = ['status' => 200, 'headers' => [], 'body' => 'null'] + ($own === null ? [] : ['address' => $own]);
 		
-		return $curl === ['status' => 200, 'headers' => [], 'body' => 'null', 'address' => '127.0.0.1']
+		return $curl === $whole
 			&& $hooks === [2, 0, false]
 			&& $guarded
 			&& strlen($marked) === 16
 			&& [$said($streams), $nowhere, $said($proxied), $said($after)] === [null, null, null, null]
 			&& $elsewhere === [null, null]
 			&& $otherScheme === null
-			&& $sameDoor === '127.0.0.1'
-			&& $said($direct) === '127.0.0.1';
+			&& $sameDoor === $own
+			&& $said($direct) === $own;
 	}
 	
 	/**
@@ -337,22 +342,24 @@ class ShieldNudge extends Test
 		}]]);
 		$twice = [$said(['pre_http_request' => [$copy($url)]]), $said(['http_api_debug' => [$copy($url)]])];
 		
-		return $cases === array_fill(0, 6, '127.0.0.1')
+		$own = self::curlTells() ? '127.0.0.1' : null;
+		
+		return $cases === array_fill(0, 6, $own)
 			&& $collected === 11
-			&& $sameUrl === '127.0.0.1'
+			&& $sameUrl === $own
 			&& $twice === [null, null];
 	}
 	
 	/**
-	 * RULE: a proxy another plugin names through curl's own options is no
-	 * address of codesafe's: curl says the request went through one where
-	 * PHP can ask it (8.5 with curl 8.7). Where it cannot, the address is
-	 * said only for a handle nobody else was handed: a callback on a hook
-	 * that gets curl's handle or the request's options (HANDLE_HOOKS) can
-	 * name a proxy the plugin never sees, whether it stood there before the
-	 * pull or was hooked while it ran. Where curl says the request went
-	 * straight, such a callback changes nothing. Falsify: say the address
-	 * all the same — the proxy's address is kept as codesafe's.
+	 * RULE: an address is said only where curl itself says the pull's
+	 * request used no proxy, which PHP can ask from 8.5 with curl 8.7
+	 * (CURLINFO_USED_PROXY). There a proxy another plugin names through
+	 * curl's own options, however briefly its callback stands on the hook
+	 * that is handed the handle, is no address of codesafe's, and a callback
+	 * that names none changes nothing. A PHP that cannot ask says no address
+	 * at all, alone or not: no look at who is hooked can tell that nobody
+	 * named a proxy. Falsify: say the address where curl was not asked, or
+	 * whatever curl answered — the proxy's address is kept as codesafe's.
 	 */
 	public function aProxyNamedThroughCurlsOptionsIsNotCodesafesAddress(): bool
 	{
@@ -361,55 +368,55 @@ class ShieldNudge extends Test
 		$GLOBALS['wp']['get_status'] = 200;
 		$GLOBALS['wp']['curl_info'] = ['to' => '127.0.0.1'];
 		$said = static fn(): ?string => $adapter->transport($url, [], 1000)['address'] ?? null;
-		// what is said beside a callback that names no proxy: curl's word where PHP can ask it, nothing where not
-		$beside = defined('CURLINFO_USED_PROXY') ? '127.0.0.1' : null;
+		$own = self::curlTells() ? '127.0.0.1' : null;
 		$alone = $said();
 		$proxy = 'http://127.0.0.3:' . wp_shim_listen('127.0.0.3');
 		$through = static function(mixed $handle) use ($proxy): void
 		{
-			curl_setopt($handle, CURLOPT_PROXY, $proxy);
+			if($handle instanceof CurlHandle)
+			{
+				curl_setopt($handle, CURLOPT_PROXY, $proxy);
+			}
 		};
-		add_action('http_api_curl', $through, 10, 3);
-		$proxied = $said();
-		remove_action('http_api_curl', $through, 10);
-		$handed = [];
 		$other = static function(): void
 		{
 		};
-		foreach(Adapter::HANDLE_HOOKS as $hook)
+		$handed = [];
+		$proxied = [];
+		// at the usual priority and behind the pull's own callback
+		foreach([10, PHP_INT_MAX] as $priority)
 		{
-			add_action($hook, $other, 10, 3);
+			add_action(Adapter::CURL_SENDS, $other, $priority, 3);
 			$handed[] = $said();
-			remove_action($hook, $other, 10);
+			remove_action(Adapter::CURL_SENDS, $other, $priority);
+			add_action(Adapter::CURL_SENDS, $through, $priority, 3);
+			$proxied[] = $said();
+			remove_action(Adapter::CURL_SENDS, $through, $priority);
+			// hooked while the pull runs and gone before curl sends: seen by no look at the hooks
+			$brief = static function(mixed $handle) use ($priority, $through, &$brief): void
+			{
+				$through($handle);
+				remove_action(Adapter::CURL_SENDS, $brief, $priority);
+			};
+			$GLOBALS['wp']['http_hooks'] = ['pre_http_request' => [static function() use ($priority, &$brief): void
+			{
+				add_action(Adapter::CURL_SENDS, $brief, $priority, 3);
+			}]];
+			$proxied[] = $said();
+			$GLOBALS['wp']['http_hooks'] = [];
 		}
-		// hooked while the pull runs, before curl sends
-		$GLOBALS['wp']['http_hooks'] = ['pre_http_request' => [static function() use ($other): void
-		{
-			add_action('http_api_curl', $other, 10, 3);
-		}]];
-		$late = $said();
-		remove_action('http_api_curl', $other, 10);
-		$GLOBALS['wp']['http_hooks'] = [];
 		$again = $said();
-		// hooked before the pull and gone again before curl sends
-		add_action('requests-curl.before_request', $other, 10, 3);
-		$GLOBALS['wp']['http_hooks'] = ['pre_http_request' => [static function() use ($other): void
-		{
-			remove_action('requests-curl.before_request', $other, 10);
-		}]];
-		$gone = $said();
-		$GLOBALS['wp']['http_hooks'] = [];
-		// WordPress's registry holds a hook in a shape the plugin does not know
-		$GLOBALS['wp_filter']['requests-curl.before_send'] = (object)['held' => [$other]];
-		$unread = $said();
 		
-		return $alone === '127.0.0.1'
-			&& $proxied === null
-			&& $handed === array_fill(0, 4, $beside)
-			&& $late === $beside
-			&& $gone === $beside
-			&& $again === '127.0.0.1'
-			&& $unread === $beside;
+		return $alone === $own
+			&& $handed === [$own, $own]
+			&& $proxied === [null, null, null, null]
+			&& $again === $own;
+	}
+	
+	/** whether this PHP can ask curl if a request went through a proxy */
+	protected static function curlTells(): bool
+	{
+		return defined('CURLINFO_USED_PROXY');
 	}
 	
 	/**

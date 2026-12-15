@@ -336,11 +336,6 @@ final class Adapter
 	/** the argument the pull's own request carries, so its handle is told from any other request's */
 	public const PULL_MARK = 'ovos_codesafe_pull';
 	
-	/** the hooks whose callbacks are handed curl's handle or the request's options: one of them can name a proxy */
-	public const HANDLE_HOOKS = [
-		'http_api_curl', 'requests-curl.before_request', 'requests-curl.before_send', 'requests-requests.before_request',
-	];
-	
 	/** rest_authentication_errors: the last callback, once every authentication method has read its credentials */
 	public const AUTHENTICATED_PRIORITY = PHP_INT_MAX;
 	
@@ -5849,19 +5844,17 @@ final class Adapter
 		}
 		$mark = bin2hex(random_bytes(8));
 		$own = [];
-		$alone = self::untouched(0);
 		// the handle of the request that carries this pull's mark and URL: no other request's is taken
 		$seen = static function(
 			mixed $handle = null,
 			mixed $request = null,
 			mixed $asked = null,
-		) use (&$own, &$alone, $mark, $url): void
+		) use (&$own, $mark, $url): void
 		{
 			$marked = is_array($request) && ($request[self::PULL_MARK] ?? null) === $mark;
 			if($handle instanceof CurlHandle && $marked && $asked === $url)
 			{
 				$own[] = $handle;
-				$alone = $alone && self::untouched(1);
 			}
 		};
 		// the guarded callback is kept: only the very one hooked can be taken off again
@@ -5916,7 +5909,7 @@ final class Adapter
 		];
 		
 		// two handles with the pull's mark: which one answered cannot be told
-		$reached = count($own) === 1 ? static::reached($own[0], $url, $alone) : '';
+		$reached = count($own) === 1 ? static::reached($own[0], $url) : '';
 		
 		return $reached === '' || self::throughProxy($url) ? $answer : $answer + ['address' => $reached];
 	}
@@ -5924,21 +5917,21 @@ final class Adapter
 	/**
 	 * The address curl connected to for the pull's own request; '' where it
 	 * names none, the handle's last URL is another door than the pull's, or
-	 * a proxy stood between: curl says so itself where PHP can ask it, and
-	 * where it cannot, only a handle no other callback was handed ($alone)
-	 * is known to have gone straight
+	 * curl does not say the request went straight: any callback handed the
+	 * handle can name a proxy, and under one curl's address is the proxy's.
+	 * A PHP or a curl that cannot be asked (CURLINFO_USED_PROXY: PHP 8.5
+	 * with curl 8.7) therefore says no address at all
 	 */
 	protected static function reached(
 		CurlHandle $handle,
 		string $url,
-		bool $alone,
 	): string
 	{
 		$said = static::connectionOf($handle);
-		$direct = $said['proxied'] === false || ($said['proxied'] === null && $alone);
 		$door = self::doorOf($url);
+		$own = $said['proxied'] === false && $door !== '' && self::doorOf($said['url']) === $door;
 		
-		return $direct && $door !== '' && self::doorOf($said['url']) === $door ? $said['address'] : '';
+		return $own ? $said['address'] : '';
 	}
 	
 	/**
@@ -5977,46 +5970,6 @@ final class Adapter
 		$scheme = strtolower((string)($parts['scheme'] ?? ''));
 		
 		return $scheme . '://' . $host . ':' . (int)($parts['port'] ?? ($scheme === 'http' ? 80 : 443));
-	}
-	
-	/**
-	 * Whether no callback but the pull's own ($own of them on CURL_SENDS)
-	 * stands on a hook that is handed curl's handle or the request's options.
-	 * False too where WordPress's registry cannot be read
-	 */
-	protected static function untouched(
-		int $own,
-	): bool
-	{
-		foreach(self::HANDLE_HOOKS as $hook)
-		{
-			if(self::hookedOn($hook) !== ($hook === self::CURL_SENDS ? $own : 0))
-			{
-				return false;
-			}
-		}
-		
-		return true;
-	}
-	
-	/** how many callbacks WordPress holds for a hook; null where its registry cannot be read */
-	protected static function hookedOn(
-		string $hook,
-	): ?int
-	{
-		$registry = $GLOBALS['wp_filter'] ?? null;
-		if(is_array($registry) === false)
-		{
-			return null;
-		}
-		$held = $registry[$hook] ?? null;
-		if($held === null)
-		{
-			return 0;
-		}
-		$callbacks = is_object($held) ? ($held->callbacks ?? null) : null;
-		
-		return is_array($callbacks) ? array_sum(array_map(count(...), $callbacks)) : null;
 	}
 	
 	/** whether WordPress sends a request for this URL through the proxy its configuration names */
