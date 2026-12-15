@@ -3215,6 +3215,8 @@ class ShieldStore extends Test
 			&& $run['after'] === $old && $run['left'] === [];
 		// PHP's own hold fails the uninstall's rename on Windows; elsewhere its directory stays open: made at once
 		$inertNow = PHP_OS_FAMILY === 'Windows' ? $old : Lifecycle::INERT_STUB;
+		// `inert` times the whole removal, which alone takes up to 14 ms on Windows; five pauses take 60 ms and more there
+		$inertWithin = PHP_OS_FAMILY === 'Windows' ? 40 : 15;
 		
 		return $replacedAtEnd($runs['held'])
 			&& $replacedAtEnd($runs['real'])
@@ -3222,7 +3224,7 @@ class ShieldStore extends Test
 			&& $triedOn($runs['unset'])
 			&& $runs['stuck']['ended'] && $runs['stuck']['answer'] === false && $runs['stuck']['after'] === $old
 			&& $runs['stuck']['left'] === []
-			&& $runs['inert']['ended'] && ($runs['inert']['ms'] ?? 99) < 15 && $runs['inert']['now'] === $inertNow
+			&& $runs['inert']['ended'] && ($runs['inert']['ms'] ?? 99) < $inertWithin && $runs['inert']['now'] === $inertNow
 			&& $runs['inert']['after'] === Lifecycle::INERT_STUB && $runs['inert']['left'] === [];
 	}
 	
