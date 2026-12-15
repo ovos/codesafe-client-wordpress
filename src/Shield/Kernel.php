@@ -13172,25 +13172,46 @@ final class Kernel
 		{
 			$references-= $decoded;
 		}
-		if(($references !== null && $references < 1) || preg_match(Armed::NAMED_REFERENCE, $value) !== 1)
+		if($references !== null && $references < 1)
 		{
 			return $value;
 		}
-		$value = str_ireplace(
-			['&lt;', '&quot;', '&apos;', '&colon;', '&lpar;', '&tab;', '&newline;'],
-			['<', '"', "'", ':', '(', "\t", "\n"],
+		$writes = false;
+		// one pass over the value, which stops only where a reference could stand
+		$named = preg_replace_callback(
+			Armed::NAMED_REFERENCE,
+			static function(array $reference) use (&$writes): string
+			{
+				$character = Armed::NAMED[strtolower($reference[0])];
+				$writes = $writes || str_contains(Armed::MARKUP_BYTES, $character);
+				
+				return $character;
+			},
 			$value,
-			$writing,
+			Armed::NAMED_FEW + 1,
+			$found,
 		);
-		// these three write no markup; `&amp;` last, so that what it leaves is not read as a reference again
-		$value = str_ireplace(['&gt;', '&rpar;', '&amp;'], ['>', ')', '&'], $value, $silent);
-		$wrote = $wrote || $writing > 0;
+		if($named === null || $found > Armed::NAMED_FEW)
+		{
+			// a value dense in them: ten plain searches cost less than a call for each reference
+			$named = str_ireplace(
+				['&lt;', '&quot;', '&apos;', '&colon;', '&lpar;', '&tab;', '&newline;'],
+				['<', '"', "'", ':', '(', "\t", "\n"],
+				$value,
+				$writing,
+			);
+			// these three write no markup; `&amp;` last, so that what it leaves is not read as a reference again
+			$named = str_ireplace(['&gt;', '&rpar;', '&amp;'], ['>', ')', '&'], $named, $silent);
+			$writes = $writing > 0;
+			$found = $writing + $silent;
+		}
+		$wrote = $wrote || $writes;
 		if($references !== null)
 		{
-			$references-= $writing + $silent;
+			$references-= $found;
 		}
 		
-		return $value;
+		return $named;
 	}
 	
 	/** a value ending in a text, ASCII case folded or not */
@@ -14876,8 +14897,21 @@ final class Armed
 	 */
 	public const SCHEME = '~(?:^|["\'`=(])[\x00-\x20]*(?:j[\x00-\x20]*a[\x00-\x20]*v[\x00-\x20]*a[\x00-\x20]*s[\x00-\x20]*c[\x00-\x20]*r[\x00-\x20]*i[\x00-\x20]*p[\x00-\x20]*t|v[\x00-\x20]*b[\x00-\x20]*s[\x00-\x20]*c[\x00-\x20]*r[\x00-\x20]*i[\x00-\x20]*p[\x00-\x20]*t|d[\x00-\x20]*a[\x00-\x20]*t[\x00-\x20]*a)[\x00-\x20]*:~i';
 	
-	/** a named character reference markup is written with */
-	public const NAMED_REFERENCE = '~&(?:lt|gt|quot|apos|colon|lpar|rpar|tab|newline|amp);~i';
+	/**
+	 * A named character reference markup is written with. The look ahead
+	 * (two to seven letters, then `;`) and the names by their first letter
+	 * end a try early where an `&` begins none of them
+	 */
+	public const NAMED_REFERENCE = '~&(?=[a-z]{2,7};)(?:a(?:mp|pos)|colon|gt|l(?:t|par)|newline|quot|rpar|tab);~i';
+	
+	/** what each of them stands for, by its name in lower case */
+	public const NAMED = [
+		'&lt;' => '<', '&gt;' => '>', '&quot;' => '"', '&apos;' => "'", '&colon;' => ':', '&lpar;' => '(',
+		'&rpar;' => ')', '&tab;' => "\t", '&newline;' => "\n", '&amp;' => '&',
+	];
+	
+	/** the named references of one value decoded one by one; a value with more is searched for each name */
+	public const NAMED_FEW = 64;
 	
 	/** how deep a nested bag is walked */
 	public const DEPTH = 4;
