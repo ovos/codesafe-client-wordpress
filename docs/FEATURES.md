@@ -514,6 +514,12 @@ rules: `CODESAFE_SHIELD_DETECT` false stops the matching,
 switches the whole Shield off with no network at all — for a host that must
 never call home, or the moment a rule misbehaves and codesafe cannot be
 reached. The site tells codesafe when the kill constant is set.
+The stage in the must-use plugin and the plugin's own stage read the kill
+constant themselves, so they judge nothing from the same request on, also where
+the plugin could not rewrite the Shield's consent file. The stub PHP prepends
+runs before `wp-config.php` and cannot know a constant: where that file could
+not be rewritten it still judges by it, and the settings page says so on its
+"off" line, with what to repair.
 
 **What is read per request:** the path and query string, the user agent, the
 address — and the request body only while a *body rule* is live for this
@@ -846,7 +852,12 @@ anything. A step back holds only while the row would show its Stop button.
 and APCu, drops every offer of the rule and reports one `shield_observe` tagged
 `stepped` with the user's id: the rule then only observes on this site, in every
 layer, for 30 days from the stop (the kernel's `Ruleset::STEP_LIFE`), or until
-codesafe serves it under a new decision. After the 30 days it blocks again, its
+codesafe serves it under a new decision.
+One case is narrower: on a site without APCu whose ruleset file cannot be
+written, the stop holds only where WordPress loads the plugin. The notice then
+says so, and that the stages before WordPress still judge by the rules they read
+last and may still refuse the request until the file can be written.
+After the 30 days it blocks again, its
 next refusal is offered again, and a new stop lasts another 30 days. **Dismiss**
 drops that offer, and the rule keeps refusing. The browser goes back to the admin page it
 came from (a page of this site on its own host and port; the dashboard
@@ -1257,7 +1268,10 @@ verdict is handed to the plugin to report with the request's full context
 (one count and one report for each rule that observed it, four at most); a block's report — and an
 observe verdict on a request WordPress never loads for, such as a direct hit
 on a plugin file — is queued with that request's own URI, address, user agent,
-status and time, and sent on the site's next request wearing them and nothing
+status and time, and the route it reached where the stage can tell it without
+WordPress (`/xmlrpc`, `/login`, `/cron`, `/admin/ajax`, `/admin`, or
+`__unmatched` for an observed request that ended 404), and sent on the site's
+next request wearing them and nothing
 of the next request's — not its status, session, signed-in account or trace.
 A block the must-use stage makes of a request whose login cookie it proved
 names that cookie's user — on a REST request only with a REST nonce, never on
@@ -1408,6 +1422,251 @@ scripts there, which the integrity scan reports as `prepend_off_uploads`
 (below). A file the guard refused still waits in the
 executed-file watch: it is there, and someone knows its path.
 
+### What a let-through request did
+
+The Shield judges a request before WordPress runs it, and until now that was all
+it knew of the request. From 1.0.5 it also watches some of the requests it let
+through, to see what the site did with them.
+
+A request is watched when all of this holds: the Shield's switch is on, the
+server has APCu, WordPress settled that the visitor is not signed in, the
+request was not refused, and either a rule that only observes matched it or one
+of its values looks like part of an attack. The values are read from the query,
+a form, and a JSON body where the request declares at most 4,096 bytes; a larger
+JSON body, or one of no declared length, is judged by the rules as always and
+not looked at here. At most 64 values a request are read, the first 2,048 bytes
+of each, and at most 512 items of the request are looked at in all. What is
+looked for: a piece of SQL, a database sleep of 1 to 30 seconds, a path that
+climbs out of its folder, a stream wrapper, a serialized PHP object, HTML
+markup, a URL of another host than the site's. Markup written as character
+references (`&#60;script`, `&lt;script`) is looked for within a count for the
+whole request. One request's look decodes 1,024 references, counted over its
+values in the order they are read, and reads every value after the one that
+holds the 1,024th as written: markup written as references there is not found,
+and the request is not watched for it. What counts, each as one, is a numeric
+reference to an ASCII character and the ten named ones (`&lt;`, `&gt;`,
+`&quot;`, `&apos;`, `&colon;`, `&lpar;`, `&rpar;`, `&tab;`, `&newline;`,
+`&amp;`). A value's length counts nothing, and neither does a reference to any
+other character (`&#8217;`), which is left as written. So a form with 1,024
+`&amp;` or `&#39;` in the fields before the one that holds `&#60;script` is not
+watched for that markup. Markup written plainly, and every other kind of value,
+is found wherever it stands.
+
+The plugin then listens only where such a value could show. For a piece of SQL,
+every database statement: does one hold the value with the value's own quote
+opening or closing a string in it. For another host's URL, every request the
+site sends through WordPress's HTTP API: does one go to that host. For every
+watched request: was a user created who can run the site, a role raised to one,
+sign-up switched on, the default role raised. For a path, a wrapper, SQL or
+markup, the answer, as far as the site still holds it when the request ends:
+does it show a password file's lines, the names of the configuration's secrets,
+a database error, or the value's own markup in an HTML answer. For a sleep: did
+the answer take that long.
+
+The plugin opens no output buffer to read the answer. When WordPress begins to
+end the request, it reads once, without changing it, what the site's own top
+output buffer holds: the whole page where a plugin buffers the page (a page
+cache, a minifier), up to 1,048,576 bytes, of which the first 262,144 are looked
+at; an answer smaller than PHP's default buffer of 4,096 bytes where only that
+buffer is on; and nothing where nothing buffers the answer. A buffer of more
+than 1,048,576 bytes is not read at all. Under a minifier it reads the page as
+it was before the minifier rewrote it. So on a site where nothing buffers the
+answer, nothing reports these three once they have happened: a file read through
+a path or a wrapper whose answer shows a password file's lines or the names of
+the configuration's secrets, the request's own markup coming back in an HTML
+page, and a database error in the answer for a statement that did not pass
+WordPress's `query` filter. The same is true on a site whose `memory_limit` is
+written in a way PHP does not take whole (`1.5G`, `268435456.0`): the plugin
+cannot tell there how much memory is free, and reads nothing.
+
+At the end of the request, if anything was seen, one `shield_landed` security
+event goes to codesafe: which of the five was seen, in fixed words; the numbers
+of the rules that matched; for each marked parameter its name (a `?` where the
+name is not a plain word) and the kinds of its value. It holds no statement, no
+fetched address, no answer text, no cookie, no file's content and no value. The
+same sight from one address is sent once an hour, each of the five 5 times an
+hour, all of them 20 times a minute, counted per pool of PHP workers.
+
+It changes nothing a visitor gets: every filter hands its value on as it came,
+and the plugin opens no output buffer of its own; it reads the site's own once
+and leaves it as it found it. It never refuses anything. What codesafe makes of
+a report, and when it takes one for proof, is codesafe's side (below).
+
+### The decoy path
+
+While the Shield is on, the `robots.txt` answer WordPress makes ends with a
+group of its own:
+
+    User-agent: *
+    Disallow: /_debug/3f9a…
+
+The last part is 16 hex characters derived from the project's key, the same on
+every site of the project; on a site in a folder the folder stands before it.
+Honest crawlers stay away from a disallowed path, and no page links to it. A
+site that serves a `robots.txt` file of its own never asks WordPress, and shows
+no such group.
+
+A visitor who is not signed in is also handed the path in a response header,
+`X-Debug-Link`, on two kinds of answer. An answer to a request that is neither
+GET nor HEAD carries the path with 7 more characters derived from the visitor's
+address (for IPv6 its /64) and the hour. An answer to a GET or a HEAD with
+status 400 or higher carries the path alone, the same for every reader, because
+a page cache may keep such an answer and hand it to the next visitor. The plugin
+sets no cache header beside it. A redirect, the Shield's own refusal, an answer
+on which the visitor signs in and every answer to a signed-in user carry none.
+
+The plugin does nothing more: it does not answer the path and keeps nothing
+about who asked. A request for the path is matched by a rule codesafe keeps for
+the project, as any other observed request, and what follows is codesafe's side
+(below). Handing the header costs a request under a microsecond where none is
+handed and about two where one is; it reads no store and sends nothing.
+
+### Hold and ask (off until codesafe switches it on)
+
+**It ships off.** The plugin has no switch for it. It is switched on for one
+project at a time in codesafe, and a site follows with its next pull of the
+rules. Until then no request waits and none is refused by it.
+
+What it is for: a request that carries attack values but matches no blocking
+rule is let through today. Hold and ask lets the site stop for a moment before
+WordPress runs such a request and ask codesafe.
+
+Which requests: a watched request (above: not signed in, not refused, with an
+attack value or an observing rule's match, on a server with APCu) that also
+changes something (POST, PUT, PATCH, DELETE) or aims at a PHP file other than
+`index.php`.
+
+**Off**, the site only says so: a `shield_hold` security event with the state
+`would`, the reason and the same names and kinds as above, at most 6 a minute
+per pool of PHP workers.
+
+**On**, and only where the project's Shield blocks and the plugin can still end
+the request: the site sends one question to codesafe and waits, at most the time
+codesafe set (0.1 to 1.5 seconds). It asks at the address its own pull of the
+rules connected to, which it keeps for an hour at least, and looks up no name
+for a question, so a name server that does not answer cannot lengthen the wait.
+The plugin marks its pull and asks curl about that one request, so another
+plugin's HTTP call made while the rules are pulled does not count; where two
+requests carry the mark, or the pull was redirected to another host or port,
+nothing is kept.
+
+**Who never asks.** The address is kept only where curl itself says the pull
+used no proxy, and PHP can ask curl that only from PHP 8.5 built against curl
+8.7 or newer: nothing else curl says after a request proves it, and any code on
+a site can name a proxy on WordPress's curl handle. So a site on PHP 8.3 or 8.4,
+a site on PHP 8.5 whose curl is older than 8.7 (Ubuntu 24.04 ships curl 8.5),
+and a site whose pull goes through a proxy set in WordPress or on curl's handle
+keep no address and never ask. The one exception: where codesafe's URL names a
+numeric address in place of a host name no address needs to be kept, and such a
+site asks there. A site whose PHP has no curl extension, and one where the
+server's environment names a proxy (`http_proxy`, `https_proxy`, `all_proxy`, in
+either case), never ask at all. Where codesafe's URL is `http://`, a question
+leaves only for the machine the site runs on (an address in 127.0.0.0/8, or
+`::1`), since it carries the project's key and a visitor's value; any other
+codesafe named with `http://` is never asked, while the pull and the reports go
+to it as before. A site that does not ask reports each such request as one it
+would hold (`shield_hold`, state `would`), and the request runs.
+
+The question holds the method, the URL (up to 2,048 bytes) without what the
+plugin takes out of a report's URL, the visitor's address and user agent, the
+reason, the rules' numbers and, for each marked parameter, its name, kinds and
+the value's first 200 bytes (no value for a parameter whose name is not a plain
+word or reads like a secret's or a credential's; a request with no value left to
+send is not asked about, and runs). The request is refused, with the Shield's
+403 and `X-Shield-Rule: 0`, only on an answer that says refuse and carries
+codesafe's signature over this very question. A pass, no answer in time, an
+answer of more than 4,096 bytes, an unsigned or wrongly signed answer, a
+redirect and any error all let the request run as if nothing had been asked. One
+question waits at a time; at most as many a minute per pool as codesafe set (1
+to 6) are asked; a request past either runs unasked. After a question without a
+valid answer the pool asks nothing for 60 seconds, so a codesafe that is down
+costs one request a minute per pool its wait, and the others nothing. Each asked
+request is reported as `shield_hold` with what came of it: `refused`, `passed`
+or `failed`, and how long it waited.
+
+### What needs codesafe's side
+
+Each of the four needs a codesafe that knows it. A codesafe that has not been
+updated does not take the security events `shield_landed` and `shield_hold`,
+keeps no rule for the decoy path, shows a compiled file's finding under its bare
+word, never tells a site to hold, and asks a site for no code. With an updated
+codesafe:
+
+- **A request that did what it asked for.** One sight alone (a database error, a
+  slow answer, a fetch) is stored as an event with its sentence and nothing
+  more, since an honest request can cause each. Codesafe takes it for proof when
+  a user who can run the site appeared, when the answer held a password file's
+  lines or the configuration's secret names, or when two different kinds of
+  sight came with one request. A proof opens an issue marked urgent for 7 days,
+  whatever the project's level and ignore rules, and puts the request's address
+  on the list of attackers for that project's sites. Where no rule matched the
+  request, codesafe writes one from the report: it watches that method, path and
+  the marked parameters for 30 days from the last proof, and refuses nothing.
+  Where the path names a plugin, the same watching rule goes to the other
+  projects that run that plugin. Codesafe never sets these watching rules to
+  block; a person can. Beside it a language model may draft a second rule for
+  the same report, for the reporting project alone: it starts by only observing,
+  like every rule drafted this way, and comes to block only the way any
+  observing rule does. A report is also shown beside an integrity finding whose
+  file changed within two minutes of it.
+- **A request for the decoy path.** Codesafe keeps one observing rule per
+  project that matches the path. An address that asks for it is put on the list
+  of attackers for that project's sites for three days from its last request,
+  and no other project's list changes. Never listed: a signed-in request, a
+  request a browser sent with its own fetch headers, a verified crawler, the
+  operator's own addresses, the project's front end.
+- **A compiled file that belongs to nothing.** SECURITY → FILES shows it with a
+  sentence and an advice, each beginning with what a compiled file proves and
+  what it does not.
+- **Hold and ask.** Off for every project. An operator of codesafe switches it
+  on per project: with a switch in the project's drill-down under SECURITY →
+  SHIELD, over MCP (asked to confirm), or on the command line; each change is a
+  line in ACTIVITY. Codesafe refuses a held request only when a language model
+  says the marked values are an attack on their face; in every other case it
+  answers pass at once. A refusal turns that one request away: it sets no rule
+  and lists no address.
+- **Code a site sent.** A rule codesafe writes from the code of a paid plugin or
+  theme that sites sent starts by only observing, always. Where one project
+  alone sent the code, codesafe sets the rule to block on no project, the
+  sender's own included, and lets it take no older rule's place, until a second
+  project has sent the same files; codesafe notices that by itself. A person can
+  set such a rule to block sooner.
+- **Six payload guards.** Not an answer to one of the new reports, and new all
+  the same: an updated codesafe keeps the same six rules on every project and
+  serves them to a site on 1.0.4 or newer. Each holds on what an exploit
+  carries, wherever it is sent, by a visitor who is not signed in: a stream
+  wrapper at the start of a query or form value, a climb to a secret file, a
+  `${jndi:` lookup (also in the User-Agent), an uploaded file named `.php`, a
+  `union select`, a call-back host. None reads a JSON body, so an exploit sent
+  as JSON passes them. Where a language model can read what a guard refuses (one
+  is set up in codesafe and the project's AI is on) and the project's Shield
+  blocks, the guard blocks from its first day; anywhere else it only watches,
+  and a guard nobody has set follows the project when either changes. A guard's
+  block ends by itself on one project, and it then only watches there, in three
+  cases: a language model reads requests it refused there, from two senders the
+  site had seen before, as ordinary use; no model could read what it refused for
+  six hours, and two such senders are among the refused with a request that is
+  stored whole and has no exploit's shape; or no model reads on that project any
+  more. A guard that a reading set to watch blocks again by itself. It does so
+  when a request it matches there has an exploit's shape or is read as an
+  attack, and six hours after a match that codesafe cannot read or may not have
+  been told of: a request stored only in part (a very long value, a body the
+  site did not read whole), a match that was only counted because the project's
+  watching guards matched more in one day than codesafe keeps a row each for,
+  and a minute in which the site may have left reports unsent. One that watches
+  because nothing could be read also blocks again once a model has read, unless
+  that reading is ordinary use from two such senders. So a watching guard on a
+  site under a scan, or on a site whose forms send very long values where the
+  guard looks, can block again after six hours and then refuses the honest
+  request it was set to watch for, until a reading sets it to watch once more.
+  The plugin tells codesafe how many observed matches it left unsent in a
+  minute; a Node application and an app on the PHP library do not, so a project
+  that has such a site beside its WordPress sites starts that wait sooner: on
+  any match of the guard in a minute in which the project's sites were busy with
+  Shield matches. A guard whose pattern codesafe changes in a release starts as
+  one born then. A person can set a guard to block, to observe or off at any
+  time, and that stands.
+
 ## The executed-file watch
 
 The integrity scan below finds the file nobody shipped while it sits on
@@ -1474,8 +1733,16 @@ sites of every network are walked.
 Two answers come before the table, anywhere under `wp-content`. A *silence is
 golden* stub — an opener, comments, an optional closer, judged by PHP's own
 tokenizer — runs no code: core's listing guards in `wp-content/`, `plugins/`
-and `themes/`, the ones plugins write under uploads. A file that sends a
-header is code, however short, and no stub. It is judged on the bytes
+and `themes/`, the ones plugins write under uploads.
+A file that only refuses to be opened is a stub too: one or more refusals and at
+most an `exit` after them. A refusal is `header()` with one argument that is a
+status line or the `Status:` field of 403 Forbidden or 404 Not Found and nothing
+else, or `http_response_code(403)` or `(404)`; the `exit` is bare or prints one
+fixed text with a few tags without attributes. Every other header is code,
+however short, and no stub: `X-Sendfile`, `X-Accel-Redirect`, `Set-Cookie`,
+`Content-Type`, `Location`, another status, a second or third argument, any
+other call, code after the `exit`. Without PHP's tokenizer a guard is no stub.
+It is judged on the bytes
 **as they ran**: a stub on disk that the layer saw run with another md5 is a
 shell swapped out after use, and keeps its row. And a file core's own checksum
 list names with the md5 it ran with — the guards, Hello Dolly, Akismet, the
@@ -1532,7 +1799,7 @@ root is walked into its folders too, `wp-content/cache` is walked, and
 | executable-shaped file under uploads (`x.php`, `shell.php.jpg`, `.phtml`, `.phar`) | urgent | the classic drop — the `index.php` listing stubs plugins write there are recognised and skipped, judged by PHP's own tokenizer (a `//` comment ended by a bare CR, a `?>` inside a comment or a `#[` attribute line is code, not a stub); a known writer's data file with its plugin installed (Ultimate Addons' and ConvertPlug's `smile_fonts/*/charmap.php`, nothing in it but literal assignments), and a template WPML's Twig compiled into `cache/wpml/twig/` while WPML or WooCommerce Multilingual is installed (a class declared, nothing run when requested, no code shape in it), are listed as `uploads_php_owned` info |
 | media file whose first kilobyte carries a PHP opener (`<?php` in any case, `<?=`) whose code up to its closer PHP could compile (`.ico .jpg .png .gif .webp .bmp .pdf .svg`; `.txt .log .csv` under uploads) | urgent | the `favicon_a1b2.ico` family, the image behind an `AddHandler` — the `<?=` that compressed image data happens to contain, followed by a byte PHP refuses, is no opener |
 | PHP in the document root that is not one of core's own root files | urgent | `about.php`, `wp-conflg.php`; Wordfence's `wordfence-waf.php` and AIOS's `aios-bootstrap.php` are recognised when their plugin is installed |
-| `.htaccess` / `.user.ini` / `php.ini` directives: `auto_prepend_file` / `auto_append_file` to a file no installed plugin owns, `AddHandler`/`AddType` mapping PHP to another extension, `SetHandler` to PHP, `engine on` or CGI under uploads, `RewriteRule`/`Redirect`/`ErrorDocument` to another host | urgent / high | persistence, the polyglot's trigger, the redirect hack — reported as directive kind, file and line, never the line's text |
+| `.htaccess` / `.user.ini` / `php.ini` directives: `auto_prepend_file` / `auto_append_file` to a file no installed plugin owns or to a file in this plugin's own store folder other than its stub, `AddHandler`/`AddType` mapping PHP to another extension, `SetHandler` to PHP, `engine on` or CGI under uploads, `RewriteRule`/`Redirect`/`ErrorDocument` to another host | urgent / high | persistence, the polyglot's trigger, the redirect hack — reported as directive kind, file and line, never the line's text |
 | under uploads, an `auto_prepend_file` that is not this plugin's stub — `none`, `off`, empty, another file, a plugin's own — in a `.user.ini`, a `php.ini`, the file `user_ini.filename` names, an `.htaccess` `php_value` or a `SetEnv PHP_VALUE` / `PHP_ADMIN_VALUE` line; the same in wp-content or another directory between the site root and uploads, since PHP and Apache apply a directory's settings to every directory below it; at the site root `none`, `off` or empty (another file there is the site's own prepend, judged as above); and a directive file there or under uploads longer than the 64 KB the scan reads | urgent | `prepend_off_uploads`: it replaces the site's prepend for the scripts under uploads, and with it the layer's uploads guard. The name and value are read without their quotes, and an `.htaccess` line ending in a backslash is joined with the next, as Apache does |
 | the live `auto_prepend_file` / `auto_append_file` of the PHP configuration | urgent | the `.user.ini` trick from the running interpreter's point of view |
 | PHP in a hidden path (`.x.php`, `.well-known/…`) | high | the hidden drop — dotfile tool configs in vendored packages are recognised |
@@ -1560,6 +1827,14 @@ root is walked into its folders too, `wp-content/cache` is walked, and
 | **database** — a scheduled hook whose listener names nothing PHP can find | info | `cron_listener_unresolved` — WordPress fails on it when the event runs, and nothing says whose it is |
 | a directory under uploads or in the root that changed after its newest file | info | something was removed or renamed here recently — dated, so codesafe can hold it against the waves |
 | a file owned by another uid than its siblings; a symlink leaving the site | high | the web server writing among the deploy user's files; the symlink attack (silent on Windows and single-uid hosting, and for a core file the list verified byte for byte, which WordPress's updater writes as the web server's user) |
+
+Only the plugin's own stub is the plugin's to such a line: the stub by its path,
+with the text the plugin writes, byte for byte. A line that prepends or appends
+any other file in `wp-content/ovos-codesafe/` or `wp-content/ovos-console/` is
+urgent, as a line that names a file anywhere else. On a site that runs the
+plugin from a folder of another name the same holds: the stub with the plugin's
+exact text is the plugin's, an altered stub or another file under its name is
+urgent.
 
 Plus which protection is present — the active login-rate-limit, two-factor and
 upload-scanner plugins, or "none detected" (commodity features this plugin
@@ -1695,6 +1970,38 @@ hours, and what an operator has already acknowledged — and a new urgent or
 high finding, or a path that comes BACK after a scan said it was gone, pages
 the project's channels at once.
 
+### What PHP compiled
+
+PHP keeps the files it ran or included compiled in memory (OPcache), each with
+the time it was compiled and last used. That list is a second view of the site:
+a file on it was run or included since the cache was last emptied, whoever put
+it there and whichever request ran it.
+
+While the **Integrity scan** switch is on, the end of a web request reads the
+list at most once an hour, after the visitor has been let go and under a lock.
+It reads the list's summary first and the whole list only below 20,000 compiled
+files and with 32 MiB of memory free; where OPcache is off, or
+`opcache.restrict_api` keeps the list from the plugin, it reads nothing. It
+never runs on the command line.
+
+Every PHP-named file under the site is placed. A file in WordPress's own folders
+or in a plugin from wordpress.org is held by name against the file list
+wordpress.org publishes for that version. A file in the document root, under
+uploads or elsewhere under `wp-content` is judged as the scan judges one file,
+at most 50 a pass, the newest first. A file that belongs to nothing is reported
+as `compiled_uploads`, `compiled_root`, `compiled_hidden`, `compiled_content`,
+`compiled_core_foreign`, `compiled_plugin_foreign` or `compiled_leftover`; a
+compiled file that is gone and that no installed plugin or theme explains, as
+`compiled_vanished`. At most 50 findings go out in one report, each with the
+path, the size, the file's time and when PHP last used it. Never content.
+
+What it does not say: which request ran the file, how often, or who. A file that
+runs nothing (a comment-only stub, a directory guard) is not reported. A file is
+judged once for each time PHP compiled it, and a report codesafe did not take is
+sent again. The plugin keeps three options for this (`ovos_codesafe_compiled`,
+`ovos_codesafe_compiled_seen`, `ovos_codesafe_compiled_lock`); uninstalling
+removes them. What the hourly read costs on a real site is not measured.
+
 ## Security events
 
 Errors say what *broke*; security events say what was *refused* — and refusals
@@ -1822,7 +2129,8 @@ define('CODESAFE_SECURITY_EVENTS', false);
 
 The codesafe side is on by default for every project (the per-project
 *Security events* switch under the project's Data tab is the off switch).
-The Shield's own kinds (`shield_observe`, `shield_block`, `shield_rate`) do
+The Shield's own kinds (`shield_observe`, `shield_block`, `shield_rate`,
+`shield_landed`, `shield_hold`) do
 not depend on this switch — detection is its own consent.
 
 ## Times the plugin keeps
@@ -1846,6 +2154,8 @@ transient also holds no longer than the time stored inside it says,
 whatever timeout WordPress keeps beside it (a transient stored with none is
 kept for good): a budget's minute, a checksum list's month (a week for a
 version wordpress.org did not have), the release answer's twelve hours.
+The hourly read of what PHP compiled keeps its last run and what it has judged
+in two options, and its lock in a third.
 
 ## What never leaves the site
 
@@ -1904,7 +2214,8 @@ again on its side as a backstop, but the first cut happens here:
 - **Traffic rollups** carry counts under names WordPress itself defines —
   never a URL, an address, a user agent or a cookie.
 - **The inventory** says what is installed, never where or how it is
-  configured; **the scan** sends paths, sizes and dates, never content;
+  configured; **the scan** sends paths, sizes and dates, and for a compiled
+  file when PHP last used it, never content;
   **code on codesafe's request** never names or sends a file outside the
   asked item's folder, a link, a file with a credential's name, a folder of
   secrets, a file with a private key in it or one past
@@ -1912,6 +2223,11 @@ again on its side as a backstop, but the first cut happens here:
   Shield** sends the matched fragment, capped at 200 bytes, none where a
   secret could be it and scrubbed of secrets by text, and reads the body only
   while a body rule is live.
+  For a request it watched it sends which kinds of thing the site did, with
+  names and kinds and never a value, a statement, an answer or a cookie. With
+  hold and ask switched on in codesafe, and only then, the question about a held
+  request carries the URL, without what a report's URL loses, and the first 200
+  bytes of each marked value.
 - **DOM snapshots** (on by default) strip input values and scripts in the
   browser, before upload, and blank every area marked `data-codesafe-mask`;
   the page's text goes as it is — a customer's account page with it. Untick

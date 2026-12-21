@@ -37,7 +37,7 @@ use function wp_load_alloptions;
  */
 final class Plugin
 {
-	public const VERSION = '1.0.4';
+	public const VERSION = '1.0.5';
 	
 	protected static ?self $instance = null;
 	
