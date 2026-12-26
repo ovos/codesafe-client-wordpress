@@ -114,6 +114,22 @@ class Identities extends Test
 	}
 	
 	/**
+	 * RULE: a not-found line names a route's own word behind a credential's
+	 * name, and never the value there. Falsify: redact the route's word — the
+	 * line of a missing sign-in route names no route.
+	 */
+	public function aNotFoundLineNamesTheRouteBehindACredentialsName(): bool
+	{
+		$sender = $this->sender();
+		$sender->capture404('/auth/login?pwd=x');
+		$sender->capture404('/auth/token/' . self::TOKEN);
+		[$route, $valued] = $sender->queued();
+		
+		return $route['message'] === '404 Not Found: /auth/login'
+			&& $valued['message'] === '404 Not Found: /auth/token/[redacted]';
+	}
+	
+	/**
 	 * The one exception: a login NAME in prose stays masked — codesafe has no
 	 * key to recognise it by — while an e-mail typed as the name travels as
 	 * written; the account itself is context.userId

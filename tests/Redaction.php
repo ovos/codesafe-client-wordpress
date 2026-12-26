@@ -146,6 +146,97 @@ class Redaction extends Test
 	}
 	
 	/**
+	 * RULE: behind a credential's name a path's segment made of a route's own
+	 * words alone stays (a part between `-`, `_` and `.`, a hump of camelCase,
+	 * an API version, whatever the case), so a sign-in route is reported by its
+	 * name. Falsify: redact every segment there — /auth/login reads
+	 * /auth/[redacted], which no rule on that path matches.
+	 */
+	public function aRoutesOwnWordBehindACredentialsNameStays(): bool
+	{
+		$kept = ['/auth/login', '/auth/logout', '/api/auth/signin', '/auth/sign_in', '/api/auth/forgot-password',
+			'/auth/refreshToken', '/auth/v1/token', '/auth/v12/login', '/auth/login.php', '/api/token/refresh',
+			'/2fa/verify', '/wp-json/jwt-auth/v1/token', '/wp-json/jwt-auth/v1/token/validate', '/Auth/LOGIN',
+			'/auth/SignIn', '/auth/jwt/refresh/abc123', 'https://site.test/auth/login'];
+		foreach($kept as $path)
+		{
+			if(Redactor::scrubPath($path) !== $path)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * RULE: any other segment behind a credential's name reads `[redacted]`:
+	 * one part that is no route word is enough, a segment of separators alone
+	 * holds no word, and the word that stays is read as a name in its turn.
+	 * Falsify: keep every segment of letters — a token of letters is sent.
+	 */
+	public function anyOtherSegmentBehindACredentialsNameIsRedacted(): bool
+	{
+		$taken = [
+			'/token/abc123' => '/token/[redacted]',
+			'/api_key/xyz789' => '/api_key/[redacted]',
+			'/auth/abc123' => '/auth/[redacted]',
+			'/auth/qkzvbnmw' => '/auth/[redacted]',
+			'/auth/login-abc123' => '/auth/[redacted]',
+			'/auth/abc123-login' => '/auth/[redacted]',
+			'/auth/loginX9' => '/auth/[redacted]',
+			'/auth/v123' => '/auth/[redacted]',
+			'/auth/-' => '/auth/[redacted]',
+			'/otp/123456' => '/otp/[redacted]',
+			'/auth/token/abc123' => '/auth/token/[redacted]',
+			'/wp-json/jwt-auth/v1/token/abc123' => '/wp-json/jwt-auth/v1/token/[redacted]',
+		];
+		
+		return $this->scrubsTo($taken);
+	}
+	
+	/**
+	 * RULE: behind the name of a password, a secret or a credential no word
+	 * stays, a route's own neither: a person makes such a value up, so any word
+	 * may be one. Falsify: drop one of MADE_UP_NAMES — a password that is a
+	 * word is sent.
+	 */
+	public function noWordStaysBehindANameWhoseValueAPersonMakesUp(): bool
+	{
+		$taken = [
+			'/password/login' => '/password/[redacted]',
+			'/users/password/new' => '/users/password/[redacted]',
+			'/user_pass/reset' => '/user_pass/[redacted]',
+			'/pwd/reset' => '/pwd/[redacted]',
+			'/secret/reset' => '/secret/[redacted]',
+			'/credentials/login' => '/credentials/[redacted]',
+			'/PASSWORD/login' => '/PASSWORD/[redacted]',
+			// the word that stays behind `auth` is such a name itself
+			'/auth/password/reset' => '/auth/password/[redacted]',
+		];
+		
+		return $this->scrubsTo($taken);
+	}
+	
+	/**
+	 * RULE: a report's uri and a drained report's name the sign-in route
+	 * behind a credential's name, and the value behind such a name is not in
+	 * them. Falsify: redact the route's word — both read /api/auth/[redacted].
+	 */
+	public function aReportNamesTheSigninRouteBehindACredentialsName(): bool
+	{
+		$route = '/api/auth/login';
+		$wire = $this->wire($route, [], ['log' => 'anna', 'pwd' => 'Sommer 2026']);
+		$context = json_decode($wire, true)[0]['context'] ?? [];
+		$drained = Adapter::drained(['uri' => $route]);
+		$valued = Adapter::drained(['uri' => '/api/auth/token/abc123']);
+		
+		return ($context['uri'] ?? '') === $route
+			&& ($drained['uri'] ?? '') === $route
+			&& ($valued['uri'] ?? '') === '/api/auth/token/[redacted]';
+	}
+	
+	/**
 	 * The reset form, as wp-login.php receives it: the key in the query and
 	 * rp_key in the post leave nowhere in the JSON. The login name in the
 	 * bags travels as typed: codesafe masks it on arrival and keeps the
@@ -210,6 +301,27 @@ class Redaction extends Test
 		$encoded = (new ReflectionMethod(Body::class, 'encode'))->invoke(null, ['note' => "kept \xC3", 'n' => 1]);
 		
 		return is_string($encoded) && json_decode($encoded, true) === ['note' => "kept \u{FFFD}", 'n' => 1];
+	}
+	
+	/**
+	 * Whether scrubPath() answers each path as given, and leaves its own answer
+	 * as it is
+	 *
+	 * @param array<string, string> $paths
+	 */
+	protected function scrubsTo(
+		array $paths,
+	): bool
+	{
+		foreach($paths as $path => $sent)
+		{
+			if(Redactor::scrubPath($path) !== $sent || Redactor::scrubPath($sent) !== $sent)
+			{
+				return false;
+			}
+		}
+		
+		return true;
 	}
 	
 	/**

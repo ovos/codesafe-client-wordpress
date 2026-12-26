@@ -28,6 +28,8 @@ use function strtr;
 use function substr;
 use function trim;
 
+use const PREG_SPLIT_NO_EMPTY;
+
 /**
  * Scrubs request variables and extras before they leave the site.
  *
@@ -206,6 +208,41 @@ final class Redactor
 	 * a length-only version of this once redacted every German slug.
 	 */
 	protected const PATH_CANDIDATE = '~(/)([A-Za-z0-9_.-]{20,})(?=[/?#]|$)~';
+	
+	/**
+	 * The words a route is made of where a path names a credential's kind and
+	 * carries none: /auth/login, /token/refresh, /2fa/verify. No generated
+	 * credential reads as one of them, so scrubPath() leaves a segment made
+	 * of them alone standing (routeWord()). A fixed list: behind such a name
+	 * any other word reads `[redacted]`, as a value does. codesafe's own list
+	 * (Scrubber::ROUTE_WORDS), word for word
+	 */
+	protected const ROUTE_WORDS = [
+		// signing in and out
+		'login', 'logon', 'logout', 'logoff', 'log', 'signin', 'signout', 'signup', 'signon', 'signoff', 'sign',
+		'in', 'out', 'up', 'on', 'off', 'register', 'registration', 'authenticate', 'authentication',
+		'authorize', 'authorise', 'authorization', 'auth', 'oauth', 'oauth2', 'oidc', 'openid', 'connect',
+		'saml', 'sso', 'ldap', 'local', 'basic', 'guest',
+		// a session and what it is kept by
+		'session', 'sessions', 'token', 'tokens', 'jwt', 'refresh', 'renew', 'revoke', 'introspect', 'userinfo',
+		'callback', 'redirect', 'return', 'csrf', 'xsrf', 'cookie', 'cookies', 'nonce',
+		// a password and a second factor on their way
+		'password', 'forgot', 'forgotten', 'reset', 'recover', 'recovery', 'change', 'update', 'confirm',
+		'confirmation', 'verify', 'verification', 'validate', 'check', 'challenge', 'otp', 'totp', 'mfa', '2fa',
+		'two', 'factor', 'code', 'magic', 'link', 'email', 'sms',
+		// the request around them
+		'new', 'create', 'edit', 'delete', 'request', 'send', 'resend', 'setup', 'enable', 'disable', 'force',
+		'status', 'info', 'error', 'success', 'failure', 'flow', 'provider', 'providers', 'credentials', 'me',
+		'user', 'users', 'account', 'accounts', 'profile', 'admin', 'api', 'rest', 'protocol', 'realms',
+		// a script's or a document's suffix
+		'php', 'html', 'json',
+	];
+	
+	/**
+	 * The names among SECRET_NAMES whose value a person makes up: any word may
+	 * be that value, so scrubPath() keeps no route word behind one of them
+	 */
+	protected const MADE_UP_NAMES = '~pass|pwd|secret|credential~i';
 	
 	/**
 	 * An e-mail address inside a string value. The local part is masked to
@@ -578,12 +615,20 @@ final class Redactor
 		
 		for($i = 0; $i < $last; $i++)
 		{
-			if($segments[$i] !== ''
-				&& $segments[$i + 1] !== ''
-				&& preg_match(self::REDACT_PATTERN, $segments[$i]) === 1)
+			if($segments[$i] === ''
+				|| $segments[$i + 1] === ''
+				|| preg_match(self::REDACT_PATTERN, $segments[$i]) !== 1)
 			{
-				$segments[++$i] = '[redacted]';
+				continue;
 			}
+			
+			// a route's own word is no credential (/auth/login): it stays, and is read as a name in its turn
+			if(self::routeWord($segments[$i + 1]) && preg_match(self::MADE_UP_NAMES, $segments[$i]) !== 1)
+			{
+				continue;
+			}
+			
+			$segments[++$i] = '[redacted]';
 		}
 		
 		$path = implode('/', $segments);
@@ -595,6 +640,35 @@ final class Redactor
 				: $match[0],
 			$path,
 		);
+	}
+	
+	/**
+	 * Whether a path segment is made of a route's own words alone
+	 * (ROUTE_WORDS): each part between `-`, `_` and `.`, and each hump of
+	 * camelCase, is one of them or an API version (`v1`), whatever the case —
+	 * `login`, `forgot-password`, `sign_in`, `refreshToken`. One part that is
+	 * none makes the segment a value
+	 */
+	protected static function routeWord(
+		string $segment,
+	): bool
+	{
+		$parts = preg_split('~[-_.]+|(?<=[a-z])(?=[A-Z])~', $segment, -1, PREG_SPLIT_NO_EMPTY);
+		if($parts === false || $parts === [])
+		{
+			return false;
+		}
+		
+		foreach($parts as $part)
+		{
+			$word = strtolower($part);
+			if(in_array($word, self::ROUTE_WORDS, true) === false && preg_match('~^v[0-9]{1,2}$~D', $word) !== 1)
+			{
+				return false;
+			}
+		}
+		
+		return true;
 	}
 	
 	/**
