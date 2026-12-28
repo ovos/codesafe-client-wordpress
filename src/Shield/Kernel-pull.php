@@ -1,6 +1,6 @@
 <?php
 declare(strict_types=1);
-// pair 5c8fcc92f40b24f3569c654b3e902a56eae7d83019b9164c9a4030f61d8ba8e4: the kernel file beside this one loads this file only where its Kernel::PAIR names the same
+// pair a6b53755ae2231e34372990566165ab877e48d5cb1fa6ec345c5cdfb60fddf25: the kernel file beside this one loads this file only where its Kernel::PAIR names the same
 
 /**
  * ovos/codesafe Shield kernel, its pull side: what only a pull runs (the
@@ -4107,7 +4107,7 @@ final class RegexGate
 final class Pull
 {
 	/** this file's build: the kernel file beside it names the same (Kernel::PAIR), or holds its pulls */
-	public const PAIR = '5c8fcc92f40b24f3569c654b3e902a56eae7d83019b9164c9a4030f61d8ba8e4';
+	public const PAIR = 'a6b53755ae2231e34372990566165ab877e48d5cb1fa6ec345c5cdfb60fddf25';
 	
 	/**
 	 * The door's payload, checked: contract and dialect this kernel knows,
@@ -4524,8 +4524,9 @@ final class Pull
 	}
 	
 	/**
-	 * `method`, `path`, a module's own (`rest`, `xmlrpc:0`), or a prefix and
-	 * a name (`query:file`); the keys targets may name the top level ('')
+	 * `method`, `path`, `json-values`, a module's own (`rest`, `xmlrpc:0`),
+	 * or a prefix and a name (`query:file`); the keys targets may name the
+	 * top level ('')
 	 *
 	 * @param list<Platform> $platforms
 	 */
@@ -4538,7 +4539,8 @@ final class Pull
 		{
 			return false;
 		}
-		if(Ruleset::isFrame($target, $platforms) || Ruleset::targetOf($target, $platforms) !== null)
+		$framed = Ruleset::isFrame($target, $platforms) || $target === Ruleset::TARGET_JSON_VALUES;
+		if($framed || Ruleset::targetOf($target, $platforms) !== null)
 		{
 			return true;
 		}
