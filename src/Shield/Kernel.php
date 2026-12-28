@@ -242,6 +242,7 @@ use function array_keys;
 use function array_map;
 use function array_merge;
 use function array_pop;
+use function array_push;
 use function array_replace;
 use function array_search;
 use function array_slice;
@@ -372,6 +373,7 @@ use function strtolower;
 use function strtoupper;
 use function strtr;
 use function substr;
+use function substr_compare;
 use function substr_count;
 use function time;
 use function tmpfile;
@@ -7031,6 +7033,14 @@ final class Kernel
 	public const KIND_CALLER_UNKNOWN = 'caller-unknown';
 	
 	/**
+	 * named behind KIND_CALLER by a kernel whose host learns who is signed
+	 * in at a request's second look alone: it refuses a listed address
+	 * where that look comes, and counts a request no second look comes for.
+	 * A door that does not know the word reads KIND_CALLER as before
+	 */
+	public const KIND_CALLER_LATER = 'caller-later';
+	
+	/**
 	 * named by a kernel whose host tells which signed-in callers run the
 	 * site (staffTold()): the door serves it its own guards for every caller
 	 * who is no staff, a member as a visitor (`lacks:staff`); any other
@@ -7186,6 +7196,9 @@ final class Kernel
 	/** whether the host tells who is signed in (callerTold()); null = nothing said */
 	protected ?bool $callerTold = null;
 	
+	/** whether the host tells it at a request's second look alone (callerTold()) */
+	protected bool $callerLater = false;
+	
 	/** whether the host tells which signed-in callers run the site (staffTold()) */
 	protected bool $staffTold = false;
 	
@@ -7314,13 +7327,17 @@ final class Kernel
 	 * nobody signs in answers false for all) — names KIND_CALLER, false — it
 	 * cannot tell — names KIND_CALLER_UNKNOWN, and codesafe then serves the
 	 * threat section to observe; null names nothing (a kernel driven
-	 * directly). A host adapter sets it when it is built
+	 * directly). $later says that a host that tells does so at a request's
+	 * second look alone, and the pull names KIND_CALLER_LATER behind
+	 * KIND_CALLER. A host adapter sets it when it is built
 	 */
 	public function callerTold(
 		?bool $told,
+		bool $later = false,
 	): self
 	{
 		$this->callerTold = $told;
+		$this->callerLater = $told === true && $later;
 		
 		return $this;
 	}
@@ -7341,8 +7358,9 @@ final class Kernel
 	
 	/**
 	 * What the pull names in X-Shield-Kinds: KINDS, the caller word when the
-	 * host said one (callerTold()), and KIND_STAFF where it tells its staff
-	 * (staffTold())
+	 * host said one (callerTold()), KIND_CALLER_LATER behind it where the
+	 * host tells at a second look alone, and KIND_STAFF where it tells its
+	 * staff (staffTold())
 	 */
 	public function kinds(): string
 	{
@@ -7352,6 +7370,8 @@ final class Kernel
 			false => self::KINDS . ',' . self::KIND_CALLER_UNKNOWN,
 			null => self::KINDS,
 		};
+		
+		$kinds.= $this->callerLater ? ',' . self::KIND_CALLER_LATER : '';
 		
 		return $this->staffTold ? $kinds . ',' . self::KIND_STAFF : $kinds;
 	}
@@ -8376,7 +8396,11 @@ final class Kernel
 		try
 		{
 			$why = self::holds($facts);
-			if($why === [] || $this->report === null || $consent->active() === false)
+			// a request that only names another site's address is armed for the fetch witness and runs
+			if($why === []
+				|| $armed->holdable() === false
+				|| $this->report === null
+				|| $consent->active() === false)
 			{
 				return null;
 			}
@@ -13362,9 +13386,16 @@ final class Kernel
 	/**
 	 * The json-values target's values (Ruleset::TARGET_JSON_VALUES): every
 	 * scalar of the JSON body as the json: target reads one, in the
-	 * document's order, Ruleset::JSON_VALUES_READ at most; a document that
-	 * is one string is that string. A body the kernel did not read whole
-	 * has no document (Facts::json()), so it gives none
+	 * document's order; a document that is one string is that string. A
+	 * body the kernel did not read whole has no document (Facts::json()),
+	 * so it gives none. Behind them the strings of the GraphQL documents
+	 * the request carries (documents()), each as its server hands it to the
+	 * application (Graphql::strings()): written into a document, a value is
+	 * no JSON value, and an escape of GraphQL's hides it from whoever reads
+	 * the document as one text. Ruleset::JSON_VALUES_READ values in all, so
+	 * the strings fill what the body's values leave, and
+	 * Graphql::STRINGS_BYTES of documents at most: behind either a string
+	 * is unread
 	 *
 	 * @return list<string>
 	 */
@@ -13373,17 +13404,66 @@ final class Kernel
 	): array
 	{
 		$json = $facts->json();
+		$values = [];
 		if(is_string($json))
 		{
-			return [$json];
+			$values[] = $json;
 		}
-		$values = [];
-		if(is_array($json))
+		elseif(is_array($json))
 		{
 			self::leavesUpTo($json, $values, Ruleset::JSON_VALUES_READ);
 		}
+		$read = [];
+		$bytes = Graphql::STRINGS_BYTES;
+		foreach(self::documents($facts) as $text)
+		{
+			$room = Ruleset::JSON_VALUES_READ - count($values);
+			if($room <= 0 || $bytes <= 0)
+			{
+				break;
+			}
+			// a batch that sends one document twenty times has it read once
+			if(isset($read[$text]))
+			{
+				continue;
+			}
+			$read[$text] = true;
+			$part = strlen($text) > $bytes ? substr($text, 0, $bytes) : $text;
+			$bytes-= strlen($part);
+			array_push($values, ...Graphql::strings($part, $room));
+		}
 		
 		return $values;
+	}
+	
+	/**
+	 * The texts a request may carry a GraphQL document in: the JSON body's
+	 * own `query`, the `query` of each member one level down (a list of
+	 * requests sent as one), then the request's own `query` parameter: in
+	 * the address, in a form, or in the host's request bag (requested()).
+	 * A batch's document is the batch's to read, once: a sub-request reads
+	 * its own alone. Whether one is a document, Graphql::strings() says
+	 *
+	 * @return list<string>
+	 */
+	protected static function documents(
+		Facts $facts,
+	): array
+	{
+		$texts = [];
+		$json = $facts->json();
+		foreach(is_array($json) ? [$json, ...array_values($json)] : [] as $node)
+		{
+			if(is_array($node) && is_string($node['query'] ?? null))
+			{
+				$texts[] = $node['query'];
+			}
+		}
+		
+		// the request's own: with the batch's, a batch of a thousand would read one document a thousand times
+		$own = $facts->kept('own:request:query', static fn(): array => self::requested($facts, 'query'));
+		
+		return [...$texts, ...$own];
 	}
 	
 	/**
@@ -15605,6 +15685,24 @@ final class Graphql
 	/** how deep selections, lists and objects may nest */
 	public const DEPTH = 32;
 	
+	/** the bytes of one request's documents that are read for their strings (strings()), over all of them */
+	public const STRINGS_BYTES = 32768;
+	
+	/** what a backslash and one letter stand for in a string */
+	protected const ESCAPES = [
+		'\\"' => '"',
+		'\\\\' => '\\',
+		'\\/' => '/',
+		'\\b' => "\x08",
+		'\\f' => "\x0c",
+		'\\n' => "\n",
+		'\\r' => "\r",
+		'\\t' => "\t",
+	];
+	
+	/** the digits a character's number is written with */
+	protected const HEX = '0123456789abcdefABCDEF';
+	
 	/** a name, read at a place, and the bytes one is written with */
 	protected const NAME = '~[A-Za-z_][A-Za-z0-9_]*+~A';
 	
@@ -15717,6 +15815,277 @@ final class Graphql
 		}
 		
 		return $text;
+	}
+	
+	/**
+	 * The strings a GraphQL document holds, in its order, each as its
+	 * server hands it to the application: every escape decoded, a block
+	 * string without the indent its lines share and without its blank first
+	 * and last lines. Read by tokens, not by the grammar: `"`, `"""` and `#`
+	 * alone say where a string stands, so whatever a server's lexer reads
+	 * as a string is one here, and what stands between them is passed over
+	 * unread. [] for a text with no `{` outside its strings and comments:
+	 * every operation and every fragment has one, so such a text is no
+	 * document (a search field named `query`). $limit strings at most; one
+	 * the text ends in is none
+	 *
+	 * @return list<string>
+	 */
+	public static function strings(
+		string $text,
+		int $limit = PHP_INT_MAX,
+	): array
+	{
+		// no string without a quote, and no document without a `{`
+		if(str_contains($text, '"') === false || str_contains($text, '{') === false)
+		{
+			return [];
+		}
+		$found = [];
+		$end = strlen($text);
+		$braced = false;
+		$at = 0;
+		// to the limit, and on to a `{` where none stood yet: that alone says whether what was found counts
+		while(count($found) < $limit || $braced === false)
+		{
+			$at+= strcspn($text, $braced ? '"#' : '"#{', $at);
+			if($at >= $end)
+			{
+				break;
+			}
+			if($text[$at] === '{')
+			{
+				$braced = true;
+				$at++;
+				
+				continue;
+			}
+			if($text[$at] === '#')
+			{
+				// a comment runs to its line's end, its quotes with it
+				$at+= strcspn($text, "\r\n", $at);
+				
+				continue;
+			}
+			$block = substr_compare($text, '"""', $at, 3) === 0;
+			$close = $block ? self::blockEnd($text, $at + 3) : self::stringEnd($text, $at + 1);
+			if($close === null)
+			{
+				break;
+			}
+			if(count($found) < $limit)
+			{
+				$found[] = $block
+					? self::block(substr($text, $at + 3, $close - $at - 3))
+					: self::unescaped(substr($text, $at + 1, $close - $at - 1));
+			}
+			$at = $close + ($block ? 3 : 1);
+		}
+		
+		return $braced ? $found : [];
+	}
+	
+	/**
+	 * Where the string that opened before $from closes, null where the text
+	 * ends first; a backslash takes the byte behind it along
+	 */
+	protected static function stringEnd(
+		string $text,
+		int $from,
+	): ?int
+	{
+		$end = strlen($text);
+		for($at = $from; $at < $end; $at+= 2)
+		{
+			$at+= strcspn($text, '"\\', $at);
+			if($at < $end && $text[$at] === '"')
+			{
+				return $at;
+			}
+		}
+		
+		return null;
+	}
+	
+	/** where the block string that opened before $from closes, null where the text ends first; `\"""` closes none */
+	protected static function blockEnd(
+		string $text,
+		int $from,
+	): ?int
+	{
+		$close = strpos($text, '"""', $from);
+		while($close !== false && $text[$close - 1] === '\\')
+		{
+			$close = strpos($text, '"""', $close + 3);
+		}
+		
+		return $close === false ? null : $close;
+	}
+	
+	/**
+	 * A block string's value: `\"""` is `"""`, the indent its lines share
+	 * is taken off each but the first, which stands behind the quotes, and
+	 * the blank lines at both ends go. Taking the indent off can make a
+	 * pattern match that the text as written does not, so it is taken off
+	 * as a server takes it off
+	 */
+	protected static function block(
+		string $raw,
+	): string
+	{
+		$raw = str_replace(['\\"""', "\r\n", "\r"], ['"""', "\n", "\n"], $raw);
+		$lines = explode("\n", $raw);
+		$common = null;
+		$first = null;
+		$last = 0;
+		foreach($lines as $at => $line)
+		{
+			$indent = strspn($line, " \t");
+			if($indent === strlen($line))
+			{
+				continue;
+			}
+			$first??= $at;
+			$last = $at;
+			if($at > 0 && ($common === null || $indent < $common))
+			{
+				$common = $indent;
+			}
+		}
+		if($first === null)
+		{
+			return '';
+		}
+		$kept = [];
+		for($at = $first; $at <= $last; $at++)
+		{
+			$kept[] = $at === 0 ? $lines[$at] : substr($lines[$at], $common ?? 0);
+		}
+		
+		return implode("\n", $kept);
+	}
+	
+	/**
+	 * A string's value, each escape decoded; a backslash that begins none
+	 * stays, and what stands behind it is read on
+	 */
+	protected static function unescaped(
+		string $raw,
+	): string
+	{
+		if(str_contains($raw, '\\') === false)
+		{
+			return $raw;
+		}
+		if(str_contains($raw, '\\u') === false)
+		{
+			// one pass over the escapes of one letter
+			return strtr($raw, self::ESCAPES);
+		}
+		$value = '';
+		$at = 0;
+		for($slash = strpos($raw, '\\'); $slash !== false; $slash = strpos($raw, '\\', $at))
+		{
+			$value.= substr($raw, $at, $slash - $at);
+			$pair = substr($raw, $slash, 2);
+			if(isset(self::ESCAPES[$pair]))
+			{
+				$value.= self::ESCAPES[$pair];
+				$at = $slash + 2;
+				
+				continue;
+			}
+			[$bytes, $length] = $pair === '\\u' ? self::unicode($raw, $slash) : ['', 0];
+			$value.= $length > 0 ? $bytes : '\\';
+			$at = $slash + ($length > 0 ? $length : 1);
+		}
+		
+		return $value . substr($raw, $at);
+	}
+	
+	/**
+	 * The bytes of the escape that stands at $slash — `\uXXXX`, two of
+	 * them that are one character's pair, or `\u{…}` with any number of
+	 * digits — and how long it is written; ['', 0] where none stands there.
+	 * Half a pair is no character: the replacement character stands for it
+	 *
+	 * @return array{0: string, 1: int}
+	 */
+	protected static function unicode(
+		string $raw,
+		int $slash,
+	): array
+	{
+		if(substr($raw, $slash + 2, 1) === '{')
+		{
+			$digits = strspn($raw, self::HEX, $slash + 3);
+			$counted = ltrim(substr($raw, $slash + 3, $digits), '0');
+			// no character's number is written with more than six digits that count
+			$written = $digits > 0
+				&& substr($raw, $slash + 3 + $digits, 1) === '}'
+				&& strlen($counted) <= 6;
+			$point = intval($counted, 16);
+			if($written === false || $point > 0x10FFFF)
+			{
+				return ['', 0];
+			}
+			$length = $digits + 4;
+		}
+		else
+		{
+			$point = self::hex4($raw, $slash + 2);
+			if($point === -1)
+			{
+				return ['', 0];
+			}
+			$length = 6;
+			$paired = $point >= 0xD800
+				&& $point <= 0xDBFF
+				&& substr($raw, $slash + 6, 2) === '\\u';
+			$low = $paired ? self::hex4($raw, $slash + 8) : -1;
+			if($low >= 0xDC00 && $low <= 0xDFFF)
+			{
+				$point = 0x10000 + (($point - 0xD800) << 10) + ($low - 0xDC00);
+				$length = 12;
+			}
+		}
+		
+		return [self::utf8($point >= 0xD800 && $point <= 0xDFFF ? 0xFFFD : $point), $length];
+	}
+	
+	/** the number four hex digits write at a place, -1 where they do not stand there */
+	protected static function hex4(
+		string $raw,
+		int $at,
+	): int
+	{
+		$digits = substr($raw, $at, 4);
+		
+		return strlen($digits) === 4 && strspn($digits, self::HEX) === 4 ? intval($digits, 16) : -1;
+	}
+	
+	/** a character as UTF-8 */
+	protected static function utf8(
+		int $point,
+	): string
+	{
+		if($point < 0x80)
+		{
+			return chr($point);
+		}
+		if($point < 0x800)
+		{
+			return chr(0xC0 | ($point >> 6)) . chr(0x80 | ($point & 0x3F));
+		}
+		if($point < 0x10000)
+		{
+			return chr(0xE0 | ($point >> 12)) . chr(0x80 | (($point >> 6) & 0x3F)) . chr(0x80 | ($point & 0x3F));
+		}
+		
+		return chr(0xF0 | ($point >> 18))
+			. chr(0x80 | (($point >> 12) & 0x3F))
+			. chr(0x80 | (($point >> 6) & 0x3F))
+			. chr(0x80 | ($point & 0x3F));
 	}
 	
 	/** one definition at least, and nothing else. Every reader below answers $over where it fails: true past a cut */
@@ -16378,6 +16747,32 @@ final class Armed
 		foreach($this->marks as $mark)
 		{
 			if(array_intersect($kinds, $mark['kinds']) !== [])
+			{
+				return true;
+			}
+		}
+		
+		return false;
+	}
+	
+	/**
+	 * Whether what armed the request is a reason to hold it before the site
+	 * runs it (Kernel::hold()): a watching rule it matched, a mark of any
+	 * kind but MARK_HOST, or a host it named that is inside the site's own
+	 * network (Kernel::inside()), whoever the caller is. Any other host it
+	 * named arms the fetch witness and holds nothing: a link to another
+	 * site is what a referrer, a profile and a webhook's address carry
+	 */
+	public function holdable(): bool
+	{
+		if($this->rules !== [])
+		{
+			return true;
+		}
+		foreach($this->marks as $mark)
+		{
+			$other = array_diff($mark['kinds'], [self::MARK_HOST]) !== [];
+			if($other || Kernel::inside($mark['host']) !== '')
 			{
 				return true;
 			}
