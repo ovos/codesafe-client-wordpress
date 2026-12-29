@@ -139,7 +139,8 @@ declare(strict_types=1);
  * sign in (where a person behind the same NAT signs in: the script it runs
  * ends in a `pass` path — and so does the script the server says it runs,
  * where it says one, for a `pass` naming a `.php` — or its whole path, as
- * mapped and as sent, is a `pass_exact` one, no PATH_INFO follows the
+ * mapped and as sent, is a `pass_exact` one or lies below a `pass_exact`
+ * folder, written `/folder/*` (Kernel::covers()), no PATH_INFO follows the
  * script, no raw `#` stands in the path, and no platform module routes it
  * to a handler of its own) is
  * blocked under enforce when the mode blocks, else observed — counted as
@@ -10047,9 +10048,47 @@ final class Kernel
 	}
 	
 	/**
+	 * Whether a project's own sign-in entry covers a path as sent: the entry
+	 * is the path, or it is written `/folder/*` and the path lies below that
+	 * folder in every reading a router or a Windows host has of it
+	 * (Facts::routedPaths(): a `\` a slash there, a segment's trailing dots
+	 * and blanks gone) and holds no `%` once decoded, which a server that
+	 * decodes again would read anew. The folder itself is not below it, with
+	 * its slash or without; `/*` names no folder and is read as a path. The
+	 * Node twin's covers()
+	 */
+	public static function covers(
+		string $entry,
+		string $sent,
+	): bool
+	{
+		// `/a/*` at least: a folder with a name
+		if(strlen($entry) < 4 || str_ends_with($entry, '/*') === false)
+		{
+			return $entry === $sent;
+		}
+		if(str_contains($sent, '%'))
+		{
+			return false;
+		}
+		$folder = substr($entry, 0, -1);
+		foreach(Facts::routedPaths($sent) as $path)
+		{
+			// the folder itself is read without its slash too, which lies outside it
+			if(str_starts_with($path, $folder) === false)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	/**
 	 * Whether a request is on its way to sign in, which a listed address may
-	 * still reach: the script it runs ends in a `pass` path, or its whole path
-	 * is a `pass_exact` one, as the server maps it (path()) and as sent — an
+	 * still reach: the script it runs ends in a `pass` path, or a `pass_exact`
+	 * entry covers its whole path (covers()), as the server maps it (path())
+	 * and as sent — an
 	 * app's router reads the URI as sent, so //login and /a/../login reach
 	 * another route — never with PATH_INFO behind the
 	 * script, a raw `#` in the path, or a platform module routing it to a
@@ -10090,7 +10129,11 @@ final class Kernel
 		// routes the path as sent, decoded once with its dot segments and slash runs as they came
 		$exact = (array)($threats['pass_exact'] ?? []);
 		$sent = substr($facts->uri, 0, strcspn($facts->uri, '?#'));
-		$passed = $passed || ($sent === $facts->path() && in_array($sent, $exact, true));
+		$whole = $sent === $facts->path();
+		foreach($exact as $entry)
+		{
+			$passed = $passed || ($whole && is_string($entry) && self::covers($entry, $sent));
+		}
 		if($passed === false)
 		{
 			return false;
