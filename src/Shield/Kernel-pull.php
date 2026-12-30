@@ -1,6 +1,6 @@
 <?php
 declare(strict_types=1);
-// pair a6b53755ae2231e34372990566165ab877e48d5cb1fa6ec345c5cdfb60fddf25: the kernel file beside this one loads this file only where its Kernel::PAIR names the same
+// pair c8748803dc647754d770aa7c96b2c91a36867830b098abb8e54f7eaafa100c82: the kernel file beside this one loads this file only where its Kernel::PAIR names the same
 
 /**
  * ovos/codesafe Shield kernel, its pull side: what only a pull runs (the
@@ -4107,7 +4107,7 @@ final class RegexGate
 final class Pull
 {
 	/** this file's build: the kernel file beside it names the same (Kernel::PAIR), or holds its pulls */
-	public const PAIR = 'a6b53755ae2231e34372990566165ab877e48d5cb1fa6ec345c5cdfb60fddf25';
+	public const PAIR = 'c8748803dc647754d770aa7c96b2c91a36867830b098abb8e54f7eaafa100c82';
 	
 	/**
 	 * The door's payload, checked: contract and dialect this kernel knows,
@@ -4143,7 +4143,12 @@ final class Pull
 			{
 				[$rules, $dropped] = [[], []];
 				// the door's caps, in the door's order: what is past them is dropped
-				$kept = ['match' => 0, 'vpatch' => 0];
+				$kept = ['match' => 0, 'vpatch' => 0, 'address' => 0];
+				$caps = [
+					'match' => Ruleset::RULES_MAX,
+					'vpatch' => Ruleset::VPATCHES_MAX,
+					'address' => Ruleset::ADDRESS_RULES_MAX,
+				];
 				foreach($payload['rules'] as $rule)
 				{
 					// a match rule that would refuse every visitor is no door's to serve
@@ -4151,8 +4156,8 @@ final class Pull
 						|| (Ruleset::isVpatch($rule) === false
 							&& Ruleset::isRate($rule) === false
 							&& self::reachesEverything($rule));
-					$slot = $left === false && Ruleset::isVpatch($rule) ? 'vpatch' : 'match';
-					if($left || $kept[$slot] >= ($slot === 'vpatch' ? Ruleset::VPATCHES_MAX : Ruleset::RULES_MAX))
+					$slot = $left ? 'match' : self::slotOf($rule);
+					if($left || $kept[$slot] >= $caps[$slot])
 					{
 						// said at the next pull, so the door's count of what a site holds is the site's
 						if(is_array($rule) && is_int($rule['id'] ?? null) && count($dropped) < Ruleset::DROPPED_MAX)
@@ -4246,10 +4251,13 @@ final class Pull
 	 * `pass` (the end of the script's path) and `pass_exact` (the whole
 	 * path), the second kept only when one is left — at most THREATS_MAX
 	 * addresses in their canonical
-	 * form as a lookup map — an address PHP cannot read is left out. Null
-	 * when there is none
+	 * form as a lookup map — an address PHP cannot read is left out — and
+	 * `ids`, the numbers of a person's blocks by address (isBlockId()), for
+	 * the addresses kept and THREAT_IDS_MAX at most, left out when none is.
+	 * Null when there is none
 	 *
-	 * @return ?array{mode: string, pass: list<string>, pass_exact?: list<string>, addresses: array<string, int>}
+	 * @return ?array{mode: string, pass: list<string>, pass_exact?: list<string>, addresses: array<string, int>,
+	 *     ids?: array<string, int>}
 	 */
 	public static function threats(
 		mixed $section,
@@ -4294,9 +4302,37 @@ final class Pull
 			}
 		}
 		
-		// `pass_exact` only where an exact path is kept: a section without one holds its `pass` paths alone
+		$ids = [];
+		foreach(is_array($section['ids'] ?? null) ? $section['ids'] : [] as $address => $id)
+		{
+			if(count($ids) >= Ruleset::THREAT_IDS_MAX)
+			{
+				break;
+			}
+			$canonical = is_string($address) ? Ruleset::canonical($address) : '';
+			if($canonical !== ''
+				&& isset($addresses[$canonical])
+				&& isset($ids[$canonical]) === false
+				&& self::isBlockId($id))
+			{
+				$ids[$canonical] = $id;
+			}
+		}
+		
+		// `pass_exact` only where an exact path is kept, `ids` only where a block is numbered: a section without
+		// them keeps its shape
 		return ['mode' => $section['mode'], 'pass' => $passes['pass']]
-			+ ($passes['pass_exact'] === [] ? [] : ['pass_exact' => $passes['pass_exact']]) + ['addresses' => $addresses];
+			+ ($passes['pass_exact'] === [] ? [] : ['pass_exact' => $passes['pass_exact']])
+			+ ['addresses' => $addresses]
+			+ ($ids === [] ? [] : ['ids' => $ids]);
+	}
+	
+	/** whether a value is the number of a person's block: an integer above every rule's id, of ten digits at most */
+	public static function isBlockId(
+		mixed $id,
+	): bool
+	{
+		return is_int($id) && $id > Ruleset::THREAT_ID_MIN && $id <= Ruleset::THREAT_ID_MAX;
 	}
 	
 	/** @param list<Platform> $platforms the modules whose words a vpatch may use */
@@ -4351,6 +4387,61 @@ final class Pull
 		$ordinary = Ruleset::ORDINARY[$rule['field']] ?? null;
 		
 		return $ordinary !== null && Kernel::match($rule, $ordinary) !== null;
+	}
+	
+	/**
+	 * Whether a match rule names one address: on the ip field, an `equals`
+	 * whose value is an address, or a `cidr` with a bare address or a prefix
+	 * as long as the address (/32, /128 of IPv6). It costs one comparison a
+	 * request, so it is counted against a cap of its own (slotOf()) — the
+	 * Node twin's and the door's, case for case
+	 */
+	public static function isAddress(
+		array $rule,
+	): bool
+	{
+		if(Ruleset::isRate($rule)
+			|| Ruleset::isVpatch($rule)
+			|| ($rule['field'] ?? null) !== Ruleset::FIELD_IP
+			|| is_string($rule['value'] ?? null) === false)
+		{
+			return false;
+		}
+		$value = trim($rule['value']);
+		$slash = strpos($value, '/');
+		$address = $slash === false ? $value : substr($value, 0, $slash);
+		$packed = filter_var($address, FILTER_VALIDATE_IP) === false ? false : inet_pton($address);
+		if($packed === false)
+		{
+			return false;
+		}
+		$op = $rule['op'] ?? null;
+		if($slash === false)
+		{
+			return $op === Ruleset::OP_EQUALS || $op === Ruleset::OP_CIDR;
+		}
+		$bits = substr($value, $slash + 1);
+		
+		// a prefix shorter than the address is a range; an `equals` never reads one
+		return $op === Ruleset::OP_CIDR
+			&& preg_match('~^\d{1,3}$~D', $bits) === 1
+			&& (int)$bits === strlen($packed) * 8;
+	}
+	
+	/**
+	 * the cap a rule is counted against (fromPayload()): the virtual patches', the one-address rules' or the
+	 * match and rate rules'
+	 */
+	public static function slotOf(
+		array $rule,
+	): string
+	{
+		if(Ruleset::isVpatch($rule))
+		{
+			return 'vpatch';
+		}
+		
+		return self::isAddress($rule) ? 'address' : 'match';
 	}
 	
 	/**

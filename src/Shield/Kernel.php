@@ -3833,6 +3833,20 @@ final class Ruleset
 	public const THREATS_MAX = 5000;
 	
 	/**
+	 * A person's block has a number of its own, above every rule's id and
+	 * of ten digits at most: the threat section's `ids` names it for the
+	 * address, THREAT_IDS_MAX of them at most, and a request from that
+	 * address is counted under it beside THREAT_RULE (Kernel::count()), so
+	 * codesafe says of each block how often it refused. A pull that names
+	 * `threat-ids` is sent them
+	 */
+	public const THREAT_ID_MIN = 4000000000;
+	
+	public const THREAT_ID_MAX = 9999999999;
+	
+	public const THREAT_IDS_MAX = 200;
+	
+	/**
 	 * The most match and rate rules a kernel keeps, and the most virtual
 	 * patches — the door's own caps per project; past them the rest of the
 	 * door's order is dropped, so no door serves a kernel more work per
@@ -3841,6 +3855,13 @@ final class Ruleset
 	public const RULES_MAX = 25;
 	
 	public const VPATCHES_MAX = 100;
+	
+	/**
+	 * The most match rules on one address (Pull::isAddress()) a kernel keeps
+	 * beside them: each costs one comparison a request, and a pull that
+	 * names `address-rules` is sent them apart from the RULES_MAX
+	 */
+	public const ADDRESS_RULES_MAX = 200;
 	
 	/** the ids of rules a pull left out (dropped) a ruleset keeps and the next pull names (Kernel::HEADER_DROPPED) at most */
 	public const DROPPED_MAX = 100;
@@ -3966,8 +3987,9 @@ final class Ruleset
 	 * @param list<array<string, mixed>> $rules
 	 * @param list<string> $platforms the names of the platform modules the ruleset was pulled with: sealed into the record, and a
 	 *   kernel reads back only a record pulled with its own (fromRecord())
-	 * @param list<int> $dropped the ids of the rules the door served that this kernel left out: past RULES_MAX or VPATCHES_MAX,
-	 *   or refused by its own checks (wellFormed(), reachesEverything()) — at most DROPPED_MAX, in the door's order
+	 * @param list<int> $dropped the ids of the rules the door served that this kernel left out: past RULES_MAX,
+	 *   ADDRESS_RULES_MAX or VPATCHES_MAX, or refused by its own checks (wellFormed(), reachesEverything()) — at most
+	 *   DROPPED_MAX, in the door's order
 	 * @param ?array{pass: list<string>, pass_exact?: list<string>, fields: list<string>} $signIn the door's sign-in lists (signIn())
 	 * @param list<array{rule: int, at: int, since: int}> $stepped the step backs this site wrote (steppedOf())
 	 * @param int $skew this host's clock minus the door's at the last full pull (skewOf())
@@ -6984,9 +7006,12 @@ final class Kernel
 	/**
 	 * what this kernel can judge, named at every pull; inside: it reads the
 	 * tests `inside` and `cloud_metadata`; json-values: it reads the target
-	 * of that name
+	 * of that name; address-rules: it keeps Ruleset::ADDRESS_RULES_MAX match
+	 * rules on one address beside its match and rate rules; threat-ids: it
+	 * counts a request from an address a person blocked under the block's
+	 * number too
 	 */
-	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values';
+	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values,address-rules,threat-ids';
 	
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one
@@ -7040,6 +7065,22 @@ final class Kernel
 	 * A door that does not know the word reads KIND_CALLER as before
 	 */
 	public const KIND_CALLER_LATER = 'caller-later';
+	
+	/**
+	 * named behind KIND_CALLER_LATER by a kernel whose host says at a
+	 * request's first look whether it carries anything a caller could be
+	 * signed in by: a request that carries nothing is judged there as a
+	 * visitor's, so a listed address is refused before any second look. A
+	 * door that does not know the word ignores it
+	 */
+	public const KIND_CREDENTIAL = 'credential';
+	
+	/**
+	 * …and by one whose host does not say it: there a listed address is
+	 * refused at the second look alone. A kernel naming neither says nothing
+	 * of it
+	 */
+	public const KIND_CREDENTIAL_UNKNOWN = 'credential-unknown';
 	
 	/**
 	 * named by a kernel whose host tells which signed-in callers run the
@@ -7200,6 +7241,9 @@ final class Kernel
 	/** whether the host tells it at a request's second look alone (callerTold()) */
 	protected bool $callerLater = false;
 	
+	/** whether a second-look host says at the first look what a request carries to sign in by (callerTold()) */
+	protected bool $callerCredential = false;
+	
 	/** whether the host tells which signed-in callers run the site (staffTold()) */
 	protected bool $staffTold = false;
 	
@@ -7235,7 +7279,7 @@ final class Kernel
 	 * as Pull::PAIR. Tests\Shield\KernelSync pins it; a pull file that names
 	 * another is never loaded (loadPull())
 	 */
-	public const PAIR = 'a6b53755ae2231e34372990566165ab877e48d5cb1fa6ec345c5cdfb60fddf25';
+	public const PAIR = 'c8748803dc647754d770aa7c96b2c91a36867830b098abb8e54f7eaafa100c82';
 	
 	/** how far into the pull file its stamp is looked for (pairChecked()) */
 	protected const PAIR_HEAD = 256;
@@ -7330,15 +7374,20 @@ final class Kernel
 	 * threat section to observe; null names nothing (a kernel driven
 	 * directly). $later says that a host that tells does so at a request's
 	 * second look alone, and the pull names KIND_CALLER_LATER behind
-	 * KIND_CALLER. A host adapter sets it when it is built
+	 * KIND_CALLER; $credential that such a host says at the first look
+	 * whether a request carries anything to sign in by, and the pull names
+	 * KIND_CREDENTIAL behind that, KIND_CREDENTIAL_UNKNOWN where it does
+	 * not. A host adapter sets it when it is built
 	 */
 	public function callerTold(
 		?bool $told,
 		bool $later = false,
+		bool $credential = false,
 	): self
 	{
 		$this->callerTold = $told;
 		$this->callerLater = $told === true && $later;
+		$this->callerCredential = $credential;
 		
 		return $this;
 	}
@@ -7360,8 +7409,9 @@ final class Kernel
 	/**
 	 * What the pull names in X-Shield-Kinds: KINDS, the caller word when the
 	 * host said one (callerTold()), KIND_CALLER_LATER behind it where the
-	 * host tells at a second look alone, and KIND_STAFF where it tells its
-	 * staff (staffTold())
+	 * host tells at a second look alone, with KIND_CREDENTIAL or
+	 * KIND_CREDENTIAL_UNKNOWN, and KIND_STAFF where it tells its staff
+	 * (staffTold())
 	 */
 	public function kinds(): string
 	{
@@ -7372,7 +7422,9 @@ final class Kernel
 			null => self::KINDS,
 		};
 		
-		$kinds.= $this->callerLater ? ',' . self::KIND_CALLER_LATER : '';
+		// a second-look host names one of the pair: a pull without it comes from a kernel that knows neither word
+		$credential = $this->callerCredential ? self::KIND_CREDENTIAL : self::KIND_CREDENTIAL_UNKNOWN;
+		$kinds.= $this->callerLater ? ',' . self::KIND_CALLER_LATER . ',' . $credential : '';
 		
 		return $this->staffTold ? $kinds . ',' . self::KIND_STAFF : $kinds;
 	}
@@ -10024,10 +10076,11 @@ final class Kernel
 	 * The threat section's word on this request: the pseudo-rule it is judged
 	 * by (id THREAT_RULE, the section's mode) when the address is listed, the
 	 * request is not signed in — as the caller the host tells, else the one it
-	 * stands as (Facts::known()) — and it is on no way to sign in (signsIn());
-	 * null otherwise
+	 * stands as (Facts::known()) — and it is on no way to sign in (signsIn()),
+	 * with `block`, the number of a person's block of that address, where the
+	 * section names one; null otherwise
 	 *
-	 * @return ?array{id: int, kind: string, mode: string}
+	 * @return ?array{id: int, kind: string, mode: string, block?: int}
 	 */
 	protected function threatened(
 		Ruleset $ruleset,
@@ -10037,14 +10090,20 @@ final class Kernel
 		$threats = $ruleset->threats;
 		// a caller the host cannot tell, with none it stands as, is not known to be signed in
 		$caller = $facts->known();
+		$address = Ruleset::canonical($facts->ip);
 		if($threats === null
 			|| ($caller->authed && $caller->callerKnown)
-			|| isset($threats['addresses'][Ruleset::canonical($facts->ip)]) === false)
+			|| isset($threats['addresses'][$address]) === false)
 		{
 			return null;
 		}
+		if(self::signsIn($threats, $facts))
+		{
+			return null;
+		}
+		$rule = ['id' => Ruleset::THREAT_RULE, 'kind' => Ruleset::KIND_THREAT, 'mode' => (string)$threats['mode']];
 		
-		return self::signsIn($threats, $facts) ? null : ['id' => Ruleset::THREAT_RULE, 'kind' => Ruleset::KIND_THREAT, 'mode' => (string)$threats['mode']];
+		return isset($threats['ids'][$address]) ? $rule + ['block' => $threats['ids'][$address]] : $rule;
 	}
 	
 	/**
@@ -11353,7 +11412,12 @@ final class Kernel
 		return is_array($json) && self::holdsSecret($json) === false;
 	}
 	
-	/** the uncapped per-rule counter for this minute, of the verdict's rule and of every rule beside it */
+	/**
+	 * the uncapped per-rule counter for this minute, of the verdict's rule
+	 * and of every rule beside it; a listed address a person blocked is
+	 * counted under its block's number too (Ruleset::THREAT_ID_MIN), with
+	 * the same outcome
+	 */
 	public function count(
 		Verdict $verdict,
 		?int $now = null,
@@ -11369,6 +11433,10 @@ final class Kernel
 			foreach([$verdict, ...$verdict->also] as $one)
 			{
 				$this->store->hit($minute, (int)$one->rule['id'], $one->outcome);
+				if(($one->rule['kind'] ?? null) === Ruleset::KIND_THREAT && isset($one->rule['block']))
+				{
+					$this->store->hit($minute, (int)$one->rule['block'], $one->outcome);
+				}
 			}
 		}
 		catch(Throwable)
@@ -11717,7 +11785,9 @@ final class Kernel
 		if($ruleset->dropped !== [])
 		{
 			$this->log('pull kept ' . count($ruleset->rules) . ' rules and left out rule ' . implode(', ', $ruleset->dropped) . ': past the '
-				. Ruleset::RULES_MAX . ' match and rate rules or ' . Ruleset::VPATCHES_MAX . ' vpatches a kernel keeps, or refused by its own checks');
+				. Ruleset::RULES_MAX . ' match and rate rules, the ' . Ruleset::ADDRESS_RULES_MAX
+				. ' rules on one address or the '
+				. Ruleset::VPATCHES_MAX . ' vpatches a kernel keeps, or refused by its own checks');
 		}
 		if($ruleset->usable === false)
 		{
