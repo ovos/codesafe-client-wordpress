@@ -5,6 +5,7 @@ namespace Tests;
 
 use APCUIterator;
 use Ovos\Codesafe\Config;
+use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\Rollup as CodesafeRollup;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
@@ -16,6 +17,7 @@ use function apcu_store;
 use function array_fill;
 use function array_map;
 use function count;
+use function gethostname;
 use function get_option;
 use function intdiv;
 use function preg_quote;
@@ -214,6 +216,25 @@ class Rollup extends Test
 		return count($sent) === 3
 			&& $sent[0][1] === 1 && $sent[1] === [$sent[0][0], 2]
 			&& $sent[2][1] === 1 && $sent[2][0] !== $sent[0][0];
+	}
+	
+	/**
+	 * RULE: a fragment names what sent it in the word every report says,
+	 * beside the machine it was counted on, so codesafe knows which client a
+	 * server runs before any error arrives. Falsify: ship no client.
+	 */
+	public function aFragmentNamesItsSender(): bool
+	{
+		$this->needsApcu();
+		$rollup = $this->rollup();
+		$minute = intdiv(time(), 60);
+		$rollup->seed($minute - 1);
+		$rollup->flushNow($minute);
+		$fragment = $rollup->sent[0] ?? [];
+		$rollup->clear();
+		
+		return ($fragment['client'] ?? null) === 'wordpress/' . Plugin::VERSION
+			&& ($fragment['host'] ?? null) === CodesafeRollup::hostName((string)gethostname());
 	}
 	
 	/**

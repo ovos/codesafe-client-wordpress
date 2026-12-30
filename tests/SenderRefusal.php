@@ -17,6 +17,7 @@ use function array_flip;
 use function array_intersect_key;
 use function array_key_exists;
 use function count;
+use function gethostname;
 use function gmdate;
 use function http_response_code;
 use function str_contains;
@@ -335,6 +336,27 @@ class SenderRefusal extends Test
 		return str_contains($extra['matched'], 'hunter2') === false
 			&& str_contains($extra['matched'], 'rememberme=forever')
 			&& $extra['rule'] === 4;
+	}
+	
+	/**
+	 * RULE: a report names the machine it came from under the name the
+	 * machine's rollups come under, so codesafe can tell on which of a
+	 * site's servers an error is; a name the report's own extra carries
+	 * stays. Falsify: send no name, or let the machine's name win.
+	 */
+	public function aReportNamesItsServerAsItsRollupsDo(): bool
+	{
+		$sender = $this->sender();
+		$sender->reportRefusal('auth_failure', 'login failed for m***');
+		$sender->reportRefusal('auth_failure', 'login failed for n***', ['server' => 'web-7']);
+		$queued = $sender->queued();
+		$machine = $sender->decorated($queued[0], ['host' => 'site.test'])['context']['extra'];
+		$named = $sender->decorated($queued[1], ['host' => 'site.test'])['context']['extra'];
+		$server = Rollup::hostName((string)gethostname());
+		
+		return $server !== ''
+			&& ($machine['server'] ?? null) === $server
+			&& ($named['server'] ?? null) === 'web-7';
 	}
 	
 	/**

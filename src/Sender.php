@@ -36,6 +36,7 @@ use function get_current_user_id;
 use function get_stylesheet;
 use function get_theme_root;
 use function get_transient;
+use function gethostname;
 use function gmdate;
 use function home_url;
 use function http_response_code;
@@ -1838,8 +1839,9 @@ class Sender
 	}
 	
 	/**
-	 * WordPress diagnostics per payload: core version, active theme and
-	 * source attribution — which plugin/theme the error file lives in
+	 * WordPress diagnostics per payload: core version, active theme, source
+	 * attribution — which plugin/theme the error file lives in — and the
+	 * machine's name. A key the report's own extra carries stays
 	 */
 	protected function buildWpExtra(
 		array $payload,
@@ -1859,6 +1861,14 @@ class Sender
 		if($source !== '')
 		{
 			$extra['source'] = $source;
+		}
+		
+		// the machine under the name its rollups come under (Rollup::payload()): codesafe tells by it
+		// on which of a site's servers an error is; a machine without a usable name says none
+		$server = Rollup::hostName((string)gethostname());
+		if($server !== '')
+		{
+			$extra['server'] = $server;
 		}
 		
 		return $extra;

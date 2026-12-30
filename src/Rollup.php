@@ -1099,6 +1099,8 @@ class Rollup
 		return [
 			'v' => 1,
 			'type' => 'rollup',
+			// what sent it, in the word every report says: codesafe learns which client a server runs
+			'client' => 'wordpress/' . Plugin::VERSION,
 			'host' => self::hostName((string)gethostname()),
 			'instance' => $this->instance(),
 			'seq' => $seq,
