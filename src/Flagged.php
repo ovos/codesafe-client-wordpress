@@ -28,8 +28,10 @@ use function json_encode;
 use function ltrim;
 use function method_exists;
 use function preg_match;
+use function preg_replace;
 use function realpath;
 use function register_shutdown_function;
+use function str_contains;
 use function str_replace;
 use function strlen;
 use function strtolower;
@@ -91,10 +93,19 @@ class Flagged
 	public const OFF = 'off';
 	
 	/** Hidden folders whose every file stays, as codesafe's Security\Files\Reading::KEPT_DIRECTORIES */
-	public const KEPT_DIRECTORIES = ['.ssh', '.aws', '.gnupg'];
+	public const KEPT_DIRECTORIES = ['.ssh', '.aws', '.gnupg', '.git', '.svn', '.hg'];
 	
 	/** Hidden files that hold credentials, as codesafe's Security\Files\Reading::KEPT_NAMES */
 	public const KEPT_NAMES = ['.npmrc', '.netrc', '.pgpass', '.my.cnf', '.git-credentials', '.dockercfg'];
+	
+	/** A name that holds this is WordPress's configuration or a copy, as codesafe's Reading::KEPT_WORD */
+	public const KEPT_WORD = 'wp-config';
+	
+	/** How a copy's name ends, as codesafe's Reading::COPY_ENDING: it holds the credentials of its day */
+	public const COPY_ENDING = '/(?:\.(?:bak|backup|old|orig|save|swp|swo|tmp|txt|copy|\d+)|~)+$/';
+	
+	/** A database's dump or file, a log and an archive, as codesafe's Reading::KEPT_ENDING: a site's data */
+	public const KEPT_ENDING = '/\.(?:sql|sqlite3?|db|dump|log|zip|gz|tgz|tar|bz2|xz|zst|zstd|7z|rar)$/';
 	
 	/** The constants whose values are masked in a file that spells them out */
 	public const SECRETS = [
@@ -162,7 +173,7 @@ class Flagged
 			);
 		}
 		
-		return __('codesafe may ask for a file the integrity scan or the executed-file watch reported as urgent or high, so that a model there can say what it is: 64 KB at most, deleted there right after it was read; never a file with a credential\'s name or a private key in it, and this site\'s own secrets masked. CODESAFE_CODE set to false in wp-config.php keeps every such file on this site.', 'ovos-codesafe');
+		return __('codesafe may ask for a file the integrity scan or the executed-file watch reported as urgent or high, so that a model there can say what it is: 64 KB at most, deleted there right after it was read; never a file with a credential\'s name, a copy of one, a database dump, a log, an archive or a file with a private key in it, and this site\'s own secrets masked. CODESAFE_CODE set to false in wp-config.php keeps every such file on this site.', 'ovos-codesafe');
 	}
 	
 	/**
@@ -403,11 +414,13 @@ class Flagged
 	/**
 	 * Pure: whether a path's content stays on the site by its name, as
 	 * codesafe's Security\Files\Reading::kept(): a credential's name
-	 * (Code::SENSITIVE_NAME) with or without a leading dot, a folder of
-	 * credentials hidden or not, a hidden folder or file of KEPT_*. Any
-	 * other hidden file is read: a dropped script hides behind a dot. The
-	 * names the rule knows are ASCII, so they are compared without
-	 * mbstring, which a host may lack
+	 * (Code::SENSITIVE_NAME) with or without a leading dot, a copy of one
+	 * (COPY_ENDING), a copy of WordPress's configuration under any name
+	 * (KEPT_WORD), a database's dump, a log or an archive (KEPT_ENDING) or
+	 * a copy of one, a folder of credentials hidden or not, a hidden folder
+	 * or file of KEPT_*. Any other hidden file is read: a dropped script
+	 * hides behind a dot. The names the rule knows are ASCII, so they are
+	 * compared without mbstring, which a host may lack
 	 */
 	public static function kept(
 		string $path,
@@ -428,9 +441,17 @@ class Flagged
 			}
 		}
 		
-		return in_array(strtolower($name), static::KEPT_NAMES, true)
+		$name = strtolower($name);
+		$bare = ltrim($name, '.');
+		// a copy is judged by the name it was copied from
+		$copied = (string)preg_replace(static::COPY_ENDING, '', $bare);
+		
+		return in_array($name, static::KEPT_NAMES, true)
+			|| str_contains($name, static::KEPT_WORD)
+			|| preg_match(static::KEPT_ENDING, $copied) === 1
 			|| preg_match(Code::SENSITIVE_NAME, $name) === 1
-			|| preg_match(Code::SENSITIVE_NAME, ltrim($name, '.')) === 1;
+			|| preg_match(Code::SENSITIVE_NAME, $bare) === 1
+			|| preg_match(Code::SENSITIVE_NAME, $copied) === 1;
 	}
 	
 	/**

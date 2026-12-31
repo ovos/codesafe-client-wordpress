@@ -9,6 +9,7 @@ use Ovos\Codesafe\Flagged as PluginFlagged;
 use Ovos\Codesafe\Hello;
 use Ovos\Codesafe\Plugin;
 use Ovos\Codesafe\ScanRunner as PluginScanRunner;
+use Ovos\Codesafe\Secrets;
 use Ovos\Codesafe\Sender;
 use Ovos\Test;
 use Ovos\Test\Exception\SkipException;
@@ -223,12 +224,15 @@ class Flagged extends Test
 	}
 	
 	/**
-	 * RULE: a file with a credential's name, in a folder of credentials or
+	 * RULE: a file with a credential's name, a copy of one, a copy of
+	 * WordPress's configuration under any name, a database's dump, a log, an
+	 * archive, a file in a folder of credentials or of a repository, or one
 	 * with a private key in its bytes stays, and so does one larger than
 	 * FILE_BYTES; a file PHP cannot read is answered as unreadable, and one
-	 * that is gone, emptied, a folder, or reached through a link as gone. Each is answered with its word
-	 * and none of its bytes. A script hidden behind a dot is no credential
-	 * and is sent.
+	 * that is gone, emptied, a folder, or reached through a link as gone.
+	 * Each is answered with its word and none of its bytes. A script hidden
+	 * behind a dot, or one that wears a dump's name in front of `.php`, is
+	 * no credential and is sent.
 	 * Falsify: withhold by the bytes alone — wp-config.php leaves the site.
 	 */
 	public function whatMustStayOnTheSiteStaysAndIsAnsweredWithItsWord(): bool
@@ -248,6 +252,24 @@ class Flagged extends Test
 			'content:secrets/a.php' => PluginFlagged::SENSITIVE,
 			'content:.Secrets/a.php' => PluginFlagged::SENSITIVE,
 			'uploads:key.php' => PluginFlagged::SENSITIVE,
+			// a copy holds the credentials of its day, which no mask knows
+			'uploads:wp-config.php.bak' => PluginFlagged::SENSITIVE,
+			'uploads:wp-config.old' => PluginFlagged::SENSITIVE,
+			'uploads:.wp-config.php.swp' => PluginFlagged::SENSITIVE,
+			'uploads:old-WP-Config.php' => PluginFlagged::SENSITIVE,
+			'uploads:config.php.bak' => PluginFlagged::SENSITIVE,
+			'uploads:settings.php.old.1' => PluginFlagged::SENSITIVE,
+			'uploads:id_rsa.1' => PluginFlagged::SENSITIVE,
+			// a site's data whole
+			'uploads:dump.sql' => PluginFlagged::SENSITIVE,
+			'uploads:backup.SQL.gz' => PluginFlagged::SENSITIVE,
+			'uploads:dump.sql.zst' => PluginFlagged::SENSITIVE,
+			'uploads:site.zip' => PluginFlagged::SENSITIVE,
+			'uploads:debug.log' => PluginFlagged::SENSITIVE,
+			'uploads:php-errors.LOG.1' => PluginFlagged::SENSITIVE,
+			'uploads:dump.sql.bak' => PluginFlagged::SENSITIVE,
+			'content:.git/config' => PluginFlagged::SENSITIVE,
+			'content:.SVN/entries' => PluginFlagged::SENSITIVE,
 			'uploads:large.php' => PluginFlagged::TOO_LARGE,
 			'uploads:locked.php' => PluginFlagged::UNREADABLE,
 			'uploads:missing.php' => PluginFlagged::GONE,
@@ -255,7 +277,8 @@ class Flagged extends Test
 			'uploads:2026' => PluginFlagged::GONE,
 			'database:options/siteurl' => PluginFlagged::GONE,
 		];
-		$sent = ['uploads:.x.php', 'content:.cache/x.php', 'content:config/a.php', 'uploads:env.txt'];
+		$sent = ['uploads:.x.php', 'content:.cache/x.php', 'content:config/a.php', 'uploads:env.txt',
+			'uploads:x.sql.php', 'uploads:site.zip.php', 'uploads:x.php.bak', 'content:git/x.php', 'uploads:log.php'];
 		
 		foreach([...array_keys($stays), ...$sent] as $place)
 		{
@@ -309,7 +332,7 @@ class Flagged extends Test
 		
 		return $words === $stays
 			&& $read === $sent
-			&& count($stays) >= 17
+			&& count($stays) >= 33
 			&& array_keys($post['withheld'][0]) === ['area', 'path', 'why']
 			&& str_contains($json, 'PRIVATE KEY') === false
 			&& str_contains($json, 'outside the areas') === false
@@ -320,6 +343,32 @@ class Flagged extends Test
 			&& PluginFlagged::kept('.git-credentials')
 			&& PluginFlagged::kept('.htaccess') === false
 			&& PluginFlagged::kept('secret.php') === false;
+	}
+	
+	/**
+	 * RULE: every name the scan takes for a file that holds secrets
+	 * (Secrets::kind()) is a name that stays, so the finding the scan sends
+	 * never leads to the file being sent. Falsify: a dump's ending the name
+	 * rule does not know — the scan reports dump.sql.zst, codesafe asks for
+	 * what was found there, and the dump is handed over.
+	 */
+	public function aNameTheScanTakesForASecretsFileStays(): bool
+	{
+		$names = ['.env', '.env.local', '.env.production.bak', 'wp-config.php.bak', 'wp-config.old', 'wp-config.txt',
+			'.wp-config.php.swp', 'wp-config.php~', 'WP-CONFIG.BAK', 'dump.sql', 'db.sql.gz', 'db.sql.bz2', 'db.sql.xz',
+			'db.sql.zst', 'db.sql.zip', 'db.sql.7z'];
+		$stay = 0;
+		foreach($names as $name)
+		{
+			// a name the scan does not take would prove nothing here
+			if(Secrets::kind($name, true) === null || PluginFlagged::kept('backup/' . $name) === false)
+			{
+				return false;
+			}
+			$stay++;
+		}
+		
+		return $stay === 16;
 	}
 	
 	/**
@@ -530,6 +579,12 @@ class Flagged extends Test
 		return self::literals($plugin, 'KEPT_DIRECTORIES') === self::literals($reading, 'KEPT_DIRECTORIES')
 			&& self::literals($plugin, 'KEPT_NAMES') === self::literals($reading, 'KEPT_NAMES')
 			&& strlen(self::literals($plugin, 'KEPT_NAMES')) > 40
+			&& self::literals($plugin, 'KEPT_WORD') === self::literals($reading, 'KEPT_WORD')
+			&& self::literals($plugin, 'KEPT_WORD') === "'" . PluginFlagged::KEPT_WORD . "'"
+			&& self::literals($plugin, 'COPY_ENDING') === self::literals($reading, 'COPY_ENDING')
+			&& strlen(self::literals($plugin, 'COPY_ENDING')) > 40
+			&& self::literals($plugin, 'KEPT_ENDING') === self::literals($reading, 'KEPT_ENDING')
+			&& strlen(self::literals($plugin, 'KEPT_ENDING')) > 40
 			&& self::number($reading, 'FILE_BYTES') === PluginFlagged::FILE_BYTES
 			&& self::number($reading, 'NAMED_MAX') === PluginFlagged::ASKS
 			&& self::number($payload, 'BODY_MAX') === PluginFlagged::POST_BYTES

@@ -2057,7 +2057,7 @@ What happens to an ask:
 | A place is answered with | when |
 |---|---|
 | its file | it is a regular file inside its area's folder, 1 byte to 64 KB |
-| `sensitive` | its name is a credential's (`wp-config.php`, `.env`, a key or certificate, `config.php` and the like, with or without a leading dot), it lies in a folder called `secrets`, `secret`, `credentials` or `certs`, hidden or not, or in `.ssh`, `.aws` or `.gnupg`, it is `.npmrc`, `.netrc`, `.pgpass`, `.my.cnf`, `.git-credentials` or `.dockercfg`, or a private key's first line stands anywhere in its bytes |
+| `sensitive` | its name is a credential's (`wp-config.php`, `.env`, a key or certificate, `config.php` and the like, with or without a leading dot); it is a copy of such a file (`config.php.bak`, `id_rsa.1`, a trailing `~`) or its name holds `wp-config` whatever its ending, since a copy keeps the passwords of its day, which the mask does not know; it is a database's dump or file, a log or an archive (`.sql`, `.sqlite`, `.db`, `.dump`, `.log`, `.zip`, `.gz`, `.tgz`, `.tar`, `.bz2`, `.xz`, `.zst`, `.7z`, `.rar` at the name's end) or a copy of one (`debug.log.1`, `dump.sql.bak`); it lies in a folder called `secrets`, `secret`, `credentials` or `certs`, hidden or not, or in `.ssh`, `.aws`, `.gnupg`, `.git`, `.svn` or `.hg`; it is `.npmrc`, `.netrc`, `.pgpass`, `.my.cnf`, `.git-credentials` or `.dockercfg`; or a private key's first line stands anywhere in its bytes. A script that only wears a dump's or an archive's name in front of `.php` is read |
 | `too_large` | it is larger than 64 KB |
 | `gone` | it is not there, is empty, is a folder, or is reached through a link |
 | `unreadable` | PHP cannot read it |
@@ -2285,8 +2285,9 @@ again on its side as a backstop, but the first cut happens here:
   configured; **the scan** sends paths, sizes and dates, and for a compiled
   file when PHP last used it; **a flagged file on codesafe's request** is
   the one content a report leads to, never a file nobody asked for, a file
-  outside its area's folder, a link, a file with a credential's name, a
-  folder of secrets, a file with a private key in it or one past 64 KB
+  outside its area's folder, a link, a file with a credential's name or a
+  copy of one, a database dump, a log, an archive, a folder of secrets or of a
+  repository, a file with a private key in it or one past 64 KB
   ([the whole list](#a-flagged-file-on-codesafes-request));
   **code on codesafe's request** never names or sends a file outside the
   asked item's folder, a link, a file with a credential's name, a folder of
