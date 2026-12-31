@@ -3850,9 +3850,15 @@ final class Ruleset
 	 * The most match and rate rules a kernel keeps, and the most virtual
 	 * patches — the door's own caps per project; past them the rest of the
 	 * door's order is dropped, so no door serves a kernel more work per
-	 * request than codesafe's would
+	 * request than codesafe's would. A match or rate rule costs a request
+	 * 4 to 11 microseconds here, so 100 stay near a millisecond. A pull
+	 * names the number (RULES_WORD in Kernel::KINDS); a door serves a
+	 * kernel that names none 25
 	 */
-	public const RULES_MAX = 25;
+	public const RULES_MAX = 100;
+	
+	/** what the number follows in a pull's kinds: `rules-100` */
+	public const RULES_WORD = 'rules-';
 	
 	public const VPATCHES_MAX = 100;
 	
@@ -7009,9 +7015,11 @@ final class Kernel
 	 * of that name; address-rules: it keeps Ruleset::ADDRESS_RULES_MAX match
 	 * rules on one address beside its match and rate rules; threat-ids: it
 	 * counts a request from an address a person blocked under the block's
-	 * number too
+	 * number too; rules-N: it keeps N match and rate rules
+	 * (Ruleset::RULES_MAX), and a door sends it no more
 	 */
-	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values,address-rules,threat-ids';
+	public const KINDS = 'match,rate,threat,vpatch,mode-block,observe-all,trial,limits,hold,inside,json-values,address-rules,threat-ids,'
+		. Ruleset::RULES_WORD . Ruleset::RULES_MAX;
 	
 	/**
 	 * the Sec-Fetch-Site of a request a page of this site sent: the only one
