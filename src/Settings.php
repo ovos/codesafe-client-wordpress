@@ -1448,6 +1448,8 @@ class Settings
 			'owner_anomaly' => __('file owned by another uid than its siblings', 'ovos-codesafe'),
 			'symlink_outside' => __('symlink leaving the site', 'ovos-codesafe'),
 			'debug_log_public' => __('debug.log written to a web-reachable path', 'ovos-codesafe'),
+			Secrets::DETECTOR_SERVED => __('file that holds secrets, handed out by the site', 'ovos-codesafe'),
+			Secrets::DETECTOR_KEPT => __('file that holds secrets inside the web root', 'ovos-codesafe'),
 			'request_exec' => __('request input run as code, as a command or as a function', 'ovos-codesafe'),
 			'include_foreign' => __('include of a remote, upload, temp or media file', 'ovos-codesafe'),
 			'eval_chain' => __('decoded payload run as code', 'ovos-codesafe'),

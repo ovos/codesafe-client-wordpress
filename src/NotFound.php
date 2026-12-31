@@ -100,7 +100,11 @@ final class NotFound
 	 */
 	public function reportPage(): void
 	{
-		if(is_404() === false || $this->isStaticAsset() || $this->throttled())
+		if(is_404() === false
+			|| $this->isStaticAsset()
+			// the integrity scan asking the site for a file: no visitor's request
+			|| Secrets::own($this->config->apiKey())
+			|| $this->throttled())
 		{
 			return;
 		}

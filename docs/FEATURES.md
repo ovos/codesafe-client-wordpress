@@ -1827,6 +1827,7 @@ root is walked into its folders too, `wp-content/cache` is walked, and
 | **database** — a scheduled hook whose listener names nothing PHP can find | info | `cron_listener_unresolved` — WordPress fails on it when the event runs, and nothing says whose it is |
 | a directory under uploads or in the root that changed after its newest file | info | something was removed or renamed here recently — dated, so codesafe can hold it against the waves |
 | a file owned by another uid than its siblings; a symlink leaving the site | high | the web server writing among the deploy user's files; the symlink attack (silent on Windows and single-uid hosting, and for a core file the list verified byte for byte, which WordPress's updater writes as the web server's user) |
+| a file that holds secrets inside a folder the web server hands out: an environment file (`.env`, `.env.<name>`; not the `.example`, `.sample`, `.dist`, `.template`, `.tpl` and `.default` copies), a copy of `wp-config.php` under a name PHP does not run (`wp-config.php.bak`, `wp-config.php~`, an editor's swap file), a database dump (`.sql`, also compressed; in the root, uploads and `wp-content` alone, a plain one by a dump tool's first lines), a repository's folder (`.git`, `.svn`, `.hg`) | urgent / info | `secret_exposed`, urgent: the site hands it out. `secret_in_webroot`, info: it is there, and the site kept it to itself or gave no answer; the detail says which. The scan asks the site's own address for each, once a pass (below) |
 
 Only the plugin's own stub is the plugin's to such a line: the stub by its path,
 with the text the plugin writes, byte for byte. A line that prepends or appends
@@ -1835,6 +1836,25 @@ urgent, as a line that names a file anywhere else. On a site that runs the
 plugin from a folder of another name the same holds: the stub with the plugin's
 exact text is the plugin's, an altered stub or another file under its name is
 urgent.
+
+A file that holds secrets is asked for, not judged by its name: one request
+to the site's own address, as WordPress makes its own loopback requests —
+three seconds, no redirect followed, 512 bytes of the answer. *Handed out*
+means a 2xx whose bytes are the file's own first bytes, so a site that
+answers every address with a page hands out nothing, and a server that
+refuses the address leaves an info line. A repository's folder is asked by
+one small file in it (`.git/config`) and reported as the folder. A pass
+notes twenty such places at most (one past them is named in
+`scan.skipped`) and asks once a background chunk, three times a *Scan now*
+round. Nothing of the file or of the answer is kept or sent: the finding is
+the path, the size, the date and what the site did. The request carries a
+header signed with the site's key for that minute, so where a server passes
+it on to WordPress the plugin does not report its own request as a
+visitor's missing page. The answer is the web
+server's as the site reaches itself; a proxy or a firewall in front of the
+site may answer a visitor differently. Core's folders are not read for such
+files, an empty file is none, and a symbolic link is left to its own finding
+(a link that leaves the site).
 
 Plus which protection is present — the active login-rate-limit, two-factor and
 upload-scanner plugins, or "none detected" (commodity features this plugin
@@ -1924,7 +1944,9 @@ list could hide is one only code running as the site can write — so they are
 not sealed.
 
 What it never does: write, delete, rename, quarantine or touch `.htaccess`;
-follow a symlink; descend into `.git`, `node_modules` or `wp-content/upgrade`;
+follow a symlink; descend into `.git`, `node_modules` or `wp-content/upgrade`
+(of a repository's folder it reads one small file's first 512 bytes, to hold
+them against the site's answer);
 read more than the first kilobyte of a media file, 64 KB of a directive file,
 256 KB of a PHP file judged as data under uploads or 4 MiB of a PHP file no
 list vouches for; send a file's content. Findings are paths, sizes and dates.

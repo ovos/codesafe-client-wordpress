@@ -5,6 +5,7 @@ namespace Tests;
 
 use Ovos\Codesafe\Config;
 use Ovos\Codesafe\NotFound as PluginNotFound;
+use Ovos\Codesafe\Secrets;
 use Ovos\Codesafe\Sender;
 use Ovos\Test;
 use Ovos\Test\Internal;
@@ -97,6 +98,37 @@ class NotFound extends Test
 			&& $rows[3]['message'] === '404 Not Found: /api/foo/v1/bar'
 			&& $rows[4]['message'] === '404 Not Found: /wp-json/foo/v1/env'
 			&& $rows[4]['extra'] === ['miss' => 'rest', 'route' => '/foo/v1/env', 'namespace' => 'foo/v1'];
+	}
+	
+	/**
+	 * RULE: the integrity scan's own request for a file, which a server
+	 * may pass on to WordPress, is no missing page of a visitor's: a 404
+	 * whose header carries the scan's value for the site's key is not
+	 * reported and takes nothing of the budget; any other value is.
+	 * Falsify: report it, and the site's own address reads as a scanner
+	 * asking for its environment file.
+	 */
+	public function theScansOwnRequestIsNoMissingPage(): bool
+	{
+		$key = 'key0000000000000000000000000000000000000';
+		$GLOBALS['wp']['options'][Config::OPTION] = ['api_key' => $key, 'report_404' => true];
+		$GLOBALS['wp']['is_404'] = true;
+		$sender = $this->sender();
+		$found = new PluginNotFound(new Config, $sender);
+		$_SERVER['HTTP_X_OVOS_CODESAFE_SCAN'] = Secrets::token($key);
+		$found->reportPage();
+		$own = count($sender->queued());
+		$budget = $GLOBALS['wp']['transients']['ovos_codesafe_404_rate'] ?? null;
+		$_SERVER['HTTP_X_OVOS_CODESAFE_SCAN'] = Secrets::token('another');
+		$found->reportPage();
+		$forged = count($sender->queued());
+		unset($_SERVER['HTTP_X_OVOS_CODESAFE_SCAN']);
+		$found->reportPage();
+		
+		return $own === 0
+			&& $budget === null
+			&& $forged === 1
+			&& count($sender->queued()) === 2;
 	}
 	
 	/**

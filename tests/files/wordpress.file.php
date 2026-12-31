@@ -45,6 +45,8 @@ function wp_shim_reset(): void
 		// what wp_remote_get() answers anything but a signature: its status and headers
 		'get_status' => 200,
 		'get_headers' => [],
+		// what wp_remote_get() answers one URL: a response, or a WP_Error
+		'get_by_url' => [],
 		'transient' => null,
 		// every transient by name, beside the one above (the Updater's tests read that)
 		'transients' => [],
@@ -66,6 +68,10 @@ function wp_shim_reset(): void
 		// content_url() and site_url(): '' answers as a site whose addresses the store is not under
 		'content_url' => '',
 		'site_url' => '',
+		// the addresses of the uploads, plugin and theme folders
+		'upload_baseurl' => '',
+		'plugins_url' => '',
+		'theme_root_uri' => '',
 		// .sig and zip downloads, by URL
 		'sig_by_url' => [],
 		'sig_status' => 200,
@@ -551,7 +557,17 @@ function is_main_network(): bool
 /** the upload directory as WordPress resolves it, without making it */
 function wp_get_upload_dir(): array
 {
-	return ['basedir' => $GLOBALS['wp']['upload_basedir'], 'error' => false];
+	return ['basedir' => $GLOBALS['wp']['upload_basedir'], 'baseurl' => $GLOBALS['wp']['upload_baseurl'], 'error' => false];
+}
+
+function plugins_url(): string
+{
+	return $GLOBALS['wp']['plugins_url'];
+}
+
+function get_theme_root_uri(): string
+{
+	return $GLOBALS['wp']['theme_root_uri'];
 }
 
 function get_main_site_id(): int
@@ -637,6 +653,10 @@ function wp_remote_get(
 	}
 	
 	$GLOBALS['wp']['got'][] = [$url, $args];
+	if(array_key_exists($url, $GLOBALS['wp']['get_by_url']))
+	{
+		return $GLOBALS['wp']['get_by_url'][$url];
+	}
 	foreach($GLOBALS['wp']['http_hooks']['pre_http_request'] ?? [] as $callback)
 	{
 		$callback(false, $args, $url);

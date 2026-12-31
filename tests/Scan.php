@@ -2709,7 +2709,10 @@ class Scan extends Test
 		$scan = $this->scanner($this->noStore());
 		$state = $this->begun($scan, ['themes', 'content']);
 		
-		foreach(['bounded', 'resume', 'resume_next', 'poisoned', 'config_read', 'recheck_next', 'recheck_at', 'rechecked'] as $key)
+		$kept = ['bounded', 'resume', 'resume_next', 'poisoned', 'config_read', 'recheck_next', 'recheck_at', 'rechecked',
+			'secrets', 'secrets_at'];
+		
+		foreach($kept as $key)
 		{
 			unset($state[$key]);
 		}

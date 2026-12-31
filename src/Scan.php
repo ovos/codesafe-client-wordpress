@@ -28,6 +28,7 @@ use function basename;
 use function bin2hex;
 use function class_exists;
 use function constant;
+use function content_url;
 use function count;
 use function defined;
 use function did_action;
@@ -50,6 +51,7 @@ use function get_plugins;
 use function get_site_option;
 use function get_sites;
 use function get_theme_root;
+use function get_theme_root_uri;
 use function gmdate;
 use function home_url;
 use function implode;
@@ -72,6 +74,7 @@ use function min;
 use function preg_match;
 use function preg_quote;
 use function preg_replace;
+use function plugins_url;
 use function preg_split;
 use function random_bytes;
 use function readlink;
@@ -80,6 +83,7 @@ use function round;
 use function rtrim;
 use function sanitize_text_field;
 use function scandir;
+use function site_url;
 use function sort;
 use function stat;
 use function str_contains;
@@ -341,6 +345,12 @@ class Scan
 	
 	/** the mode word of a state made to judge single files (judgeFiles()): no pass, never reported */
 	protected const MODE_SINGLE = 'single';
+	
+	/** the phase that asks the site for the files that hold secrets, after every walk and before the posture */
+	protected const PHASE_SECRETS = 'secrets';
+	
+	/** a folder kept for the next pass's reading (keep()), beside a file and a link */
+	protected const KEPT_FOLDER = 'folder';
 	
 	/** the areas judgeFiles() reads a file of: the ones no checksum list vouches for */
 	protected const SINGLE_AREAS = ['root', 'uploads', 'content'];
@@ -681,6 +691,12 @@ class Scan
 	
 	protected int $fetchLimit = self::FETCHES_BACKGROUND;
 	
+	/** asks the site for the files that hold secrets (askSecrets()) */
+	protected ?Secrets $look = null;
+	
+	/** the requests this chunk made to the site's own address */
+	protected int $asks = 0;
+	
 	public function __construct(
 		protected Config $config,
 	)
@@ -721,6 +737,7 @@ class Scan
 		$phases[] = ['themes', $roots['themes'], true, []];
 		$phases[] = ['recheck', '', false, []];
 		$phases[] = [Database::AREA, '', false, []];
+		$phases[] = [self::PHASE_SECRETS, '', false, []];
 		$phases[] = ['posture', '', false, []];
 		
 		$areas = [];
@@ -771,6 +788,9 @@ class Scan
 			'recheck_next' => [],
 			'recheck_at' => 0,
 			'rechecked' => 0,
+			// the files that hold secrets this pass met, by path, and how many of them the site was asked for
+			'secrets' => [],
+			'secrets_at' => 0,
 			'config_read' => false,
 			'areas' => $areas,
 			'findings' => [],
@@ -936,12 +956,13 @@ class Scan
 		$this->fetchLimit = ($state['mode'] ?? '') === 'manual' ? self::FETCHES_MANUAL : self::FETCHES_BACKGROUND;
 		$this->sums ??= new Checksums(($state['mode'] ?? '') === 'manual' ? 4 : 2);
 		$this->sums->fetches = 0;
+		$this->asks = 0;
 		$this->coreList = null;
 		$this->places = null;
 		
 		// a pass the last version stored lacks what this one keeps beside it
 		$state += ['bounded' => [], 'resume' => [], 'resume_next' => [], 'poisoned' => [], 'config_read' => false,
-			'recheck_next' => [], 'recheck_at' => 0, 'rechecked' => 0];
+			'recheck_next' => [], 'recheck_at' => 0, 'rechecked' => 0, 'secrets' => [], 'secrets_at' => 0];
 		$begun = microtime(true);
 		$deadline = $begun + $budgetMs / 1000;
 		$this->deadline = $deadline;
@@ -974,6 +995,18 @@ class Scan
 			if($area === 'posture')
 			{
 				$this->posture($state);
+				$state['phase']++;
+				
+				continue;
+			}
+			
+			if($area === self::PHASE_SECRETS)
+			{
+				if($this->askSecrets($state) === false)
+				{
+					break;
+				}
+				
 				$state['phase']++;
 				
 				continue;
@@ -1341,7 +1374,7 @@ class Scan
 				}
 			}
 			
-			$before = array_sum($state['counts']);
+			$before = array_sum($state['counts']) + count($state['secrets']);
 			
 			if(@is_link($path))
 			{
@@ -1350,7 +1383,7 @@ class Scan
 					$this->inspectSymlink($state, $area, $path);
 				}
 				
-				if($counted && array_sum($state['counts']) > $before)
+				if($counted && array_sum($state['counts']) + count($state['secrets']) > $before)
 				{
 					$this->keep($state, 'link', $area, $path, []);
 				}
@@ -1366,6 +1399,17 @@ class Scan
 					if($area === 'root' && $depth === 0 && $name !== 'node_modules')
 					{
 						$state['vcs'][] = $name;
+					}
+					
+					if($known === false)
+					{
+						$this->noteRepository($state, $area, $path, $name);
+					}
+					
+					// a folder noted inside a bounded walk is noted again by a later pass that does not reach it
+					if($counted && array_sum($state['counts']) + count($state['secrets']) > $before)
+					{
+						$this->keep($state, self::KEPT_FOLDER, $area, $path, []);
 					}
 					
 					$this->skip($state, $area, $path);
@@ -1430,8 +1474,8 @@ class Scan
 				$this->mark(null);
 			}
 			
-			// what a bounded walk finds is read again by a later pass that does not reach it
-			if($counted && array_sum($state['counts']) > $before)
+			// what a bounded walk finds or notes is read again by a later pass that does not reach it
+			if($counted && array_sum($state['counts']) + count($state['secrets']) > $before)
 			{
 				$this->keep($state, 'file', $area, $path, $flags + ['asset' => $asset]);
 			}
@@ -1547,7 +1591,7 @@ class Scan
 				continue;
 			}
 			
-			$before = array_sum($state['counts']);
+			$before = array_sum($state['counts']) + count($state['secrets']);
 			$files = $state['areas'][$area]['files'];
 			
 			if($kind === 'link' && @is_link($path))
@@ -1564,6 +1608,10 @@ class Scan
 					$this->mark(null);
 				}
 			}
+			elseif($kind === self::KEPT_FOLDER && @is_link($path) === false && @is_dir($path))
+			{
+				$this->noteRepository($state, $area, $path, basename($path));
+			}
 			else
 			{
 				continue;
@@ -1572,7 +1620,7 @@ class Scan
 			$state['areas'][$area]['files'] = $files;
 			$state['rechecked']++;
 			
-			if(array_sum($state['counts']) > $before)
+			if(array_sum($state['counts']) + count($state['secrets']) > $before)
 			{
 				$this->keep($state, (string)$kind, $area, $path, (array)$flags);
 			}
@@ -1807,6 +1855,8 @@ class Scan
 		
 		$meta = ['size' => $size, 'mtime' => $mtime];
 		$answer = $stat === false ? null : ['size' => $size, 'mtime' => $mtime, 'uid' => $uid];
+		
+		$this->noteSecret($state, $area, $path, $lower, $size);
 		
 		if(preg_match(self::EXECUTABLE, $name) === 1)
 		{
@@ -3288,6 +3338,197 @@ class Scan
 		{
 			$state['areas'][Database::AREA][$key] = (int)$value;
 		}
+	}
+	
+	/**
+	 * Notes a file that holds secrets by its name (Secrets::kind()): an
+	 * environment file, a copy of wp-config.php that PHP does not run, a
+	 * database dump. Nothing is judged here: the pass asks the site for it
+	 * in its own phase (askSecrets()). Core's folders hold none, and an
+	 * empty file holds nothing
+	 */
+	protected function noteSecret(
+		array &$state,
+		string $area,
+		string $path,
+		string $lower,
+		int $size,
+	): void
+	{
+		if($area === 'core' || $size === 0)
+		{
+			return;
+		}
+		
+		// a dump is looked for where no package ships its schema
+		$kind = Secrets::kind($lower, in_array($area, self::SINGLE_AREAS, true));
+		
+		if($kind === null)
+		{
+			return;
+		}
+		
+		if($kind === Secrets::KIND_DUMP)
+		{
+			$head = (string)$this->head($path, self::HEAD_BYTES);
+			
+			if(Secrets::dumped($lower, $head) === false)
+			{
+				return;
+			}
+		}
+		
+		$this->secret($state, $area, $path, $path, $kind);
+	}
+	
+	/**
+	 * Notes a repository's folder, which the walk does not enter, by the
+	 * one small file of it the site is asked for (Secrets::REPOSITORY_FILES)
+	 */
+	protected function noteRepository(
+		array &$state,
+		string $area,
+		string $path,
+		string $name,
+	): void
+	{
+		if($area === 'core')
+		{
+			return;
+		}
+		
+		foreach(Secrets::REPOSITORY_FILES[$name] ?? [] as $file)
+		{
+			if(@is_file($path . '/' . $file))
+			{
+				$this->secret($state, $area, $path, $path . '/' . $file, Secrets::KIND_REPOSITORY);
+				
+				return;
+			}
+		}
+	}
+	
+	/**
+	 * One noted place: the path its finding carries, the file the site is
+	 * asked for and the kind. Secrets::MAX a pass; one past them is named
+	 * among the places the pass did not read
+	 */
+	protected function secret(
+		array &$state,
+		string $area,
+		string $path,
+		string $file,
+		string $kind,
+	): void
+	{
+		if(isset($state['secrets'][$path]))
+		{
+			return;
+		}
+		
+		if(count($state['secrets']) >= Secrets::MAX)
+		{
+			$this->skip($state, $area, $path);
+			
+			return;
+		}
+		
+		$state['secrets'][$path] = [$area, $path, $file, $kind];
+	}
+	
+	/**
+	 * The pass's phase for the places noted: the site is asked for each at
+	 * its own address, one request each, as many a chunk as it may fetch
+	 * checksum lists. False when the chunk must yield, its place kept
+	 */
+	protected function askSecrets(
+		array &$state,
+	): bool
+	{
+		$noted = array_values((array)$state['secrets']);
+		
+		for($at = (int)$state['secrets_at']; isset($noted[$at]); $at++)
+		{
+			if($this->asks >= $this->fetchLimit || microtime(true) >= $this->deadline)
+			{
+				$state['secrets_at'] = $at;
+				
+				return false;
+			}
+			
+			// the stored pass's, read as data
+			[$area, $path, $file, $kind] = array_values((array)$noted[$at]) + ['', '', '', ''];
+			$this->judgeSecret($state, (string)$area, (string)$path, (string)$file, (string)$kind);
+		}
+		
+		$state['secrets_at'] = count($noted);
+		
+		return true;
+	}
+	
+	/**
+	 * One noted place, asked of the site: urgent where the answer is the
+	 * file (Secrets::handedOut()), else named with what the site said. A
+	 * place outside every folder the web server hands out has no address
+	 * and no finding
+	 */
+	protected function judgeSecret(
+		array &$state,
+		string $area,
+		string $path,
+		string $file,
+		string $kind,
+	): void
+	{
+		if(@is_file($file) === false)
+		{
+			return;
+		}
+		
+		$url = Adapter::storeUrl($file, $this->bases());
+		
+		if($url === '')
+		{
+			return;
+		}
+		
+		$this->asks++;
+		$this->look ??= new Secrets;
+		// the site's own report of a missing page leaves this request out
+		$token = Secrets::token($this->config->apiKey());
+		[$status, $body] = $this->look->ask($url, $token);
+		$served = Secrets::handedOut($this->head($file, Secrets::HEAD_BYTES), $status, $body);
+		$stat = @stat($file);
+		
+		$this->finding(
+			$state,
+			$area,
+			$path,
+			$served ? Secrets::DETECTOR_SERVED : Secrets::DETECTOR_KEPT,
+			$served ? self::TIER_URGENT : self::TIER_INFO,
+			Secrets::detail($kind, $file, $served, $status),
+			$stat === false ? [] : ['size' => (int)$stat['size'], 'mtime' => (int)$stat['mtime']],
+		);
+	}
+	
+	/**
+	 * The folders the web server hands out with each one's address, the
+	 * most particular first (Adapter::storeUrl()): uploads, plugins,
+	 * themes, wp-content, then WordPress's own folder
+	 *
+	 * @return list<array{0: string, 1: string}>
+	 */
+	protected function bases(): array
+	{
+		$uploads = function_exists('wp_get_upload_dir') ? (array)wp_get_upload_dir() : [];
+		
+		return [
+			[(string)($uploads['basedir'] ?? ''), (string)($uploads['baseurl'] ?? '')],
+			[$this->roots['plugins'], function_exists('plugins_url') ? (string)plugins_url() : ''],
+			[$this->roots['themes'], function_exists('get_theme_root_uri') ? (string)get_theme_root_uri() : ''],
+			[$this->roots['content'], function_exists('content_url') ? (string)content_url() : ''],
+			[$this->roots['root'], function_exists('site_url') ? (string)site_url() : ''],
+		];
 	}
 	
 	/**
