@@ -377,6 +377,7 @@ class Settings
 		// (codesafe docs/plans/shield-auto-deploy.md D3, D8); the CODESAFE_* constants stay the site's own off
 		$this->inventoryStatusRow();
 		$this->codeStatusRow();
+		$this->flaggedStatusRow();
 		$this->shieldStatusRow();
 		$this->prependStatusRow();
 		$this->storeStatusRow();
@@ -827,6 +828,22 @@ class Settings
 		$code = new Code($this->config, new Inventory($this->config, $this->sender));
 		echo '<tr><th scope="row">' . esc_html__('Code on codesafe\'s request', 'ovos-codesafe') . '</th><td>'
 			. '<p class="description" style="margin: 0;">' . esc_html($code->status()) . '</p>'
+			. '</td></tr>';
+	}
+	
+	/**
+	 * The flagged file codesafe may ask for, in one line (Flagged::status()):
+	 * what may leave the site and the constant that keeps it here. No row
+	 * beside files of before an update, which know no such class
+	 */
+	protected function flaggedStatusRow(): void
+	{
+		if(class_exists(Flagged::class) === false)
+		{
+			return;
+		}
+		echo '<tr><th scope="row">' . esc_html__('A flagged file on codesafe\'s request', 'ovos-codesafe') . '</th><td>'
+			. '<p class="description" style="margin: 0;">' . esc_html((new Flagged($this->config))->status()) . '</p>'
 			. '</td></tr>';
 	}
 	

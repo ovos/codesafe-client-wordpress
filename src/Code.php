@@ -240,7 +240,7 @@ class Code
 	public const SETTINGS_DIRECTORY = 'settings';
 	
 	/** The first line of a private key, PEM's or PGP's, anywhere in a file's bytes */
-	protected const PRIVATE_KEY = '~-----BEGIN[^\r\n-]{0,40}PRIVATE KEY[^\r\n-]{0,12}-----~i';
+	public const PRIVATE_KEY = '~-----BEGIN[^\r\n-]{0,40}PRIVATE KEY[^\r\n-]{0,12}-----~i';
 	
 	/**
 	 * @var ?array<string, array{type: string, key: string, version: string}> the site's own list, read once a
@@ -832,7 +832,7 @@ class Code
 	 * $base as an absolute path, null where it is a link or any step of it
 	 * is one (it then resolves to another path than it is written as)
 	 */
-	protected static function inside(
+	public static function inside(
 		string $base,
 		string $relative,
 	): ?string

@@ -249,11 +249,23 @@ class Config
 	 */
 	public function code(): bool
 	{
-		if($this->inventory() === false)
-		{
-			return false;
-		}
-		
+		return $this->inventory() && $this->codeLeaves();
+	}
+	
+	/**
+	 * A file the integrity scan or the executed-file watch flagged, sent
+	 * when codesafe asks for it so that a model there can read it
+	 * (Flagged): on unless CODESAFE_CODE is false, the one constant that
+	 * keeps a site's files on the site. A constant only, as code()
+	 */
+	public function flagged(): bool
+	{
+		return $this->codeLeaves();
+	}
+	
+	/** CODESAFE_CODE as a switch: on where it is not defined */
+	protected function codeLeaves(): bool
+	{
 		if($this->isConstant('code') === false)
 		{
 			return true;

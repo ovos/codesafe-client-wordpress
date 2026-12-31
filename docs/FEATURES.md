@@ -2024,6 +2024,52 @@ sent again. The plugin keeps three options for this (`ovos_codesafe_compiled`,
 `ovos_codesafe_compiled_seen`, `ovos_codesafe_compiled_lock`); uninstalling
 removes them. What the hourly read costs on a real site is not measured.
 
+### A flagged file on codesafe's request
+
+A path, a size and a date do not say what a file is. So the answer to a files
+report, the scan's or the executed-file watch's, may carry `flagged_wanted`:
+up to five places, each an area and a path **a report of this site named**,
+for findings codesafe holds as urgent or high. The plugin says in its hello
+(`flagged`) whether it answers them.
+
+There is no settings box. **`CODESAFE_CODE` set to `false` in `wp-config.php`
+keeps every flagged file on the site**; the site then answers each place with
+`off`, codesafe's row says the file was not read, and it is asked for no
+more. The settings page has a line, *A flagged file on codesafe's request*.
+
+What happens to an ask:
+
+1. The answer is heard where the report was posted, and kept for this request
+   alone. Nothing is stored: a place that got no answer is named again in the
+   answer to the next report.
+2. At the end of the request, after the scan's and the watch's own handlers,
+   the visitor is let go where PHP can, the files are read and one post goes
+   to `/api/v1/ingest/flagged`: `files` (`area`, `path`, `sha256`, and the
+   bytes as `gz` or, where PHP has no zlib, `raw`, base64) and `withheld`
+   (`area`, `path`, `why`). A post is 512 KB at most; a file that does not
+   fit is left out and asked for again.
+3. In codesafe a model reads the file beside its findings, and for a core or
+   wordpress.org plugin file beside the publisher's original, and says whether
+   it reads harmless, suspicious or malicious. codesafe deletes the file right
+   after, read or not, and an hour after it arrived at the latest; it keeps
+   the model's sentences and the file's hash.
+
+| A place is answered with | when |
+|---|---|
+| its file | it is a regular file inside its area's folder, 1 byte to 64 KB |
+| `sensitive` | its name is a credential's (`wp-config.php`, `.env`, a key or certificate, `config.php` and the like, with or without a leading dot), it lies in a folder called `secrets`, `secret`, `credentials` or `certs`, hidden or not, or in `.ssh`, `.aws` or `.gnupg`, it is `.npmrc`, `.netrc`, `.pgpass`, `.my.cnf`, `.git-credentials` or `.dockercfg`, or a private key's first line stands anywhere in its bytes |
+| `too_large` | it is larger than 64 KB |
+| `gone` | it is not there, is empty, is a folder, or is reached through a link |
+| `unreadable` | PHP cannot read it |
+| `off` | `CODESAFE_CODE` is `false` |
+
+Any other hidden file is sent: a dropped script hides behind a dot. Where a
+file spells out the value of `DB_PASSWORD`, of one of WordPress's eight keys
+and salts, or of this site's codesafe key, each from 8 characters on, the
+value is replaced by `[masked by the site]` before the file is hashed and
+sent. A password written into a file under a name the name rule does not
+know, and that is none of those values, would be sent.
+
 ## Security events
 
 Errors say what *broke*; security events say what was *refused* — and refusals
@@ -2237,7 +2283,11 @@ again on its side as a backstop, but the first cut happens here:
   never a URL, an address, a user agent or a cookie.
 - **The inventory** says what is installed, never where or how it is
   configured; **the scan** sends paths, sizes and dates, and for a compiled
-  file when PHP last used it, never content;
+  file when PHP last used it; **a flagged file on codesafe's request** is
+  the one content a report leads to, never a file nobody asked for, a file
+  outside its area's folder, a link, a file with a credential's name, a
+  folder of secrets, a file with a private key in it or one past 64 KB
+  ([the whole list](#a-flagged-file-on-codesafes-request));
   **code on codesafe's request** never names or sends a file outside the
   asked item's folder, a link, a file with a credential's name, a folder of
   secrets, a file with a private key in it or one past

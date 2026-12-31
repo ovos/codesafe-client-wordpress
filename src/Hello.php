@@ -119,6 +119,9 @@ final class Hello
 			// knows no such switch
 			'code' => method_exists($this->config, 'code') && $this->config->code(),
 			'files' => $this->config->scan(),
+			// whether codesafe may ask this site for a file one of its reports flagged; a Config older than this file
+			// knows no such switch
+			'flagged' => method_exists($this->config, 'flagged') && $this->config->flagged(),
 			'entry_watch' => $this->config->entryWatch(),
 			'shield_detect' => $detect,
 			'shield_enforce' => $detect && $this->config->shieldEnforce(),

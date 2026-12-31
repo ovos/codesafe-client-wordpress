@@ -80,6 +80,7 @@ class Hello extends Test
 				'auto_update' => true,
 				'code' => true,
 				'files' => true,
+				'flagged' => true,
 				'entry_watch' => true,
 				'shield_detect' => true,
 				'shield_enforce' => true,
@@ -89,6 +90,8 @@ class Hello extends Test
 				'shield_store' => true,
 			]
 			&& $off['rollups'] === false && $off['security'] === false && $off['auto_update'] === false && $off['files'] === false
+			// the Scan now button and the watch still report with the background scan off
+			&& $off['flagged'] === true
 			&& $killed['shield_detect'] === false && $killed['shield_enforce'] === false && $killed['shield_kill'] === true
 			&& isset($killed['shield_store']) === false
 			&& $inert['shield_enforce'] === false;

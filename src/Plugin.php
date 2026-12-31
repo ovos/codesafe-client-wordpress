@@ -348,6 +348,14 @@ final class Plugin
 			(new Compiled($this->config, $entries))->register();
 		}
 		
+		// a file the scan or the watch flagged, sent when codesafe's answer to their report asks for it: heard by
+		// their post, sent in a shutdown handler after theirs. An update that copies the files one by one may
+		// bring this file before the class's
+		if(class_exists(Flagged::class))
+		{
+			(new Flagged($this->config))->register();
+		}
+		
 		// a plugin's or theme's code, listed and sent when codesafe's answer to the inventory asks for it: heard
 		// by the inventory, worked on in a shutdown handler after the scan's and the watch's. An update that
 		// copies the files one by one may bring this file before the others

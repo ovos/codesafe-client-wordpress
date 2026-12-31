@@ -24,6 +24,7 @@ use function is_array;
 use function is_object;
 use function is_scalar;
 use function is_wp_error;
+use function json_decode;
 use function json_encode;
 use function max;
 use function method_exists;
@@ -34,6 +35,7 @@ use function update_option;
 use function wp_cache_delete;
 use function wp_die;
 use function wp_remote_post;
+use function wp_remote_retrieve_body;
 use function wp_remote_retrieve_response_code;
 use function wp_safe_redirect;
 
@@ -94,6 +96,12 @@ class ScanRunner
 	protected const BUDGET_MANUAL_MS = 15000;
 	
 	protected const DAY = 86400;
+	
+	/** The bytes of a files answer that are read */
+	protected const ANSWER_BYTES = 65536;
+	
+	/** @var ?callable what hears a files answer's `flagged_wanted` (Flagged::hear()) */
+	protected static $flagged = null;
 	
 	public function __construct(
 		protected Config $config,
@@ -371,10 +379,19 @@ class ScanRunner
 		return self::post($this->config, $report);
 	}
 	
+	/** a files answer's `flagged_wanted` is handed to $listener, as it came; null hands it to nobody */
+	public static function onFlagged(
+		?callable $listener,
+	): void
+	{
+		self::$flagged = $listener;
+	}
+	
 	/**
 	 * One integrity report to the console's files ingest — the walk's and
 	 * the executed-file watch's (Entries) alike: the HTTP status back, -1
-	 * when no console is configured, 0 when it is out of reach
+	 * when no console is configured, 0 when it is out of reach. The answer
+	 * to a report that was taken is handed on (heard())
 	 */
 	public static function post(
 		Config $config,
@@ -390,6 +407,7 @@ class ScanRunner
 			'timeout' => 5,
 			// never followed: a redirect would carry the key on to wherever it points, and a 3xx is a send that failed
 			'redirection' => 0,
+			'limit_response_size' => self::ANSWER_BYTES,
 			'headers' => [
 				'Content-Type' => 'application/json',
 				'X-Codesafe-Key' => $config->apiKey(),
@@ -405,7 +423,38 @@ class ScanRunner
 			return 0;
 		}
 		
-		return (int)wp_remote_retrieve_response_code($response);
+		$status = (int)wp_remote_retrieve_response_code($response);
+		
+		if($status === 202)
+		{
+			self::heard((string)wp_remote_retrieve_body($response));
+		}
+		
+		return $status;
+	}
+	
+	/**
+	 * A files answer's `flagged_wanted` handed to who listens, as it came;
+	 * an answer that is no JSON object, or names none, hands on nothing.
+	 * Never throws: the report's status stands whatever the listener does
+	 */
+	protected static function heard(
+		string $body,
+	): void
+	{
+		try
+		{
+			$answer = self::$flagged === null ? null : json_decode($body, true);
+			
+			if(is_array($answer) && isset($answer['flagged_wanted']))
+			{
+				(self::$flagged)($answer['flagged_wanted']);
+			}
+		}
+		catch(Throwable)
+		{
+			// telemetry must never break the host site
+		}
 	}
 	
 	/**
