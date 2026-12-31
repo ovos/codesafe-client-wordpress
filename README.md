@@ -189,6 +189,7 @@ If the last report stays at the time of the update, the plugin is off or the sit
 - On a server with `opcache.validate_timestamps=0`, reload PHP after the update. On a multisite network, open the main site once.
 - From 1.0.5 the `robots.txt` answer ends with the decoy's group and some answers carry `X-Debug-Link`, while the Shield is on.
 - From 1.0.5 a site reports fewer rejected nonce checks (`csrf_reject`): a failed check that did not stop the request is no longer reported where a signed-in user's own page sent it. An alert that counts these rows sees fewer.
+- From 1.0.6, while the **Integrity scan** is on, the web server's access log shows requests from the server itself for the files that hold secrets the scan found (a `.env`, a copy of `wp-config.php`, a database dump, `.git/config`): the scan asks the site once for each to see whether it hands the file out. A firewall may count them; the finding then says the site gave no answer.
 
 **Going back to 1.0.4**
 
@@ -196,6 +197,7 @@ If the last report stays at the time of the update, the plugin is off or the sit
 - Deactivating removes the plugin's note of the blocks an administrator stopped with **Stop blocking this here** (the option `ovos_codesafe_shield_stepped`). The stops themselves stay: they stand in the Shield's record, which deactivating keeps and 1.0.4 reads, and codesafe has them from the site's report. Such a rule keeps observing after the rollback. Without the note, the site no longer says so in its status line when one of these stops ends (after 30 days, or when codesafe decides the rule anew).
 - Five options of 1.0.5 stay in the database (`ovos_codesafe_compiled`, `ovos_codesafe_compiled_seen`, `ovos_codesafe_compiled_lock`, `ovos_codesafe_code`, `ovos_codesafe_code_lock`). 1.0.4 does not read them, and neither deactivating nor uninstalling 1.0.4 removes them. Updating to 1.0.5 again takes them up.
 - Check the same three things afterwards; the client must read the older version.
+- 1.0.6 adds no option to the database: going back from it to 1.0.5 is the same folder swap, and nothing of it stays behind.
 - Nobody has gone back from 1.0.5. Treat these steps as untested on a live site.
 
 ## Troubleshooting
