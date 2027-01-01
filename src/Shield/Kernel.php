@@ -287,6 +287,7 @@ use function function_exists;
 use function fwrite;
 use function get_debug_type;
 use function getenv;
+use function gethostname;
 use function getmyuid;
 use function hash;
 use function hash_equals;
@@ -6985,6 +6986,18 @@ final class Kernel
 	 */
 	public const HEADER_KINDS = 'X-Shield-Kinds';
 	
+	/** the machine that pulls (serverName()), so codesafe can say which of a project's services still asks */
+	public const HEADER_SERVER = 'X-Shield-Server';
+	
+	/** what standing() says of the rules a kernel holds */
+	public const HOLDS = 'held';
+	
+	public const HOLDS_BLOCKING = 'blocking-only';
+	
+	public const HOLDS_NONE = 'none';
+	
+	public const HOLDS_UNREADABLE = 'unreadable';
+	
 	/** the response header a host hands the decoy's path in (bait()), in the style of a framework's debug link */
 	public const HEADER_BAIT = 'X-Debug-Link';
 	
@@ -8913,6 +8926,72 @@ final class Kernel
 		}
 		
 		return $this->ruleset;
+	}
+	
+	/** the machine's name as its rollups send it: 64 characters at most, a foreign one as `-`; '' for none */
+	public static function serverName(
+		?string $name = null,
+	): string
+	{
+		$name??= (string)gethostname();
+		
+		return substr((string)preg_replace('~[^A-Za-z0-9._-]~', '-', $name), 0, 64);
+	}
+	
+	/**
+	 * Whether this kernel holds rules, and since when, for a host that asks:
+	 * its health check, its own watch. `state` is HOLDS; HOLDS_BLOCKING past
+	 * the ceiling, when only what blocks still holds; HOLDS_NONE before the
+	 * first pull and without a store, HOLDS_UNREADABLE for a refused record,
+	 * a refused key or a contract this kernel does not know: under these two
+	 * every request passes. `rules` are the ones judged by now, `blocking`
+	 * how many of them block, `addresses` the listed ones, `pulled_at` the
+	 * second codesafe last confirmed the ruleset, 0 for never. Read as a
+	 * request reads it, no pull is asked for; the host's switches are its
+	 * own to add. Never throws — the Node twin's standing()
+	 *
+	 * @return array{state: string, rules: int, blocking: int, addresses: int, pulled_at: int}
+	 */
+	public function standing(
+		?int $now = null,
+	): array
+	{
+		$now??= time();
+		$none = ['state' => self::HOLDS_NONE, 'rules' => 0, 'blocking' => 0, 'addresses' => 0, 'pulled_at' => 0];
+		try
+		{
+			$ruleset = $this->ruleset();
+			if($ruleset === null)
+			{
+				return $none;
+			}
+			if($ruleset->usable === false)
+			{
+				return ['state' => self::HOLDS_UNREADABLE] + $none;
+			}
+			$stale = $ruleset->isStale($now, $this->ceiling);
+			$judged = $ruleset->current($now);
+			if($stale)
+			{
+				$judged = $judged->pastCeiling($now);
+			}
+			$blocking = array_filter(
+				$judged->rules,
+				static fn(array $rule): bool => Ruleset::blocks($rule['mode'] ?? ''),
+			);
+			
+			return [
+				'state' => $stale ? self::HOLDS_BLOCKING : self::HOLDS,
+				'rules' => count($judged->rules),
+				'blocking' => count($blocking),
+				'addresses' => count($judged->threats['addresses'] ?? []),
+				'pulled_at' => $ruleset->fetchedAt,
+			];
+		}
+		catch(Throwable)
+		{
+			return $none;
+		}
 	}
 	
 	/**
@@ -11718,6 +11797,11 @@ final class Kernel
 		if($cut !== [])
 		{
 			$headers[] = self::HEADER_CUT . ': ' . implode(',', array_slice($cut, 0, Ruleset::DROPPED_MAX));
+		}
+		$server = self::serverName();
+		if($server !== '')
+		{
+			$headers[] = self::HEADER_SERVER . ': ' . $server;
 		}
 		// the digest as the ETag: an unchanged ruleset answers 304
 		if($current !== null && $current->digest !== '')
